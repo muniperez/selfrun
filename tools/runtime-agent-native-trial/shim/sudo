@@ -1,0 +1,3 @@
+#!/bin/sh
+# Harness shim: the routing helper is a no-op locally.
+exit 0

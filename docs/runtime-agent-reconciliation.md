@@ -227,6 +227,71 @@ disk and external process costs, and real crash/fairness qualification.
 This source/fixture comparison does not close #122 or qualify the hosted
 candidate.
 
+### Native local matched verification
+
+The parser change was also verified natively: two Release agent binaries,
+historical `7869586` and candidate `34d376e`, ran on one local Linux arm64
+host. That host had 6 CPUs, SDK 10.0.404, runtime 10.0.15 and Docker 29.1.3.
+The two sources differ only in `LogParsing.cs` and `RuntimeCollectors.cs`.
+
+Each trial ran one real agent process against the local Docker daemon:
+- Four compose containers each emitted 1,000 deterministic lines, one
+  every 0.25 s. Odd lines went to stdout and even lines to stderr, and
+  every fifth line carried a synthetic secret for redaction.
+- A `journalctl` shim emitted one caddy line per second for 260 seconds.
+  It prints `-- No entries --` outside that window, like the real command.
+- A local mock runtime API deduplicated records by source, cursor and
+  timestamp.
+- A `sudo` shim made the routing helper a no-op.
+
+No provider, credential or hosted API was used. Each trial stopped 300 s
+after emission started. There were three interleaved ABBA repetitions per
+variant: one series without listeners, and one with `dotnet-counters`
+attached at 5 s for allocation. That is 12 trials in total.
+
+Before comparing costs, every trial passed the same correctness checks:
+- All 4,000 container lines and all 260 journal lines were inserted
+  exactly once.
+- Stream identity and redaction were correct.
+- There were no unexpected records.
+- The digest of the inserted record content was identical in all 12
+  trials, excluding the time-stamped `-- No entries --` records:
+  `fe757d785d877b23984ca3366d90c549d16d11f19f1c3e3d81515f8d2364e8e4`.
+
+Inserted counts were 4,263 per trial: 4,000 container lines, 260 journal
+lines and 3 `-- No entries --` records. Each trial ran 21 cycles and 21
+log POSTs. Cursor file replacements, observed with inotify, were 20 in
+every trial. That equals the number of acknowledgements that changed a
+cursor, and the final cursor file equaled the acknowledged cursors.
+Submitted counts vary only with overlap timing.
+
+| Median (min-max) per trial | Historical | Candidate |
+| --- | ---: | ---: |
+| Agent + children CPU s, no listener | 2.819 (2.789-2.826) | 2.773 (2.687-2.830) |
+| Agent + children CPU s, counters | 3.291 (3.006-3.296) | 3.210 (2.989-3.525) |
+| Agent process CPU s, counters | 1.538 (1.278-1.592) | 1.508 (1.362-1.511) |
+| Managed allocation MB, counters | 31.86 (31.69-32.07) | 30.58 (30.46-31.31) |
+| Peak RSS MB, no listener | 120.3 (117.8-121.2) | 116.8 (116.6-117.3) |
+
+Managed allocation fell by about 4% and the ranges do not overlap.
+The CPU ranges overlap, so no CPU gain is claimed. Child `docker logs` and
+`journalctl` processes account for about half of all CPU. Per-cycle
+collection time, from the routing response to the logs POST, showed no
+significant change (pooled medians 33.8 / 35.4 ms, Mann-Whitney p = 0.13,
+120 cycles per variant). The measured result needs no further parser
+patch. A real runtime host still has its own Docker, journal and disk
+costs.
+
+To reproduce, first publish both agent sources into the artifact
+directory, under `.local/artifacts/perf-122-native/bin-historical` and
+`bin-candidate`. Install `dotnet-counters` under `tools/` in that
+directory. Then run the series and the analysis:
+
+```bash
+sg docker -c tools/runtime-agent-native-trial/run-series.sh
+python3 tools/runtime-agent-native-trial/analyze.py
+```
+
 ### Reproduce the log comparison
 
 Run from the repository root. The same harness is used for both agent

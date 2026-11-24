@@ -1,0 +1,29 @@
+services:
+  a:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/emit.sh"]
+    environment: {SVC: "a", PERF_N: "${PERF_N}", PERF_INTERVAL: "${PERF_INTERVAL}"}
+    volumes: ["./emit.sh:/emit.sh:ro", "${PERF_GO}:/go:ro"]
+    network_mode: none
+    stop_grace_period: 1s
+  b:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/emit.sh"]
+    environment: {SVC: "b", PERF_N: "${PERF_N}", PERF_INTERVAL: "${PERF_INTERVAL}"}
+    volumes: ["./emit.sh:/emit.sh:ro", "${PERF_GO}:/go:ro"]
+    network_mode: none
+    stop_grace_period: 1s
+  c:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/emit.sh"]
+    environment: {SVC: "c", PERF_N: "${PERF_N}", PERF_INTERVAL: "${PERF_INTERVAL}"}
+    volumes: ["./emit.sh:/emit.sh:ro", "${PERF_GO}:/go:ro"]
+    network_mode: none
+    stop_grace_period: 1s
+  d:
+    image: postgres:16-alpine
+    entrypoint: ["/bin/sh", "/emit.sh"]
+    environment: {SVC: "d", PERF_N: "${PERF_N}", PERF_INTERVAL: "${PERF_INTERVAL}"}
+    volumes: ["./emit.sh:/emit.sh:ro", "${PERF_GO}:/go:ro"]
+    network_mode: none
+    stop_grace_period: 1s

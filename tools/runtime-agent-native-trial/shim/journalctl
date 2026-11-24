@@ -1,0 +1,17 @@
+#!/bin/bash
+# Harness shim for: journalctl -u caddy --since "20 seconds ago" --output short-iso --no-pager
+export TZ=UTC
+# Emits one synthetic caddy line per second of the active window, n = second offset from T0, n < PERF_E.
+t0=$(cat "$PERF_JOURNAL_T0" 2>/dev/null)
+now=$EPOCHSECONDS
+out=0
+if [ -n "$t0" ]; then
+  start=$(( now - 20 )); [ "$start" -lt "$t0" ] && start=$t0
+  end=$(( now - 1 )); [ "$end" -gt $(( t0 + PERF_E - 1 )) ] && end=$(( t0 + PERF_E - 1 ))
+  for (( s = start; s <= end; s++ )); do
+    printf '%(%Y-%m-%dT%H:%M:%S+00:00)T munivm1 caddy[4242]: {"level":"info","logger":"http.log.access","msg":"synthetic caddy n=%d","status":200}\n' "$s" $(( s - t0 ))
+    out=1
+  done
+fi
+[ "$out" -eq 0 ] && echo "-- No entries --"
+exit 0
