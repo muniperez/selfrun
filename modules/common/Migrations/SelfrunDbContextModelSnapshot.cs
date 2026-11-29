@@ -3719,6 +3719,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("deletion_error");
 
+                    b.Property<DateTimeOffset?>("DeletionNextAttemptAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("deletion_next_attempt_at");
+
                     b.Property<string>("DeletionStatus")
                         .HasColumnType("text")
                         .HasColumnName("deletion_status");

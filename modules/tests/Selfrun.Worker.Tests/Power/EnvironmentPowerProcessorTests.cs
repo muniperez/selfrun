@@ -4,8 +4,12 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Selfrun.Api.Auth;
+using Selfrun.Api.Services;
 using Selfrun.Common.Auth;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
@@ -1131,6 +1135,256 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.True(fixture.Provider.ServerExists);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task WakeAdmissionAndDeletionShareEnvironmentLock(
+        bool wakeFirst, bool deleteLeafOnly)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: true);
+        var app = await fixture.Db.Apps.SingleAsync();
+        app.ApplicationId = "application";
+        app.EnvironmentName = "production";
+        var sleep = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
+        sleep.Status = EnvironmentPowerOperationStatuses.Completed;
+        (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState = EnvironmentPowerStates.Asleep;
+        (await fixture.Db.ServerInstances.SingleAsync()).Status = ServerInstance.RetiredStatus;
+        (await fixture.Db.RuntimeServers.SingleAsync()).ProviderServerId = null;
+        fixture.Db.Applications.Add(new SelfrunApplication
+        {
+            Id = "application",
+            OrganizationId = app.OrganizationId,
+            Name = "App",
+            Slug = "app",
+            NormalizedSlug = "app"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        var principal = new ControlPlanePrincipal("api_key", null, "key", app.OrganizationId,
+            new HashSet<string> { ApiKeyScopes.AppsWrite, ApiKeyScopes.DeploymentsCreate });
+        if (wakeFirst)
+        {
+            await using var wakeDb = fixture.Harness.CreateDbContext();
+            var preparations = CreatePreparations(wakeDb);
+            var policy = CreateWakePolicy(wakeDb);
+            var actor = new ActorIdentity("api_key", null, "key", app.OrganizationId, new HashSet<string>());
+            var wake = await preparations.LockedAsync(app.Id, async () =>
+            {
+                var current = await wakeDb.Apps.SingleAsync(x => x.Id == app.Id);
+                return await policy.RequestWakeAsync(current, actor, null, default);
+            }, default);
+            Assert.NotNull(wake);
+
+            await using var deletionDb = fixture.Harness.CreateDbContext();
+            var deletion = CreateDeletionService(deletionDb);
+            var result = deleteLeafOnly
+                ? await deletion.RequestEnvironmentDeletionAsync(principal, "application", app.Id, "production", default)
+                : await deletion.RequestApplicationDeletionAsync(principal, "application", "app", default);
+            Assert.Equal(409, result?.Status);
+            Assert.Equal("environment_power_busy", result?.Code);
+            Assert.Null((await deletionDb.Apps.SingleAsync()).DeletionStatus);
+            Assert.Equal(EnvironmentPowerOperationStatuses.Queued,
+                (await deletionDb.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        }
+        else
+        {
+            await using var deletionDb = fixture.Harness.CreateDbContext();
+            var deletion = CreateDeletionService(deletionDb);
+            var result = deleteLeafOnly
+                ? await deletion.RequestEnvironmentDeletionAsync(principal, "application", app.Id, "production", default)
+                : await deletion.RequestApplicationDeletionAsync(principal, "application", "app", default);
+            Assert.Null(result);
+            Assert.Equal("queued", (await deletionDb.Apps.SingleAsync()).DeletionStatus);
+
+            await using var wakeDb = fixture.Harness.CreateDbContext();
+            var preparations = CreatePreparations(wakeDb);
+            var policy = CreateWakePolicy(wakeDb);
+            var actor = new ActorIdentity("api_key", null, "key", app.OrganizationId, new HashSet<string>());
+            var error = await Assert.ThrowsAsync<EnvironmentSleepException>(() =>
+                preparations.LockedAsync(app.Id, async () =>
+                {
+                    var current = await wakeDb.Apps.SingleAsync(x => x.Id == app.Id);
+                    return await policy.RequestWakeAsync(current, actor, null, default);
+                }, default));
+            Assert.Equal("app_deleting", error.Code);
+            Assert.DoesNotContain(await wakeDb.EnvironmentPowerOperations.ToListAsync(),
+                operation => operation.Kind == "wake");
+            Assert.Equal("queued", (await wakeDb.Apps.AsNoTracking().SingleAsync()).DeletionStatus);
+        }
+    }
+
+    [Theory]
+    [InlineData("wake", false)]
+    [InlineData("wake", true)]
+    [InlineData("sleep", false)]
+    [InlineData("sleep", true)]
+    public async Task DeletionIsBlockedWhileProviderPowerActionIsInFlight(
+        string kind, bool deleteLeafOnly)
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: false, priorSnapshot: kind == "wake");
+        var application = new SelfrunApplication
+        {
+            Id = "application",
+            OrganizationId = (await fixture.Db.Apps.SingleAsync()).OrganizationId,
+            Name = "App",
+            Slug = "app",
+            NormalizedSlug = "app"
+        };
+        var app = await fixture.Db.Apps.SingleAsync();
+        app.ApplicationId = application.Id;
+        app.EnvironmentName = "production";
+        fixture.Db.Applications.Add(application);
+        await fixture.Db.SaveChangesAsync();
+
+        if (kind == "wake")
+        {
+            Assert.True(await fixture.Processor.ProcessNextAsync(default));
+            fixture.Db.ChangeTracker.Clear();
+            var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(
+                x => x.Status == EnvironmentSnapshotStatuses.Current);
+            Assert.NotNull(ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson));
+            Assert.Equal(EnvironmentPowerStates.Asleep,
+                (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+            fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+            {
+                Id = "wake-in-flight",
+                OrganizationId = application.OrganizationId,
+                EnvironmentId = app.Id,
+                Kind = "wake",
+                Trigger = "manual_dashboard",
+                Status = EnvironmentPowerOperationStatuses.Queued,
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+        }
+        await fixture.Db.SaveChangesAsync();
+
+        var providerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProvider = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (kind == "wake")
+        {
+            fixture.Provider.BeforeRestoreCreation = async () =>
+            {
+                providerStarted.TrySetResult();
+                await releaseProvider.Task;
+            };
+        }
+        else
+        {
+            fixture.Provider.AfterSnapshotCreated = async () =>
+            {
+                providerStarted.TrySetResult();
+                await releaseProvider.Task;
+            };
+        }
+
+        var powerProcessor = kind == "wake" ? CreateWakeProcessor(fixture) : null;
+        var powerTask = kind == "wake"
+            ? powerProcessor!.ProcessNextAsync(default)
+            : fixture.Processor.ProcessNextAsync(default);
+        await providerStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await using (var deletionDb = fixture.Harness.CreateDbContext())
+        {
+            var deletion = CreateDeletionService(deletionDb);
+            var principal = new ControlPlanePrincipal("api_key", null, "key",
+                application.OrganizationId,
+                new HashSet<string> { ApiKeyScopes.AppsWrite, ApiKeyScopes.DeploymentsCreate });
+            var result = deleteLeafOnly
+                ? await deletion.RequestEnvironmentDeletionAsync(principal, application.Id, app.Id, "production", default)
+                : await deletion.RequestApplicationDeletionAsync(principal, application.Id, "app", default);
+            Assert.Equal(409, result?.Status);
+            Assert.Equal("environment_power_busy", result?.Code);
+            Assert.Null((await deletionDb.Apps.SingleAsync()).DeletionStatus);
+            Assert.Null((await deletionDb.Applications.SingleAsync()).DeletionStatus);
+            Assert.Equal(EnvironmentPowerOperationStatuses.Running,
+                (await deletionDb.EnvironmentPowerOperations.SingleAsync(x => x.Kind == kind)).Status);
+        }
+
+        releaseProvider.TrySetResult();
+        Assert.True(await powerTask);
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == kind)).Status);
+
+        await using var retryDb = fixture.Harness.CreateDbContext();
+        var retry = CreateDeletionService(retryDb);
+        var retryPrincipal = new ControlPlanePrincipal("api_key", null, "key",
+            application.OrganizationId,
+            new HashSet<string> { ApiKeyScopes.AppsWrite, ApiKeyScopes.DeploymentsCreate });
+        var retryResult = deleteLeafOnly
+            ? await retry.RequestEnvironmentDeletionAsync(retryPrincipal, application.Id, app.Id, "production", default)
+            : await retry.RequestApplicationDeletionAsync(retryPrincipal, application.Id, "app", default);
+        Assert.Null(retryResult);
+        Assert.Equal("queued", (await retryDb.Apps.SingleAsync()).DeletionStatus);
+
+        fixture.Db.ChangeTracker.Clear();
+        var preparations = new DeploymentPreparationService(fixture.Db,
+            new DeploymentLifecycleService(new IdGenerator(), TimeProvider.System), TimeProvider.System);
+        var wakePolicy = new EnvironmentSleepPolicyService(
+            fixture.Db,
+            new IdGenerator(),
+            TimeProvider.System,
+            null!,
+            null!,
+            new ManagedDomainDnsOwnershipService(fixture.Db),
+            null!,
+            null!,
+            Options.Create(new ManagedDomainOptions()),
+            Options.Create(new CloudflareOptions()));
+        var wakeActor = new ActorIdentity("api_key", null, "key", application.OrganizationId, new HashSet<string>());
+        var wakeError = await Assert.ThrowsAsync<EnvironmentSleepException>(() =>
+            preparations.LockedAsync(app.Id, async () =>
+            {
+                var latest = await fixture.Db.Apps.SingleAsync(x => x.Id == app.Id);
+                return await wakePolicy.RequestWakeAsync(latest, wakeActor, null, default);
+            }, default));
+        Assert.Equal("app_deleting", wakeError.Code);
+    }
+
+    private static AppDeletionService CreateDeletionService(Selfrun.Common.Data.SelfrunDbContext db)
+    {
+        var ids = new IdGenerator();
+        var authorization = new ControlPlaneAuthorization(db);
+        var audit = new AuditEventService(db, ids, TimeProvider.System);
+        var telemetry = new TelemetryService(db, ids, TimeProvider.System, new TelemetryTokenService(),
+            new DeploymentServiceSetService(), authorization, audit, new FakeHosting());
+        return new AppDeletionService(db, authorization,
+            new AppServiceSecretService(db, new FakeSecretStore(), ids, TimeProvider.System),
+            telemetry, audit,
+            new DeploymentArtifactStorageService(Options.Create(new DeploymentArtifactStorageOptions()), TimeProvider.System),
+            Options.Create(new ProviderCatalogOptions()));
+    }
+
+    private static DeploymentPreparationService CreatePreparations(
+        Selfrun.Common.Data.SelfrunDbContext db) =>
+        new(db, new DeploymentLifecycleService(new IdGenerator(), TimeProvider.System), TimeProvider.System);
+
+    private static EnvironmentSleepPolicyService CreateWakePolicy(
+        Selfrun.Common.Data.SelfrunDbContext db) =>
+        new(db, new IdGenerator(), TimeProvider.System, null!, null!, new ManagedDomainDnsOwnershipService(db), null!, null!,
+            Options.Create(new ManagedDomainOptions()), Options.Create(new CloudflareOptions()));
+
+    private sealed class FakeSecretStore : ISecretStore
+    {
+        public Task<StoredSecretReference> PutAsync(SecretStoreWriteRequest request, CancellationToken ct) =>
+            throw new NotImplementedException();
+        public Task<string> GetAsync(StoredSecretReference reference, CancellationToken ct) =>
+            throw new NotImplementedException();
+        public Task DeleteAsync(StoredSecretReference reference, CancellationToken ct) => Task.CompletedTask;
+    }
+
+    private sealed class FakeHosting : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = "Test";
+        public string ApplicationName { get; set; } = "Tests";
+        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+
     private static async Task<Fixture> CreateFixture(
         bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false,
         CloudProvider providerType = CloudProvider.Hetzner)
@@ -1555,6 +1809,7 @@ public sealed class EnvironmentPowerProcessorTests
         public Func<Task>? BeforeRestoreCreate { get; set; }
         public ProviderRetainedAddress? RetainedAddress { get; set; }
         public Func<Task>? AfterSnapshotCreated { get; set; }
+        public Func<Task>? BeforeRestoreCreation { get; set; }
         public CreateServerRequest? LastRestoreRequest { get; private set; }
 
         public void AddVolume(string id, string appId, string name, string serverId)
@@ -1672,6 +1927,9 @@ public sealed class EnvironmentPowerProcessorTests
         public async Task<ProviderServerInfo> CreateServerFromSnapshotAsync(
             CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
         {
+            Events.Add("restore_server_start");
+            if (BeforeRestoreCreation is not null)
+                await BeforeRestoreCreation();
             Events.Add("restore_server");
             LastRestoreRequest = request;
             RestoreCreateCount++;

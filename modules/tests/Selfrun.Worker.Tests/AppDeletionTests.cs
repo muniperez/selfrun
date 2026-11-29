@@ -1,6 +1,9 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Worker.Deletion;
 using Selfrun.Worker.Pipeline;
@@ -260,6 +263,813 @@ public sealed class AppDeletionTests
         Assert.Equal(["owned"], provider.Deleted);
     }
 
+    [Fact]
+    public async Task AsleepEnvironmentRetainsRuntimeRecordButNoVmForDeletion()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "sleep-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/sleep",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "retired-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "stale-asleep-id",
+            Region = "nbg1",
+            Status = ServerInstance.RetiredStatus,
+            BootstrapStatus = "ready"
+        });
+        db.RuntimeServers.Add(new RuntimeServer
+        {
+            Id = "runtime",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = null
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "sleep-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "snapshot-1",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "sleep-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "sleep-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "address-1",
+            Ipv4 = "192.0.2.10",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Unassigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        provider.Snapshots["snapshot-1"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "sleep-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Empty(await db.Apps.ToListAsync());
+        Assert.Empty(await db.ServerInstances.ToListAsync());
+        Assert.Empty(await db.EnvironmentSnapshots.ToListAsync());
+        Assert.Empty(await db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(provider.Deleted);
+        Assert.Equal(["snapshot-1"], provider.DeletedSnapshots);
+        Assert.Equal(["address-1"], provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task WakeRestoredEnvironmentDeletesActiveVmSnapshotAndAddress()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "wake-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/wake",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "active-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-after-wake",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.RuntimeServers.Add(new RuntimeServer
+        {
+            Id = "runtime",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-after-wake"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "wake-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "snapshot-after-wake",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "wake-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "wake-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "address-after-wake",
+            Ipv4 = "192.0.2.11",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        provider.Snapshots["snapshot-after-wake"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "wake-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal(["vm-after-wake"], provider.Deleted);
+        Assert.Equal(["snapshot-after-wake"], provider.DeletedSnapshots);
+        Assert.Equal(["address-after-wake"], provider.ReleasedAddresses);
+        Assert.Empty(await db.Apps.ToListAsync());
+    }
+
+    [Fact]
+    public async Task NoVmEnvironmentDeletionDoesNotRequireProviderConfiguration()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        (await db.Apps.SingleAsync()).DeletionStatus = "queued";
+        await db.SaveChangesAsync();
+        var processor = new AppDeletionProcessor(db, _ => throw new Exception("Provider should not be used"),
+            new Dns(), NullLogger<AppDeletionProcessor>.Instance);
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Empty(await db.Apps.ToListAsync());
+    }
+
+    [Fact]
+    public async Task RetriesTransientSnapshotAndAddressCleanup()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "retry-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/retry",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "retry-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "retry-snapshot-id",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "retry-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "retry-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "retry-address-id",
+            Ipv4 = "192.0.2.12",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Unassigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider { SnapshotFailures = 2, AddressFailures = 2 };
+        provider.Snapshots["retry-snapshot-id"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "retry-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal(["retry-snapshot-id"], provider.DeletedSnapshots);
+        Assert.Equal(["retry-address-id"], provider.ReleasedAddresses);
+        Assert.Empty(await db.Apps.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnconfirmedVmDeletionPreservesSnapshotAndAddress(bool deleteFails)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "vm-failure-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/vm-failure",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "vm-failure-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-failure-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "vm-failure-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "vm-failure-image",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "vm-failure-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "vm-failure-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "vm-failure-address-id",
+            Ipv4 = "192.0.2.13",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider
+        {
+            DeleteFailures = deleteFails ? 3 : 0,
+            ServerStatusOverride = new ProviderServerStatus("vm-failure-id", "deleting", RawStatus: "deleting")
+        };
+        provider.Snapshots["vm-failure-image"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "vm-failure-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal("queued", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Contains("provider server vm-failure-id", (await db.Apps.SingleAsync()).DeletionError);
+        if (deleteFails)
+            Assert.Empty(provider.Deleted);
+        else
+            Assert.Equal(["vm-failure-id"], provider.Deleted);
+        Assert.Equal(6, provider.ServerStatusChecks.Count);
+        Assert.All(provider.ServerStatusChecks, status => Assert.Equal("vm-failure-id", status.Id));
+        Assert.Empty(provider.Lookups);
+        Assert.Single(await db.ServerInstances.ToListAsync());
+        Assert.Single(await db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(provider.DeletedSnapshots);
+        Assert.Empty(provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task RenamedVmWithAcceptedDeleteRemainsRetryableUntilProviderIdConfirmsAbsence()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        await using var fixture = await CreateVmDeletionFixture(clock);
+        fixture.Provider.FoundServer = null;
+        fixture.Provider.DeleteAcceptedButStillPresent = true;
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "running", IsRunning: true, RawStatus: "running"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "unknown", RawStatus: "unknown"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Equal("queued", (await fixture.Db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Contains("vm-failure-id", fixture.Provider.Deleted);
+        Assert.Equal(6, fixture.Provider.ServerStatusChecks.Count);
+        Assert.All(fixture.Provider.ServerStatusChecks, status => Assert.Equal("vm-failure-id", status.Id));
+        Assert.Empty(fixture.Provider.Lookups);
+        Assert.Single(await fixture.Db.ServerInstances.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(fixture.Provider.DeletedSnapshots);
+        Assert.Empty(fixture.Provider.ReleasedAddresses);
+
+        clock.Advance(fixture.Db.Apps.Local.Single().DeletionNextAttemptAt!.Value - clock.GetUtcNow());
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "not_found", RawStatus: "404"));
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        var remainingApps = await fixture.Db.Apps.ToListAsync();
+        Assert.True(remainingApps.Count == 0,
+            string.Join("; ", remainingApps.Select(x => $"{x.DeletionStatus}: {x.DeletionError}")));
+        Assert.Empty(await fixture.Db.ServerInstances.ToListAsync());
+        Assert.Empty(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Empty(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Equal(["vm-failure-id", "vm-failure-id"], fixture.Provider.Deleted);
+        Assert.Equal(9, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Equal(["vm-failure-image"], fixture.Provider.DeletedSnapshots);
+        Assert.Equal(["vm-failure-address-id"], fixture.Provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task ProviderStatusTransportFailureDefersWithoutReleasingRecoveryResources()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        await using var fixture = await CreateVmDeletionFixture(clock);
+        fixture.Provider.ServerStatusFailures = 1;
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Equal("queued", (await fixture.Db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Empty(fixture.Provider.Deleted);
+        Assert.Empty(fixture.Provider.ServerStatusChecks);
+        Assert.Single(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(fixture.Provider.DeletedSnapshots);
+        Assert.Empty(fixture.Provider.ReleasedAddresses);
+
+        clock.Advance(fixture.Db.Apps.Local.Single().DeletionNextAttemptAt!.Value - clock.GetUtcNow());
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var remainingApps = await fixture.Db.Apps.ToListAsync();
+        Assert.True(remainingApps.Count == 0,
+            string.Join("; ", remainingApps.Select(x => $"{x.DeletionStatus}: {x.DeletionError}")));
+        Assert.Equal(["vm-failure-image"], fixture.Provider.DeletedSnapshots);
+        Assert.Equal(["vm-failure-address-id"], fixture.Provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task DeferredDeletionBackoffIsFairAndSurvivesWorkerRestart()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        await using var fixture = await CreateVmDeletionFixture(clock);
+        fixture.Provider.DeleteAcceptedButStillPresent = true;
+        fixture.Provider.ServerStatusOverrides["vm-failure-id"] =
+            new ProviderServerStatus("vm-failure-id", "deleting", RawStatus: "deleting");
+        fixture.Provider.ServerStatusOverrides["second-vm-id"] =
+            new ProviderServerStatus("second-vm-id", "not_found", RawStatus: "404");
+
+        var first = await fixture.Db.Apps.SingleAsync(x => x.Id == fixture.AppId);
+        var second = new SelfrunApp
+        {
+            Id = "z-second-deletion",
+            OrganizationId = first.OrganizationId,
+            Name = "Second deletion",
+            Slug = "second-deletion",
+            Plan = AppPlan.P0V0,
+            Database = DatabaseMode.None,
+            DeletionStatus = "queued",
+            CreatedAt = clock.GetUtcNow(),
+            UpdatedAt = clock.GetUtcNow()
+        };
+        fixture.Db.Apps.Add(second);
+        fixture.Db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "second-server-instance",
+            AppId = second.Id,
+            OrganizationId = second.OrganizationId,
+            ProviderAccountId = "vm-failure-account",
+            Provider = "hetzner",
+            ProviderServerId = "second-vm-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var deferred = await fixture.Db.Apps.SingleAsync(x => x.Id == fixture.AppId);
+        Assert.Equal("queued", deferred.DeletionStatus);
+        Assert.Equal(clock.GetUtcNow().AddMinutes(1), deferred.DeletionNextAttemptAt);
+        Assert.Equal(6, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Single(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Null(await fixture.Db.Apps.SingleOrDefaultAsync(x => x.Id == "z-second-deletion"));
+        Assert.Single(await fixture.Db.Apps.ToListAsync());
+        Assert.Equal(7, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Equal("second-vm-id", fixture.Provider.ServerStatusChecks[^1].Id);
+
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Equal(7, fixture.Provider.ServerStatusChecks.Count);
+
+        var retryAt = deferred.DeletionNextAttemptAt!.Value;
+        await using (var restartedDb = fixture.Harness.CreateDbContext())
+        {
+            var restarted = CreateDeletionProcessor(restartedDb, fixture.Provider, clock);
+            Assert.False(await restarted.ProcessNextAsync(default));
+            Assert.Equal(retryAt,
+                (await restartedDb.Apps.AsNoTracking().SingleAsync(x => x.Id == fixture.AppId)).DeletionNextAttemptAt);
+        }
+
+        clock.Advance(retryAt - clock.GetUtcNow());
+        await using var retryDb = fixture.Harness.CreateDbContext();
+        var retryProcessor = CreateDeletionProcessor(retryDb, fixture.Provider, clock);
+        Assert.True(await retryProcessor.ProcessNextAsync(default));
+        var retried = await retryDb.Apps.SingleAsync(x => x.Id == fixture.AppId);
+        Assert.Equal("queued", retried.DeletionStatus);
+        Assert.Equal(clock.GetUtcNow().AddMinutes(1), retried.DeletionNextAttemptAt);
+        Assert.Equal(13, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Single(await retryDb.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await retryDb.EnvironmentRetainedAddresses.ToListAsync());
+    }
+
+    [Fact]
+    public async Task ConcurrentWorkersSkipDeferredDeletionUntilRetryCommitsAndFreshWorkerResumesWhenDue()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        var provider = new FakeProvider
+        {
+            DeleteAcceptedButStillPresent = true,
+            ServerStatusOverride = new ProviderServerStatus("first-vm-id", "deleting", RawStatus: "deleting")
+        };
+        var retryScheduleReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var persistRetrySchedule = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await WithPostgres(async connectionString =>
+        {
+            DbContextOptions<SelfrunDbContext> OptionsFor(string worker) =>
+                new DbContextOptionsBuilder<SelfrunDbContext>()
+                    .UseNpgsql($"{connectionString};Application Name={worker}").Options;
+
+            await using (var seedDb = new SelfrunDbContext(OptionsFor("deletion-seed")))
+            {
+                await seedDb.Database.MigrateAsync();
+                var now = clock.GetUtcNow();
+                seedDb.Organizations.Add(new Organization { Id = "org_deletion_fairness", Name = "Synthetic", Slug = "deletion-fairness" });
+                seedDb.ProviderAccounts.Add(new ProviderAccount
+                {
+                    Id = "deletion-fairness-account",
+                    OrganizationId = "org_deletion_fairness",
+                    Name = "Synthetic",
+                    ProviderType = CloudProvider.Hetzner,
+                    CredentialPath = "synthetic/deletion-fairness",
+                    CredentialGeneration = "test"
+                });
+                seedDb.Apps.AddRange(
+                    new SelfrunApp
+                    {
+                        Id = "a-deferred",
+                        OrganizationId = "org_deletion_fairness",
+                        Name = "Deferred deletion",
+                        Slug = "deferred-deletion",
+                        DeletionStatus = "queued",
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    },
+                    new SelfrunApp
+                    {
+                        Id = "z-runnable",
+                        OrganizationId = "org_deletion_fairness",
+                        Name = "Runnable deletion",
+                        Slug = "runnable-deletion",
+                        DeletionStatus = "queued",
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    });
+                seedDb.ServerInstances.Add(new ServerInstance
+                {
+                    Id = "first-server-instance",
+                    AppId = "a-deferred",
+                    OrganizationId = "org_deletion_fairness",
+                    ProviderAccountId = "deletion-fairness-account",
+                    Provider = "hetzner",
+                    ProviderServerId = "first-vm-id",
+                    Region = "nbg1",
+                    Status = "ready",
+                    BootstrapStatus = "ready"
+                });
+                seedDb.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+                {
+                    Id = "first-snapshot-record",
+                    EnvironmentId = "a-deferred",
+                    OrganizationId = "org_deletion_fairness",
+                    Provider = "hetzner",
+                    ProviderAccountId = "deletion-fairness-account",
+                    ProviderImageId = "first-image-id",
+                    Region = "nbg1",
+                    Sku = "cx23",
+                    ServerName = "first-vm",
+                    AddressMode = EnvironmentAddressModes.Retained,
+                    Status = EnvironmentSnapshotStatuses.Current,
+                    CreatedAt = now
+                });
+                seedDb.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+                {
+                    Id = "first-address-record",
+                    EnvironmentId = "a-deferred",
+                    OrganizationId = "org_deletion_fairness",
+                    Provider = "hetzner",
+                    ProviderAccountId = "deletion-fairness-account",
+                    ProviderAddressId = "first-address-id",
+                    Ipv4 = "192.0.2.44",
+                    Region = "nbg1",
+                    State = EnvironmentRetainedAddressStates.Assigned,
+                    CreatedAt = now
+                });
+                await seedDb.SaveChangesAsync();
+            }
+
+            await using var firstDb = new SelfrunDbContext(OptionsFor("deletion-worker-one"));
+            await using var secondDb = new SelfrunDbContext(OptionsFor("deletion-worker-two"));
+            var firstProcessor = new AppDeletionProcessor(firstDb, _ => provider, new Dns(),
+                new DeferredScheduleGateLogger<AppDeletionProcessor>(retryScheduleReady, persistRetrySchedule),
+                accountClients: new AccountFactory(provider), timeProvider: clock);
+            var secondProcessor = new AppDeletionProcessor(secondDb, _ => provider, new Dns(),
+                NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider), timeProvider: clock);
+
+            var firstWorker = Task.Run(() => firstProcessor.ProcessNextAsync(default));
+            Exception? secondWorkerFailure = null;
+            var secondWorkerCompleted = false;
+            try
+            {
+                await retryScheduleReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                secondWorkerCompleted = await secondProcessor.ProcessNextAsync(default).WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(6, provider.ServerStatusChecks.Count);
+                Assert.Single(provider.Deleted);
+                await using var verifyDuringDeferral = new SelfrunDbContext(OptionsFor("deletion-observer"));
+                Assert.Null(await verifyDuringDeferral.Apps.SingleOrDefaultAsync(x => x.Id == "z-runnable"));
+                Assert.Equal("queued", (await verifyDuringDeferral.Apps.SingleAsync(x => x.Id == "a-deferred")).DeletionStatus);
+                Assert.Single(await verifyDuringDeferral.EnvironmentSnapshots.ToListAsync());
+                Assert.Single(await verifyDuringDeferral.EnvironmentRetainedAddresses.ToListAsync());
+                Assert.Empty(provider.DeletedSnapshots);
+                Assert.Empty(provider.ReleasedAddresses);
+            }
+            catch (Exception ex)
+            {
+                secondWorkerFailure = ex;
+            }
+            finally
+            {
+                persistRetrySchedule.TrySetResult();
+            }
+
+            Assert.True(await firstWorker.WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.Null(secondWorkerFailure);
+            Assert.True(secondWorkerCompleted);
+            var retryAt = clock.GetUtcNow().AddMinutes(1);
+            await using (var committedDb = new SelfrunDbContext(OptionsFor("deletion-commit-check")))
+            {
+                var deferred = await committedDb.Apps.SingleAsync(x => x.Id == "a-deferred");
+                Assert.Equal("queued", deferred.DeletionStatus);
+                Assert.Equal(retryAt, deferred.DeletionNextAttemptAt);
+                Assert.Single(await committedDb.EnvironmentSnapshots.ToListAsync());
+                Assert.Single(await committedDb.EnvironmentRetainedAddresses.ToListAsync());
+            }
+
+            await using (var earlyDb = new SelfrunDbContext(OptionsFor("deletion-restart-early")))
+            {
+                var earlyWorker = CreateDeletionProcessor(earlyDb, provider, clock);
+                Assert.False(await earlyWorker.ProcessNextAsync(default));
+            }
+            Assert.Equal(6, provider.ServerStatusChecks.Count);
+
+            clock.Advance(retryAt - clock.GetUtcNow());
+            await using var retryDb = new SelfrunDbContext(OptionsFor("deletion-restart-due"));
+            var retryWorker = CreateDeletionProcessor(retryDb, provider, clock);
+            Assert.True(await retryWorker.ProcessNextAsync(default));
+            Assert.Equal(12, provider.ServerStatusChecks.Count);
+            Assert.Equal("queued", (await retryDb.Apps.SingleAsync(x => x.Id == "a-deferred")).DeletionStatus);
+            Assert.Equal(clock.GetUtcNow().AddMinutes(1),
+                (await retryDb.Apps.SingleAsync(x => x.Id == "a-deferred")).DeletionNextAttemptAt);
+            Assert.Single(await retryDb.EnvironmentSnapshots.ToListAsync());
+            Assert.Single(await retryDb.EnvironmentRetainedAddresses.ToListAsync());
+            Assert.Empty(provider.DeletedSnapshots);
+            Assert.Empty(provider.ReleasedAddresses);
+        });
+    }
+
+    [Fact]
+    public async Task DnsCleanupFailurePreservesSnapshotAndAddress()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "dns-failure-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/dns-failure",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "dns-failure-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "dns-failure-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.Domains.Add(new Domain
+        {
+            Id = "dns-failure-domain",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ServiceName = "web",
+            Status = "active",
+            DnsStatus = "verified",
+            ApplyStatus = "applied",
+            Hostname = "dns-failure.app.muni.dev",
+            Kind = "selfrun_subdomain",
+            SslStatus = "ready"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "dns-failure-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "dns-failure-image",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "dns-failure-server",
+            AddressMode = EnvironmentAddressModes.Dynamic,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "dns-failure-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "dns-failure-address-id",
+            Ipv4 = "192.0.2.14",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Unassigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        provider.Snapshots["dns-failure-image"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "dns-failure-snapshot"
+        };
+        var dns = new Dns { Fail = true };
+        var processor = new AppDeletionProcessor(db, _ => provider, dns,
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Equal(3, dns.DeleteCalls);
+        Assert.Empty(provider.Deleted);
+        Assert.Empty(provider.DeletedSnapshots);
+        Assert.Empty(provider.ReleasedAddresses);
+        Assert.Single(await db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await db.EnvironmentRetainedAddresses.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(EnvironmentPowerOperationStatuses.Queued)]
+    [InlineData(EnvironmentPowerOperationStatuses.Running)]
+    [InlineData(EnvironmentPowerOperationStatuses.Cancelling)]
+    public async Task ActivePowerOperationBlocksDeletionBeforeProviderCleanup(string status)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "active-power-operation",
+            OrganizationId = org.Id,
+            EnvironmentId = app.Id,
+            Kind = "wake",
+            Trigger = "manual_dashboard",
+            Status = status,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "active-power-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderServerId = "must-not-delete",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance);
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal("queued", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Contains("active environment power work", (await db.Apps.SingleAsync()).DeletionError);
+        Assert.Empty(provider.Deleted);
+        Assert.Single(await db.ServerInstances.ToListAsync());
+        Assert.Single(await db.EnvironmentPowerOperations.ToListAsync());
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
@@ -306,14 +1116,210 @@ public sealed class AppDeletionTests
         }
     }
 
-    private sealed class FakeProvider : IVpsProviderClient
+    private static async Task<VmDeletionFixture> CreateVmDeletionFixture(TimeProvider? timeProvider = null)
+    {
+        var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, _) = await harness.SeedOrgAndAppAsync();
+        var db = harness.CreateDbContext();
+        var app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "vm-failure-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/vm-failure",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "vm-failure-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-failure-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "vm-failure-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "vm-failure-image",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "vm-failure-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "vm-failure-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "vm-failure-address-id",
+            Ipv4 = "192.0.2.13",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        var provider = new FakeProvider();
+        provider.Snapshots["vm-failure-image"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "vm-failure-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider),
+            timeProvider: timeProvider);
+        return new VmDeletionFixture(harness, db, app.Id, provider, processor);
+    }
+
+    private sealed class VmDeletionFixture(
+        WorkerSqliteTestHarness harness,
+        Selfrun.Common.Data.SelfrunDbContext db,
+        string appId,
+        FakeProvider provider,
+        AppDeletionProcessor processor) : IAsyncDisposable
+    {
+        public WorkerSqliteTestHarness Harness { get; } = harness;
+        public Selfrun.Common.Data.SelfrunDbContext Db { get; } = db;
+        public string AppId { get; } = appId;
+        public FakeProvider Provider { get; } = provider;
+        public AppDeletionProcessor Processor { get; } = processor;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Db.DisposeAsync();
+            await Harness.DisposeAsync();
+        }
+    }
+
+    private static AppDeletionProcessor CreateDeletionProcessor(
+        Selfrun.Common.Data.SelfrunDbContext db, FakeProvider provider, TimeProvider timeProvider) =>
+        new(db, _ => provider, new Dns(), NullLogger<AppDeletionProcessor>.Instance,
+            accountClients: new AccountFactory(provider), timeProvider: timeProvider);
+
+    private sealed class DeferredScheduleGateLogger<T>(
+        TaskCompletionSource scheduleReady,
+        TaskCompletionSource persistSchedule) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Information &&
+                formatter(state, exception).StartsWith("Application deletion retry schedule for ", StringComparison.Ordinal))
+            {
+                scheduleReady.TrySetResult();
+                persistSchedule.Task.GetAwaiter().GetResult();
+            }
+        }
+    }
+
+    private static async Task WithPostgres(Func<string, Task> test)
+    {
+        var name = "selfrun-app-deletion-" + Guid.NewGuid().ToString("N");
+        var containerStarted = false;
+        try
+        {
+            await Docker("run", "--rm", "-d", "--name", name, "-e", "POSTGRES_PASSWORD=" + name,
+                "-p", "127.0.0.1::5432", "postgres:16-alpine");
+            containerStarted = true;
+            var port = (await Docker("port", name, "5432/tcp")).Trim().Split(':')[^1];
+            var connectionString = $"Host=127.0.0.1;Port={port};Database=postgres;Username=postgres;Password={name}";
+            for (var attempt = 0; attempt < 60; attempt++)
+            {
+                await using var probe = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>()
+                    .UseNpgsql(connectionString).Options);
+                if (await probe.Database.CanConnectAsync()) break;
+                await Task.Delay(250);
+            }
+            await test(connectionString);
+        }
+        finally
+        {
+            if (containerStarted)
+                await Docker("rm", "-f", name);
+        }
+    }
+
+    private static async Task<string> Docker(params string[] args)
+    {
+        var start = new ProcessStartInfo("docker") { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in args) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch
+        {
+            process.Kill(entireProcessTree: true);
+            throw;
+        }
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException("Disposable PostgreSQL fixture command failed: " + await stderr);
+        return await stdout;
+    }
+
+    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan amount) => _now = _now.Add(amount);
+    }
+
+    private sealed class FakeProvider : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient
     {
         public List<string> Deleted { get; } = [];
         public List<string> Lookups { get; } = [];
+        public List<string> DeletedSnapshots { get; } = [];
+        public List<string> ReleasedAddresses { get; } = [];
+        public Dictionary<string, IReadOnlyDictionary<string, string>> Snapshots { get; } = new(StringComparer.Ordinal);
+        public int SnapshotFailures { get; set; }
+        public int AddressFailures { get; set; }
+        public int DeleteFailures { get; set; }
+        public int ServerStatusFailures { get; set; }
+        public bool DeleteAcceptedButStillPresent { get; set; }
+        public Queue<ProviderServerStatus> ServerStatuses { get; } = new();
+        public Dictionary<string, ProviderServerStatus> ServerStatusOverrides { get; } = new(StringComparer.Ordinal);
+        public ProviderServerStatus? ServerStatusOverride { get; set; }
+        public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
         public bool FailLookup { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
-        public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default) { Deleted.Add(id); return Task.CompletedTask; }
+        public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default)
+        {
+            if (DeleteFailures > 0)
+            {
+                DeleteFailures--;
+                throw new HttpRequestException("Synthetic transient VM deletion failure");
+            }
+            Deleted.Add(id);
+            if (!DeleteAcceptedButStillPresent)
+                FoundServer = null;
+            return Task.CompletedTask;
+        }
         public Task<ProviderServerInfo?> FindServerAsync(string name, CancellationToken cancellationToken = default)
         {
             Lookups.Add(name);
@@ -321,12 +1327,103 @@ public sealed class AppDeletionTests
             return Task.FromResult(FoundServer);
         }
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
+        {
+            if (ServerStatusFailures > 0)
+            {
+                ServerStatusFailures--;
+                throw new HttpRequestException("Synthetic provider status transport failure");
+            }
+            if (ServerStatuses.TryDequeue(out var queued))
+            {
+                var observed = queued with { Id = id };
+                ServerStatusChecks.Add(observed);
+                return Task.FromResult(observed);
+            }
+            if (ServerStatusOverrides.TryGetValue(id, out var overriddenById))
+            {
+                ServerStatusChecks.Add(overriddenById);
+                return Task.FromResult(overriddenById);
+            }
+            if (ServerStatusOverride is { } overridden)
+            {
+                var observed = overridden with { Id = id };
+                ServerStatusChecks.Add(observed);
+                return Task.FromResult(observed);
+            }
+            var status = Deleted.Contains(id) && !DeleteAcceptedButStillPresent
+                ? new ProviderServerStatus(id, "not_found", RawStatus: "404")
+                : new ProviderServerStatus(id, "running", IsRunning: true, RawStatus: "running");
+            ServerStatusChecks.Add(status);
+            return Task.FromResult(status);
+        }
+        public Task PowerOffAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
+        public Task PowerOnAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderSnapshot> CreateSnapshotAsync(string serverId, string description,
+            IReadOnlyDictionary<string, string> labels, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderSnapshot?> GetSnapshotAsync(string snapshotId, CancellationToken ct)
+        {
+            Snapshots.TryGetValue(snapshotId, out var labels);
+            labels ??= new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["managed-by"] = "selfrun",
+                ["operation-id"] = snapshotId
+            };
+            return Task.FromResult<ProviderSnapshot?>(new ProviderSnapshot(
+                snapshotId, "synthetic", true, 10, DateTimeOffset.UtcNow, ["nbg1"], labels));
+        }
+        public Task<IReadOnlyList<ProviderSnapshot>> ListSnapshotsAsync(
+            IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<ProviderSnapshot>>([]);
+        public Task DeleteSnapshotAsync(string snapshotId, CancellationToken ct)
+        {
+            if (SnapshotFailures > 0)
+            {
+                SnapshotFailures--;
+                throw new HttpRequestException("Synthetic transient snapshot failure");
+            }
+            DeletedSnapshots.Add(snapshotId);
+            return Task.CompletedTask;
+        }
+        public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request,
+            string snapshotId, string? retainedAddressId, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderServerInfo?> FindRestoredServerAsync(
+            string serverName, string restoreOperationId, CancellationToken ct) =>
+            Task.FromResult<ProviderServerInfo?>(null);
+        public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotImplementedException();
+        public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default)
+        {
+            var ipv4 = addressId == "address-1" ? "192.0.2.10" :
+                addressId == "address-after-wake" ? "192.0.2.11" :
+                addressId == "retry-address-id" ? "192.0.2.12" :
+                addressId == "vm-failure-address-id" ? "192.0.2.13" : "192.0.2.99";
+            return Task.FromResult<ProviderRetainedAddress?>(new ProviderRetainedAddress(addressId, ipv4, "nbg1"));
+        }
+        public Task EnsureSurvivesServerDeletionAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotImplementedException();
+        public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default)
+        {
+            if (AddressFailures > 0)
+            {
+                AddressFailures--;
+                throw new HttpRequestException("Synthetic transient address failure");
+            }
+            ReleasedAddresses.Add(addressId);
+            return Task.CompletedTask;
+        }
     }
     private sealed class Dns : ICloudflareDnsClient
     {
         public bool Fail { get; set; }
-        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default) => Fail ? throw new Exception("DNS unavailable") : Task.CompletedTask;
+        public int DeleteCalls { get; private set; }
+        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default)
+        {
+            DeleteCalls++;
+            return Fail ? throw new Exception("DNS unavailable") : Task.CompletedTask;
+        }
         public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task WaitForPropagationAsync(string hostname, string ipAddress, TimeSpan timeout, CancellationToken cancellationToken = default) => throw new NotImplementedException();
     }
