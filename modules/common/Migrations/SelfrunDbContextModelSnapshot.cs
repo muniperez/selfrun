@@ -32,10 +32,6 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
 
-                    b.Property<string>("AllocationIntentId")
-                        .HasColumnType("text")
-                        .HasColumnName("allocation_intent_id");
-
                     b.Property<DateTimeOffset?>("ExpiresAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("expires_at");
@@ -1697,6 +1693,10 @@ namespace Selfrun.Common.Migrations
                     b.Property<string>("Id")
                         .HasColumnType("text")
                         .HasColumnName("id");
+
+                    b.Property<string>("AllocationIntentId")
+                        .HasColumnType("text")
+                        .HasColumnName("allocation_intent_id");
 
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone")

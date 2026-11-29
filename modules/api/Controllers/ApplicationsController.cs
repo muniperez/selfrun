@@ -583,6 +583,7 @@ public sealed class ApplicationsController : ControllerBase
 
         try
         {
+            await sleepPolicy.PreparePolicyPatchAsync(env, request.Sleep, cancellationToken);
             var response = await preparations.LockedAsync(env.Id, async () =>
             {
                 await db.Entry(env).ReloadAsync(cancellationToken);
