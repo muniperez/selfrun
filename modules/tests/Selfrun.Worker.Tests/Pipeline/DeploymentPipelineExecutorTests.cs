@@ -208,6 +208,7 @@ public sealed class DeploymentPipelineExecutorTests : IClassFixture<WorkerSqlite
                 UpdatedAt = now
             };
             db.Deployments.Add(deployment);
+            db.Domains.Add(CreateManagedBinding(org, app, "web", now));
 
             db.DeploymentServices.Add(new DeploymentService
             {
@@ -345,6 +346,7 @@ public sealed class DeploymentPipelineExecutorTests : IClassFixture<WorkerSqlite
                 UpdatedAt = now
             };
             db.Deployments.Add(deployment);
+            db.Domains.Add(CreateManagedBinding(org, app, "web", now));
             await db.SaveChangesAsync();
         }
 
@@ -487,6 +489,7 @@ public sealed class DeploymentPipelineExecutorTests : IClassFixture<WorkerSqlite
                 HealthPath = "/health"
             });
             db.Deployments.Add(deployment);
+            db.Domains.Add(CreateManagedBinding(org, app, "web", now));
             await db.SaveChangesAsync();
         }
 
@@ -565,6 +568,7 @@ public sealed class DeploymentPipelineExecutorTests : IClassFixture<WorkerSqlite
         {
             db.ServerInstances.Add(new ServerInstance { Id = "srv-" + code, OrganizationId = org.Id, AppId = app.Id, Provider = "hetzner", ProviderServerId = "provider-" + code, IpAddress = "192.0.2.88", Region = "nbg1", Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now });
             db.Deployments.Add(deployment);
+            db.Domains.Add(CreateManagedBinding(org, app, "api", now));
             await db.SaveChangesAsync();
         }
         var gateStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -768,8 +772,30 @@ public sealed class DeploymentPipelineExecutorTests : IClassFixture<WorkerSqlite
         {
             root = root.Parent ?? throw new InvalidOperationException("Repository root not found.");
         }
+
         return Directory.CreateDirectory(Path.Combine(root.FullName, ".local", "artifacts", "worker-pipeline-" + Guid.NewGuid().ToString("N")));
     }
+
+    private static Domain CreateManagedBinding(
+        Organization organization,
+        SelfrunApp app,
+        string serviceName,
+        DateTimeOffset now) =>
+        new()
+        {
+            Id = $"domain-{app.Id}-{serviceName}",
+            OrganizationId = organization.Id,
+            AppId = app.Id,
+            ServiceName = serviceName,
+            Hostname = DomainBindingService.DefaultHostname(organization.Slug, app.Slug, serviceName),
+            Kind = DomainBindingService.KindSelfrunSubdomain,
+            DnsStatus = DomainBindingService.DnsPending,
+            ApplyStatus = DomainBindingService.ApplyPending,
+            SslStatus = DomainBindingService.SslPending,
+            Status = DomainBindingService.StatusActive,
+            CreatedAt = now,
+            UpdatedAt = now,
+        };
 
     private sealed class FailingSecretResolver(Task gateStarted, string code) : Selfrun.Common.Services.IAppServiceSecretResolver
     {

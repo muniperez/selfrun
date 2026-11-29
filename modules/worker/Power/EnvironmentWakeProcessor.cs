@@ -1174,6 +1174,7 @@ public sealed class EnvironmentWakeProcessor(
         deployment.FailureMessage = message;
         deployment.CompletedAt = now;
         deployment.UpdatedAt = now;
+        await DeploymentMutation.RecordEnvironmentActivityAsync(db, operation.EnvironmentId, now, ct);
         db.DeploymentEvents.Add(new DeploymentEvent
         {
             Id = Guid.NewGuid().ToString("N"),

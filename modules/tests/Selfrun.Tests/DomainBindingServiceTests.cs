@@ -1,5 +1,6 @@
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
+using Selfrun.Common.Providers.Dns;
 using Selfrun.Api.Services;
 using Selfrun.Common.Services;
 using Microsoft.Extensions.Options;
@@ -47,12 +48,20 @@ public sealed class DomainBindingServiceTests : IAsyncLifetime
         db.Organizations.Add(organization);
         db.Apps.Add(app);
         await db.SaveChangesAsync();
-        var service = new DomainBindingService(db, new TestIdGenerator(), new TestTimeProvider(now));
+        var managedDomains = new ManagedDomainOptions();
+        var dns = new FakeManagedDns();
+        var service = new DomainBindingService(db, new TestIdGenerator(), new TestTimeProvider(now),
+            Options.Create(managedDomains),
+            new ManagedDomainDnsCleanupService(db, dns, new ManagedDomainDnsOwnershipService(db),
+                Options.Create(managedDomains)));
         var worker = new DeploymentServiceRequest("worker", "ghcr.io/example/worker", 8080, true, "/", "/health");
         var api = new DeploymentServiceRequest("api", "ghcr.io/example/api", 8080, true, "/", "/health");
         var original = await service.EnsureDefaultBindingsAsync(organization, app, [worker, api], CancellationToken.None);
+        foreach (var binding in original)
+            dns.Records.Add(binding.Hostname);
         await db.SaveChangesAsync();
         var extra = await service.CreateSubdomainBindingAsync(app, "worker", "visibility-extra", [worker], CancellationToken.None);
+        dns.Records.Add(extra.Binding!.Hostname);
         await db.SaveChangesAsync();
         var result = await service.EnsureDefaultBindingsAsync(organization, app, [worker with { Public = false }], CancellationToken.None);
         await db.SaveChangesAsync();
@@ -60,6 +69,8 @@ public sealed class DomainBindingServiceTests : IAsyncLifetime
         Assert.Equal(DomainBindingService.StatusDisabled, original.Single(x => x.ServiceName == "worker").Status);
         Assert.Equal(DomainBindingService.StatusDisabled, extra.Binding!.Status);
         Assert.Equal(DomainBindingService.ApplyPending, extra.Binding.ApplyStatus);
+        Assert.All(original.Where(x => x.ServiceName == "worker"), x => Assert.DoesNotContain(x.Hostname, dns.Records));
+        Assert.DoesNotContain(extra.Binding.Hostname, dns.Records);
         Assert.NotEqual(DomainBindingService.StatusDisabled, original.Single(x => x.ServiceName == "api").Status);
     }
 
@@ -201,5 +212,22 @@ public sealed class DomainBindingServiceTests : IAsyncLifetime
     private sealed class TestTimeProvider(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class FakeManagedDns : ICloudflareDnsClient
+    {
+        public HashSet<string> Records { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default)
+        {
+            Records.Remove(hostname);
+            return Task.CompletedTask;
+        }
+
+        public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task WaitForPropagationAsync(string hostname, string expectedIp, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 }

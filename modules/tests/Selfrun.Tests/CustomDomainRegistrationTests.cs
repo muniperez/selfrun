@@ -36,6 +36,32 @@ public sealed class CustomDomainRegistrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PeriodicRegistrationVerificationDefersAsleepButExplicitVerificationCanRun()
+    {
+        await using var db = harness.CreateDbContext();
+        var app = await SeedAsync(db);
+        var dns = new Dns();
+        var registrations = Service(db, dns);
+        var row = await registrations.RegisterAsync(app.OrganizationId, app.Id, "example.com", default);
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = app.Id,
+            PowerState = EnvironmentPowerStates.Asleep,
+            StateChangedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        dns.Token = row.VerificationToken;
+        await registrations.VerifyAsync(row, default, periodic: true);
+        Assert.Equal("pending", row.Status);
+        Assert.Empty(dns.Queries);
+
+        await registrations.VerifyAsync(row, default, periodic: false);
+        Assert.Equal("verified", row.Status);
+        Assert.Single(dns.Queries);
+    }
+
+    [Fact]
     public async Task OwnershipIsVerifiedWithoutAnyServiceOrServerAndDeletedWithApp()
     {
         await using var db = harness.CreateDbContext();

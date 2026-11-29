@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Selfrun.Api.Auth;
+using Selfrun.Api.Services;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
 using Selfrun.Common.Services;
@@ -59,7 +60,9 @@ public sealed class CustomDomainsController(
     }
 
     [HttpPost("{id}/verify")]
-    public async Task<IResult> Verify([FromQuery] string appId, string id, CancellationToken ct, [FromQuery] string? applicationId = null, [FromQuery] string? environmentId = null)
+    public async Task<IResult> Verify([FromQuery] string appId, string id,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
+        CancellationToken ct, [FromQuery] string? applicationId = null, [FromQuery] string? environmentId = null)
     {
         var ownershipError = await VerifyTargetOwnershipAsync(db, appId, applicationId, environmentId, ct);
         if (ownershipError is not null) { return ownershipError; }
@@ -72,6 +75,14 @@ public sealed class CustomDomainsController(
         if (row is null)
         {
             return EndpointResults.NotFound("domain_not_found", "Domain was not found.");
+        }
+        try
+        {
+            await sleepPolicy.EnsureAwakeAsync(targetAppId, ct);
+        }
+        catch (EnvironmentSleepException ex)
+        {
+            return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
         }
         await registrations.VerifyAsync(row, ct, AuditEventService.ActorFor(RequirePrincipal(HttpContext).ToActorIdentity()));
         return Results.Ok(CustomDomainRegistrationService.ToResponse(row));

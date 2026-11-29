@@ -26,6 +26,7 @@ public sealed class EnvironmentSleepPolicyService(
     TimeProvider timeProvider,
     ProviderAccountClientFactory providerClients,
     ICloudflareDnsClient dns,
+    ManagedDomainDnsOwnershipService dnsOwnership,
     ICustomDomainDnsResolver customDomainDns,
     IVpsProviderRegistry providers,
     IOptions<ManagedDomainOptions> managedDomains,
@@ -109,7 +110,9 @@ public sealed class EnvironmentSleepPolicyService(
         if (patch.Revision is null)
             throw InvalidPolicy("Sleep policy revision is required.");
 
-        var settings = await db.EnvironmentSleepSettings
+        var settings = db.EnvironmentSleepSettings.Local
+            .SingleOrDefault(x => x.EnvironmentId == env.Id);
+        settings ??= await db.EnvironmentSleepSettings
             .SingleOrDefaultAsync(x => x.EnvironmentId == env.Id, ct);
         var revision = settings?.Revision ?? 0;
         if (patch.Revision != revision)
@@ -286,7 +289,8 @@ public sealed class EnvironmentSleepPolicyService(
     }
 
     public async Task<EnvironmentPowerOperation?> RequestWakeAsync(
-        SelfrunApp env, ActorIdentity actor, int? keepAwakeMinutes, CancellationToken ct)
+        SelfrunApp env, ActorIdentity actor, int? keepAwakeMinutes, CancellationToken ct,
+        string? activityKind = null)
     {
         var keepAwake = keepAwakeMinutes ?? DefaultKeepAwakeMinutes;
         if (keepAwake is < 30 or > 1_440)
@@ -325,6 +329,8 @@ public sealed class EnvironmentSleepPolicyService(
                 db.EnvironmentSleepSettings.Add(settings);
             }
             settings.LastActivityAt = now;
+            if (activityKind is not null)
+                settings.LastActivityKind = activityKind;
             settings.KeepAwakeUntil = now.AddMinutes(keepAwake);
             return null;
         }
@@ -363,7 +369,15 @@ public sealed class EnvironmentSleepPolicyService(
         SelfrunApp env, ActorIdentity actor, string deploymentId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deploymentId);
-        var operation = await RequestWakeAsync(env, actor, DefaultKeepAwakeMinutes, ct);
+        var operation = await RequestWakeAsync(env, actor, DefaultKeepAwakeMinutes, ct, "deployment");
+        await DeploymentMutation.RecordEnvironmentActivityAsync(
+            db, env.Id, timeProvider.GetUtcNow(), ct);
+        var settings = await db.EnvironmentSleepSettings
+            .SingleOrDefaultAsync(x => x.EnvironmentId == env.Id, ct);
+        if (settings is not null)
+        {
+            settings.LastActivityKind = "deployment";
+        }
         if (operation is null)
             return;
         if (operation.DeploymentId is not null && operation.DeploymentId != deploymentId)
@@ -461,8 +475,12 @@ public sealed class EnvironmentSleepPolicyService(
                 {
                     foreach (var domain in managed)
                     {
-                        await dns.UpsertDnsRecordAsync(domain.Hostname, current.Ipv4, ct);
-                        await dns.WaitForPropagationAsync(domain.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
+                        var currentBinding = await dnsOwnership.FindCurrentOwnedBindingAsync(
+                            domain.Id, env.Id, env.OrganizationId, domain.Hostname, ct);
+                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                            throw ReservationFailed("Managed DNS ownership changed before the retained address could be published.");
+                        await dns.UpsertDnsRecordAsync(currentBinding.Hostname, current.Ipv4, ct);
+                        await dns.WaitForPropagationAsync(currentBinding.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
                     }
                 }
                 catch (HttpRequestException ex)
