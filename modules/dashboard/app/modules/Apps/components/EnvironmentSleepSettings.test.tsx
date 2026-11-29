@@ -105,6 +105,36 @@ describe("EnvironmentSleepSettings", () => {
     }));
   });
 
+  it("allows first-time enablement for a retained custom-domain environment", async () => {
+    vi.mocked(updateEnvironment).mockResolvedValueOnce(environment({
+      sleep: {
+        ...environment().sleep!,
+        addressMode: "retained",
+        retainedAddress: { ipv4: "203.0.113.20", state: "assigned", previousIpv4: "203.0.113.10" },
+        policy: { sleepAfterMinutes: 120, httpTrafficIsActivity: true, revision: 8 },
+      },
+    }));
+    renderSettings(environment({
+      sleep: {
+        ...environment().sleep!,
+        eligible: true,
+        ineligibleReason: null,
+        addressMode: "retained",
+        retainedAddress: null,
+      },
+    }));
+
+    const sleepSwitch = screen.getByRole("switch", { name: "Sleep when idle" });
+    expect(sleepSwitch).toBeEnabled();
+    expect(sleepSwitch).not.toBeChecked();
+    fireEvent.click(sleepSwitch);
+    fireEvent.click(screen.getByRole("button", { name: "Save sleep settings" }));
+
+    await waitFor(() => expect(updateEnvironment).toHaveBeenCalledWith("app_1", "env_stage", {
+      sleep: { policy: { enabled: true, sleepAfterMinutes: 120, httpTrafficIsActivity: true, revision: 7 } },
+    }));
+  });
+
   it("explains address changes and disables controls when the environment is ineligible", () => {
     const env = environment({
       sleep: {

@@ -49,7 +49,7 @@ public sealed class EnvironmentSleepPolicyService(
             .Where(x => x.EnvironmentId == environmentId && x.State != EnvironmentRetainedAddressStates.Released)
             .SingleOrDefaultAsync(ct);
         var mode = GetAddressMode(domains, retainedAddress);
-        var eligibility = await GetEligibilityAsync(env, mode, checkSleepReadiness: true, ct);
+        var eligibility = await GetEligibilityAsync(env, mode, checkSleepReadiness: false, ct);
         var state = settings?.PowerState ?? EnvironmentPowerStates.Awake;
         var stateChangedAt = settings?.StateChangedAt ?? env.CreatedAt;
         var lastActivityAt = settings?.LastActivityAt;

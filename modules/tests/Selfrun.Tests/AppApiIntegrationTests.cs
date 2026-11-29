@@ -180,6 +180,23 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal("retained", retained.Sleep!.AddressMode);
         Assert.Null(retained.Sleep.RetainedAddress);
         Assert.Null(retained.Sleep.Policy.SleepAfterMinutes);
+        Assert.True(retained.Sleep.Eligible);
+        Assert.Null(retained.Sleep.IneligibleReason);
+
+        var customEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.Conflict, customEnable.StatusCode);
+        Assert.Contains("address_reservation_failed", await customEnable.Content.ReadAsStringAsync());
+
+        await using (var reservationVerifyScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = reservationVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Null(settings);
+            Assert.False(await db.EnvironmentRetainedAddresses.AnyAsync(x => x.EnvironmentId == seed.AppId));
+        }
 
         await using (var scope = _factory.Services.CreateAsyncScope())
         {
