@@ -1715,6 +1715,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("id");
 
+                    b.Property<string>("AllocationIntentId")
+                        .HasColumnType("text")
+                        .HasColumnName("allocation_intent_id");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
@@ -1732,6 +1736,14 @@ namespace Selfrun.Common.Migrations
                         .IsRequired()
                         .HasColumnType("text")
                         .HasColumnName("ipv4");
+
+                    b.Property<string>("LastErrorCode")
+                        .HasColumnType("text")
+                        .HasColumnName("last_error_code");
+
+                    b.Property<string>("LastErrorMessage")
+                        .HasColumnType("text")
+                        .HasColumnName("last_error_message");
 
                     b.Property<string>("OrganizationId")
                         .IsRequired()
@@ -3721,6 +3733,10 @@ namespace Selfrun.Common.Migrations
                     b.Property<string>("DeletionError")
                         .HasColumnType("text")
                         .HasColumnName("deletion_error");
+
+                    b.Property<DateTimeOffset?>("DeletionNextAttemptAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("deletion_next_attempt_at");
 
                     b.Property<string>("DeletionStatus")
                         .HasColumnType("text")

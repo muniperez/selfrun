@@ -1403,6 +1403,7 @@ public sealed class EnvironmentPowerProcessorTests
             null!,
             null!,
             new ManagedDomainDnsOwnershipService(fixture.Db),
+            preparations,
             null!,
             null!,
             Options.Create(new ManagedDomainOptions()),
@@ -1437,7 +1438,8 @@ public sealed class EnvironmentPowerProcessorTests
 
     private static EnvironmentSleepPolicyService CreateWakePolicy(
         Selfrun.Common.Data.SelfrunDbContext db) =>
-        new(db, new IdGenerator(), TimeProvider.System, null!, null!, new ManagedDomainDnsOwnershipService(db), null!, null!,
+        new(db, new IdGenerator(), TimeProvider.System, null!, null!, new ManagedDomainDnsOwnershipService(db),
+            CreatePreparations(db), null!, null!,
             Options.Create(new ManagedDomainOptions()), Options.Create(new CloudflareOptions()));
 
     private sealed class FakeSecretStore : ISecretStore

@@ -33,13 +33,21 @@ public sealed class OpenBaoSecretStore(HttpClient httpClient, IOptions<OpenBaoSe
 
     public async Task<string> GetAsync(StoredSecretReference reference, CancellationToken cancellationToken)
     {
-        var response = await SendAsync(
+        using var response = await SendAsync(
             HttpMethod.Get,
             $"v1/{EscapePath(_options.MountPath)}/data/{reference.Path}" +
                 (reference.Version is null ? "" : $"?version={Uri.EscapeDataString(reference.Version)}"),
             body: null,
             cancellationToken);
-        var body = await response.Content.ReadFromJsonAsync<OpenBaoReadResponse>(JsonOptions, cancellationToken);
+        OpenBaoReadResponse? body;
+        try
+        {
+            body = await response.Content.ReadFromJsonAsync<OpenBaoReadResponse>(JsonOptions, cancellationToken);
+        }
+        catch (JsonException ex)
+        {
+            throw new SecretStoreUnavailableException("OpenBao returned an invalid secret response.", ex);
+        }
         if (body?.Data?.Data is null || !body.Data.Data.TryGetValue("value", out var value))
         {
             throw new SecretStoreUnavailableException("OpenBao secret response did not include a value.");

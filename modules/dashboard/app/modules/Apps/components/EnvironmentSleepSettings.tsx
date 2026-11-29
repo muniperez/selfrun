@@ -77,7 +77,7 @@ export function EnvironmentSleepSettings({
     setHttpTrafficIsActivity(savedPolicy?.httpTrafficIsActivity ?? true);
   }, [environment.id, savedPolicy?.sleepAfterMinutes, savedPolicy?.httpTrafficIsActivity]);
 
-  const eligible = detailEnvironment.sleep?.eligible !== false;
+  const eligible = detailEnvironment.sleep?.policyEligible !== false;
   const selectedMinutes = timeout === "custom" ? Number(customTimeout) : Number(timeout);
   const validTimeout = Number.isInteger(selectedMinutes) && selectedMinutes >= 30 && selectedMinutes <= 43_200;
   const savedMinutes = savedPolicy?.sleepAfterMinutes ?? 120;
@@ -188,9 +188,9 @@ export function EnvironmentSleepSettings({
         </div>
       </fieldset>
 
-      {detailEnvironment.sleep?.eligible === false ? (
+      {detailEnvironment.sleep?.policyEligible === false ? (
         <p role="status" className="text-xs text-muted-foreground">
-          Sleep controls are unavailable: {detailEnvironment.sleep.ineligibleReason ?? "this environment is not eligible."}
+          Sleep controls are unavailable: {detailEnvironment.sleep.policyIneligibleReason ?? "this environment is not eligible."}
         </p>
       ) : null}
       {!canManage ? <p role="status" className="text-xs text-muted-foreground">You need environment-management access to change this policy.</p> : null}

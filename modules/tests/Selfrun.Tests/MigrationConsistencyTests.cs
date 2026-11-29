@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Selfrun.Common.Data;
+using Selfrun.Common.Models;
 
 namespace Selfrun.Tests;
 
@@ -18,6 +19,39 @@ public sealed class MigrationConsistencyTests
     {
         using var db = CreateContext();
         Assert.False(db.Database.HasPendingModelChanges());
+        Assert.NotNull(db.Model.FindEntityType(typeof(EnvironmentRetainedAddress))!
+            .FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
+        Assert.Null(db.Model.FindEntityType(typeof(ApiKey))!
+            .FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
+    }
+
+    [Fact]
+    public void RestoreReconciliationFollowsTheRetainedAddressAndRetrySchemaUnion()
+    {
+        using var db = CreateContext();
+        const string retainedAddressMigration = "20261129032200_AddRetainedAddressRecoveryIntent";
+        const string retryMigration = "20261129035539_AppDeletionRetryScheduling";
+        const string restoreMigration = "20261129040703_EnvironmentPowerRestoreReconciliation";
+        var migrations = db.Database.GetMigrations().ToArray();
+
+        Assert.Equal(
+            [retainedAddressMigration, retryMigration, restoreMigration],
+            migrations.Where(id => id is retainedAddressMigration or retryMigration or restoreMigration));
+
+        var assembly = db.GetService<IMigrationsAssembly>();
+        var retryTarget = assembly.CreateMigration(assembly.Migrations[retryMigration], db.Database.ProviderName!)
+            .TargetModel;
+        var restoreTarget = assembly.CreateMigration(assembly.Migrations[restoreMigration], db.Database.ProviderName!)
+            .TargetModel;
+        foreach (var target in new[] { retryTarget, restoreTarget })
+        {
+            var retainedAddress = target.FindEntityType(typeof(EnvironmentRetainedAddress))!;
+            Assert.NotNull(retainedAddress.FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
+            Assert.NotNull(retainedAddress.FindProperty(nameof(EnvironmentRetainedAddress.LastErrorCode)));
+            Assert.NotNull(retainedAddress.FindProperty(nameof(EnvironmentRetainedAddress.LastErrorMessage)));
+            Assert.NotNull(target.FindEntityType(typeof(SelfrunApp))!
+                .FindProperty(nameof(SelfrunApp.DeletionNextAttemptAt)));
+        }
     }
 
     [Fact]
@@ -65,11 +99,89 @@ public sealed class MigrationConsistencyTests
     }
 
     [Fact]
+    public void RetainedAddressRecoveryMigrationIsDiscoverableAndAdditive()
+    {
+        using var db = CreateContext();
+        const string previous = "20261128144912_EnvironmentPowerWakeQueue";
+        const string migration = "20261129032200_AddRetainedAddressRecoveryIntent";
+
+        Assert.Contains(migration, db.Database.GetMigrations());
+        var upgrade = db.GetService<IMigrator>().GenerateScript(previous, migration);
+        Assert.Contains("ALTER TABLE environment_retained_addresses ADD allocation_intent_id", upgrade);
+        Assert.Contains("ALTER TABLE environment_retained_addresses ADD last_error_code", upgrade);
+        Assert.Contains("ALTER TABLE environment_retained_addresses ADD last_error_message", upgrade);
+        Assert.DoesNotContain("DROP TABLE", upgrade);
+    }
+
+    [Fact]
+    public async Task RetainedAddressRecoveryMigrationUpgradesAnExistingSqliteRow()
+    {
+        const string previous = "20261128144912_EnvironmentPowerWakeQueue";
+        const string migration = "20261129032200_AddRetainedAddressRecoveryIntent";
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using (var setup = connection.CreateCommand())
+        {
+            setup.CommandText = """
+                CREATE TABLE "__EFMigrationsHistory" (
+                    "MigrationId" TEXT NOT NULL PRIMARY KEY,
+                    "ProductVersion" TEXT NOT NULL
+                );
+                CREATE TABLE environment_retained_addresses (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    environment_id TEXT NOT NULL,
+                    organization_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    provider_account_id TEXT NOT NULL,
+                    provider_address_id TEXT NOT NULL,
+                    ipv4 TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    datacenter TEXT NULL,
+                    previous_ipv4 TEXT NULL,
+                    state TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    released_at TEXT NULL
+                );
+                INSERT INTO environment_retained_addresses
+                    (id, environment_id, organization_id, provider, provider_account_id,
+                     provider_address_id, ipv4, region, datacenter, previous_ipv4, state,
+                     created_at, released_at)
+                VALUES ('retained_existing', 'env_existing', 'org_existing', 'hetzner',
+                        'account_existing', 'address_existing', '192.0.2.20', 'nbg1',
+                        NULL, NULL, 'assigned', '2026-11-28T00:00:00Z', NULL);
+                """;
+            await setup.ExecuteNonQueryAsync();
+        }
+
+        await using var db = new SelfrunDbContext(
+            new DbContextOptionsBuilder<SelfrunDbContext>()
+                .UseSqlite(connection)
+                .Options);
+        foreach (var applied in db.Database.GetMigrations().Where(id =>
+                     string.CompareOrdinal(id, previous) <= 0))
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT INTO \"__EFMigrationsHistory\" (\"MigrationId\", \"ProductVersion\") VALUES ({applied}, '10.0.5')");
+        }
+
+        await db.Database.MigrateAsync(migration);
+
+        var retained = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
+        Assert.Equal("retained_existing", retained.Id);
+        Assert.Equal("address_existing", retained.ProviderAddressId);
+        Assert.Equal("192.0.2.20", retained.Ipv4);
+        Assert.Null(retained.AllocationIntentId);
+        Assert.Null(retained.LastErrorCode);
+        Assert.Null(retained.LastErrorMessage);
+        Assert.Contains(migration, await db.Database.GetAppliedMigrationsAsync());
+    }
+
+    [Fact]
     public void AppDeletionRetryScheduleMigrationAddsOnlyTheDueTimeColumn()
     {
         using var db = CreateContext();
         var upgrade = db.GetService<IMigrator>().GenerateScript(
-            "20261128144912_EnvironmentPowerWakeQueue",
+            "20261129032200_AddRetainedAddressRecoveryIntent",
             "20261129035539_AppDeletionRetryScheduling");
 
         Assert.Contains("deletion_next_attempt_at", upgrade);
@@ -79,7 +191,7 @@ public sealed class MigrationConsistencyTests
     [Fact]
     public async Task AppDeletionRetryScheduleMigrationPreservesHistoricalSqliteRows()
     {
-        const string previousMigration = "20261128144912_EnvironmentPowerWakeQueue";
+        const string previousMigration = "20261129032200_AddRetainedAddressRecoveryIntent";
         const string currentMigration = "20261129035539_AppDeletionRetryScheduling";
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();

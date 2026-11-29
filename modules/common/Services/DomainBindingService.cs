@@ -191,6 +191,34 @@ public sealed class DomainBindingService(
         return DomainBindingCreateResult.Created(binding);
     }
 
+    public async Task EnsureCustomBindingOwnershipAsync(
+        SelfrunApp app, Domain binding, CancellationToken cancellationToken)
+    {
+        if (binding.CustomDomainRegistrationId is null ||
+            binding.AppId != app.Id || binding.OrganizationId != app.OrganizationId ||
+            app.DeletionStatus is not null)
+            throw new DomainBindingConflictException("domain_ownership_changed", "Domain ownership changed; refresh and retry.");
+
+        if (db.Database.IsNpgsql())
+        {
+            await db.CustomDomainRegistrations
+                .FromSqlInterpolated($"SELECT * FROM custom_domain_registrations WHERE id = {binding.CustomDomainRegistrationId} FOR UPDATE")
+                .AsNoTracking().ToListAsync(cancellationToken);
+        }
+
+        var registration = await db.CustomDomainRegistrations.AsNoTracking()
+            .Where(x => x.Hostname == binding.Hostname || binding.Hostname.EndsWith("." + x.Hostname))
+            .OrderByDescending(x => x.Hostname.Length).FirstOrDefaultAsync(cancellationToken);
+        if (registration is null || registration.Id != binding.CustomDomainRegistrationId ||
+            registration.AppId != app.Id || registration.OrganizationId != app.OrganizationId ||
+            registration.VerificationToken != binding.VerificationToken || registration.Status != DnsVerified ||
+            registration.LastCheckedAt is null || registration.LastCheckedAt < timeProvider.GetUtcNow().AddMinutes(-5))
+            throw new DomainBindingConflictException("domain_ownership_changed", "Domain ownership changed; verify it and retry.");
+
+        if (await db.Domains.AsNoTracking().AnyAsync(x => x.Hostname == binding.Hostname, cancellationToken))
+            throw new DomainBindingConflictException("domain_hostname_taken", "Domain is already assigned.");
+    }
+
     public static string? NormalizeCustomHostname(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))

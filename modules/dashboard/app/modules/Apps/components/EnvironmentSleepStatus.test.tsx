@@ -55,8 +55,10 @@ function environment(state: string): ApplicationEnvironment {
       lastHttpRequestAt: null,
       keepAwakeUntil: null,
       sleepsAt: "2099-01-01T18:40:00Z",
-      eligible: true,
-      ineligibleReason: null,
+      policyEligible: true,
+      policyIneligibleReason: null,
+      manualSleepReady: true,
+      manualSleepIneligibleReason: null,
       addressMode: "dynamic",
       retainedAddress: null,
       snapshot: { createdAt: "2026-11-28T18:04:00Z", sizeGb: 9.4, pendingPurge: false },
@@ -118,6 +120,29 @@ describe("EnvironmentSleepStatus", () => {
     expect(within(dialog).getByText(/Sleep Sample \/ staging/)).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Sleep now" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Custom domains must resolve to the retained address.");
+  });
+
+  it("uses manual-sleep readiness instead of policy eligibility for Sleep now", () => {
+    const env = environment("awake");
+    env.sleep = {
+      ...env.sleep!,
+      policyEligible: true,
+      policyIneligibleReason: null,
+      manualSleepReady: false,
+      manualSleepIneligibleReason: "Reserve and assign the retained address before sleeping this environment.",
+    };
+
+    render(
+      <EnvironmentSleepStatus
+        applicationId="app_1"
+        applicationName="Sample"
+        environment={env}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    expect(screen.getAllByText(/Reserve and assign the retained address/).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Sleep now" })).toBeDisabled();
   });
 
   it("clears a queued sleep when an explicit wake keeps the environment awake", async () => {
