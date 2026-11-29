@@ -1306,6 +1306,8 @@ public sealed class EnvironmentPowerProcessor(
             (address is null || address.ProviderAccountId != account.Id ||
              !string.Equals(address.Provider, server.Provider, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("The retained address is not owned by the environment provider account.");
+        if (address?.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal) == true)
+            throw new InvalidOperationException("The retained-address allocation requires provider reconciliation.");
         var addressClient = client as IVpsProviderAddressClient;
         if (settings.AddressMode == EnvironmentAddressModes.Retained && addressClient is null)
             throw new InvalidOperationException("The registered provider does not expose retained-address operations.");
