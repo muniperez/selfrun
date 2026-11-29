@@ -147,6 +147,56 @@ public sealed class ImageBuildTargetTests : IAsyncLifetime
         var asleepTarget = await Targets().ResolveAsync(_app, default);
         Assert.Equal(awakeTarget, asleepTarget);
         Assert.Equal("linux/amd64", asleepTarget.Platform);
+        var snapshot = await _db.EnvironmentSnapshots.SingleAsync(x => x.Id == sleepOperation.Id);
+        var pendingServer = Server();
+        pendingServer.Id = "server-pending";
+        pendingServer.ProviderAccountId = account.Id;
+        pendingServer.Sku = server.Sku;
+        pendingServer.Image = snapshot.ProviderImageId;
+        pendingServer.Status = "provisioning";
+        pendingServer.BootstrapStatus = "pending";
+        pendingServer.ProviderServerId = null;
+        pendingServer.BuildPlatform = null;
+        pendingServer.BuildPlatformObservedAt = null;
+        var wakeOperation = new EnvironmentPowerOperation
+        {
+            Id = "wake_target",
+            EnvironmentId = _app.Id,
+            OrganizationId = _app.OrganizationId,
+            Kind = "wake",
+            Trigger = "deployment",
+            Status = EnvironmentPowerOperationStatuses.Running,
+            Step = "restore_pending",
+            OwnershipToken = "wake-owner",
+            LeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1),
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+        _db.ServerInstances.Add(pendingServer);
+        _db.EnvironmentPowerOperations.Add(wakeOperation);
+        _db.EnvironmentSleepSettings.Single().PowerState = EnvironmentPowerStates.Waking;
+        snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetPendingRestore(
+            snapshot.PlacementJson, wakeOperation.Id, snapshot.Id, pendingServer.Id);
+        await _db.SaveChangesAsync();
+
+        var pendingTarget = await Targets().ResolveAsync(_app, default);
+        Assert.Equal(awakeTarget, pendingTarget);
+        var pendingPlacement = snapshot.PlacementJson;
+        foreach (var invalidMarker in new[]
+        {
+            (WakeOperationId: "other-wake", SnapshotId: snapshot.Id, ServerInstanceId: pendingServer.Id),
+            (WakeOperationId: wakeOperation.Id, SnapshotId: "other-snapshot", ServerInstanceId: pendingServer.Id),
+            (WakeOperationId: wakeOperation.Id, SnapshotId: snapshot.Id, ServerInstanceId: "other-server")
+        })
+        {
+            snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetPendingRestore(
+                pendingPlacement, invalidMarker.WakeOperationId, invalidMarker.SnapshotId, invalidMarker.ServerInstanceId);
+            await _db.SaveChangesAsync();
+            await Assert.ThrowsAsync<RegistryImageValidationException>(() => Targets().ResolveAsync(_app, default));
+        }
+        snapshot.PlacementJson = pendingPlacement;
+        await _db.SaveChangesAsync();
+
         var registryOptions = Options.Create(new RegistryOptions
         {
             Enabled = true,
@@ -160,28 +210,28 @@ public sealed class ImageBuildTargetTests : IAsyncLifetime
             new ControlPlaneAuthorization(_db), ids, clock, new AuditEventService(_db, ids, clock));
         var actor = new ActorIdentity("api_key", null, "key", _app.OrganizationId, new HashSet<string>());
         var publication = await publications.CreateAsync(_app,
-            new CreateImagePublicationRequest("web", new string('b', 64), asleepTarget, Guid.NewGuid().ToString("D")),
+            new CreateImagePublicationRequest("web", new string('b', 64), pendingTarget, Guid.NewGuid().ToString("D")),
             actor, default);
         Assert.Equal(awakeTarget.Version, publication.TargetVersion);
 
-        var restoredServer = Server();
-        restoredServer.Id = "server-restored";
-        restoredServer.ProviderAccountId = account.Id;
-        restoredServer.Sku = server.Sku;
-        restoredServer.ProviderServerId = "restored-provider-id";
-        restoredServer.BuildPlatform = server.BuildPlatform;
-        restoredServer.BuildPlatformObservedAt = observedAt;
-        _db.ServerInstances.Add(restoredServer);
-        runtime.ProviderServerId = restoredServer.ProviderServerId;
-        var snapshot = await _db.EnvironmentSnapshots.SingleAsync(x => x.Id == sleepOperation.Id);
+        wakeOperation.Status = EnvironmentPowerOperationStatuses.Failed;
+        await _db.SaveChangesAsync();
+        await Assert.ThrowsAsync<RegistryImageValidationException>(() => Targets().ResolveAsync(_app, default));
+        wakeOperation.Status = EnvironmentPowerOperationStatuses.Running;
+        pendingServer.Status = "active";
+        pendingServer.BootstrapStatus = "ready";
+        pendingServer.ProviderServerId = "restored-provider-id";
+        pendingServer.BuildPlatform = server.BuildPlatform;
+        pendingServer.BuildPlatformObservedAt = observedAt;
+        runtime.ProviderServerId = pendingServer.ProviderServerId;
         snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetRestoredServer(
-            snapshot.PlacementJson, restoredServer.Id, restoredServer.ProviderServerId);
+            snapshot.PlacementJson, pendingServer.Id, pendingServer.ProviderServerId);
         await _db.SaveChangesAsync();
         var restoredTarget = await Targets(registryOptions.Value).ResolveAsync(_app, default);
         Assert.Equal(awakeTarget, restoredTarget);
         Assert.Equal(publication.TargetVersion, restoredTarget.Version);
-        restoredServer.ProviderServerId = "unrelated-replacement";
-        runtime.ProviderServerId = restoredServer.ProviderServerId;
+        pendingServer.ProviderServerId = "unrelated-replacement";
+        runtime.ProviderServerId = pendingServer.ProviderServerId;
         await _db.SaveChangesAsync();
         Assert.NotEqual(awakeTarget, await Targets().ResolveAsync(_app, default));
     }

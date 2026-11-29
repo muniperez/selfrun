@@ -24,16 +24,35 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
         object identity;
         if (servers.Count > 0)
         {
-            if (servers.Count != 1 || string.IsNullOrWhiteSpace(servers[0].ProviderServerId) ||
-                runtimes.Any(x => x.ProviderAccountId != servers[0].ProviderAccountId || !string.Equals(x.Provider, servers[0].Provider, StringComparison.OrdinalIgnoreCase) || x.ProviderServerId != servers[0].ProviderServerId) ||
-                servers[0].BuildPlatformObservedAt is null)
-            {
+            if (servers.Count != 1)
                 throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "Server platform is not verified; deploy source once to record the target architecture.");
-            }
+
             var server = servers[0];
-            platform = server.BuildPlatform;
-            identity = await RestoredPlacementIdentityAsync(app, server, runtimes, platform, ct)
-                ?? ActiveServerIdentity(app, server, platform);
+            if (server.Status == "provisioning" &&
+                server.ProviderServerId is null &&
+                server.BuildPlatform is null &&
+                server.BuildPlatformObservedAt is null)
+            {
+                var pendingLineage = await PendingRestoreLineageAsync(app, server, runtimes, ct);
+                if (pendingLineage is null)
+                    throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The provisioning server is not bound to a verified wake operation and snapshot.");
+                platform = pendingLineage.Platform;
+                identity = SnapshotIdentity(app, pendingLineage);
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(server.ProviderServerId) ||
+                    runtimes.Any(x => x.ProviderAccountId != server.ProviderAccountId ||
+                        !string.Equals(x.Provider, server.Provider, StringComparison.OrdinalIgnoreCase) ||
+                        x.ProviderServerId != server.ProviderServerId) ||
+                    server.BuildPlatformObservedAt is null)
+                {
+                    throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "Server platform is not verified; deploy source once to record the target architecture.");
+                }
+                platform = server.BuildPlatform;
+                identity = await RestoredPlacementIdentityAsync(app, server, runtimes, platform, ct)
+                    ?? ActiveServerIdentity(app, server, platform);
+            }
         }
         else if (runtimes.Count > 0)
         {
@@ -51,20 +70,10 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
             }
             var lineage = ReadLineage(snapshot);
             if (lineage is null || lineage.RestoredServerInstanceId is not null ||
-                lineage.RestoredProviderServerId is not null)
+                lineage.RestoredProviderServerId is not null || lineage.PendingRestore is not null)
                 throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
-            var server = await db.ServerInstances.AsNoTracking().SingleOrDefaultAsync(x =>
-                x.AppId == app.Id && x.OrganizationId == app.OrganizationId &&
-                x.Id == lineage.SnapshotSourceServerInstanceId &&
-                x.Status == ServerInstance.RetiredStatus, ct);
-            if (server is null ||
-                server.ProviderServerId != lineage.SnapshotSourceProviderServerId ||
-                !MatchesLineage(server, snapshot, lineage))
-            {
+            if (!await IsVerifiedSnapshotSourceAsync(app, snapshot, lineage, ct))
                 throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
-            }
-            if (!await IsCompletedSleepSnapshotAsync(snapshot, ct))
-                throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The current snapshot is not linked to a completed sleep operation.");
             platform = lineage.Platform;
             identity = SnapshotIdentity(app, lineage);
         }
@@ -115,6 +124,7 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
         var lineage = ReadLineage(snapshot);
         if (lineage is null || lineage.RestoredServerInstanceId != server.Id ||
             lineage.RestoredProviderServerId != server.ProviderServerId ||
+            lineage.PendingRestore is not null ||
             runtimes.Count != 1 || runtimes[0].ProviderServerId != server.ProviderServerId ||
             runtimes[0].ProviderAccountId != server.ProviderAccountId ||
             !string.Equals(runtimes[0].Provider, server.Provider, StringComparison.OrdinalIgnoreCase) ||
@@ -123,6 +133,64 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
             return null;
 
         return SnapshotIdentity(app, lineage);
+    }
+
+    private async Task<ImageBuildTargetSnapshotLineage?> PendingRestoreLineageAsync(
+        SelfrunApp app, ServerInstance server, IReadOnlyList<RuntimeServer> runtimes, CancellationToken ct)
+    {
+        var snapshot = await db.EnvironmentSnapshots.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.EnvironmentId == app.Id && x.OrganizationId == app.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct);
+        if (snapshot is null || runtimes.Count != 1)
+            return null;
+
+        var lineage = ReadLineage(snapshot);
+        var pending = lineage?.PendingRestore;
+        if (lineage is null || pending is null ||
+            pending.SnapshotId != snapshot.Id ||
+            pending.ServerInstanceId != server.Id ||
+            string.IsNullOrWhiteSpace(pending.WakeOperationId) ||
+            lineage.RestoredServerInstanceId is not null ||
+            lineage.RestoredProviderServerId is not null ||
+            server.Status != "provisioning" ||
+            server.BootstrapStatus != "pending" ||
+            server.ProviderServerId is not null ||
+            server.BuildPlatform is not null ||
+            server.BuildPlatformObservedAt is not null ||
+            server.ProviderAccountId != lineage.ProviderAccountId ||
+            !string.Equals(server.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) ||
+            server.Region != snapshot.Region ||
+            server.Sku != snapshot.Sku ||
+            server.Image != snapshot.ProviderImageId ||
+            runtimes[0].ProviderAccountId != server.ProviderAccountId ||
+            !string.Equals(runtimes[0].Provider, server.Provider, StringComparison.OrdinalIgnoreCase) ||
+            runtimes[0].ProviderServerId is not null ||
+            !await db.EnvironmentSleepSettings.AsNoTracking().AnyAsync(x =>
+                x.EnvironmentId == app.Id && x.PowerState == EnvironmentPowerStates.Waking, ct) ||
+            !await db.EnvironmentPowerOperations.AsNoTracking().AnyAsync(x =>
+                x.Id == pending.WakeOperationId &&
+                x.EnvironmentId == app.Id &&
+                x.OrganizationId == app.OrganizationId &&
+                x.Kind == "wake" &&
+                x.Status == EnvironmentPowerOperationStatuses.Running &&
+                (x.Step == "restore_server" || x.Step == "restore_pending"), ct) ||
+            !await IsVerifiedSnapshotSourceAsync(app, snapshot, lineage, ct))
+            return null;
+
+        return lineage;
+    }
+
+    private async Task<bool> IsVerifiedSnapshotSourceAsync(
+        SelfrunApp app, EnvironmentSnapshot snapshot, ImageBuildTargetSnapshotLineage lineage, CancellationToken ct)
+    {
+        var source = await db.ServerInstances.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.AppId == app.Id && x.OrganizationId == app.OrganizationId &&
+            x.Id == lineage.SnapshotSourceServerInstanceId &&
+            x.Status == ServerInstance.RetiredStatus, ct);
+        return source is not null &&
+            source.ProviderServerId == lineage.SnapshotSourceProviderServerId &&
+            MatchesLineage(source, snapshot, lineage) &&
+            await IsCompletedSleepSnapshotAsync(snapshot, ct);
     }
 
     private async Task<bool> IsCompletedSleepSnapshotAsync(EnvironmentSnapshot snapshot, CancellationToken ct) =>
