@@ -19,6 +19,7 @@ public static class SqliteDatabaseInitializer
         await reference.OpenAsync(cancellationToken);
         await ExecuteAsync(reference, null, script, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
+        var recoveryPrerequisite = await ReadRecoveryPrerequisiteAsync(script, cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
         var historySchema = (await ReadSchemaAsync(reference, null, cancellationToken))
             .Single(entry => entry.Name == "__EFMigrationsHistory");
@@ -56,13 +57,17 @@ public static class SqliteDatabaseInitializer
             {
                 if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(connection, transaction, expected, cancellationToken);
+                else if (actual.SequenceEqual(recoveryPrerequisite))
+                    await SqliteHistoricalUpgrade.AddRetainedAddressRecoveryAsync(
+                        connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
                     await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, expected, cancellationToken);
                 else
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
-                        "immediately before environment power persistence and the Selfrun SQLite schema based on source feb8073.");
+                        "immediately before environment power persistence, the SQLite schema immediately before retained-address " +
+                        "recovery metadata, and the Selfrun SQLite schema based on source feb8073.");
 
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -123,6 +128,20 @@ public static class SqliteDatabaseInitializer
         while (await reader.ReadAsync(cancellationToken))
             schema.Add(new(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
         return schema;
+    }
+
+    private static async Task<List<SchemaObject>> ReadRecoveryPrerequisiteAsync(
+        string currentSchemaScript, CancellationToken cancellationToken)
+    {
+        await using var previous = new SqliteConnection("Data Source=:memory:");
+        await previous.OpenAsync(cancellationToken);
+        await ExecuteAsync(previous, null, currentSchemaScript, cancellationToken);
+        await ExecuteAsync(previous, null, """
+            ALTER TABLE environment_retained_addresses DROP COLUMN allocation_intent_id;
+            ALTER TABLE environment_retained_addresses DROP COLUMN last_error_code;
+            ALTER TABLE environment_retained_addresses DROP COLUMN last_error_message;
+            """, cancellationToken);
+        return await ReadSchemaAsync(previous, null, cancellationToken);
     }
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);

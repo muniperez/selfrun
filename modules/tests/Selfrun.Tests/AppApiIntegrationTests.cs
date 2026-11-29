@@ -243,6 +243,19 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
 
         var customEnable = await client.PatchAsync(url, JsonContent.Create(new
         {
+            name = "bad name",
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.BadRequest, customEnable.StatusCode);
+        await using (var rejectedEnableScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = rejectedEnableScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            Assert.Empty(await db.EnvironmentRetainedAddresses.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            Assert.Equal(0, rejectedEnableScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+        }
+        customEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
             sleep = new { policy = new { enabled = true, revision = 0 } }
         }));
         Assert.True(customEnable.StatusCode == HttpStatusCode.OK, await customEnable.Content.ReadAsStringAsync());
@@ -274,7 +287,17 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             var db = sleepingScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
             var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
             settings.PowerState = EnvironmentPowerStates.Asleep;
+            var server = await db.ServerInstances.SingleAsync(x => x.AppId == seed.AppId && x.Status == "active");
+            server.Status = "retired";
             await db.SaveChangesAsync();
+        }
+        int retainCallsBeforePolicyEdit;
+        int assignmentCallsBeforePolicyEdit;
+        await using (var providerScope = _factory.Services.CreateAsyncScope())
+        {
+            var provider = providerScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            retainCallsBeforePolicyEdit = provider.RetainCalls;
+            assignmentCallsBeforePolicyEdit = provider.AssignmentCalls;
         }
         using var policyOnlyEdit = await client.PatchAsync(url, JsonContent.Create(new
         {
@@ -286,7 +309,177 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal(120, asleepAfterPolicyEdit.Sleep.Policy.SleepAfterMinutes);
         Assert.False(asleepAfterPolicyEdit.Sleep.Policy.HttpTrafficIsActivity);
         Assert.Equal(2, asleepAfterPolicyEdit.Sleep.Policy.Revision);
+        await using (var policyEditVerifyScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = policyEditVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+            Assert.Equal("provider-address-1", address.ProviderAddressId);
+            var provider = policyEditVerifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            Assert.Equal(retainCallsBeforePolicyEdit, provider.RetainCalls);
+            Assert.Equal(assignmentCallsBeforePolicyEdit, provider.AssignmentCalls);
+            Assert.DoesNotContain(await db.ServerInstances.Where(x => x.AppId == seed.AppId).ToListAsync(),
+                server => server.Status == "active");
+        }
 
+    }
+
+    [Fact]
+    public async Task SleepEnableReusesAnUnassignedRetainedAddressWithARealProviderId()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_existing_address", "app_sleep_existing_address", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            var server = new ServerInstance
+            {
+                Id = "sleep_existing_address_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-existing-address",
+                IpAddress = "192.0.2.13",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+            db.ServerInstances.Add(server);
+            db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+            {
+                Id = "sleep_existing_address",
+                EnvironmentId = seed.AppId,
+                OrganizationId = seed.OrganizationId,
+                Provider = "hetzner",
+                ProviderAccountId = (await db.ProviderAccounts.SingleAsync(x =>
+                    x.OrganizationId == seed.OrganizationId && x.ProviderType == CloudProvider.Hetzner)).Id,
+                ProviderAddressId = "provider-address-existing",
+                Ipv4 = "203.0.113.62",
+                Region = "nbg1",
+                State = EnvironmentRetainedAddressStates.Unassigned,
+                CreatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_existing_address_domain",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "existing-address.example.test",
+                Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        using var response = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var address = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+        Assert.Equal("provider-address-existing", address.ProviderAddressId);
+        Assert.Equal("203.0.113.62", address.Ipv4);
+        var assignedServer = await verifyDb.ServerInstances.SingleAsync(x => x.AppId == seed.AppId);
+        Assert.Equal("203.0.113.62", assignedServer.IpAddress);
+        var provider = verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        Assert.Equal(0, provider.AllocationCount);
+        Assert.Equal(0, provider.RetainCalls);
+        Assert.Equal(1, provider.AssignmentCalls);
+    }
+
+    [Fact]
+    public async Task ConcurrentFirstSleepEnablesShareOneRetainedAddressAllocationIntent()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_concurrent_address", "app_sleep_concurrent_address", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_concurrent_address_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-concurrent-address",
+                IpAddress = "192.0.2.14",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_concurrent_address_domain",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "concurrent-address.example.test",
+                Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            provider.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        await using var firstScope = _factory!.Services.CreateAsyncScope();
+        await using var secondScope = _factory.Services.CreateAsyncScope();
+        var firstDb = firstScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var secondDb = secondScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var firstEnvironment = await firstDb.Apps.Include(x => x.SelectedPlan).ThenInclude(x => x!.ProviderAccount)
+            .Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        var secondEnvironment = await secondDb.Apps.Include(x => x.SelectedPlan).ThenInclude(x => x!.ProviderAccount)
+            .Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        var firstPolicy = new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0));
+        var secondPolicy = new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0));
+        var firstRequest = firstScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>()
+            .PreparePolicyPatchAsync(firstEnvironment, firstPolicy, CancellationToken.None);
+        var allocationProvider = firstScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        await allocationProvider.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var secondRequest = secondScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>()
+            .PreparePolicyPatchAsync(secondEnvironment, secondPolicy, CancellationToken.None);
+        await Task.Delay(150);
+        Assert.Equal(1, allocationProvider.RetainCalls);
+        allocationProvider.AllocationRelease!.TrySetResult(true);
+        await Task.WhenAll(firstRequest, secondRequest);
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var address = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+        Assert.Equal("provider-address-1", address.ProviderAddressId);
+        Assert.Equal(1, verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+        Assert.Equal(1, verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().RetainCalls);
     }
 
     [Theory]
@@ -1960,7 +2153,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default)
+        public async Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default)
         {
             RetainCalls++;
             if (_retainedAddress is null)
@@ -1969,6 +2162,10 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 _retainedAddress = new ProviderRetainedAddress(
                     $"provider-address-{AllocationCount}", "203.0.113.60", "nbg1", "nbg1-dc3");
             }
+
+            AllocationStarted?.TrySetResult(true);
+            if (AllocationRelease is not null)
+                await AllocationRelease.Task.WaitAsync(cancellationToken);
 
             if (FailAfterFirstAllocation && !_failedAfterAllocation)
             {
@@ -1981,8 +2178,11 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 throw new InvalidOperationException("Synthetic malformed reservation response after allocation.");
             }
 
-            return Task.FromResult(_retainedAddress);
+            return _retainedAddress;
         }
+
+        public TaskCompletionSource<bool>? AllocationStarted { get; set; }
+        public TaskCompletionSource<bool>? AllocationRelease { get; set; }
 
         public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
             Task.FromResult(_retainedAddress?.Id == addressId ? _retainedAddress : null);

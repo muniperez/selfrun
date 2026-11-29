@@ -57,6 +57,66 @@ public sealed class DatabaseMigrationCommandTests
     }
 
     [Fact]
+    public async Task Sqlite_production_migrate_upgrades_previous_coordinator_schema_and_preserves_retained_address()
+    {
+        using var files = new SqliteFiles();
+        await using (var db = files.Context())
+        {
+            await db.Database.EnsureCreatedAsync();
+            await SeedAsync(db);
+            var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+            db.ProviderAccounts.Add(new ProviderAccount
+            {
+                Id = "existing-provider",
+                OrganizationId = "existing-organization",
+                Name = "Synthetic Hetzner",
+                ProviderType = Selfrun.Common.Providers.CloudProvider.Hetzner,
+                CredentialPath = "/synthetic/provider",
+                CredentialGeneration = "synthetic-generation",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+            {
+                Id = "existing-retained-address",
+                EnvironmentId = "existing-app",
+                OrganizationId = "existing-organization",
+                Provider = "Hetzner",
+                ProviderAccountId = "existing-provider",
+                ProviderAddressId = "existing-provider-address",
+                Ipv4 = "192.0.2.20",
+                Region = "nbg1",
+                State = EnvironmentRetainedAddressStates.Assigned,
+                CreatedAt = now
+            });
+            await db.SaveChangesAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE environment_retained_addresses DROP COLUMN allocation_intent_id;
+                ALTER TABLE environment_retained_addresses DROP COLUMN last_error_code;
+                ALTER TABLE environment_retained_addresses DROP COLUMN last_error_message;
+                """);
+        }
+
+        var original = await files.SnapshotAsync();
+        await files.InitializeAsync(startup: false);
+
+        Assert.Equal(original, await files.SnapshotAsync(original.Keys));
+        await using (var db = files.Context())
+        {
+            var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
+            Assert.Equal("existing-retained-address", address.Id);
+            Assert.Equal("existing-provider-address", address.ProviderAddressId);
+            Assert.Equal("192.0.2.20", address.Ipv4);
+            Assert.Null(address.AllocationIntentId);
+            Assert.Null(address.LastErrorCode);
+            Assert.Null(address.LastErrorMessage);
+            Assert.Equal("operator@example.test", (await db.Users.AsNoTracking().SingleAsync()).Email);
+        }
+        Assert.Equal(0L, await files.ScalarAsync(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name = '__EFMigrationsHistory'"));
+    }
+
+    [Fact]
     public async Task Sqlite_unrecognized_old_migration_schema_is_rejected_without_changing_existing_data()
     {
         using var files = new SqliteFiles();

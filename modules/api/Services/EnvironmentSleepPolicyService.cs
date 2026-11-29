@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Data;
 using System.Net;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -31,6 +33,8 @@ public sealed class EnvironmentSleepPolicyService(
     IOptions<ManagedDomainOptions> managedDomains,
     IOptions<CloudflareOptions> cloudflare)
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> SqliteReservationLocks = new(StringComparer.Ordinal);
+
     public const int DefaultSleepAfterMinutes = 120;
     public const int MinimumSleepAfterMinutes = 30;
     public const int MaximumSleepAfterMinutes = 43_200;
@@ -156,7 +160,13 @@ public sealed class EnvironmentSleepPolicyService(
         var plan = await CreatePolicyPatchPlanAsync(env, request, ct);
         if (plan.Changed && plan.SleepAfterMinutes is not null &&
             plan.AddressMode == EnvironmentAddressModes.Retained)
-            await EnsureRetainedAddressAsync(env, plan.Domains, ct);
+        {
+            var retainedAddressIsAssigned = await db.EnvironmentRetainedAddresses.AnyAsync(x =>
+                x.EnvironmentId == env.Id &&
+                x.State == EnvironmentRetainedAddressStates.Assigned, ct);
+            if (!retainedAddressIsAssigned)
+                await EnsureRetainedAddressAsync(env, plan.Domains, ct);
+        }
     }
 
     private async Task<PolicyPatchPlan> CreatePolicyPatchPlanAsync(
@@ -380,6 +390,7 @@ public sealed class EnvironmentSleepPolicyService(
 
     private async Task EnsureRetainedAddressAsync(SelfrunApp env, IReadOnlyList<Domain> domains, CancellationToken ct)
     {
+        await using var reservationLock = await AcquireRetainedAddressLockAsync(env.Id, ct);
         var current = await db.EnvironmentRetainedAddresses
             .SingleOrDefaultAsync(x => x.EnvironmentId == env.Id &&
                 x.State != EnvironmentRetainedAddressStates.Released, ct);
@@ -395,10 +406,12 @@ public sealed class EnvironmentSleepPolicyService(
         if (providerAccountId is null)
             throw ReservationFailed("The environment has no provider account for address reservation.");
 
+        var hasProviderAddress = current is not null &&
+            !string.IsNullOrWhiteSpace(current.ProviderAddressId) &&
+            !current.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal);
         var needsAllocation = current is null ||
-            current.State == EnvironmentRetainedAddressStates.Unassigned ||
-            (current.State == EnvironmentRetainedAddressStates.Failed &&
-                current.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal));
+            (current.State is EnvironmentRetainedAddressStates.Unassigned or EnvironmentRetainedAddressStates.Failed &&
+                !hasProviderAddress);
 
         if (current is null)
         {
@@ -419,6 +432,14 @@ public sealed class EnvironmentSleepPolicyService(
                 CreatedAt = timeProvider.GetUtcNow()
             };
             db.EnvironmentRetainedAddresses.Add(current);
+            await db.SaveChangesAsync(ct);
+        }
+        else if (needsAllocation && string.IsNullOrWhiteSpace(current.AllocationIntentId))
+        {
+            var intentId = ids.NewId("retained-intent");
+            current.AllocationIntentId = intentId;
+            current.ProviderAddressId = $"pending:{intentId}";
+            current.Ipv4 = $"pending:{intentId}";
             await db.SaveChangesAsync(ct);
         }
 
@@ -566,6 +587,80 @@ public sealed class EnvironmentSleepPolicyService(
         {
             await MarkRetainedAddressFailedAsync(current, "provider_invalid_response", ex.Message, ct);
             throw ReservationFailed($"Managed DNS or retained-address provider operations failed: {ex.Message}");
+        }
+    }
+
+    private async Task<IAsyncDisposable> AcquireRetainedAddressLockAsync(string environmentId, CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+        {
+            // A session lock serializes recovery without wrapping provider I/O in a rollback-prone transaction.
+            var connection = db.Database.GetDbConnection();
+            var closeConnection = connection.State != ConnectionState.Open;
+            if (closeConnection)
+                await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = "SELECT pg_advisory_lock(hashtextextended(@environmentId, 0))";
+                var parameter = command.CreateParameter();
+                parameter.ParameterName = "@environmentId";
+                parameter.Value = environmentId;
+                command.Parameters.Add(parameter);
+                await command.ExecuteScalarAsync(ct);
+                return new PostgresRetainedAddressLock(db, environmentId, closeConnection);
+            }
+            catch
+            {
+                if (closeConnection)
+                    await db.Database.CloseConnectionAsync();
+                throw;
+            }
+        }
+
+        if (db.Database.IsSqlite())
+        {
+            // SQLite is single-node; the persisted intent remains the recovery record across restarts.
+            var semaphore = SqliteReservationLocks.GetOrAdd(environmentId, _ => new SemaphoreSlim(1, 1));
+            await semaphore.WaitAsync(ct);
+            return new SemaphoreRetainedAddressLock(semaphore);
+        }
+
+        throw new InvalidOperationException("Retained-address allocation locking is not configured for this database provider.");
+    }
+
+    private sealed class PostgresRetainedAddressLock(
+        SelfrunDbContext db,
+        string environmentId,
+        bool closeConnection) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await using var command = db.Database.GetDbConnection().CreateCommand();
+                command.CommandText = "SELECT pg_advisory_unlock(hashtextextended(@environmentId, 0))";
+                var parameter = command.CreateParameter();
+                parameter.ParameterName = "@environmentId";
+                parameter.Value = environmentId;
+                command.Parameters.Add(parameter);
+                if (Convert.ToBoolean(await command.ExecuteScalarAsync(CancellationToken.None)) is false)
+                    throw new InvalidOperationException("Retained-address allocation lock was not held during release.");
+            }
+            finally
+            {
+                if (closeConnection)
+                    await db.Database.CloseConnectionAsync();
+            }
+        }
+    }
+
+    private sealed class SemaphoreRetainedAddressLock(SemaphoreSlim semaphore) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            semaphore.Release();
+            return ValueTask.CompletedTask;
         }
     }
 

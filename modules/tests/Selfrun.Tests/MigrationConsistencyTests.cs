@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Data.Sqlite;
 using Selfrun.Common.Data;
+using Selfrun.Common.Models;
 
 namespace Selfrun.Tests;
 
@@ -18,6 +19,10 @@ public sealed class MigrationConsistencyTests
     {
         using var db = CreateContext();
         Assert.False(db.Database.HasPendingModelChanges());
+        Assert.NotNull(db.Model.FindEntityType(typeof(EnvironmentRetainedAddress))!
+            .FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
+        Assert.Null(db.Model.FindEntityType(typeof(ApiKey))!
+            .FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
     }
 
     [Fact]

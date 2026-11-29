@@ -26,6 +26,26 @@ internal static class SqliteHistoricalUpgrade
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
     }
 
+    internal static async Task AddRetainedAddressRecoveryAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target,
+        CancellationToken cancellationToken)
+    {
+        await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        const string table = "environment_retained_addresses";
+        await RebuildAsync(connection, transaction, reference, target, table,
+            new Dictionary<string, string>
+            {
+                ["allocation_intent_id"] = "NULL",
+                ["last_error_code"] = "NULL",
+                ["last_error_message"] = "NULL"
+            }, [], cancellationToken);
+        foreach (var index in target.Where(entry => entry.Type == "index" && entry.TableName == table))
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+    }
+
     private static Task BackfillEnvironmentSleepSettingsAsync(SqliteConnection connection, SqliteTransaction transaction,
         CancellationToken cancellationToken) =>
         ExecuteAsync(connection, transaction, """
