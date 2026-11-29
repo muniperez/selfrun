@@ -24,14 +24,16 @@ public sealed class CustomDomainVerificationService(
             return;
         }
         var servers = await db.ServerInstances.AsNoTracking()
-            .Where(x => x.AppId == binding.AppId && x.OrganizationId == binding.OrganizationId).ToListAsync(cancellationToken);
+            .Where(x => x.AppId == binding.AppId && x.OrganizationId == binding.OrganizationId &&
+                x.Status != ServerInstance.RetiredStatus).ToListAsync(cancellationToken);
         var server = servers.Count == 1 ? servers[0] : null;
         var target = server?.IpAddress;
         var failure = "server_pending";
         var message = "Deploy the app before configuring DNS.";
         var verified = false;
         if (server is not null && !string.IsNullOrWhiteSpace(server.ProviderServerId) && IPAddress.TryParse(target, out var expected) &&
-            !await db.ServerInstances.AnyAsync(x => x.ProviderAccountId == server.ProviderAccountId && x.Provider.ToLower() == server.Provider.ToLower() && x.ProviderServerId == server.ProviderServerId &&
+            !await db.ServerInstances.AnyAsync(x => x.Status != ServerInstance.RetiredStatus &&
+                x.ProviderAccountId == server.ProviderAccountId && x.Provider.ToLower() == server.Provider.ToLower() && x.ProviderServerId == server.ProviderServerId &&
                 (x.AppId != binding.AppId || x.OrganizationId != binding.OrganizationId), cancellationToken) &&
             !await db.RuntimeServers.AnyAsync(x => x.ProviderAccountId == server.ProviderAccountId && x.Provider.ToLower() == server.Provider.ToLower() && x.ProviderServerId == server.ProviderServerId &&
                 (x.AppId != binding.AppId || x.OrganizationId != binding.OrganizationId), cancellationToken))
@@ -67,7 +69,14 @@ public sealed class CustomDomainVerificationService(
         {
             return;
         }
-        if (verified && !await db.ServerInstances.AnyAsync(x => x.Id == server!.Id && x.ProviderAccountId == server.ProviderAccountId && x.ProviderServerId == server.ProviderServerId && x.IpAddress == target && x.AppId == binding.AppId, cancellationToken))
+        if (verified && !await db.ServerInstances.AnyAsync(x => x.Id == server!.Id &&
+            x.Status != ServerInstance.RetiredStatus &&
+            x.ProviderAccountId == server.ProviderAccountId &&
+            x.Provider.ToLower() == server.Provider.ToLower() &&
+            x.ProviderServerId == server.ProviderServerId &&
+            x.IpAddress == target &&
+            x.AppId == binding.AppId &&
+            x.OrganizationId == binding.OrganizationId, cancellationToken))
         {
             verified = false;
         }

@@ -141,6 +141,39 @@ public sealed class CustomDomainTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RetiredSourceAndNewActiveRegistrationVerifyCurrentTarget()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        var active = await db.ServerInstances.SingleAsync(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus);
+        active.ProviderServerId = "restored-provider-id";
+        active.IpAddress = "192.0.2.20";
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "retired-server",
+            AppId = app.Id,
+            OrganizationId = app.OrganizationId,
+            Provider = "hetzner",
+            ProviderServerId = "retired-provider-id",
+            IpAddress = "192.0.2.10",
+            Region = "test",
+            Status = ServerInstance.RetiredStatus,
+            BootstrapStatus = "retired"
+        });
+        await db.SaveChangesAsync();
+
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.20"] };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: false);
+
+        Assert.Equal("verified", binding.DnsStatus);
+        Assert.Equal("pending_apply", binding.Status);
+        Assert.Equal("192.0.2.20", binding.TargetIp);
+        Assert.Equal(3, dns.Names.Count);
+        Assert.Contains("_selfrun-verification.example.com", dns.Names);
+        Assert.Contains("example.com", dns.Names);
+    }
+
+    [Fact]
     public async Task ExplicitVerificationRunsWhileAwakeOrWakingAndIsNotPeriodicSleepGated()
     {
         await using var db = harness.CreateDbContext();
