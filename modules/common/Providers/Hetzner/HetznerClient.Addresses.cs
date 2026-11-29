@@ -93,6 +93,11 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         });
         using var response = await SendAsync(request, cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
+        primaryIp = await ReadPrimaryIpAsync(addressId, cancellationToken)
+            ?? throw new ProviderApiException($"Hetzner Primary IP {addressId} disappeared after assignment.", HttpStatusCode.NotFound, Provider);
+        if (!string.Equals(primaryIp.AssigneeType, "server", StringComparison.OrdinalIgnoreCase) ||
+            primaryIp.AssigneeId != serverNumericId)
+            throw new ProviderApiException($"Hetzner Primary IP {addressId} did not become assigned to server {serverId}.", provider: Provider);
     }
 
     public async Task ReleaseRetainedAddressAsync(

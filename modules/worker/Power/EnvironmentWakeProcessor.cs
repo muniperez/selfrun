@@ -336,7 +336,7 @@ public sealed class EnvironmentWakeProcessor(
             VerifyServerOwnership(context, server);
         }
 
-        var status = await WaitForServerReadyAsync(context, server, ct);
+        string? retainedIpv4 = null;
         if (context.Settings.AddressMode == EnvironmentAddressModes.Retained)
         {
             var address = context.Address
@@ -344,12 +344,17 @@ public sealed class EnvironmentWakeProcessor(
             var addressClient = context.AddressProvider
                 ?? throw new InvalidOperationException("The provider does not support retained addresses.");
             await EnsureOwnedAsync(operation, ct);
-            await addressClient.AssignRetainedAddressAsync(address.ProviderAddressId, status.Id, ct);
+            await addressClient.AssignRetainedAddressAsync(address.ProviderAddressId, server.Id, ct);
             var observed = await addressClient.GetRetainedAddressAsync(address.ProviderAddressId, ct);
             if (observed is null || observed.Id != address.ProviderAddressId ||
                 observed.Ipv4Address != address.Ipv4)
                 throw new InvalidOperationException("The retained address could not be verified after server restore.");
+            retainedIpv4 = observed.Ipv4Address;
         }
+
+        var status = await WaitForServerReadyAsync(context, server, retainedIpv4, ct);
+        if (retainedIpv4 is not null)
+            status = status with { Ipv4Address = retainedIpv4 };
 
         await SaveRestoredServerAsync(operation, context, status, ct);
         await EnrollRestoredHostKeyAsync(operation, registration.Id,
@@ -493,16 +498,17 @@ public sealed class EnvironmentWakeProcessor(
     }
 
     private async Task<ProviderServerStatus> WaitForServerReadyAsync(
-        WakeContext context, ProviderServerInfo server, CancellationToken ct)
+        WakeContext context, ProviderServerInfo server, string? ipv4Fallback, CancellationToken ct)
     {
-        var deadline = clock.GetUtcNow() + TimeSpan.FromMinutes(10);
+        var deadline = clock.GetUtcNow() + options.SshReadyTimeout;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
             var status = await context.Provider.GetServerStatusAsync(server.Id, ct);
             if (status.Id != server.Id)
                 throw new InvalidOperationException("The provider returned a different server identity during restore.");
-            if (status.IsRunning && !string.IsNullOrWhiteSpace(status.Ipv4Address))
+            if (status.IsRunning &&
+                (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback)))
                 return status;
             if (clock.GetUtcNow() >= deadline)
                 throw new TimeoutException("The restored provider server did not become ready.");

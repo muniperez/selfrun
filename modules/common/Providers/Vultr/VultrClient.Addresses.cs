@@ -52,14 +52,9 @@ public sealed partial class VultrClient : IVpsProviderAddressClient
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(addressId);
 
-        using var request = CreateRequest(HttpMethod.Get, $"reserved-ips/{Uri.EscapeDataString(addressId)}");
-        using var response = await SendAsync(request, cancellationToken);
-        if (response.StatusCode == HttpStatusCode.NotFound)
+        var reservedIp = await ReadReservedIpAsync(addressId, cancellationToken);
+        if (reservedIp is null)
             return null;
-
-        await EnsureSuccessAsync(response, cancellationToken);
-        var reservedIp = (await response.Content.ReadFromJsonAsync<VultrReservedIpResponse>(cancellationToken: cancellationToken))?.ReservedIp
-            ?? throw new ProviderApiException($"Vultr API returned an empty reserved IP response for {addressId}.", response.StatusCode, Provider);
         return MapRetainedAddress(reservedIp);
     }
 
@@ -73,16 +68,17 @@ public sealed partial class VultrClient : IVpsProviderAddressClient
         return Task.CompletedTask;
     }
 
-    public Task AssignRetainedAddressAsync(
+    public async Task AssignRetainedAddressAsync(
         string addressId,
         string serverId,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(addressId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serverId);
-        cancellationToken.ThrowIfCancellationRequested();
-        // Vultr binds the address through reserved_ipv4 when the instance is created.
-        return Task.CompletedTask;
+        var reservedIp = await ReadReservedIpAsync(addressId, cancellationToken)
+            ?? throw new ProviderApiException($"Vultr reserved IP {addressId} was not found.", HttpStatusCode.NotFound, Provider);
+        if (!string.Equals(reservedIp.InstanceId, serverId, StringComparison.Ordinal))
+            throw new ProviderApiException($"Vultr reserved IP {addressId} is not assigned to instance {serverId}.", provider: Provider);
     }
 
     public async Task ReleaseRetainedAddressAsync(
@@ -118,6 +114,18 @@ public sealed partial class VultrClient : IVpsProviderAddressClient
             if (addresses.Count < pageSize || string.IsNullOrEmpty(result?.Meta?.Links?.Next))
                 return null;
         }
+    }
+
+    private async Task<VultrReservedIpDto?> ReadReservedIpAsync(string addressId, CancellationToken cancellationToken)
+    {
+        using var request = CreateRequest(HttpMethod.Get, $"reserved-ips/{Uri.EscapeDataString(addressId)}");
+        using var response = await SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+
+        await EnsureSuccessAsync(response, cancellationToken);
+        return (await response.Content.ReadFromJsonAsync<VultrReservedIpResponse>(cancellationToken: cancellationToken))?.ReservedIp
+            ?? throw new ProviderApiException($"Vultr API returned an empty reserved IP response for {addressId}.", response.StatusCode, Provider);
     }
 
     private ProviderRetainedAddress MapRetainedAddress(VultrReservedIpDto reservedIp)

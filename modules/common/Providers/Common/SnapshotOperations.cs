@@ -68,6 +68,6 @@ internal static class SnapshotOperations
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshotId);
         if (retainedAddressId is not null)
-            throw new NotSupportedException("Restoring a provider snapshot with a retained address is not supported by this adapter.");
+            ArgumentException.ThrowIfNullOrWhiteSpace(retainedAddressId);
     }
 }

@@ -13,12 +13,12 @@ internal static class EnvironmentComposeCommands
         var project = $"selfrun-{appSlug}";
 
         return "compose() { " +
-            "local files=''; " +
-            $"if [ -f {Quote(infraFile)} ]; then files={Quote(infraFile)}; fi; " +
-            "if [ -n \"$files\" ]; then files=\"$files:\"; fi; " +
-            $"files=\"$files\"{Quote(appFile)}; " +
-            $"if [ -f {Quote(databaseAccessFile)} ]; then files=\"$files:\"{Quote(databaseAccessFile)}; fi; " +
-            $"COMPOSE_FILE=\"$files\" docker compose -p {Quote(project)} \"$@\"; " +
+            "local -a args=(); " +
+            $"args+=(-p {Quote(project)}); " +
+            $"if [ -f {Quote(infraFile)} ]; then args+=(-f {Quote(infraFile)}); fi; " +
+            $"args+=(-f {Quote(appFile)}); " +
+            $"if [ -f {Quote(databaseAccessFile)} ]; then args+=(-f {Quote(databaseAccessFile)}); fi; " +
+            "docker compose \"${args[@]}\" \"$@\"; " +
             "}; " + command;
     }
 

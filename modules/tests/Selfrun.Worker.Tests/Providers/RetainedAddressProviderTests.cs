@@ -66,6 +66,20 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
+    public async Task HetznerAssignmentVerifiesTheRestoredServerOwnsThePrimaryIp()
+    {
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":null,"assignee_id":null}}""");
+        _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"server","assignee_id":22}}""");
+
+        await CreateHetznerClient().AssignRetainedAddressAsync("21", "22");
+
+        Assert.Equal(
+            ["/v1/primary_ips/21", "/v1/primary_ips/21", "/v1/primary_ips/21"],
+            _handler.RecordedRequests.Select(x => new Uri(x.Uri).PathAndQuery));
+    }
+
+    [Fact]
     public async Task HetznerAddressApiErrorsPreserveProviderAndStatus()
     {
         _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden));
@@ -111,6 +125,17 @@ public class RetainedAddressProviderTests
         Assert.Equal("192.0.2.14", server.Ipv4Address);
         using var create = JsonDocument.Parse(_handler.RecordedRequests[1].Body!);
         Assert.Equal("reserved-14", create.RootElement.GetProperty("reserved_ipv4").GetString());
+    }
+
+    [Fact]
+    public async Task VultrAssignmentVerifiesTheRestoredInstanceOwnsTheReservedIp()
+    {
+        _handler.QueueJsonResponse("""{"reserved_ip":{"id":"reserved-14","region":"ewr","ip_type":"v4","subnet":"192.0.2.14","instance_id":"instance-15"}}""");
+
+        await CreateVultrClient().AssignRetainedAddressAsync("reserved-14", "instance-15");
+
+        Assert.Single(_handler.RecordedRequests);
+        Assert.Equal("/v2/reserved-ips/reserved-14", new Uri(_handler.RecordedRequests[0].Uri).PathAndQuery);
     }
 
     [Fact]

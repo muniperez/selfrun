@@ -236,6 +236,110 @@ public class SnapshotProviderTests
     }
 
     [Theory]
+    [InlineData(CloudProvider.Hetzner)]
+    [InlineData(CloudProvider.DigitalOcean)]
+    [InlineData(CloudProvider.Vultr)]
+    public async Task RestoreWithRetainedAddressUsesProviderAssignmentContractAndReturnsReservedIpv4(
+        CloudProvider provider)
+    {
+        const string retainedIpv4 = "203.0.113.60";
+        var snapshotId = provider == CloudProvider.Vultr ? "snap-21" : "21";
+        var addressId = provider switch
+        {
+            CloudProvider.Hetzner => "21",
+            CloudProvider.DigitalOcean => retainedIpv4,
+            _ => "reserved-14"
+        };
+        var serverId = provider switch
+        {
+            CloudProvider.Hetzner => "22",
+            CloudProvider.DigitalOcean => "601",
+            _ => "instance-15"
+        };
+        var expectedRequests = provider switch
+        {
+            CloudProvider.Hetzner => new[]
+            {
+                ("GET", "/v1/primary_ips/21"), ("POST", "/v1/servers")
+            },
+            CloudProvider.DigitalOcean => new[]
+            {
+                ("POST", "/v2/droplets"), ("GET", "/v2/reserved_ips/203.0.113.60"),
+                ("POST", "/v2/reserved_ips/203.0.113.60/actions"),
+                ("GET", "/v2/reserved_ips/203.0.113.60"),
+                ("GET", "/v2/reserved_ips/203.0.113.60")
+            },
+            _ => new[]
+            {
+                ("GET", "/v2/reserved-ips/reserved-14"), ("POST", "/v2/instances")
+            }
+        };
+
+        switch (provider)
+        {
+            case CloudProvider.Hetzner:
+                _handler.QueueJsonResponse(
+                    """{"primary_ip":{"id":21,"ip":"203.0.113.60","datacenter":"fsn1-dc14","auto_delete":false}}""");
+                _handler.QueueJsonResponse(
+                    """{"server":{"id":22,"name":"sleeping","status":"initializing","public_net":{"ipv4":{"id":21,"ip":"203.0.113.60"}}}}""",
+                    HttpStatusCode.Created);
+                break;
+            case CloudProvider.DigitalOcean:
+                _handler.QueueJsonResponse(
+                    """{"droplet":{"id":601,"name":"sleeping","status":"new","networks":{"v4":[{"type":"public","ip_address":"198.51.100.10"}]}}}""",
+                    HttpStatusCode.Created);
+                _handler.QueueJsonResponse(
+                    """{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":null}}""");
+                _handler.QueueJsonResponse(
+                    """{"action":{"id":11,"status":"completed","resource_id":601}}""",
+                    HttpStatusCode.Accepted);
+                _handler.QueueJsonResponse(
+                    """{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":601}}}""");
+                _handler.QueueJsonResponse(
+                    """{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":601}}}""");
+                break;
+            case CloudProvider.Vultr:
+                _handler.QueueJsonResponse(
+                    """{"reserved_ip":{"id":"reserved-14","region":"ewr","ip_type":"v4","subnet":"203.0.113.60","instance_id":"instance-15"}}""");
+                _handler.QueueJsonResponse(
+                    """{"instance":{"id":"instance-15","label":"sleeping","main_ip":"198.51.100.10","status":"active","power_status":"running"}}""",
+                    HttpStatusCode.Accepted);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(provider));
+        }
+
+        var request = new CreateServerRequest(
+            "sleeping", "plan", provider == CloudProvider.Hetzner ? "fsn1" : "region",
+            [], "#cloud-config", Image: "not-the-snapshot", RetainedAddressId: addressId);
+        var server = await CreateClient(provider).CreateServerFromSnapshotAsync(
+            request, snapshotId, addressId, default);
+
+        Assert.Equal(serverId, server.Id);
+        Assert.Equal(retainedIpv4, server.Ipv4Address);
+        AssertRequests(expectedRequests);
+        var createIndex = provider == CloudProvider.Hetzner ? 1 : provider == CloudProvider.DigitalOcean ? 0 : 1;
+        using var createPayload = ReadBody(createIndex);
+        if (provider == CloudProvider.Hetzner)
+        {
+            Assert.Equal(21, createPayload.RootElement.GetProperty("public_net").GetProperty("ipv4").GetInt32());
+            Assert.Equal("fsn1-dc14", createPayload.RootElement.GetProperty("datacenter").GetString());
+        }
+        else if (provider == CloudProvider.DigitalOcean)
+        {
+            Assert.Equal(21, createPayload.RootElement.GetProperty("image").GetInt64());
+            using var assignment = ReadBody(2);
+            Assert.Equal("assign", assignment.RootElement.GetProperty("type").GetString());
+            Assert.Equal(601, assignment.RootElement.GetProperty("droplet_id").GetInt64());
+        }
+        else
+        {
+            Assert.Equal("snap-21", createPayload.RootElement.GetProperty("snapshot_id").GetString());
+            Assert.Equal("reserved-14", createPayload.RootElement.GetProperty("reserved_ipv4").GetString());
+        }
+    }
+
+    [Theory]
     [InlineData(CloudProvider.Hetzner, "/v1/images/21")]
     [InlineData(CloudProvider.DigitalOcean, "/v2/snapshots/21")]
     [InlineData(CloudProvider.Vultr, "/v2/snapshots/21")]

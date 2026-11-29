@@ -238,11 +238,13 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
 
         var command = Assert.Single(fixture.Ssh.Commands, x => x.Contains("compose up", StringComparison.Ordinal));
-        var infra = command.IndexOf("/infra.compose.json", StringComparison.Ordinal);
-        var app = command.IndexOf("/app.compose.json", StringComparison.Ordinal);
-        var overlay = command.IndexOf("/compose.database-access.json", StringComparison.Ordinal);
+        var appSlug = (await fixture.Db.Apps.SingleAsync()).Slug;
+        var infra = command.IndexOf($"-f '/opt/selfrun/apps/{appSlug}/infra.compose.json'", StringComparison.Ordinal);
+        var app = command.IndexOf($"-f '/opt/selfrun/apps/{appSlug}/app.compose.json'", StringComparison.Ordinal);
+        var overlay = command.IndexOf($"-f '/opt/selfrun/apps/{appSlug}/compose.database-access.json'", StringComparison.Ordinal);
         Assert.True(infra >= 0 && infra < app && app < overlay, command);
-        Assert.Contains($"-p 'selfrun-{(await fixture.Db.Apps.SingleAsync()).Slug}'", command);
+        Assert.Contains($"-p 'selfrun-{appSlug}'", command);
+        Assert.Contains("docker compose \"${args[@]}\" \"$@\"", command);
         Assert.Contains("sudo mount -a", command);
         Assert.Contains("/var/lib/selfrun/customer-storage/123456", command);
         Assert.Contains("curl -fsS --max-time 5 'http://127.0.0.1:18080/ready'", command);
@@ -281,9 +283,10 @@ public sealed class EnvironmentPowerProcessorTests
         var appSlug = (await fixture.Db.Apps.SingleAsync()).Slug;
         foreach (var command in new[] { quiesce, rollback })
         {
-            Assert.Contains("/infra.compose.json", command);
-            Assert.Contains("/app.compose.json", command);
-            Assert.Contains("/compose.database-access.json", command);
+            var infra = command.IndexOf($"-f '/opt/selfrun/apps/{appSlug}/infra.compose.json'", StringComparison.Ordinal);
+            var app = command.IndexOf($"-f '/opt/selfrun/apps/{appSlug}/app.compose.json'", StringComparison.Ordinal);
+            var overlay = command.IndexOf($"-f '/opt/selfrun/apps/{appSlug}/compose.database-access.json'", StringComparison.Ordinal);
+            Assert.True(infra >= 0 && infra < app && app < overlay, command);
             Assert.Contains($"-p 'selfrun-{appSlug}'", command);
         }
         Assert.Contains("curl -fsS --max-time 5 'http://127.0.0.1:18080/ready'", rollback);
@@ -317,6 +320,62 @@ public sealed class EnvironmentPowerProcessorTests
             (await fixture.Db.EnvironmentRetainedAddresses.SingleAsync()).State);
         Assert.Equal(EnvironmentPowerStates.Awake,
             (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+    }
+
+    [Fact]
+    public async Task WakeUsesVerifiedRetainedIpv4InsteadOfDigitalOceanPrimaryIp()
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: true, priorSnapshot: false, providerType: CloudProvider.DigitalOcean);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        fixture.Provider.ServerStatusIpOverride = "198.51.100.10";
+        var handler = new Selfrun.Worker.Tests.Providers.TestHttpMessageHandler();
+        var digitalOcean = new Selfrun.Common.Providers.DigitalOcean.DigitalOceanClient(
+            new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+            new Selfrun.Common.Providers.DigitalOcean.DigitalOceanOptions { ApiToken = "synthetic" });
+        fixture.Provider.SnapshotAdapter = digitalOcean;
+        fixture.Provider.AddressAdapter = digitalOcean;
+        handler.QueueJsonResponse(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            droplet = new
+            {
+                id = 601,
+                name = fixture.Provider.ServerName,
+                status = "new",
+                networks = new { v4 = new[] { new { type = "public", ip_address = "198.51.100.10" } } }
+            }
+        }), HttpStatusCode.Created);
+        handler.QueueJsonResponse(
+            """{"reserved_ip":{"ip":"203.0.113.20","region":{"slug":"nyc1"},"droplet":null}}""");
+        handler.QueueJsonResponse(
+            """{"action":{"id":11,"status":"completed","resource_id":601}}""",
+            HttpStatusCode.Accepted);
+        for (var index = 0; index < 4; index++)
+            handler.QueueJsonResponse(
+                """{"reserved_ip":{"ip":"203.0.113.20","region":{"slug":"nyc1"},"droplet":{"id":601}}}""");
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var restored = await fixture.Db.ServerInstances.SingleAsync(x =>
+            x.Status != ServerInstance.RetiredStatus);
+        Assert.Equal("203.0.113.20", restored.IpAddress);
+        Assert.Equal("203.0.113.20", fixture.Provider.LastRestoreRequest!.RetainedAddressId);
+        Assert.Contains(fixture.Ssh.Targets, target => target.Host == "203.0.113.20");
+        AssertBefore(fixture.Events, "assign_address", "start_services");
+        Assert.Equal(
+            [
+                ("POST", "/v2/droplets"),
+                ("GET", "/v2/reserved_ips/203.0.113.20"),
+                ("POST", "/v2/reserved_ips/203.0.113.20/actions"),
+                ("GET", "/v2/reserved_ips/203.0.113.20"),
+                ("GET", "/v2/reserved_ips/203.0.113.20"),
+                ("GET", "/v2/reserved_ips/203.0.113.20"),
+                ("GET", "/v2/reserved_ips/203.0.113.20")
+            ],
+            handler.RecordedRequests.Select(request =>
+                (request.Method.Method, new Uri(request.Uri).PathAndQuery)));
     }
 
     [Fact]
@@ -441,7 +500,8 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     private static async Task<Fixture> CreateFixture(
-        bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false)
+        bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false,
+        CloudProvider providerType = CloudProvider.Hetzner)
     {
         var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
@@ -450,15 +510,22 @@ public sealed class EnvironmentPowerProcessorTests
         var now = DateTimeOffset.UtcNow;
         var accountId = "provider-account";
         var serverName = ManagedServerName.ForApp(organization.Slug, app.Slug);
-        var provider = new FakeProvider(organization.Slug, app.Slug);
+        var providerName = providerType.ToString().ToLowerInvariant();
+        var region = providerType switch
+        {
+            CloudProvider.DigitalOcean => "nyc1",
+            CloudProvider.Vultr => "ewr",
+            _ => "nbg1"
+        };
+        var provider = new FakeProvider(organization.Slug, app.Slug, providerType);
         if (durableStorage)
             provider.AddVolume("123456", app.Id, "uploads", "provider-server");
         db.ProviderAccounts.Add(new ProviderAccount
         {
             Id = accountId,
             OrganizationId = organization.Id,
-            Name = "Synthetic Hetzner",
-            ProviderType = CloudProvider.Hetzner,
+            Name = $"Synthetic {providerType}",
+            ProviderType = providerType,
             CredentialPath = "synthetic/provider",
             CredentialGeneration = "test"
         });
@@ -468,10 +535,10 @@ public sealed class EnvironmentPowerProcessorTests
             OrganizationId = organization.Id,
             AppId = app.Id,
             ProviderAccountId = accountId,
-            Provider = "hetzner",
+            Provider = providerName,
             ProviderServerId = "provider-server",
             IpAddress = "203.0.113.20",
-            Region = "nbg1",
+            Region = region,
             Sku = "cx22",
             Status = "active",
             BootstrapStatus = "ready",
@@ -483,7 +550,7 @@ public sealed class EnvironmentPowerProcessorTests
             OrganizationId = organization.Id,
             AppId = app.Id,
             ProviderAccountId = accountId,
-            Provider = "hetzner",
+            Provider = providerName,
             ProviderServerId = "provider-server",
             CreatedAt = now,
             UpdatedAt = now
@@ -505,9 +572,9 @@ public sealed class EnvironmentPowerProcessorTests
                 AppId = app.Id,
                 OrganizationId = organization.Id,
                 ProviderAccountId = accountId,
-                Provider = "hetzner",
+                Provider = providerName,
                 Name = "uploads",
-                Region = "nbg1",
+                Region = region,
                 ProviderVolumeId = "123456",
                 SizeGb = 10,
                 Uid = 1000,
@@ -516,22 +583,29 @@ public sealed class EnvironmentPowerProcessorTests
         }
         if (retainedAddress)
         {
+            var addressId = providerType switch
+            {
+                CloudProvider.DigitalOcean => "203.0.113.20",
+                CloudProvider.Vultr => "reserved-14",
+                _ => "primary-ip"
+            };
             db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
             {
                 Id = "retained-address-row",
                 EnvironmentId = app.Id,
                 OrganizationId = organization.Id,
-                Provider = "hetzner",
+                Provider = providerName,
                 ProviderAccountId = accountId,
-                ProviderAddressId = "primary-ip",
+                ProviderAddressId = addressId,
                 Ipv4 = "203.0.113.20",
-                Region = "nbg1",
-                Datacenter = "nbg1-dc3",
+                Region = region,
+                Datacenter = providerType == CloudProvider.Hetzner ? "nbg1-dc3" : null,
                 State = EnvironmentRetainedAddressStates.Assigned,
                 CreatedAt = now
             });
             provider.RetainedAddress = new ProviderRetainedAddress(
-                "primary-ip", "203.0.113.20", "nbg1", "nbg1-dc3");
+                addressId, "203.0.113.20", region,
+                providerType == CloudProvider.Hetzner ? "nbg1-dc3" : null);
         }
         else
         {
@@ -582,10 +656,10 @@ public sealed class EnvironmentPowerProcessorTests
                 Id = "old-operation",
                 EnvironmentId = app.Id,
                 OrganizationId = organization.Id,
-                Provider = "hetzner",
+                Provider = providerName,
                 ProviderAccountId = accountId,
                 ProviderImageId = "old-image",
-                Region = "nbg1",
+                Region = region,
                 Sku = "cx22",
                 ServerName = serverName,
                 AddressMode = EnvironmentAddressModes.Dynamic,
@@ -744,17 +818,22 @@ public sealed class EnvironmentPowerProcessorTests
             Task.FromResult<IVpsProviderClient>(provider);
     }
 
-    private sealed class FakeProvider(string organizationSlug, string appSlug)
+    private sealed class FakeProvider(string organizationSlug, string appSlug, CloudProvider providerType)
         : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient, IStorageVolumeProvider
     {
         private readonly Dictionary<string, ProviderSnapshot> snapshots = new(StringComparer.Ordinal);
         private readonly Dictionary<string, ProviderStorageVolume> volumes = new(StringComparer.Ordinal);
-        public CloudProvider Provider => CloudProvider.Hetzner;
+        public CloudProvider Provider => providerType;
+        public IVpsProviderSnapshotClient? SnapshotAdapter { get; set; }
+        public IVpsProviderAddressClient? AddressAdapter { get; set; }
+        public string ServerName => ManagedServerName.ForApp(organizationSlug, appSlug);
+        public string NewSnapshotId => providerType == CloudProvider.DigitalOcean ? "21" : "new-image";
         public List<string> Events { get; } = [];
         public bool ServerExists { get; set; } = true;
         public bool ServerRunning { get; set; } = true;
         public string ServerId { get; set; } = "provider-server";
         public string ServerIp { get; set; } = "203.0.113.20";
+        public string? ServerStatusIpOverride { get; set; }
         public bool FailSnapshotCreation { get; set; }
         public bool FailAfterRestoreCreation { get; set; }
         public ProviderRetainedAddress? RetainedAddress { get; set; }
@@ -802,7 +881,7 @@ public sealed class EnvironmentPowerProcessorTests
             if (!ServerExists)
                 throw new ProviderApiException("missing", HttpStatusCode.NotFound, Provider);
             return Task.FromResult(new ProviderServerStatus(serverId, ServerRunning ? "running" : "off",
-                ServerIp, IsRunning: ServerRunning));
+                ServerStatusIpOverride ?? ServerIp, IsRunning: ServerRunning));
         }
 
         public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default)
@@ -835,7 +914,7 @@ public sealed class EnvironmentPowerProcessorTests
             Events.Add("create_snapshot");
             if (FailSnapshotCreation)
                 throw new InvalidOperationException("Synthetic snapshot failure.");
-            var snapshot = new ProviderSnapshot("new-image", description, true, 9,
+            var snapshot = new ProviderSnapshot(NewSnapshotId, description, true, 9,
                 DateTimeOffset.UtcNow, ["nbg1"], new Dictionary<string, string>(labels));
             snapshots[snapshot.Id] = snapshot;
             if (AfterSnapshotCreated is not null)
@@ -863,11 +942,22 @@ public sealed class EnvironmentPowerProcessorTests
             return Task.CompletedTask;
         }
 
-        public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(
+        public async Task<ProviderServerInfo> CreateServerFromSnapshotAsync(
             CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
         {
             Events.Add("restore_server");
             LastRestoreRequest = request;
+            if (SnapshotAdapter is not null)
+            {
+                var created = await SnapshotAdapter.CreateServerFromSnapshotAsync(
+                    request, snapshotId, retainedAddressId, ct);
+                ServerExists = true;
+                ServerRunning = true;
+                ServerId = created.Id;
+                ServerIp = created.Ipv4Address;
+                return created;
+            }
+
             ServerExists = true;
             ServerRunning = true;
             ServerId = "restored-server";
@@ -879,14 +969,16 @@ public sealed class EnvironmentPowerProcessorTests
                 FailAfterRestoreCreation = false;
                 throw new HttpRequestException("Synthetic lost restore response.");
             }
-            return Task.FromResult(restored);
+            return restored;
         }
 
         public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default) =>
-            Task.FromResult(RetainedAddress ?? throw new InvalidOperationException("No retained address was configured."));
+            AddressAdapter?.RetainServerAddressAsync(serverId, cancellationToken)
+                ?? Task.FromResult(RetainedAddress ?? throw new InvalidOperationException("No retained address was configured."));
 
         public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
-            Task.FromResult(RetainedAddress?.Id == addressId ? RetainedAddress : null);
+            AddressAdapter?.GetRetainedAddressAsync(addressId, cancellationToken)
+                ?? Task.FromResult(RetainedAddress?.Id == addressId ? RetainedAddress : null);
 
         public Task EnsureSurvivesServerDeletionAsync(string addressId, CancellationToken cancellationToken = default)
         {
@@ -894,15 +986,19 @@ public sealed class EnvironmentPowerProcessorTests
             return Task.CompletedTask;
         }
 
-        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default)
+        public async Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default)
         {
             Events.Add("assign_address");
+            if (AddressAdapter is not null)
+            {
+                await AddressAdapter.AssignRetainedAddressAsync(addressId, serverId, cancellationToken);
+                return;
+            }
             ServerIp = RetainedAddress?.Ipv4Address ?? ServerIp;
-            return Task.CompletedTask;
         }
 
         public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+            AddressAdapter?.ReleaseRetainedAddressAsync(addressId, cancellationToken) ?? Task.CompletedTask;
 
         public Task<ProviderStorageVolume?> FindVolumeAsync(string name, CancellationToken ct) =>
             Task.FromResult(volumes.Values.FirstOrDefault(x => x.Name == name));
@@ -977,6 +1073,7 @@ public sealed class EnvironmentPowerProcessorTests
     private sealed class FakeSsh(List<string> events) : ISshDeploymentClient
     {
         public List<string> Commands { get; } = [];
+        public List<SshTarget> Targets { get; } = [];
         public bool FailServiceStart { get; set; }
 
         public Task<SshDeploymentResult> ExecuteDeploymentAsync(
@@ -988,6 +1085,7 @@ public sealed class EnvironmentPowerProcessorTests
             Func<string, string, Task> onLogLine, CancellationToken cancellationToken)
         {
             Commands.Add(command);
+            Targets.Add(target);
             events.Add(command.Contains(" compose ") && command.Contains(" stop", StringComparison.Ordinal)
                 ? "quiesce"
                 : "start_services");
