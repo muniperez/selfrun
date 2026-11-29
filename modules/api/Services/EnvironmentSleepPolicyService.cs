@@ -34,6 +34,7 @@ public sealed class EnvironmentSleepPolicyService(
     IOptions<CloudflareOptions> cloudflare)
 {
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> SqliteReservationLocks = new(StringComparer.Ordinal);
+    private const string AllocationNotDispatched = "allocation_not_dispatched";
 
     public const int DefaultSleepAfterMinutes = 120;
     public const int MinimumSleepAfterMinutes = 30;
@@ -458,7 +459,7 @@ public sealed class EnvironmentSleepPolicyService(
             await db.SaveChangesAsync(ct);
         }
 
-        if (needsAllocation && !newAllocationIntent)
+        if (needsAllocation && !newAllocationIntent && current.LastErrorCode != AllocationNotDispatched)
         {
             const string message = "A previous allocation may have succeeded without returning its address ID. " +
                 "Inspect the provider account and reconcile the retained-address intent before retrying; " +
@@ -469,12 +470,21 @@ public sealed class EnvironmentSleepPolicyService(
 
         if (needsAllocation)
         {
+            var dispatchStarted = false;
             try
             {
                 var provider = await providerClients.CreateAsync(env.OrganizationId, providerAccountId, ct);
                 if (provider is not IVpsProviderAddressClient addressClient)
                     throw ReservationFailed("The selected provider does not support retained addresses.");
 
+                if (current.LastErrorCode == AllocationNotDispatched)
+                {
+                    current.State = EnvironmentRetainedAddressStates.Unassigned;
+                    current.LastErrorCode = null;
+                    current.LastErrorMessage = null;
+                    await db.SaveChangesAsync(ct);
+                }
+                dispatchStarted = true;
                 var address = await addressClient.RetainServerAddressAsync(server.ProviderServerId, ct);
                 current.ProviderAddressId = address.Id;
                 current.Ipv4 = address.Ipv4Address;
@@ -490,7 +500,8 @@ public sealed class EnvironmentSleepPolicyService(
             }
             catch (SecretStoreUnavailableException ex)
             {
-                await MarkRetainedAddressFailedAsync(current, "provider_credentials_unavailable", ex.Message, ct);
+                await MarkRetainedAddressFailedAsync(current,
+                    dispatchStarted ? "provider_credentials_unavailable" : AllocationNotDispatched, ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     "Provider credentials are temporarily unavailable; a recoverable retained-address allocation is persisted.",
                     StatusCodes.Status503ServiceUnavailable);

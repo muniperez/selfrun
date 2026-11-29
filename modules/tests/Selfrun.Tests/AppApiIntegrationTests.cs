@@ -714,6 +714,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     [InlineData("allocation")]
     [InlineData("assignment")]
     [InlineData("dns")]
+    [InlineData("credentials")]
+    [InlineData("credentials_after_dispatch")]
     public async Task RetainedAddressEnableRecoversProviderFailuresOnRetry(string failureStage)
     {
         var now = DateTimeOffset.UtcNow;
@@ -771,8 +773,11 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             await db.SaveChangesAsync();
             var fakeProvider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
             fakeProvider.FailAfterFirstAllocation = failureStage == "allocation";
+            fakeProvider.FailCredentialsAfterFirstAllocation = failureStage == "credentials_after_dispatch";
             fakeProvider.FailAfterFirstAssignment = failureStage == "assignment";
             scope.ServiceProvider.GetRequiredService<FakeSleepDns>().FailAfterFirstUpsert = failureStage == "dns";
+            ((FakeAddressProviderAccountFactory)scope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>())
+                .CredentialsAvailable = failureStage != "credentials";
         }
 
         using var client = _factory!.CreateClient();
@@ -784,7 +789,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         });
 
         using var failed = await client.PatchAsync(url, policy);
-        Assert.Equal(HttpStatusCode.Conflict, failed.StatusCode);
+        Assert.Equal(failureStage is "credentials" or "credentials_after_dispatch"
+            ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Conflict, failed.StatusCode);
         var failedBody = await failed.Content.ReadAsStringAsync();
         await using (var failureScope = _factory.Services.CreateAsyncScope())
         {
@@ -793,12 +799,28 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             Assert.True(address is not null, failedBody);
             Assert.Equal(EnvironmentRetainedAddressStates.Failed, address.State);
             Assert.False(string.IsNullOrWhiteSpace(address.AllocationIntentId));
-            Assert.Equal(failureStage == "dns" ? "address_reservation_failed" : "provider_http_error", address.LastErrorCode);
-            Assert.Equal(failureStage == "allocation", address.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal));
+            Assert.Equal(failureStage switch
+            {
+                "credentials" => "allocation_not_dispatched",
+                "credentials_after_dispatch" => "provider_credentials_unavailable",
+                "dns" => "address_reservation_failed",
+                _ => "provider_http_error"
+            }, address.LastErrorCode);
+            Assert.Equal(failureStage is "allocation" or "credentials" or "credentials_after_dispatch",
+                address.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal));
             Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            if (failureStage == "credentials")
+            {
+                var fake = failureScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+                Assert.Equal(0, fake.AllocationCount);
+                fake.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                fake.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                ((FakeAddressProviderAccountFactory)failureScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>())
+                    .CredentialsAvailable = true;
+            }
         }
 
-        if (failureStage == "allocation")
+        if (failureStage is "allocation" or "credentials_after_dispatch")
         {
             using var ambiguousRetry = await client.PatchAsync(url, JsonContent.Create(new
             {
@@ -808,10 +830,30 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             await ReconcileSyntheticAllocationAsync(seed);
         }
 
-        using var retried = await client.PatchAsync(url, JsonContent.Create(new
+        var retryTask = client.PatchAsync(url, JsonContent.Create(new
         {
             sleep = new { policy = new { enabled = true, revision = 0 } }
         }));
+        if (failureStage == "credentials")
+        {
+            await using var pendingScope = _factory.Services.CreateAsyncScope();
+            var fake = pendingScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            try
+            {
+                await fake.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var pendingDb = pendingScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                var pending = await pendingDb.EnvironmentRetainedAddresses.AsNoTracking()
+                    .SingleAsync(x => x.EnvironmentId == seed.AppId);
+                Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, pending.State);
+                Assert.Null(pending.LastErrorCode);
+                Assert.StartsWith("pending:", pending.ProviderAddressId);
+            }
+            finally
+            {
+                fake.AllocationRelease!.TrySetResult(true);
+            }
+        }
+        using var retried = await retryTask;
         Assert.True(retried.StatusCode == HttpStatusCode.OK, await retried.Content.ReadAsStringAsync());
         var enabled = (await retried.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
         Assert.Equal(120, enabled.Sleep!.Policy.SleepAfterMinutes);
@@ -2547,12 +2589,16 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     private sealed class FakeAddressProviderAccountFactory(FakeAddressProvider provider)
         : ProviderAccountClientFactory(null!, null!, null!, null!, null!, null!, null!)
     {
+        public bool CredentialsAvailable { get; set; } = true;
+
         public override Task<IVpsProviderClient> CreateAsync(
             string organizationId,
             string providerAccountId,
             CancellationToken ct,
             bool allowDisabled = true) =>
-            Task.FromResult<IVpsProviderClient>(provider);
+            CredentialsAvailable
+                ? Task.FromResult<IVpsProviderClient>(provider)
+                : Task.FromException<IVpsProviderClient>(new SecretStoreUnavailableException("Synthetic credential outage."));
     }
 
     private sealed class FakeAddressProvider : IVpsProviderClient, IVpsProviderAddressClient
@@ -2563,6 +2609,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
 
         public CloudProvider Provider => CloudProvider.Hetzner;
         public bool FailAfterFirstAllocation { get; set; }
+        public bool FailCredentialsAfterFirstAllocation { get; set; }
         public bool FailAfterFirstAllocationWithMalformedResponse { get; set; }
         public bool FailAfterFirstAssignment { get; set; }
         public int RetainCalls { get; private set; }
@@ -2597,6 +2644,11 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             {
                 _failedAfterAllocation = true;
                 throw new HttpRequestException("Synthetic lost reservation response after allocation.");
+            }
+            if (FailCredentialsAfterFirstAllocation && !_failedAfterAllocation)
+            {
+                _failedAfterAllocation = true;
+                throw new SecretStoreUnavailableException("Synthetic credential failure after provider dispatch.");
             }
             if (FailAfterFirstAllocationWithMalformedResponse && !_failedAfterAllocation)
             {
