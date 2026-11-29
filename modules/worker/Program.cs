@@ -198,6 +198,7 @@ builder.Services.AddHttpClient("pipeline-health");
 builder.Services.AddSingleton<IServerHostKeyProbe, SshNetServerHostKeyProbe>();
 builder.Services.AddScoped<ResolveProvisionServerStep>();
 builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSection(ManagedDomainOptions.SectionName));
+builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<DnsSetupStep>();
 builder.Services.AddScoped<DomainDnsReconciler>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();

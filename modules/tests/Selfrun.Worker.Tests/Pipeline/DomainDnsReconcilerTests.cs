@@ -22,7 +22,7 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         var dns = new DnsClient();
         await using var db = _harness.CreateDbContext();
         var service = new DomainDnsReconciler(db, dns, TimeProvider.System, NullLogger<DomainDnsReconciler>.Instance,
-            Preparations(db), Options.Create(new ManagedDomainOptions { ManageDnsRecords = manageDnsRecords }));
+            Preparations(db), Ownership(db), Options.Create(new ManagedDomainOptions { ManageDnsRecords = manageDnsRecords }));
         await service.ReconcileAsync(default);
         if (manageDnsRecords) Assert.Contains((domain.Hostname, "192.0.2.10"), dns.Upserts);
         else Assert.Empty(dns.Upserts);
@@ -45,7 +45,7 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         await db.SaveChangesAsync();
         var dns = new DnsClient();
         var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
-            NullLogger<DomainDnsReconciler>.Instance, Preparations(db));
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db), Ownership(db));
         await service.ReconcileAsync(default);
         Assert.Empty(dns.Upserts);
         deployment.OwnershipToken = null;
@@ -62,7 +62,7 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         await using var db = _harness.CreateDbContext();
         var dns = new DnsClient { Fail = true };
         var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
-            NullLogger<DomainDnsReconciler>.Instance, Preparations(db));
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db), Ownership(db));
         await service.ReconcileAsync(default);
         var unchanged = await db.Domains.FindAsync(domain.Id);
         Assert.Equal(DomainBindingService.DnsPending, unchanged!.DnsStatus);
@@ -88,12 +88,38 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         }
         var dns = new DnsClient();
         var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
-            NullLogger<DomainDnsReconciler>.Instance, Preparations(db));
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db), Ownership(db));
 
         await service.ReconcileCandidateAsync(staleCandidate, default);
 
         Assert.Empty(dns.Upserts);
         Assert.Equal(DomainBindingService.StatusDisabled, staleCandidate.Status);
+    }
+
+    [Fact]
+    public async Task ReassignedBindingIsNotPublishedAfterCandidateRead()
+    {
+        var (app, domain) = await SeedAsync("dns-reassigned-before-pass");
+        var (newOrganization, newApp) = await _harness.SeedOrgAndAppAsync("dns-new-owner");
+        await using var db = _harness.CreateDbContext();
+        var staleCandidate = await db.Domains.SingleAsync(x => x.Id == domain.Id);
+        await using (var reassignmentDb = _harness.CreateDbContext())
+        {
+            var current = await reassignmentDb.Domains.SingleAsync(x => x.Id == domain.Id);
+            current.AppId = newApp.Id;
+            current.OrganizationId = newOrganization.Id;
+            await reassignmentDb.SaveChangesAsync();
+        }
+
+        var dns = new DnsClient();
+        var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db), Ownership(db));
+
+        await service.ReconcileCandidateAsync(staleCandidate, default);
+
+        Assert.Empty(dns.Upserts);
+        Assert.Equal(newApp.Id, (await db.Domains.AsNoTracking().SingleAsync(x => x.Id == domain.Id)).AppId);
+        Assert.NotEqual(app.Id, newApp.Id);
     }
 
     private static DeploymentPreparationService Preparations(Selfrun.Common.Data.SelfrunDbContext db)
@@ -102,6 +128,9 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         return new DeploymentPreparationService(db,
             new DeploymentLifecycleService(new IdGenerator(), clock), clock);
     }
+
+    private static ManagedDomainDnsOwnershipService Ownership(Selfrun.Common.Data.SelfrunDbContext db) =>
+        new(db);
 
     private async Task<(SelfrunApp App, Domain Domain)> SeedAsync(string name)
     {

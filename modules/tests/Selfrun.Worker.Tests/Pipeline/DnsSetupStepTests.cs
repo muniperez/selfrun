@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Models;
@@ -51,6 +52,22 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
                 Public = true,
                 Port = 8080
             });
+            db.Domains.Add(new Domain
+            {
+                Id = $"domain-web-{manageDnsRecords}",
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                ServiceName = "web",
+                Hostname = DomainBindingService.DefaultHostname(org.Slug, app.Slug, "web"),
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                PathPrefix = "/",
+                Status = DomainBindingService.StatusPendingApply,
+                DnsStatus = DomainBindingService.DnsPending,
+                ApplyStatus = DomainBindingService.ApplyPending,
+                SslStatus = DomainBindingService.SslPending,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
             await db.SaveChangesAsync();
         }
 
@@ -83,6 +100,8 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
             OwnershipToken = $"owner-dns-{manageDnsRecords}",
             OrganizationId = org.Id,
             AppId = app.Id,
+            OrganizationSlug = org.Slug,
+            AppSlug = app.Slug,
             ServerIp = "192.0.2.100"
         };
 
@@ -99,6 +118,153 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
         }
         Assert.NotEmpty(waited);
         Assert.Contains(context.PrimaryHostname, waited);
+    }
+
+    [Fact]
+    public async Task MissingBindingDoesNotSynthesizeOrPublishDefaultHostname()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("dns-no-binding");
+        var now = DateTimeOffset.UtcNow;
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(new Deployment
+            {
+                Id = "dep-no-domain-binding",
+                OwnershipToken = "owner-no-domain-binding",
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                Status = DeploymentStatus.Provisioning,
+                Database = DatabaseMode.None,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.DeploymentServices.Add(new DeploymentService
+            {
+                Id = "svc-no-domain-binding",
+                DeploymentId = "dep-no-domain-binding",
+                Name = "web",
+                Image = "test/web:latest",
+                Path = "/",
+                HealthPath = "/health",
+                Public = true,
+                Port = 8080
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var dnsCalls = 0;
+        var step = new DnsSetupStep(_harness.CreateScopeFactory(),
+            new MockCloudflareDnsClient(
+                upsert: (_, _) => { dnsCalls++; return Task.CompletedTask; },
+                waitForProp: (_, _, _) => { dnsCalls++; return Task.CompletedTask; }),
+            Options.Create(new DeploymentPipelineOptions()), TimeProvider.System,
+            NullLogger<DnsSetupStep>.Instance);
+        var context = new PipelineStepContext
+        {
+            DeploymentId = "dep-no-domain-binding",
+            OwnershipToken = "owner-no-domain-binding",
+            OrganizationId = org.Id,
+            AppId = app.Id,
+            OrganizationSlug = org.Slug,
+            AppSlug = app.Slug,
+            ServerIp = "192.0.2.100"
+        };
+
+        var missingBinding = await Assert.ThrowsAsync<PipelineStepException>(
+            () => step.ResolveAndAssignHostnamesAsync(context, default));
+        Assert.Equal("provider_provision_failed", missingBinding.FailureCode);
+
+        context.DnsHostnamesResolved = true;
+        context.Hostnames = [DomainBindingService.DefaultHostname(org.Slug, app.Slug, "web")];
+        await step.ExecuteAsync(context, default);
+
+        Assert.Equal(0, dnsCalls);
+    }
+
+    [Fact]
+    public async Task DoesNotPublishWhenBindingIsReassignedAfterHostnameResolution()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("dns-step-reassigned");
+        var (newOrganization, newApp) = await _harness.SeedOrgAndAppAsync("dns-step-new-owner");
+        var now = DateTimeOffset.UtcNow;
+        var hostname = DomainBindingService.DefaultHostname(org.Slug, app.Slug, "web");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(new Deployment
+            {
+                Id = "dep-dns-step-reassigned",
+                OwnershipToken = "owner-dns-step-reassigned",
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                Status = DeploymentStatus.Provisioning,
+                Database = DatabaseMode.None,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.DeploymentServices.Add(new DeploymentService
+            {
+                Id = "svc-dns-step-reassigned",
+                DeploymentId = "dep-dns-step-reassigned",
+                Name = "web",
+                Image = "test/web:latest",
+                Path = "/",
+                HealthPath = "/health",
+                Public = true,
+                Port = 8080
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "domain-dns-step-reassigned",
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                ServiceName = "web",
+                Hostname = hostname,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                PathPrefix = "/",
+                Status = DomainBindingService.StatusPendingApply,
+                DnsStatus = DomainBindingService.DnsPending,
+                ApplyStatus = DomainBindingService.ApplyPending,
+                SslStatus = DomainBindingService.SslPending,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var upserts = new List<string>();
+        var step = new DnsSetupStep(_harness.CreateScopeFactory(),
+            new MockCloudflareDnsClient(upsert: (host, _) =>
+            {
+                upserts.Add(host);
+                return Task.CompletedTask;
+            }),
+            Options.Create(new DeploymentPipelineOptions()), TimeProvider.System,
+            NullLogger<DnsSetupStep>.Instance);
+        var context = new PipelineStepContext
+        {
+            DeploymentId = "dep-dns-step-reassigned",
+            OwnershipToken = "owner-dns-step-reassigned",
+            OrganizationId = org.Id,
+            AppId = app.Id,
+            OrganizationSlug = org.Slug,
+            AppSlug = app.Slug,
+            ServerIp = "192.0.2.100"
+        };
+
+        await step.ResolveAndAssignHostnamesAsync(context, default);
+        Assert.Contains(hostname, context.Hostnames);
+
+        await using (var reassignmentDb = _harness.CreateDbContext())
+        {
+            var current = await reassignmentDb.Domains.SingleAsync(x => x.Id == "domain-dns-step-reassigned");
+            current.AppId = newApp.Id;
+            current.OrganizationId = newOrganization.Id;
+            await reassignmentDb.SaveChangesAsync();
+        }
+
+        await step.ExecuteAsync(context, default);
+
+        Assert.Empty(upserts);
     }
 
     [Fact]

@@ -132,7 +132,7 @@ public sealed class DnsSetupStep : IPipelineStep
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         var preparations = scope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
-        return await preparations.LockedAsync(context.AppId, async () =>
+        var bindingId = await preparations.LockedAsync<string?>(context.AppId, async () =>
         {
             var deployment = await db.Deployments
                 .Include(x => x.Services)
@@ -141,10 +141,74 @@ public sealed class DnsSetupStep : IPipelineStep
                     x.OrganizationId == context.OrganizationId &&
                     x.AppId == context.AppId, cancellationToken);
             if (deployment is null)
-                return false;
+                return null;
 
-            var currentHostnames = await ResolveHostnamesAsync(context, cancellationToken);
-            if (!currentHostnames.Values.SelectMany(x => x).Contains(hostname, StringComparer.OrdinalIgnoreCase))
+            var binding = await db.Domains.SingleOrDefaultAsync(x =>
+                x.AppId == context.AppId &&
+                x.OrganizationId == context.OrganizationId &&
+                x.Hostname == hostname &&
+                x.Kind == DomainBindingService.KindSelfrunSubdomain &&
+                x.Status != DomainBindingService.StatusDisabled,
+                cancellationToken);
+            if (binding is null ||
+                !deployment.Services.Any(x => x.Public && x.Name == binding.ServiceName))
+                return null;
+
+            if (!string.IsNullOrWhiteSpace(context.ServerInstanceId) &&
+                !await db.ServerInstances.AnyAsync(x => x.Id == context.ServerInstanceId &&
+                    x.AppId == context.AppId && x.OrganizationId == context.OrganizationId &&
+                    x.IpAddress == context.ServerIp && x.Status != ServerInstance.RetiredStatus,
+                    cancellationToken))
+            {
+                return null;
+            }
+
+            var ownership = scope.ServiceProvider.GetRequiredService<ManagedDomainDnsOwnershipService>();
+            var currentBinding = await ownership.FindCurrentOwnedBindingAsync(
+                binding.Id, context.AppId, context.OrganizationId, hostname, cancellationToken);
+            if (currentBinding is null)
+                return null;
+
+            if (_managedDomains.ManageDnsRecords)
+            {
+                _logger?.LogInformation("Upserting DNS record {Hostname} -> {Ip}", hostname, context.ServerIp);
+                await _dnsClient.UpsertDnsRecordAsync(hostname, context.ServerIp, cancellationToken);
+            }
+            return binding.Id;
+        }, cancellationToken);
+        if (bindingId is null)
+            return false;
+
+        var managed = _managedDomains.ManageDnsRecords;
+        try
+        {
+            await _dnsClient.WaitForPropagationAsync(hostname, context.ServerIp, _options.DnsPropagationTimeout, cancellationToken);
+        }
+        catch (TimeoutException ex) when (!managed)
+        {
+            throw new PipelineStepException(PendingFailureCode,
+                $"DNS pending for {hostname}. {ManualDnsInstructions(context, managedHostnames)} " +
+                "Wait for DNS propagation, then retry the deployment on the existing server; do not provision a replacement.", ex);
+        }
+
+        return await preparations.LockedAsync(context.AppId, async () =>
+        {
+            var deployment = await db.Deployments
+                .Include(x => x.Services)
+                .SingleOrDefaultAsync(x => x.Id == context.DeploymentId &&
+                    x.OwnershipToken == context.OwnershipToken &&
+                    x.OrganizationId == context.OrganizationId &&
+                    x.AppId == context.AppId, cancellationToken);
+            var binding = await db.Domains.SingleOrDefaultAsync(x =>
+                x.Id == bindingId &&
+                x.AppId == context.AppId &&
+                x.OrganizationId == context.OrganizationId &&
+                x.Hostname == hostname &&
+                x.Kind == DomainBindingService.KindSelfrunSubdomain &&
+                x.Status != DomainBindingService.StatusDisabled,
+                cancellationToken);
+            if (deployment is null || binding is null ||
+                !deployment.Services.Any(x => x.Public && x.Name == binding.ServiceName))
                 return false;
 
             if (!string.IsNullOrWhiteSpace(context.ServerInstanceId) &&
@@ -156,34 +220,15 @@ public sealed class DnsSetupStep : IPipelineStep
                 return false;
             }
 
-            var managed = _managedDomains.ManageDnsRecords;
-            if (managed)
-            {
-                _logger?.LogInformation("Upserting DNS record {Hostname} -> {Ip}", hostname, context.ServerIp);
-                await _dnsClient.UpsertDnsRecordAsync(hostname, context.ServerIp, cancellationToken);
-            }
-            try
-            {
-                await _dnsClient.WaitForPropagationAsync(hostname, context.ServerIp, _options.DnsPropagationTimeout, cancellationToken);
-            }
-            catch (TimeoutException ex) when (!managed)
-            {
-                throw new PipelineStepException(PendingFailureCode,
-                    $"DNS pending for {hostname}. {ManualDnsInstructions(context, managedHostnames)} " +
-                    "Wait for DNS propagation, then retry the deployment on the existing server; do not provision a replacement.", ex);
-            }
+            var ownership = scope.ServiceProvider.GetRequiredService<ManagedDomainDnsOwnershipService>();
+            var currentBinding = await ownership.FindCurrentOwnedBindingAsync(
+                binding.Id, context.AppId, context.OrganizationId, hostname, cancellationToken);
+            if (currentBinding is null)
+                return false;
 
-            var binding = await db.Domains.SingleOrDefaultAsync(x =>
-                x.AppId == context.AppId && x.Hostname == hostname &&
-                x.Kind == DomainBindingService.KindSelfrunSubdomain, cancellationToken);
-            if (binding is not null)
-            {
-                if (binding.Status == DomainBindingService.StatusDisabled)
-                    return false;
-                binding.TargetIp = context.ServerIp;
-                binding.DnsStatus = DomainBindingService.DnsVerified;
-                binding.UpdatedAt = _timeProvider.GetUtcNow();
-            }
+            binding.TargetIp = context.ServerIp;
+            binding.DnsStatus = DomainBindingService.DnsVerified;
+            binding.UpdatedAt = _timeProvider.GetUtcNow();
             if (string.IsNullOrWhiteSpace(deployment.Domain))
                 deployment.Domain = hostname;
             PipelineDb.Touch(deployment, _timeProvider.GetUtcNow());
@@ -259,7 +304,9 @@ public sealed class DnsSetupStep : IPipelineStep
         var serviceNames = publicServices.Select(s => s.Name).ToList();
         var bindings = await db.Domains
             .AsNoTracking()
-            .Where(x => x.AppId == context.AppId && serviceNames.Contains(x.ServiceName))
+            .Where(x => x.AppId == context.AppId &&
+                x.OrganizationId == context.OrganizationId &&
+                serviceNames.Contains(x.ServiceName))
             .ToListAsync(cancellationToken);
 
         var hostnames = new Dictionary<string, string[]>(StringComparer.Ordinal);
@@ -282,8 +329,9 @@ public sealed class DnsSetupStep : IPipelineStep
             }
             else if (serviceBindings.Length == 0)
             {
-                hostnames[service.Name] = [DomainBindingService.DefaultHostname(
-                    context.OrganizationSlug, context.AppSlug, service.Name, _managedDomains.Suffix)];
+                throw new PipelineStepException(
+                    ResolveProvisionServerStep.FailureCode,
+                    $"Public service '{service.Name}' has no current domain binding.");
             }
         }
 

@@ -9,6 +9,7 @@ namespace Selfrun.Common.Services;
 public sealed class ManagedDomainDnsCleanupService(
     SelfrunDbContext db,
     ICloudflareDnsClient dns,
+    ManagedDomainDnsOwnershipService ownership,
     IOptions<ManagedDomainOptions> options)
 {
     private readonly ManagedDomainOptions _options = options.Value;
@@ -32,20 +33,13 @@ public sealed class ManagedDomainDnsCleanupService(
             return true;
         }
 
-        var owner = await db.Domains.AsNoTracking()
-            .Where(x => x.Hostname == currentBinding.Hostname)
-            .Select(x => new { x.Id, x.AppId, x.OrganizationId, x.Kind })
-            .SingleOrDefaultAsync(cancellationToken);
-        if (owner is null ||
-            owner.Id != currentBinding.Id ||
-            owner.AppId != currentBinding.AppId ||
-            owner.OrganizationId != currentBinding.OrganizationId ||
-            owner.Kind != DomainBindingService.KindSelfrunSubdomain)
-        {
+        var ownedBinding = await ownership.FindCurrentOwnedBindingAsync(
+            currentBinding.Id, currentBinding.AppId, currentBinding.OrganizationId,
+            currentBinding.Hostname, cancellationToken);
+        if (ownedBinding is null)
             return false;
-        }
 
-        await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, cancellationToken);
+        await dns.DeleteDnsRecordsAsync(ownedBinding.Hostname, cancellationToken);
         return true;
     }
 }

@@ -52,7 +52,8 @@ public sealed class DomainBindingServiceTests : IAsyncLifetime
         var dns = new FakeManagedDns();
         var service = new DomainBindingService(db, new TestIdGenerator(), new TestTimeProvider(now),
             Options.Create(managedDomains),
-            new ManagedDomainDnsCleanupService(db, dns, Options.Create(managedDomains)));
+            new ManagedDomainDnsCleanupService(db, dns, new ManagedDomainDnsOwnershipService(db),
+                Options.Create(managedDomains)));
         var worker = new DeploymentServiceRequest("worker", "ghcr.io/example/worker", 8080, true, "/", "/health");
         var api = new DeploymentServiceRequest("api", "ghcr.io/example/api", 8080, true, "/", "/health");
         var original = await service.EnsureDefaultBindingsAsync(organization, app, [worker, api], CancellationToken.None);
