@@ -15,27 +15,37 @@ public sealed class ManagedDomainDnsCleanupService(
 
     public async Task<bool> RemoveIfOwnedAsync(Domain binding, CancellationToken cancellationToken)
     {
-        if (!_options.ManageDnsRecords ||
-            binding.Kind != DomainBindingService.KindSelfrunSubdomain ||
-            !_options.Contains(binding.Hostname))
+        if (!_options.ManageDnsRecords)
+            return true;
+
+        var currentBinding = await db.Domains.AsNoTracking()
+            .Where(x => x.Id == binding.Id && x.AppId == binding.AppId &&
+                x.OrganizationId == binding.OrganizationId)
+            .Select(x => new { x.Id, x.AppId, x.OrganizationId, x.Kind, x.Hostname })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (currentBinding is null)
+            return false;
+
+        if (currentBinding.Kind != DomainBindingService.KindSelfrunSubdomain ||
+            !_options.Contains(currentBinding.Hostname))
         {
             return true;
         }
 
         var owner = await db.Domains.AsNoTracking()
-            .Where(x => x.Hostname == binding.Hostname)
+            .Where(x => x.Hostname == currentBinding.Hostname)
             .Select(x => new { x.Id, x.AppId, x.OrganizationId, x.Kind })
             .SingleOrDefaultAsync(cancellationToken);
         if (owner is null ||
-            owner.Id != binding.Id ||
-            owner.AppId != binding.AppId ||
-            owner.OrganizationId != binding.OrganizationId ||
+            owner.Id != currentBinding.Id ||
+            owner.AppId != currentBinding.AppId ||
+            owner.OrganizationId != currentBinding.OrganizationId ||
             owner.Kind != DomainBindingService.KindSelfrunSubdomain)
         {
             return false;
         }
 
-        await dns.DeleteDnsRecordsAsync(binding.Hostname, cancellationToken);
+        await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, cancellationToken);
         return true;
     }
 }

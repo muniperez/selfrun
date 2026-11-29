@@ -327,6 +327,10 @@ public sealed class DomainsController : ControllerBase
         {
             return await preparations.LockedAsync<IResult>(binding.AppId, async () =>
             {
+                await db.Entry(binding).ReloadAsync(cancellationToken);
+                if (db.Entry(binding).State == EntityState.Detached)
+                    return EndpointResults.NotFound("domain_not_found", "Domain binding was not found.");
+
                 if (!await TryRemoveManagedDnsRecordsAsync(binding, dnsCleanup, logger, cancellationToken))
                 {
                     return EndpointResults.Problem("managed_dns_cleanup_failed",
@@ -404,6 +408,10 @@ public sealed class DomainsController : ControllerBase
 
         return await preparations.LockedAsync<IResult>(binding.AppId, async () =>
         {
+            await db.Entry(binding).ReloadAsync(cancellationToken);
+            if (db.Entry(binding).State == EntityState.Detached)
+                return EndpointResults.NotFound("domain_not_found", "Domain binding was not found.");
+
             if (!await TryRemoveManagedDnsRecordsAsync(binding, dnsCleanup, logger, cancellationToken))
             {
                 return EndpointResults.Problem("managed_dns_cleanup_failed",

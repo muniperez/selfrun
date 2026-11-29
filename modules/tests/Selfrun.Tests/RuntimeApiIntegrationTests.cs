@@ -598,39 +598,49 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task StaleManagedDnsCleanupDoesNotDeleteReassignedHostname()
+    public async Task StaleDeleteResumesAfterHostnameReassignmentWithoutDeletingNewOwnersDns()
     {
         var now = DateTimeOffset.UtcNow;
         var seed = await SeedAsync("org_managed_dns_reassigned", "app_managed_dns_reassigned", now);
+        var newOwner = await SeedAsync("org_managed_dns_new_owner", "app_managed_dns_new_owner", now);
         const string hostname = "reassigned.app.muni.dev";
-        Domain stale;
-        await using (var scope = _factory!.Services.CreateAsyncScope())
+        await using var staleScope = _factory!.Services.CreateAsyncScope();
+        var staleDb = staleScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var stale = new Domain
         {
-            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-            stale = new Domain
-            {
-                Id = "dom_managed_dns_old",
-                OrganizationId = seed.OrganizationId,
-                AppId = seed.AppId,
-                ServiceName = "api",
-                Hostname = hostname,
-                Kind = DomainBindingService.KindSelfrunSubdomain,
-                PathPrefix = "/",
-                DnsStatus = DomainBindingService.DnsVerified,
-                ApplyStatus = DomainBindingService.ApplyPending,
-                SslStatus = DomainBindingService.SslPending,
-                Status = DomainBindingService.StatusActive,
-                CreatedAt = now,
-                UpdatedAt = now
-            };
-            db.Domains.Add(stale);
+            Id = "dom_managed_dns_old",
+            OrganizationId = seed.OrganizationId,
+            AppId = seed.AppId,
+            ServiceName = "api",
+            Hostname = hostname,
+            Kind = DomainBindingService.KindSelfrunSubdomain,
+            PathPrefix = "/",
+            DnsStatus = DomainBindingService.DnsVerified,
+            ApplyStatus = DomainBindingService.ApplyPending,
+            SslStatus = DomainBindingService.SslPending,
+            Status = DomainBindingService.StatusActive,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        staleDb.Domains.Add(stale);
+        await staleDb.SaveChangesAsync();
+
+        var allowStaleDeleteToResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = staleScope.ServiceProvider.GetRequiredService<ManagedDomainDnsCleanupService>();
+        var preparations = staleScope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
+        var staleDelete = WaitForLockAndDeleteAsync();
+
+        await using (var reassignmentScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = reassignmentScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var oldBinding = await db.Domains.SingleAsync(x => x.Id == stale.Id);
+            db.Domains.Remove(oldBinding);
             await db.SaveChangesAsync();
-            db.Domains.Remove(stale);
             db.Domains.Add(new Domain
             {
                 Id = "dom_managed_dns_new",
-                OrganizationId = seed.OrganizationId,
-                AppId = seed.AppId,
+                OrganizationId = newOwner.OrganizationId,
+                AppId = newOwner.AppId,
                 ServiceName = "api",
                 Hostname = hostname,
                 Kind = DomainBindingService.KindSelfrunSubdomain,
@@ -647,11 +657,18 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
 
         _factory.ManagedDns.Records.Add(hostname);
         var attemptsBefore = _factory.ManagedDns.DeleteAttempts;
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        var cleanup = verifyScope.ServiceProvider.GetRequiredService<ManagedDomainDnsCleanupService>();
-        Assert.False(await cleanup.RemoveIfOwnedAsync(stale, default));
+        allowStaleDeleteToResume.SetResult();
+        var removed = await staleDelete;
+        Assert.False(removed);
         Assert.Equal(attemptsBefore, _factory.ManagedDns.DeleteAttempts);
         Assert.Contains(hostname, _factory.ManagedDns.Records);
+
+        async Task<bool> WaitForLockAndDeleteAsync()
+        {
+            await allowStaleDeleteToResume.Task;
+            return await preparations.LockedAsync(seed.AppId,
+                () => cleanup.RemoveIfOwnedAsync(stale, default), default);
+        }
     }
 
     [Fact]
