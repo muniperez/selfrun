@@ -235,6 +235,32 @@ public class DigitalOceanClientTests
         Assert.True(status.IsRunning);
     }
 
+    [Theory]
+    [InlineData("""{"droplet":{"id":999,"status":"active","networks":{"v4":[{"type":"public","ip_address":"192.0.2.99"}]}}}""")]
+    [InlineData("""{"droplet":{"status":"active"}}""")]
+    [InlineData("""{"droplet":{"id":0,"status":"active"}}""")]
+    public async Task GetServerStatusAsync_RejectsWrongOrMissingDropletId(string json)
+    {
+        _handler.QueueJsonResponse(json);
+
+        var error = await Assert.ThrowsAsync<ProviderApiException>(() => CreateClient().GetServerStatusAsync("600"));
+
+        Assert.Equal(Selfrun.Common.Providers.CloudProvider.DigitalOcean, error.Provider);
+        Assert.EndsWith("/droplets/600", Assert.Single(_handler.RecordedRequests).Uri);
+    }
+
+    [Fact]
+    public async Task GetServerStatusAsync_EmptyDropletRemainsNotFound()
+    {
+        _handler.QueueJsonResponse("""{"droplet":null}""");
+
+        var status = await CreateClient().GetServerStatusAsync("600");
+
+        Assert.Equal("not_found", status.Status);
+        Assert.False(status.IsRunning);
+        Assert.Equal("empty", status.RawStatus);
+    }
+
     [Fact]
     public async Task GetServerStatusAsync_When404_ReturnsNotFoundCleanly()
     {

@@ -182,12 +182,12 @@ public class SnapshotProviderTests
     [Fact]
     public async Task VultrPowerUsesHaltAndStartAndChecksObservedState()
     {
-        _handler.QueueJsonResponse("""{"instance":{"status":"active","power_status":"running"}}""");
+        _handler.QueueJsonResponse("""{"instance":{"id":"14","status":"active","power_status":"running"}}""");
         _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
-        _handler.QueueJsonResponse("""{"instance":{"status":"active","power_status":"stopped"}}""");
-        _handler.QueueJsonResponse("""{"instance":{"status":"active","power_status":"stopped"}}""");
+        _handler.QueueJsonResponse("""{"instance":{"id":"14","status":"active","power_status":"stopped"}}""");
+        _handler.QueueJsonResponse("""{"instance":{"id":"14","status":"active","power_status":"stopped"}}""");
         _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
-        _handler.QueueJsonResponse("""{"instance":{"status":"active","power_status":"running"}}""");
+        _handler.QueueJsonResponse("""{"instance":{"id":"14","status":"active","power_status":"running"}}""");
         var client = CreateClient(CloudProvider.Vultr);
 
         await client.PowerOffAsync("14", default);

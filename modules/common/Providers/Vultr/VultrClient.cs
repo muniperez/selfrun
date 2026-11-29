@@ -196,6 +196,9 @@ public sealed partial class VultrClient : IVpsProviderClient, IVpsProviderSshKey
         {
             return new ProviderServerStatus(serverId, "not_found", null, null, false, RawStatus: "empty");
         }
+        if (!string.Equals(instance.Id, serverId, StringComparison.Ordinal))
+            throw new ProviderApiException(
+                $"Vultr API returned instance {instance.Id} for requested instance {serverId}.", provider: Provider);
 
         var status = instance.Status ?? "unknown";
         var powerStatus = instance.PowerStatus ?? "unknown";
