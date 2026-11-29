@@ -33,6 +33,7 @@ public sealed class DeploymentCancellationService(
             {
                 deployment.Status = DeploymentStatus.Canceled;
                 deployment.CompletedAt = now;
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
             }
             db.DeploymentEvents.Add(new DeploymentEvent
             {

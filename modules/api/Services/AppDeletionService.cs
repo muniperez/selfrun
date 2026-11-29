@@ -222,6 +222,7 @@ public sealed class AppDeletionService(
             deployment.Status = DeploymentStatus.Canceled;
             deployment.CompletedAt = DateTimeOffset.UtcNow;
             deployment.UpdatedAt = deployment.CompletedAt.Value;
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt.Value, ct);
         }
         foreach (var target in apps)
         {

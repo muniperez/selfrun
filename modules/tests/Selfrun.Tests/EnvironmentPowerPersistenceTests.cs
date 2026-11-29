@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
+using Selfrun.Common.Services;
 
 namespace Selfrun.Tests;
 
@@ -73,6 +74,30 @@ public sealed class EnvironmentPowerPersistenceTests : IAsyncLifetime
         await reclaimer.SaveChangesAsync();
         original.Step = "delete_server";
         await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => db.SaveChangesAsync());
+    }
+
+    [Fact]
+    public async Task DeploymentActivityAdvancesAtomicallyAndNeverMovesBackwardOnReplay()
+    {
+        await using var db = Context();
+        var admittedAt = UpdatedAt.AddMinutes(30);
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = "env",
+            PowerState = EnvironmentPowerStates.Awake,
+            StateChangedAt = UpdatedAt,
+            LastActivityAt = admittedAt,
+            LastActivityKind = "deployment"
+        });
+        await db.SaveChangesAsync();
+
+        await DeploymentMutation.RecordEnvironmentActivityAsync(db, "env", admittedAt.AddHours(-1), default);
+        await DeploymentMutation.RecordEnvironmentActivityAsync(db, "env", admittedAt.AddMinutes(45), default);
+        await db.SaveChangesAsync();
+
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == "env");
+        Assert.Equal(admittedAt.AddMinutes(45), settings.LastActivityAt);
+        Assert.Equal("deployment", settings.LastActivityKind);
     }
 
     [Fact]
