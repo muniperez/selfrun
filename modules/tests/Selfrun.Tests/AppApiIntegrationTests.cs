@@ -969,6 +969,87 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.True(await verifyDb.Domains.AnyAsync(x => x.AppId == seed.AppId && x.Hostname == "cross-admission.example.test"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RealProviderHttpDistinguishesUnsentCredentialsFromAmbiguousDispatch(bool lostResponse)
+    {
+        await _factory!.DisposeAsync();
+        _factory = new AppApiFactory(_connection, realCredentialFactory: true);
+        _factory.CreateClient().Dispose();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_http_dispatch", "app_http_dispatch", now);
+        var handler = new SyntheticDigitalOceanAllocationHandler { LoseCreateResponse = lostResponse };
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var openBao = scope.ServiceProvider.GetRequiredService<SyntheticOpenBaoHandler>();
+            openBao.Malformed = false;
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            var plan = await db.ProviderPlans.SingleAsync(x => x.Id == app.PlanId);
+            (await db.ProviderAccounts.SingleAsync(x => x.Id == plan.ProviderAccountId)).ProviderType = CloudProvider.DigitalOcean;
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "http_dispatch_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "digitalocean", ProviderAccountId = plan.ProviderAccountId, ProviderServerId = "600",
+                IpAddress = "192.0.2.11", Region = "nyc1", Status = "active", BootstrapStatus = "ready",
+                CreatedAt = now, UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "http_dispatch_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                ServiceName = "web", Hostname = "http-dispatch.example.test", Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            var registry = (SnapshotTestProviderRegistry)scope.ServiceProvider.GetRequiredService<IVpsProviderRegistry>();
+            registry.ProviderOverride = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+                new DigitalOceanOptions { ApiToken = "synthetic" });
+            openBao.Malformed = !lostResponse;
+        }
+
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        using var first = await client.PatchAsync(url, JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        Assert.Equal(lostResponse ? HttpStatusCode.Conflict : HttpStatusCode.ServiceUnavailable, first.StatusCode);
+        var firstProviderRequests = handler.Requests.Count;
+        string? firstErrorCode;
+        await using (var fresh = _factory.Services.CreateAsyncScope())
+        {
+            var db = fresh.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.StartsWith("pending:", address.ProviderAddressId);
+            firstErrorCode = address.LastErrorCode;
+            if (!lostResponse) Assert.Empty(handler.Requests);
+            fresh.ServiceProvider.GetRequiredService<SyntheticOpenBaoHandler>().Malformed = false;
+        }
+
+        using var retry = await client.PatchAsync(url, JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        Assert.Equal(lostResponse ? HttpStatusCode.Conflict : HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal(lostResponse ? "provider_http_error" : "allocation_not_dispatched", firstErrorCode);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var persisted = await verifyDb.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(1, handler.Requests.Count(x => x == "POST /v2/reserved_ips"));
+        if (lostResponse)
+        {
+            Assert.Equal(firstProviderRequests, handler.Requests.Count);
+            Assert.StartsWith("pending:", persisted.ProviderAddressId);
+            Assert.Equal("allocation_outcome_unknown", persisted.LastErrorCode);
+            Assert.Empty(await verifyDb.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+        }
+        else
+        {
+            Assert.Equal("203.0.113.60", persisted.ProviderAddressId);
+            Assert.Equal(EnvironmentRetainedAddressStates.Assigned, persisted.State);
+            Assert.Equal(120, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+        }
+    }
+
     [Fact]
     public async Task MalformedOpenBaoCredentialsBeforeDispatchRemainRetryable()
     {
@@ -3175,6 +3256,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         private readonly IVpsProviderRegistry _inner = VpsProviderRegistry.CreateDefault();
         public bool SupportsSnapshots { get; set; } = true;
         public FakeAddressProvider? AddressProvider { get; } = addressProvider;
+        public IVpsProviderClient? ProviderOverride { get; set; }
 
         public IReadOnlyList<ProviderDescriptor> GetAll() => _inner.GetAll();
         public IReadOnlyList<ProviderDescriptor> GetSupported() => _inner.GetSupported();
@@ -3220,7 +3302,30 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public IProviderErrorClassifier ErrorClassifier => inner.ErrorClassifier;
         public bool IsEnabledByOptions => inner.IsEnabledByOptions;
         public IVpsProviderClient CreateClient(ProviderClientCreationContext context) =>
-            owner.AddressProvider ?? inner.CreateClient(context);
+            owner.ProviderOverride ?? owner.AddressProvider ?? inner.CreateClient(context);
+    }
+
+    private sealed class SyntheticDigitalOceanAllocationHandler : HttpMessageHandler
+    {
+        public bool LoseCreateResponse { get; init; }
+        public List<string> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            Requests.Add($"{request.Method} {path}");
+            if (request.Method == HttpMethod.Post && LoseCreateResponse)
+                throw new HttpRequestException("Synthetic lost create response.");
+            var json = path.EndsWith("/droplets/600", StringComparison.Ordinal)
+                ? """{"droplet":{"id":600,"region":{"slug":"nyc1"}}}"""
+                : request.Method == HttpMethod.Get && path.EndsWith("/reserved_ips", StringComparison.Ordinal)
+                    ? """{"reserved_ips":[]}"""
+                    : """{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":600}}}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
     }
 
     private sealed class SyntheticOpenBaoHandler : HttpMessageHandler
