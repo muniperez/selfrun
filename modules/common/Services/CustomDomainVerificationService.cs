@@ -19,7 +19,7 @@ public sealed class CustomDomainVerificationService(
         {
             return;
         }
-        if (periodic && await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken))
+        if (await HasOwnedDeployAsync(binding.AppId, cancellationToken))
         {
             return;
         }
@@ -64,7 +64,7 @@ public sealed class CustomDomainVerificationService(
         await db.Entry(binding).ReloadAsync(cancellationToken);
         if (db.Entry(binding).State == EntityState.Detached || binding.Status == DomainBindingService.StatusDisabled || binding.UpdatedAt != originalUpdatedAt ||
             await db.Apps.AnyAsync(x => x.Id == binding.AppId && x.DeletionStatus != null, cancellationToken) ||
-            (periodic && await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken)) ||
+            await HasOwnedDeployAsync(binding.AppId, cancellationToken) ||
             (periodic && await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken)))
         {
             return;
@@ -130,4 +130,14 @@ public sealed class CustomDomainVerificationService(
              x.Status == DeploymentStatus.Deploying ||
              x.Status == DeploymentStatus.Verifying), cancellationToken);
     }
+
+    private Task<bool> HasOwnedDeployAsync(string appId, CancellationToken cancellationToken) =>
+        db.Deployments.AnyAsync(x => x.AppId == appId &&
+            (x.OwnershipToken != null ||
+             x.Status == DeploymentStatus.Queued ||
+             x.Status == DeploymentStatus.WaitingForBuild ||
+             x.Status == DeploymentStatus.Dispatching ||
+             x.Status == DeploymentStatus.Provisioning ||
+             x.Status == DeploymentStatus.Deploying ||
+             x.Status == DeploymentStatus.Verifying), cancellationToken);
 }

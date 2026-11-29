@@ -174,6 +174,33 @@ public sealed class CustomDomainTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ManualVerificationSkipsActualOwnedDeployment()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        db.Deployments.Add(new Deployment
+        {
+            Id = "owned-deployment",
+            OrganizationId = app.OrganizationId,
+            AppId = app.Id,
+            Status = DeploymentStatus.Deploying,
+            OwnershipToken = "active-worker-owner",
+            CreatedAt = TimeProvider.System.GetUtcNow(),
+            UpdatedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var originalStatus = binding.Status;
+        var originalCheckedAt = binding.LastCheckedAt;
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: false);
+
+        Assert.Equal(originalStatus, binding.Status);
+        Assert.Equal(originalCheckedAt, binding.LastCheckedAt);
+        Assert.Empty(dns.Names);
+    }
+
+    [Fact]
     public async Task ExplicitVerificationRunsWhileAwakeOrWakingAndIsNotPeriodicSleepGated()
     {
         await using var db = harness.CreateDbContext();

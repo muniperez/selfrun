@@ -27,11 +27,17 @@ public static class DeploymentMutation
     {
         var settings = await db.EnvironmentSleepSettings
             .SingleOrDefaultAsync(x => x.EnvironmentId == appId, ct);
-        if (settings is null || settings.LastActivityAt is { } previous && now <= previous)
-        {
+        if (settings is null)
             return;
+        if (settings.LastActivityAt is not { } previous)
+        {
+            settings.LastActivityAt = now;
+            settings.LastActivityKind = "deployment";
         }
-        settings.LastActivityAt = now;
-        settings.LastActivityKind = "deployment";
+        else if (now >= previous)
+        {
+            settings.LastActivityAt = now;
+            settings.LastActivityKind = "deployment";
+        }
     }
 }

@@ -37,6 +37,7 @@ public sealed class AssetReleaseService(SelfrunDbContext db, DeploymentLifecycle
         deployment.AssetReleaseId = release.Id;
         db.AssetReleases.Add(release);
         db.Deployments.Add(deployment);
+        await DeploymentMutation.RecordEnvironmentActivityAsync(db, app.Id, deployment.CreatedAt, ct);
         await db.SaveChangesAsync(ct);
         return (release, deployment);
     }

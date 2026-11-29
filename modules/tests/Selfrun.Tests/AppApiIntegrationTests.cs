@@ -1014,6 +1014,9 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             Assert.Equal("Hetzner", deployment.ProviderType);
             Assert.Null(deployment.Domain);
             Assert.Empty(await new DeploymentServiceSetService().BuildActiveServicesAsync(db, seed.AppId, default));
+            var activity = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.True(activity.LastActivityAt >= deployment.CreatedAt);
+            Assert.Equal("deployment", activity.LastActivityKind);
         }
         var read = await client.GetFromJsonAsync<AssetReleaseResponse>("/api/assets/" + release.Id);
         Assert.Equal(release.Id, read!.Id);
