@@ -90,10 +90,18 @@ public sealed class DeploymentPreparationsController : ControllerBase
             if (preparations.IsExpired(deployment))
             {
                 preparations.Finish(deployment, "expired");
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt ?? DateTimeOffset.UtcNow, ct);
                 return EndpointResults.Conflict("preparation_expired", "The local build heartbeat expired; run deploy again.");
             }
             if (request.Status == "heartbeat") { preparations.Heartbeat(deployment); }
-            else { preparations.Finish(deployment, request.Status, request.Stage); }
+            else
+            {
+                preparations.Finish(deployment, request.Status, request.Stage);
+                if (DeploymentMutation.IsTerminal(deployment.Status))
+                {
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt ?? DateTimeOffset.UtcNow, ct);
+                }
+            }
             return Results.NoContent();
         }, ct);
     }

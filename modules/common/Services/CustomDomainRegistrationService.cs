@@ -99,6 +99,10 @@ public sealed class CustomDomainRegistrationService(
         {
             return;
         }
+        if (await PeriodicWorkBlockedAsync(row.AppId, ct))
+        {
+            return;
+        }
         var verified = false;
         var failure = "The TXT record is not visible yet. Check its name and value, then try again.";
         try
@@ -113,6 +117,10 @@ public sealed class CustomDomainRegistrationService(
         var originalUpdatedAt = row.UpdatedAt;
         await db.Entry(row).ReloadAsync(ct);
         if (db.Entry(row).State == EntityState.Detached || row.UpdatedAt != originalUpdatedAt)
+        {
+            return;
+        }
+        if (await PeriodicWorkBlockedAsync(row.AppId, ct))
         {
             return;
         }
@@ -148,4 +156,31 @@ public sealed class CustomDomainRegistrationService(
 
     public static CustomDomainRegistrationResponse ToResponse(CustomDomainRegistration row) =>
         new(row.Id, row.AppId, row.Hostname, row.VerificationToken, row.Status, row.FailureMessage, row.LastCheckedAt);
+
+    private async Task<bool> PeriodicWorkBlockedAsync(string appId, CancellationToken ct)
+    {
+        var powerState = await db.EnvironmentSleepSettings
+            .Where(x => x.EnvironmentId == appId)
+            .Select(x => x.PowerState)
+            .SingleOrDefaultAsync(ct);
+        if (powerState is not null && powerState != EnvironmentPowerStates.Awake)
+        {
+            return true;
+        }
+        if (await db.EnvironmentPowerOperations.AnyAsync(x =>
+            x.EnvironmentId == appId &&
+            x.Status != EnvironmentPowerOperationStatuses.Completed &&
+            x.Status != EnvironmentPowerOperationStatuses.Failed &&
+            x.Status != EnvironmentPowerOperationStatuses.Cancelled, ct))
+        {
+            return true;
+        }
+        return await db.Deployments.AnyAsync(x => x.AppId == appId &&
+            (x.OwnershipToken != null || x.Status == DeploymentStatus.Queued ||
+             x.Status == DeploymentStatus.WaitingForBuild ||
+             x.Status == DeploymentStatus.Dispatching ||
+             x.Status == DeploymentStatus.Provisioning ||
+             x.Status == DeploymentStatus.Deploying ||
+             x.Status == DeploymentStatus.Verifying), ct);
+    }
 }

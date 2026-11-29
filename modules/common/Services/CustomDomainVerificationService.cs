@@ -15,6 +15,10 @@ public sealed class CustomDomainVerificationService(
         {
             return;
         }
+        if (await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken))
+        {
+            return;
+        }
         if (await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken))
         {
             return;
@@ -58,7 +62,8 @@ public sealed class CustomDomainVerificationService(
         await db.Entry(binding).ReloadAsync(cancellationToken);
         if (db.Entry(binding).State == EntityState.Detached || binding.Status == DomainBindingService.StatusDisabled || binding.UpdatedAt != originalUpdatedAt ||
             await db.Apps.AnyAsync(x => x.Id == binding.AppId && x.DeletionStatus != null, cancellationToken) ||
-            await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken))
+            await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken) ||
+            await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken))
         {
             return;
         }
@@ -88,5 +93,32 @@ public sealed class CustomDomainVerificationService(
         {
             await db.SaveChangesAsync(cancellationToken);
         }
+    }
+
+    private async Task<bool> PeriodicWorkBlockedAsync(string appId, CancellationToken cancellationToken)
+    {
+        var powerState = await db.EnvironmentSleepSettings
+            .Where(x => x.EnvironmentId == appId)
+            .Select(x => x.PowerState)
+            .SingleOrDefaultAsync(cancellationToken);
+        if (powerState is not null && powerState != EnvironmentPowerStates.Awake)
+        {
+            return true;
+        }
+        if (await db.EnvironmentPowerOperations.AnyAsync(x =>
+            x.EnvironmentId == appId &&
+            x.Status != EnvironmentPowerOperationStatuses.Completed &&
+            x.Status != EnvironmentPowerOperationStatuses.Failed &&
+            x.Status != EnvironmentPowerOperationStatuses.Cancelled, cancellationToken))
+        {
+            return true;
+        }
+        return await db.Deployments.AnyAsync(x => x.AppId == appId &&
+            (x.OwnershipToken != null || x.Status == DeploymentStatus.Queued ||
+             x.Status == DeploymentStatus.WaitingForBuild ||
+             x.Status == DeploymentStatus.Dispatching ||
+             x.Status == DeploymentStatus.Provisioning ||
+             x.Status == DeploymentStatus.Deploying ||
+             x.Status == DeploymentStatus.Verifying), cancellationToken);
     }
 }

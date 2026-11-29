@@ -456,6 +456,7 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
             deployment.FailureCode = failureCode;
             deployment.FailureMessage = failureMessage;
             deployment.CompletedAt = now;
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
             deployment.UpdatedAt = now;
             deployment.WorkerId = null;
             deployment.OwnershipToken = null;

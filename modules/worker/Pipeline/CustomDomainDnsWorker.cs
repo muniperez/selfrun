@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Selfrun.Common.Data;
+using Selfrun.Common.Models;
 using Selfrun.Common.Services;
 
 namespace Selfrun.Worker.Pipeline;
@@ -35,7 +36,21 @@ public sealed class CustomDomainDnsWorker(IServiceScopeFactory scopes, ILogger<C
             var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
             var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
             registrationIds = await db.CustomDomainRegistrations
-                .Where(x => x.AppId != null && (x.LastCheckedAt == null || x.LastCheckedAt < cutoff))
+                .Where(x => x.AppId != null &&
+                    (x.LastCheckedAt == null || x.LastCheckedAt < cutoff) &&
+                    !db.EnvironmentSleepSettings.Any(s => s.EnvironmentId == x.AppId &&
+                        s.PowerState != EnvironmentPowerStates.Awake) &&
+                    !db.EnvironmentPowerOperations.Any(o => o.EnvironmentId == x.AppId &&
+                        o.Status != EnvironmentPowerOperationStatuses.Completed &&
+                        o.Status != EnvironmentPowerOperationStatuses.Failed &&
+                        o.Status != EnvironmentPowerOperationStatuses.Cancelled) &&
+                    !db.Deployments.Any(d => d.AppId == x.AppId &&
+                        (d.OwnershipToken != null || d.Status == DeploymentStatus.Queued ||
+                         d.Status == DeploymentStatus.WaitingForBuild ||
+                         d.Status == DeploymentStatus.Dispatching ||
+                         d.Status == DeploymentStatus.Provisioning ||
+                         d.Status == DeploymentStatus.Deploying ||
+                         d.Status == DeploymentStatus.Verifying)))
                 .OrderBy(x => x.LastCheckedAt != null).ThenBy(x => x.LastCheckedAt).ThenBy(x => x.Id)
                 .Take(20).Select(x => x.Id).ToArrayAsync(stoppingToken);
         }
@@ -56,7 +71,19 @@ public sealed class CustomDomainDnsWorker(IServiceScopeFactory scopes, ILogger<C
             var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
             ids = await db.Domains.Where(x => x.Kind == DomainBindingService.KindCustomDomain &&
                 x.Status != DomainBindingService.StatusDisabled && x.App.DeletionStatus == null &&
-                !db.Deployments.Any(d => d.AppId == x.AppId && d.OwnershipToken != null) &&
+                !db.Deployments.Any(d => d.AppId == x.AppId &&
+                    (d.OwnershipToken != null || d.Status == DeploymentStatus.Queued ||
+                     d.Status == DeploymentStatus.WaitingForBuild ||
+                     d.Status == DeploymentStatus.Dispatching ||
+                     d.Status == DeploymentStatus.Provisioning ||
+                     d.Status == DeploymentStatus.Deploying ||
+                     d.Status == DeploymentStatus.Verifying)) &&
+                !db.EnvironmentSleepSettings.Any(s => s.EnvironmentId == x.AppId &&
+                    s.PowerState != EnvironmentPowerStates.Awake) &&
+                !db.EnvironmentPowerOperations.Any(o => o.EnvironmentId == x.AppId &&
+                    o.Status != EnvironmentPowerOperationStatuses.Completed &&
+                    o.Status != EnvironmentPowerOperationStatuses.Failed &&
+                    o.Status != EnvironmentPowerOperationStatuses.Cancelled) &&
                 (x.LastCheckedAt == null || x.LastCheckedAt < cutoff))
                 .OrderBy(x => x.LastCheckedAt != null).ThenBy(x => x.LastCheckedAt).ThenBy(x => x.Id).Take(20).Select(x => x.Id).ToArrayAsync(stoppingToken);
         }

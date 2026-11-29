@@ -103,6 +103,44 @@ public sealed class CustomDomainTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AsleepEnvironmentDefersPeriodicVerificationAndInFlightSleepCannotPersistPending()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = app.Id,
+            PowerState = EnvironmentPowerStates.Asleep,
+            StateChangedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var originalStatus = binding.Status;
+        var originalCheckedAt = binding.LastCheckedAt;
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default);
+        Assert.Equal(originalStatus, binding.Status);
+        Assert.Equal(originalCheckedAt, binding.LastCheckedAt);
+
+        binding.Status = "active";
+        binding.UpdatedAt = TimeProvider.System.GetUtcNow();
+        await db.SaveChangesAsync();
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
+        settings.PowerState = EnvironmentPowerStates.Awake;
+        await db.SaveChangesAsync();
+
+        dns.OnQuery = async () =>
+        {
+            await using var other = harness.CreateDbContext();
+            var row = await other.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
+            row.PowerState = EnvironmentPowerStates.Asleep;
+            await other.SaveChangesAsync();
+        };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default);
+        Assert.Equal("active", binding.Status);
+    }
+
+    [Fact]
     public async Task ResolverFailureFailsClosedWithSafeDiagnostic()
     {
         await using var db = harness.CreateDbContext();
