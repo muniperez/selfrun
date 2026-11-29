@@ -65,8 +65,12 @@ public sealed class AppDeletionProcessor(
             {
                 return false;
             }
+            // Do not wait while holding the app row: admission may need that row to publish DNS.
+            await using var reservationLock = await RetainedAddressAdmissionLock.TryAcquireAsync(db, app.Id, ct);
             try
             {
+                if (reservationLock is null)
+                    throw new DeletionDeferredException("Deletion is waiting for retained-address admission to finish; retrying.");
                 if (await db.Apps.AnyAsync(x => x.ParentAppId == app.Id, ct))
                 {
                     throw new InvalidOperationException("Branch cleanup is incomplete. Retry deletion after resolving branch failures.");
@@ -387,6 +391,14 @@ public sealed class AppDeletionProcessor(
             .ToListAsync(ct);
         foreach (var address in addresses)
         {
+            if (address.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal))
+            {
+                if (address.LastErrorCode == "allocation_not_dispatched")
+                    db.EnvironmentRetainedAddresses.Remove(address);
+                else
+                    outstanding.Add($"retained address allocation intent {address.AllocationIntentId ?? address.Id} (provider identity unknown; reconcile provider account before retrying)");
+                continue;
+            }
             if (!Enum.TryParse<CloudProvider>(address.Provider, true, out var provider) || !Enum.IsDefined(provider))
             {
                 outstanding.Add($"retained address {address.Ipv4}");

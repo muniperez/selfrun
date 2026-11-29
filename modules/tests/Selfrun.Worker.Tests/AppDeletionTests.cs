@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -10,12 +11,260 @@ using Selfrun.Worker.Pipeline;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Providers.DigitalOcean;
 using Selfrun.Common.Services;
+using Selfrun.Worker.Tests.Providers;
 
 namespace Selfrun.Worker.Tests;
 
 public sealed class AppDeletionTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnknownAllocationIntentSurvivesDeletionWithoutProviderLookup(bool parentDeletion)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, _) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        var app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        if (parentDeletion)
+        {
+            db.Applications.Add(new SelfrunApplication { Id = "parent", OrganizationId = org.Id, Name = "Demo", Slug = "demo", NormalizedSlug = "demo", DeletionStatus = "queued" });
+            app.ApplicationId = "parent";
+        }
+        db.ProviderAccounts.Add(new ProviderAccount { Id = "account", OrganizationId = org.Id, Name = "DO", ProviderType = CloudProvider.DigitalOcean, CredentialPath = "synthetic", CredentialGeneration = "test" });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "intent", EnvironmentId = app.Id, OrganizationId = org.Id, Provider = "digitalocean",
+            ProviderAccountId = "account", ProviderAddressId = "pending:intent", Ipv4 = "pending:intent",
+            Region = "nyc1", State = EnvironmentRetainedAddressStates.Unassigned, CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        var handler = new TestHttpMessageHandler();
+        var provider = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+            new DigitalOceanOptions { ApiToken = "fixture" });
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(), NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        await using var fresh = harness.CreateDbContext();
+        var remaining = await fresh.Apps.SingleAsync();
+        Assert.Equal("failed", remaining.DeletionStatus);
+        Assert.Contains("retained address", remaining.DeletionError);
+        Assert.Equal("pending:intent", (await fresh.EnvironmentRetainedAddresses.SingleAsync()).ProviderAddressId);
+        Assert.Empty(handler.RecordedRequests);
+        if (parentDeletion) Assert.Equal("failed", (await fresh.Applications.SingleAsync()).DeletionStatus);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task DeletionCleansUnsentIntentWithoutProviderOrDeletesConcreteAddress(bool unsent, bool parentDeletion)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, _) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        var app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        if (parentDeletion)
+        {
+            db.Applications.Add(new SelfrunApplication { Id = "parent", OrganizationId = org.Id, Name = "Demo", Slug = "demo", NormalizedSlug = "demo", DeletionStatus = "queued" });
+            app.ApplicationId = "parent";
+        }
+        db.ProviderAccounts.Add(new ProviderAccount { Id = "account", OrganizationId = org.Id, Name = "DO", ProviderType = CloudProvider.DigitalOcean, CredentialPath = "synthetic", CredentialGeneration = "test" });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "address", EnvironmentId = app.Id, OrganizationId = org.Id, Provider = "digitalocean",
+            ProviderAccountId = "account", ProviderAddressId = unsent ? "pending:intent" : "203.0.113.60",
+            Ipv4 = unsent ? "pending:intent" : "203.0.113.60", LastErrorCode = unsent ? "allocation_not_dispatched" : null,
+            Region = "nyc1", State = EnvironmentRetainedAddressStates.Unassigned, CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        var handler = new TestHttpMessageHandler();
+        if (!unsent)
+        {
+            handler.QueueJsonResponse("""{"reserved_ip":{"ip":"203.0.113.60","droplet":null}}""");
+            handler.QueueJsonResponse("""{"reserved_ip":{"ip":"203.0.113.60","droplet":null}}""");
+            handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+        }
+        var provider = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+            new DigitalOceanOptions { ApiToken = "fixture" });
+        var factory = new AccountFactory(provider);
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(), NullLogger<AppDeletionProcessor>.Instance, accountClients: factory);
+        Assert.True(await processor.ProcessNextAsync(default));
+        await using var fresh = harness.CreateDbContext();
+        Assert.Empty(await fresh.Apps.ToListAsync());
+        Assert.Empty(await fresh.EnvironmentRetainedAddresses.ToListAsync());
+        if (parentDeletion) Assert.Empty(await fresh.Applications.ToListAsync());
+        if (unsent)
+        {
+            Assert.Empty(factory.Accounts);
+            Assert.Empty(handler.RecordedRequests);
+        }
+        else Assert.Contains(handler.RecordedRequests, request => request.Method == HttpMethod.Delete && request.Uri.EndsWith("/203.0.113.60"));
+    }
+
+    [Fact]
+    public async Task DeletionDefersWhileAllocationOwnsAdmissionFence()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, _) = await harness.SeedOrgAndAppAsync();
+        await using var allocationDb = harness.CreateDbContext();
+        await using var workerDb = harness.CreateDbContext();
+        var app = await workerDb.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        workerDb.ProviderAccounts.Add(new ProviderAccount { Id = "account", OrganizationId = org.Id, Name = "DO", ProviderType = CloudProvider.DigitalOcean, CredentialPath = "synthetic", CredentialGeneration = "test" });
+        workerDb.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "intent", EnvironmentId = app.Id, OrganizationId = org.Id, Provider = "digitalocean",
+            ProviderAccountId = "account", ProviderAddressId = "pending:intent", Ipv4 = "pending:intent",
+            LastErrorCode = "allocation_not_dispatched", Region = "nyc1",
+            State = EnvironmentRetainedAddressStates.Unassigned, CreatedAt = DateTimeOffset.UtcNow
+        });
+        await workerDb.SaveChangesAsync();
+        await using var held = await RetainedAddressAdmissionLock.AcquireAsync(allocationDb, app.Id, default);
+        var processor = new AppDeletionProcessor(workerDb, _ => throw new Exception("Unexpected provider"),
+            new Dns(), NullLogger<AppDeletionProcessor>.Instance);
+        Assert.True(await processor.ProcessNextAsync(default));
+        await using var fresh = harness.CreateDbContext();
+        var deferred = await fresh.Apps.SingleAsync();
+        Assert.Equal("queued", deferred.DeletionStatus);
+        Assert.Contains("retained-address admission", deferred.DeletionError);
+        Assert.NotNull(deferred.DeletionNextAttemptAt);
+        Assert.Equal("pending:intent", (await fresh.EnvironmentRetainedAddresses.SingleAsync()).ProviderAddressId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunningDigitalOceanDispatchDefersDeletionUntilRealIdentityIsRecorded(bool parentDeletion)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, _) = await harness.SeedOrgAndAppAsync();
+        await using var allocationDb = harness.CreateDbContext();
+        var app = await allocationDb.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        if (parentDeletion)
+        {
+            allocationDb.Applications.Add(new SelfrunApplication { Id = "parent", OrganizationId = org.Id, Name = "Demo", Slug = "demo", NormalizedSlug = "demo", DeletionStatus = "queued" });
+            app.ApplicationId = "parent";
+        }
+        allocationDb.ProviderAccounts.Add(new ProviderAccount { Id = "account", OrganizationId = org.Id, Name = "DO", ProviderType = CloudProvider.DigitalOcean, CredentialPath = "synthetic", CredentialGeneration = "test" });
+        var intent = new EnvironmentRetainedAddress
+        {
+            Id = "intent", EnvironmentId = app.Id, OrganizationId = org.Id, Provider = "digitalocean",
+            ProviderAccountId = "account", ProviderAddressId = "pending:intent", Ipv4 = "pending:intent",
+            Region = "nyc1", State = EnvironmentRetainedAddressStates.Unassigned, CreatedAt = DateTimeOffset.UtcNow
+        };
+        allocationDb.EnvironmentRetainedAddresses.Add(intent);
+        await allocationDb.SaveChangesAsync();
+        var handler = new BlockingAddressHandler();
+        var provider = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+            new DigitalOceanOptions { ApiToken = "fixture" });
+        var held = await RetainedAddressAdmissionLock.AcquireAsync(allocationDb, app.Id, default);
+        var dispatch = provider.RetainServerAddressAsync("600");
+        try
+        {
+            await handler.DispatchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await using var workerDb = harness.CreateDbContext();
+            var processor = new AppDeletionProcessor(workerDb, _ => provider, new Dns(),
+                NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+            Assert.True(await processor.ProcessNextAsync(default));
+            await using (var fresh = harness.CreateDbContext())
+            {
+                Assert.Equal("queued", (await fresh.Apps.SingleAsync()).DeletionStatus);
+                Assert.Equal("pending:intent", (await fresh.EnvironmentRetainedAddresses.SingleAsync()).ProviderAddressId);
+            }
+            Assert.Equal(3, handler.Requests.Count);
+            Assert.DoesNotContain(handler.Requests, uri => uri.Contains("pending", StringComparison.Ordinal));
+            handler.ReleaseDispatch.TrySetResult();
+            var result = await dispatch;
+            intent.ProviderAddressId = result.Id;
+            intent.Ipv4 = result.Ipv4Address;
+            await allocationDb.SaveChangesAsync();
+        }
+        finally
+        {
+            handler.ReleaseDispatch.TrySetResult();
+            await held.DisposeAsync();
+        }
+
+        await using var retryDb = harness.CreateDbContext();
+        var retry = await retryDb.Apps.SingleAsync();
+        retry.DeletionNextAttemptAt = null;
+        await retryDb.SaveChangesAsync();
+        var retryProcessor = new AppDeletionProcessor(retryDb, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await retryProcessor.ProcessNextAsync(default));
+        await using var verify = harness.CreateDbContext();
+        Assert.Empty(await verify.Apps.ToListAsync());
+        Assert.Empty(await verify.EnvironmentRetainedAddresses.ToListAsync());
+        if (parentDeletion) Assert.Empty(await verify.Applications.ToListAsync());
+        Assert.Contains(handler.Requests, uri => uri.EndsWith("DELETE /v2/reserved_ips/203.0.113.60", StringComparison.Ordinal));
+        Assert.DoesNotContain(handler.Requests, uri => uri.Contains("pending", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PostgresDeletionDefersWithoutDeadlockingRetainedAddressAdmission()
+    {
+        await WithPostgres(async connectionString =>
+        {
+            var options = new DbContextOptionsBuilder<SelfrunDbContext>().UseNpgsql(connectionString).Options;
+            await using var seed = new SelfrunDbContext(options);
+            await seed.Database.MigrateAsync();
+            seed.Organizations.Add(new Organization { Id = "org_fence", Name = "Synthetic", Slug = "fence" });
+            seed.Apps.Add(new SelfrunApp { Id = "app_fence", OrganizationId = "org_fence", Name = "Synthetic",
+                Slug = "fence", DeletionStatus = "queued", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
+            await seed.SaveChangesAsync();
+            await using var allocation = new SelfrunDbContext(options);
+            await using var worker = new SelfrunDbContext(options);
+            await using var held = await RetainedAddressAdmissionLock.AcquireAsync(allocation, "app_fence", default);
+            var processor = new AppDeletionProcessor(worker, _ => throw new Exception("Unexpected provider"),
+                new Dns(), NullLogger<AppDeletionProcessor>.Instance);
+            Assert.True(await processor.ProcessNextAsync(default).WaitAsync(TimeSpan.FromSeconds(5)));
+            await using var fresh = new SelfrunDbContext(options);
+            var app = await fresh.Apps.SingleAsync();
+            Assert.Equal("queued", app.DeletionStatus);
+            Assert.Contains("retained-address admission", app.DeletionError);
+            Assert.NotNull(app.DeletionNextAttemptAt);
+        });
+    }
+
+    private sealed class BlockingAddressHandler : HttpMessageHandler
+    {
+        public TaskCompletionSource DispatchStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseDispatch { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<string> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            var path = request.RequestUri.AbsolutePath;
+            if (request.Method == HttpMethod.Post)
+            {
+                DispatchStarted.TrySetResult();
+                await ReleaseDispatch.Task.WaitAsync(ct);
+                return Json("""{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":600}}}""");
+            }
+            if (request.Method == HttpMethod.Delete) return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (path.EndsWith("/droplets/600", StringComparison.Ordinal)) return Json("""{"droplet":{"id":600}}""");
+            if (path.EndsWith("/reserved_ips", StringComparison.Ordinal)) return Json("""{"reserved_ips":[]}""");
+            return Json("""{"reserved_ip":{"ip":"203.0.113.60","droplet":null}}""");
+        }
+
+        private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+        };
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

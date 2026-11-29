@@ -150,6 +150,43 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.False(fixture.Provider.ServerExists);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingAddressNeverReachesProviderDuringPowerOperations(bool wake)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        if (wake)
+        {
+            Assert.True(await fixture.Processor.ProcessNextAsync(default));
+            fixture.Db.ChangeTracker.Clear();
+            fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+            {
+                Id = "wake-operation", OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+                EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id, Kind = "wake", Trigger = "manual_cli",
+                Status = EnvironmentPowerOperationStatuses.Queued,
+                CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+            });
+        }
+        var address = await fixture.Db.EnvironmentRetainedAddresses.SingleAsync();
+        address.ProviderAddressId = "pending:intent";
+        address.Ipv4 = "pending:intent";
+        await fixture.Db.SaveChangesAsync();
+        var eventCount = fixture.Events.Count;
+        if (wake)
+            Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        else
+            Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == (wake ? "wake" : "sleep"));
+        Assert.Equal(wake ? EnvironmentPowerOperationStatuses.Failed : EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        var newEvents = fixture.Events.Skip(eventCount);
+        Assert.DoesNotContain("preserve_address", newEvents);
+        Assert.DoesNotContain("delete_server", newEvents);
+        Assert.DoesNotContain("restore_server_start", newEvents);
+        Assert.DoesNotContain("assign_address", newEvents);
+    }
+
     [Fact]
     public async Task WakeRestoresServerStartsServicesAndPublishesManagedDnsBeforeCompleting()
     {

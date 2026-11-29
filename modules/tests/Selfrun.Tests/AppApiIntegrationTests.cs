@@ -1,3 +1,5 @@
+extern alias WorkerAssembly;
+
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -12,6 +14,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 using Selfrun.Api.Auth;
 using Selfrun.Common.Data;
 using Selfrun.Common.Contracts;
@@ -22,6 +25,7 @@ using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Api.Services;
 using Selfrun.Common.Services;
+using AppDeletionProcessor = WorkerAssembly::Selfrun.Worker.Deletion.AppDeletionProcessor;
 
 namespace Selfrun.Tests;
 
@@ -692,6 +696,137 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal("provider-address-1", address.ProviderAddressId);
         Assert.Equal(1, verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
         Assert.Equal(1, verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().RetainCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task StaleReservationAdmissionCannotAllocateAfterDeletion(bool parentDeletion, bool customDomain)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_stale_reservation", "app_stale_reservation", now);
+        await using var scope = _factory!.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var app = await db.Apps.Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "stale_reservation_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            Provider = "hetzner", ProviderServerId = "server-stale", IpAddress = "192.0.2.14", Region = "nbg1",
+            Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+        });
+        db.Domains.Add(new Domain
+        {
+            Id = "stale_reservation_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            ServiceName = "web", Hostname = "stale.example.test", Kind = DomainBindingService.KindCustomDomain,
+            DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+            SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+            CreatedAt = now, UpdatedAt = now
+        });
+        if (customDomain)
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, PowerState = EnvironmentPowerStates.Awake,
+                StateChangedAt = now, AddressMode = EnvironmentAddressModes.Dynamic
+            });
+        await db.SaveChangesAsync();
+        await using var otherScope = _factory.Services.CreateAsyncScope();
+        var otherDb = otherScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var held = await RetainedAddressAdmissionLock.AcquireAsync(otherDb, app.Id, default);
+        var service = scope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>();
+        var request = customDomain
+            ? service.PrepareRetainedAddressForCustomDomainAsync(app, default)
+            : service.PreparePolicyPatchAsync(app, new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0)), default);
+        if (parentDeletion)
+            (await otherDb.Applications.SingleAsync(x => x.Id == seed.ApplicationId)).DeletionStatus = "queued";
+        else
+            (await otherDb.Apps.SingleAsync(x => x.Id == seed.AppId)).DeletionStatus = "queued";
+        await otherDb.SaveChangesAsync();
+        await held.DisposeAsync();
+        await Assert.ThrowsAsync<EnvironmentSleepException>(() => request);
+        await using var fresh = _factory.Services.CreateAsyncScope();
+        Assert.Empty(await fresh.ServiceProvider.GetRequiredService<SelfrunDbContext>().EnvironmentRetainedAddresses
+            .Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+        Assert.Equal(0, fresh.ServiceProvider.GetRequiredService<FakeAddressProvider>().RetainCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task DeletionCompletesBeforeWaitingReservationCanDispatch(bool customDomain, bool parentDeletion)
+    {
+        await _factory!.DisposeAsync();
+        await using var sharedDatabase = new SqliteConnection($"Data Source=deletion-admission-{Guid.NewGuid():N};Mode=Memory;Cache=Shared");
+        await sharedDatabase.OpenAsync();
+        _factory = new AppApiFactory(sharedDatabase, independentConnections: true);
+        _factory.CreateClient().Dispose();
+        await using (var setup = _factory.Services.CreateAsyncScope())
+            await setup.ServiceProvider.GetRequiredService<SelfrunDbContext>().Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_deletion_admission", "app_deletion_admission", now);
+        await using var admissionScope = _factory.Services.CreateAsyncScope();
+        var admissionDb = admissionScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var app = await admissionDb.Apps.Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        await admissionScope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+        var plan = await admissionDb.ProviderPlans.SingleAsync(x => x.Id == app.PlanId);
+        admissionDb.ServerInstances.Add(new ServerInstance
+        {
+            Id = "deletion_admission_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            ProviderAccountId = plan.ProviderAccountId, Provider = "hetzner", ProviderServerId = "server-delete",
+            IpAddress = "192.0.2.14", Region = "nbg1", Status = "active", BootstrapStatus = "ready",
+            CreatedAt = now, UpdatedAt = now
+        });
+        admissionDb.Domains.Add(new Domain
+        {
+            Id = "deletion_admission_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            ServiceName = "web", Hostname = "deletion-admission.example.test", Kind = DomainBindingService.KindCustomDomain,
+            DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+            SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+            CreatedAt = now, UpdatedAt = now
+        });
+        if (customDomain)
+            admissionDb.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, PowerState = EnvironmentPowerStates.Awake,
+                StateChangedAt = now, AddressMode = EnvironmentAddressModes.Dynamic
+            });
+        await admissionDb.SaveChangesAsync();
+        var provider = admissionScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        provider.DeletionStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.DeletionRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var workerScope = _factory.Services.CreateAsyncScope();
+        var workerDb = workerScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        (await workerDb.Apps.SingleAsync(x => x.Id == seed.AppId)).DeletionStatus = "queued";
+        if (parentDeletion)
+            (await workerDb.Applications.SingleAsync(x => x.Id == seed.ApplicationId)).DeletionStatus = "queued";
+        await workerDb.SaveChangesAsync();
+        var processor = new AppDeletionProcessor(workerDb, _ => provider,
+            workerScope.ServiceProvider.GetRequiredService<ICloudflareDnsClient>(), NullLogger<AppDeletionProcessor>.Instance,
+            accountClients: workerScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>());
+        var deletion = processor.ProcessNextAsync(default);
+        await provider.DeletionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var service = admissionScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>();
+        var request = customDomain
+            ? service.PrepareRetainedAddressForCustomDomainAsync(app, default)
+            : service.PreparePolicyPatchAsync(app, new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0)), default);
+        try
+        {
+            await Task.Delay(150);
+            Assert.False(request.IsCompleted);
+        }
+        finally { provider.DeletionRelease.TrySetResult(true); }
+        Assert.True(await deletion.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<EnvironmentSleepException>(() => request);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.False(await verifyDb.Apps.AnyAsync(x => x.Id == seed.AppId));
+        if (parentDeletion) Assert.False(await verifyDb.Applications.AnyAsync(x => x.Id == seed.ApplicationId));
+        Assert.Empty(await verifyDb.EnvironmentRetainedAddresses.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+        Assert.Equal(0, provider.RetainCalls);
     }
 
     [Fact]
@@ -2885,6 +3020,9 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public int AllocationCount { get; private set; }
         public int AssignmentCalls { get; private set; }
         public string? AssignedServerId { get; private set; }
+        public TaskCompletionSource<bool>? DeletionStarted { get; set; }
+        public TaskCompletionSource<bool>? DeletionRelease { get; set; }
+        private bool _serverDeleted;
 
         public Task<ProviderServerInfo?> FindServerAsync(string serverName, CancellationToken cancellationToken = default) =>
             Task.FromResult<ProviderServerInfo?>(null);
@@ -2893,10 +3031,16 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             throw new NotSupportedException();
 
         public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            DeletionStarted is null ? throw new NotSupportedException() :
+            Task.FromResult(new ProviderServerStatus(serverId, _serverDeleted ? "not_found" : "running", RawStatus: _serverDeleted ? "404" : "running"));
 
-        public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public async Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default)
+        {
+            if (DeletionStarted is null || DeletionRelease is null) throw new NotSupportedException();
+            DeletionStarted.TrySetResult(true);
+            await DeletionRelease.Task.WaitAsync(cancellationToken);
+            _serverDeleted = true;
+        }
 
         public async Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default)
         {
