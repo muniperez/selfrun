@@ -612,6 +612,71 @@ public sealed class AppDeletionTests
     }
 
     [Fact]
+    public async Task RenamedVmWithAcceptedDeleteRemainsRetryableUntilProviderIdConfirmsAbsence()
+    {
+        await using var fixture = await CreateVmDeletionFixture();
+        fixture.Provider.FoundServer = null;
+        fixture.Provider.DeleteAcceptedButStillPresent = true;
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "running", IsRunning: true, RawStatus: "running"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "unknown", RawStatus: "unknown"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Equal("queued", (await fixture.Db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Contains("vm-failure-id", fixture.Provider.Deleted);
+        Assert.Equal(6, fixture.Provider.ServerStatusChecks.Count);
+        Assert.All(fixture.Provider.ServerStatusChecks, status => Assert.Equal("vm-failure-id", status.Id));
+        Assert.Empty(fixture.Provider.Lookups);
+        Assert.Single(await fixture.Db.ServerInstances.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(fixture.Provider.DeletedSnapshots);
+        Assert.Empty(fixture.Provider.ReleasedAddresses);
+
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
+        fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "not_found", RawStatus: "404"));
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        var remainingApps = await fixture.Db.Apps.ToListAsync();
+        Assert.True(remainingApps.Count == 0,
+            string.Join("; ", remainingApps.Select(x => $"{x.DeletionStatus}: {x.DeletionError}")));
+        Assert.Empty(await fixture.Db.ServerInstances.ToListAsync());
+        Assert.Empty(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Empty(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Equal(["vm-failure-id", "vm-failure-id"], fixture.Provider.Deleted);
+        Assert.Equal(9, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Equal(["vm-failure-image"], fixture.Provider.DeletedSnapshots);
+        Assert.Equal(["vm-failure-address-id"], fixture.Provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task ProviderStatusTransportFailureDefersWithoutReleasingRecoveryResources()
+    {
+        await using var fixture = await CreateVmDeletionFixture();
+        fixture.Provider.ServerStatusFailures = 1;
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Equal("queued", (await fixture.Db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Empty(fixture.Provider.Deleted);
+        Assert.Empty(fixture.Provider.ServerStatusChecks);
+        Assert.Single(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(fixture.Provider.DeletedSnapshots);
+        Assert.Empty(fixture.Provider.ReleasedAddresses);
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var remainingApps = await fixture.Db.Apps.ToListAsync();
+        Assert.True(remainingApps.Count == 0,
+            string.Join("; ", remainingApps.Select(x => $"{x.DeletionStatus}: {x.DeletionError}")));
+        Assert.Equal(["vm-failure-image"], fixture.Provider.DeletedSnapshots);
+        Assert.Equal(["vm-failure-address-id"], fixture.Provider.ReleasedAddresses);
+    }
+
+    [Fact]
     public async Task DnsCleanupFailurePreservesSnapshotAndAddress()
     {
         await using var harness = new WorkerSqliteTestHarness();
@@ -798,6 +863,95 @@ public sealed class AppDeletionTests
         }
     }
 
+    private static async Task<VmDeletionFixture> CreateVmDeletionFixture()
+    {
+        var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, _) = await harness.SeedOrgAndAppAsync();
+        var db = harness.CreateDbContext();
+        var app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "vm-failure-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/vm-failure",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "vm-failure-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-failure-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "vm-failure-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "vm-failure-image",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "vm-failure-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "vm-failure-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "vm-failure-address-id",
+            Ipv4 = "192.0.2.13",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+        var provider = new FakeProvider();
+        provider.Snapshots["vm-failure-image"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "vm-failure-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        return new VmDeletionFixture(harness, db, provider, processor);
+    }
+
+    private sealed class VmDeletionFixture(
+        WorkerSqliteTestHarness harness,
+        Selfrun.Common.Data.SelfrunDbContext db,
+        FakeProvider provider,
+        AppDeletionProcessor processor) : IAsyncDisposable
+    {
+        public Selfrun.Common.Data.SelfrunDbContext Db { get; } = db;
+        public FakeProvider Provider { get; } = provider;
+        public AppDeletionProcessor Processor { get; } = processor;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Db.DisposeAsync();
+            await harness.DisposeAsync();
+        }
+    }
+
     private sealed class FakeProvider : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient
     {
         public List<string> Deleted { get; } = [];
@@ -808,6 +962,9 @@ public sealed class AppDeletionTests
         public int SnapshotFailures { get; set; }
         public int AddressFailures { get; set; }
         public int DeleteFailures { get; set; }
+        public int ServerStatusFailures { get; set; }
+        public bool DeleteAcceptedButStillPresent { get; set; }
+        public Queue<ProviderServerStatus> ServerStatuses { get; } = new();
         public ProviderServerStatus? ServerStatusOverride { get; set; }
         public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
@@ -821,7 +978,8 @@ public sealed class AppDeletionTests
                 throw new HttpRequestException("Synthetic transient VM deletion failure");
             }
             Deleted.Add(id);
-            FoundServer = null;
+            if (!DeleteAcceptedButStillPresent)
+                FoundServer = null;
             return Task.CompletedTask;
         }
         public Task<ProviderServerInfo?> FindServerAsync(string name, CancellationToken cancellationToken = default)
@@ -833,13 +991,24 @@ public sealed class AppDeletionTests
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
         {
+            if (ServerStatusFailures > 0)
+            {
+                ServerStatusFailures--;
+                throw new HttpRequestException("Synthetic provider status transport failure");
+            }
+            if (ServerStatuses.TryDequeue(out var queued))
+            {
+                var observed = queued with { Id = id };
+                ServerStatusChecks.Add(observed);
+                return Task.FromResult(observed);
+            }
             if (ServerStatusOverride is { } overridden)
             {
                 var observed = overridden with { Id = id };
                 ServerStatusChecks.Add(observed);
                 return Task.FromResult(observed);
             }
-            var status = Deleted.Contains(id)
+            var status = Deleted.Contains(id) && !DeleteAcceptedButStillPresent
                 ? new ProviderServerStatus(id, "not_found", RawStatus: "404")
                 : new ProviderServerStatus(id, "running", IsRunning: true, RawStatus: "running");
             ServerStatusChecks.Add(status);
@@ -881,7 +1050,8 @@ public sealed class AppDeletionTests
         {
             var ipv4 = addressId == "address-1" ? "192.0.2.10" :
                 addressId == "address-after-wake" ? "192.0.2.11" :
-                addressId == "retry-address-id" ? "192.0.2.12" : "192.0.2.99";
+                addressId == "retry-address-id" ? "192.0.2.12" :
+                addressId == "vm-failure-address-id" ? "192.0.2.13" : "192.0.2.99";
             return Task.FromResult<ProviderRetainedAddress?>(new ProviderRetainedAddress(addressId, ipv4, "nbg1"));
         }
         public Task EnsureSurvivesServerDeletionAsync(string addressId, CancellationToken cancellationToken = default) =>

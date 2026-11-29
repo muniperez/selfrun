@@ -373,7 +373,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost("{deploymentNumber}/dispatch")]
-    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
+    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments
@@ -439,7 +439,15 @@ public sealed class DeploymentsController : ControllerBase
 
             return Results.Ok(deployment.ToResponse(consoleUrls.GetConsoleBaseUrl()));
         }
-        try { return await ImagePublicationsController.Handle(() => imagePublications.LockedAsync(DispatchCore, cancellationToken)); }
+        try
+        {
+            return await ImagePublicationsController.Handle(() =>
+                preparations.LockedAsync(deployment.AppId, async () =>
+                {
+                    await imagePublications.LockAsync(cancellationToken);
+                    return await DispatchCore();
+                }, cancellationToken));
+        }
         catch (EnvironmentSleepException ex) { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }
         catch (ProviderCatalogException ex) { return EndpointResults.Problem(ex.Code, ex.Message, StatusCodes.Status400BadRequest); }
         catch (SecretStoreUnavailableException) { return EndpointResults.Problem("secret_store_unavailable", "Provider credentials are temporarily unavailable.", StatusCodes.Status503ServiceUnavailable); }
