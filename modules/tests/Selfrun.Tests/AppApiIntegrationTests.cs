@@ -370,7 +370,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 db.Domains.Add(new Domain
                 {
                     Id = $"sleep_interrupted_{id}", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
-                    ServiceName = "web", Hostname = host, Kind = DomainBindingService.KindCustomDomain,
+                    ServiceName = "web", Hostname = host,
+                    Kind = id == "managed" ? DomainBindingService.KindSelfrunSubdomain : DomainBindingService.KindCustomDomain,
                     DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
                     SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
                     TargetIp = "192.0.2.11", CreatedAt = now, UpdatedAt = now
@@ -608,7 +609,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 AppId = seed.AppId,
                 ServiceName = "web",
                 Hostname = "retry.app.muni.dev",
-                Kind = DomainBindingService.KindCustomDomain,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
                 DnsStatus = DomainBindingService.DnsVerified,
                 ApplyStatus = DomainBindingService.ApplyApplied,
                 SslStatus = DomainBindingService.SslReady,
@@ -842,7 +843,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 AppId = seed.AppId,
                 ServiceName = "web",
                 Hostname = "custom-reservation.app.muni.dev",
-                Kind = DomainBindingService.KindCustomDomain,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
                 DnsStatus = DomainBindingService.DnsVerified,
                 ApplyStatus = DomainBindingService.ApplyApplied,
                 SslStatus = DomainBindingService.SslReady,
