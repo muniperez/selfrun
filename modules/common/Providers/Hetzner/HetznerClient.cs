@@ -112,8 +112,10 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
             ? null
             : await GetRetainedAddressAsync(request.RetainedAddressId, cancellationToken)
                 ?? throw new ProviderApiException($"Hetzner Primary IP {request.RetainedAddressId} was not found.", provider: Provider);
-        if (retainedAddress is not null && string.IsNullOrWhiteSpace(retainedAddress.Datacenter))
-            throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has no datacenter.", provider: Provider);
+        if (retainedAddress is not null &&
+            string.IsNullOrWhiteSpace(retainedAddress.Location) &&
+            string.IsNullOrWhiteSpace(retainedAddress.Datacenter))
+            throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has no location.", provider: Provider);
         long retainedAddressNumericId = 0;
         if (retainedAddress is not null &&
             !long.TryParse(retainedAddress.Id, NumberStyles.None, CultureInfo.InvariantCulture, out retainedAddressNumericId))
@@ -123,8 +125,8 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         {
             Name = request.Name,
             ServerType = request.Plan,
-            Location = retainedAddress is null ? request.Region : null,
-            Datacenter = retainedAddress?.Datacenter,
+            Location = retainedAddress is null ? request.Region : retainedAddress.Location,
+            Datacenter = retainedAddress?.Location is null ? retainedAddress?.Datacenter : null,
             PublicNet = retainedAddress is null
                 ? null
                 : new HetznerCreateServerPublicNet

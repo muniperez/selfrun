@@ -17,16 +17,16 @@ public class RetainedAddressProviderTests
     private readonly TestHttpMessageHandler _handler = new();
 
     [Fact]
-    public async Task HetznerRetainServerAddressDisablesAutoDeleteAndKeepsDatacenter()
+    public async Task HetznerRetainServerAddressDisablesAutoDeleteAndKeepsLocation()
     {
         _handler.QueueJsonResponse("""{"server":{"public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}""");
-        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","datacenter":"fsn1-dc14","auto_delete":true}}""");
-        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","datacenter":"fsn1-dc14","auto_delete":true}}""");
-        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","datacenter":"fsn1-dc14","auto_delete":false}}""");
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":true}}""");
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":true}}""");
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":false}}""");
 
         var address = await CreateHetznerClient().RetainServerAddressAsync("14");
 
-        Assert.Equal(new ProviderRetainedAddress("21", "192.0.2.21", Datacenter: "fsn1-dc14"), address);
+        Assert.Equal(new ProviderRetainedAddress("21", "192.0.2.21", Location: "fsn1"), address);
         Assert.Equal(
             ["/v1/servers/14", "/v1/primary_ips/21", "/v1/primary_ips/21", "/v1/primary_ips/21"],
             _handler.RecordedRequests.Select(x => new Uri(x.Uri).PathAndQuery));
@@ -38,7 +38,7 @@ public class RetainedAddressProviderTests
     [Fact]
     public async Task HetznerEnsureAndReleaseAreIdempotentWhenAlreadySafeOrMissing()
     {
-        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","datacenter":"fsn1-dc14","auto_delete":false}}""");
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":false}}""");
         _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound));
         var client = CreateHetznerClient();
 
@@ -50,7 +50,24 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
-    public async Task HetznerCreateWithRetainedAddressUsesPrimaryIpAndItsDatacenter()
+    public async Task HetznerCreateWithRetainedAddressUsesPrimaryIpAndItsLocation()
+    {
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":false}}""");
+        _handler.QueueJsonResponse("""{"server":{"id":22,"name":"sleeping","status":"initializing","public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}""", HttpStatusCode.Created);
+
+        await CreateHetznerClient().CreateServerAsync(
+            new CreateServerRequest("sleeping", "cx23", "fsn1", [], "#cloud-config", RetainedAddressId: "21"));
+
+        Assert.Equal(2, _handler.RecordedRequests.Count);
+        using var create = JsonDocument.Parse(_handler.RecordedRequests[1].Body!);
+        var payload = create.RootElement;
+        Assert.Equal("fsn1", payload.GetProperty("location").GetString());
+        Assert.Equal(21, payload.GetProperty("public_net").GetProperty("ipv4").GetInt64());
+        Assert.False(payload.TryGetProperty("datacenter", out _));
+    }
+
+    [Fact]
+    public async Task HetznerRetainedAddressPreservesLegacyDatacenterCompatibility()
     {
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","datacenter":"fsn1-dc14","auto_delete":false}}""");
         _handler.QueueJsonResponse("""{"server":{"id":22,"name":"sleeping","status":"initializing","public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}""", HttpStatusCode.Created);
@@ -59,24 +76,31 @@ public class RetainedAddressProviderTests
             new CreateServerRequest("sleeping", "cx23", "fsn1", [], "#cloud-config", RetainedAddressId: "21"));
 
         using var create = JsonDocument.Parse(_handler.RecordedRequests[1].Body!);
-        var payload = create.RootElement;
-        Assert.Equal("fsn1-dc14", payload.GetProperty("datacenter").GetString());
-        Assert.Equal(21, payload.GetProperty("public_net").GetProperty("ipv4").GetInt64());
-        Assert.False(payload.TryGetProperty("location", out _));
+        Assert.Equal("fsn1-dc14", create.RootElement.GetProperty("datacenter").GetString());
+        Assert.False(create.RootElement.TryGetProperty("location", out _));
     }
 
     [Fact]
     public async Task HetznerAssignmentVerifiesTheRestoredServerOwnsThePrimaryIp()
     {
-        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":null,"assignee_id":null}}""");
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","auto_delete":true,"assignee_type":null,"assignee_id":null}}""");
         _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
-        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"server","assignee_id":22}}""");
+        _handler.QueueJsonResponse("""{"action":{"id":17,"status":"running"}}""", HttpStatusCode.Accepted);
+        _handler.QueueJsonResponse("""{"action":{"id":17,"status":"success"}}""");
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","auto_delete":false,"assignee_type":"server","assignee_id":22}}""");
 
         await CreateHetznerClient().AssignRetainedAddressAsync("21", "22");
 
         Assert.Equal(
-            ["/v1/primary_ips/21", "/v1/primary_ips/21", "/v1/primary_ips/21"],
+            ["/v1/primary_ips/21", "/v1/primary_ips/21", "/v1/primary_ips/21/actions/assign", "/v1/actions/17", "/v1/primary_ips/21"],
             _handler.RecordedRequests.Select(x => new Uri(x.Uri).PathAndQuery));
+        Assert.Equal(["GET", "PUT", "POST", "GET", "GET"],
+            _handler.RecordedRequests.Select(x => x.Method.Method));
+        using var update = JsonDocument.Parse(_handler.RecordedRequests[1].Body!);
+        Assert.False(update.RootElement.GetProperty("auto_delete").GetBoolean());
+        using var assignment = JsonDocument.Parse(_handler.RecordedRequests[2].Body!);
+        Assert.Equal("server", assignment.RootElement.GetProperty("assignee_type").GetString());
+        Assert.Equal(22, assignment.RootElement.GetProperty("assignee_id").GetInt64());
     }
 
     [Fact]

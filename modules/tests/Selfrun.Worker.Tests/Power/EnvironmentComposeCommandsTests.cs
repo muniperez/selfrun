@@ -78,12 +78,14 @@ public sealed class EnvironmentComposeCommandsTests
         Assert.DoesNotContain("agent-start", trace);
     }
 
-    [Fact]
-    public async Task SuccessfulStorageMountPrecedesComposeHealthAndAgentStartup()
+    [Theory]
+    [InlineData("stream")]
+    [InlineData("array")]
+    public async Task SuccessfulStorageMountPrecedesComposeHealthAndAgentStartup(string composePsOutput)
     {
         var (result, trace) = await ExecuteAsync(
             EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], ["123456"]),
-            new Dictionary<string, string>());
+            new Dictionary<string, string> { ["DOCKER_PS_OUTPUT"] = composePsOutput });
 
         Assert.True(result.ExitCode == 0, result.StandardError);
         Assert.True(trace.IndexOf("sudo:mount -a", StringComparison.Ordinal) <
@@ -103,6 +105,22 @@ public sealed class EnvironmentComposeCommandsTests
 
         Assert.True(result.ExitCode == 9, result.StandardError);
         Assert.Contains("docker:compose -p selfrun-demo", trace);
+        Assert.DoesNotContain("curl:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("unhealthy")]
+    [InlineData("exited")]
+    [InlineData("invalid")]
+    public async Task InvalidOrUnhealthyComposeStatusStopsStartup(string composePsOutput)
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
+            new Dictionary<string, string> { ["DOCKER_PS_OUTPUT"] = composePsOutput });
+
+        Assert.NotEqual(0, result.ExitCode);
         Assert.DoesNotContain("curl:", trace);
         Assert.DoesNotContain("agent-start", trace);
     }
@@ -158,11 +176,24 @@ public sealed class EnvironmentComposeCommandsTests
                   printf 'docker:%s\n' "$*" >> "$TRACE_PATH"
                   case " $* " in
                     *" up "*) return "${DOCKER_UP_EXIT:-0}" ;;
-                    *" ps "*) printf '[{"State":"running","Health":"healthy"}]\n'; return "${DOCKER_PS_EXIT:-0}" ;;
+                    *" ps "*)
+                      case "${DOCKER_PS_OUTPUT:-stream}" in
+                        stream)
+                          printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"healthy"}' '{"ID":"b2","Name":"selfrun-demo-db-1","Service":"db","State":"running","Health":"healthy"}'
+                          ;;
+                        array)
+                          printf '%s\n' '[{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"healthy"},{"ID":"b2","Name":"selfrun-demo-db-1","Service":"db","State":"running","Health":"healthy"}]'
+                          ;;
+                        empty) printf '%s\n' '[]' ;;
+                        unhealthy) printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"unhealthy"}' ;;
+                        exited) printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"exited","Health":""}' ;;
+                        invalid) printf '%s\n' '{"ID":' ;;
+                      esac
+                      return "${DOCKER_PS_EXIT:-0}"
+                      ;;
                     *) return 0 ;;
                   esac
                 }
-                jq() { cat >/dev/null; return "${JQ_EXIT:-0}"; }
                 sudo() {
                   printf 'sudo:%s\n' "$*" >> "$TRACE_PATH"
                   case "$*" in

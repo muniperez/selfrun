@@ -43,7 +43,9 @@ internal static class EnvironmentComposeCommands
 
         return Build(appSlug,
             $"{healthFunctions}{functionSeparator}start_services() {{ {preflight}compose up -d --wait --wait-timeout 300 && " +
-            "compose ps --format json | jq -e 'all(.[]; .State == \"running\" and (.Health == null or .Health == \"\" or .Health == \"healthy\"))' >/dev/null" +
+            "compose ps --format json | jq -s -e '(if length == 1 and (.[0] | type) == \"array\" then .[0] else . end) | " +
+            "length > 0 and all(.[]; type == \"object\" and .State == \"running\" and " +
+            "(.Health == null or .Health == \"\" or .Health == \"healthy\"))' >/dev/null" +
             checks +
             " && sudo systemctl start selfrun-agent.service; }; start_services");
     }

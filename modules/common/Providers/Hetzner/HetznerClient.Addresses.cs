@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using Selfrun.Common.Providers.Common;
+using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 
 namespace Selfrun.Common.Providers.Hetzner;
@@ -83,16 +84,28 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
             return;
         if (primaryIp.AssigneeId is not null)
             throw new ProviderApiException($"Hetzner Primary IP {addressId} is already assigned to another resource.", provider: Provider);
-
-        using var request = CreateRequest(HttpMethod.Put, $"primary_ips/{Uri.EscapeDataString(addressId)}");
-        request.Content = JsonContent.Create(new HetznerUpdatePrimaryIpPayload
+        if (primaryIp.AutoDelete != false)
         {
-            AutoDelete = false,
+            using var updateRequest = CreateRequest(HttpMethod.Put, $"primary_ips/{Uri.EscapeDataString(addressId)}");
+            updateRequest.Content = JsonContent.Create(new HetznerUpdatePrimaryIpPayload { AutoDelete = false });
+            using var updateResponse = await SendAsync(updateRequest, cancellationToken);
+            await EnsureSuccessAsync(updateResponse, cancellationToken);
+        }
+
+        using var request = CreateRequest(HttpMethod.Post, $"primary_ips/{Uri.EscapeDataString(addressId)}/actions/assign");
+        request.Options.Set(ProviderHttpOptions.NoRetry, true);
+        request.Content = JsonContent.Create(new HetznerAssignPrimaryIpPayload
+        {
             AssigneeId = serverNumericId,
             AssigneeType = "server"
         });
         using var response = await SendAsync(request, cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
+        var action = (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpActionResponse>(cancellationToken: cancellationToken))?.Action
+            ?? throw new ProviderApiException($"Hetzner did not return an action for Primary IP {addressId} assignment.", response.StatusCode, Provider);
+        if (action.Id <= 0)
+            throw new ProviderApiException($"Hetzner returned an invalid assignment action for Primary IP {addressId}.", response.StatusCode, Provider);
+        await WaitForPrimaryIpActionAsync(action, cancellationToken);
         primaryIp = await ReadPrimaryIpAsync(addressId, cancellationToken)
             ?? throw new ProviderApiException($"Hetzner Primary IP {addressId} disappeared after assignment.", HttpStatusCode.NotFound, Provider);
         if (!string.Equals(primaryIp.AssigneeType, "server", StringComparison.OrdinalIgnoreCase) ||
@@ -134,7 +147,43 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         return new ProviderRetainedAddress(
             primaryIp.Id.ToString(CultureInfo.InvariantCulture),
             primaryIp.Ip,
-            Datacenter: primaryIp.Datacenter);
+            Datacenter: primaryIp.Datacenter,
+            Location: primaryIp.Location?.Name);
+    }
+
+    private async Task WaitForPrimaryIpActionAsync(HetznerPrimaryIpAction action, CancellationToken cancellationToken)
+    {
+        var completed = await SnapshotOperations.PollAsync(
+            token => ReadPrimaryIpActionAsync(action, token), SnapshotOperations.PowerTimeout, cancellationToken)
+            ?? throw new TimeoutException($"Hetzner Primary IP action {action.Id} did not complete.");
+        if (completed.Status == "error")
+            throw new ProviderApiException($"Hetzner Primary IP action {action.Id} failed.",
+                provider: Provider, providerErrorCode: completed.Error?.Code);
+    }
+
+    private async Task<HetznerPrimaryIpAction?> ReadPrimaryIpActionAsync(
+        HetznerPrimaryIpAction initial, CancellationToken cancellationToken)
+    {
+        var action = initial;
+        if (action.Status == "running")
+        {
+            using var request = CreateRequest(HttpMethod.Get, $"actions/{initial.Id}");
+            using var response = await SendAsync(request, cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+            var result = await response.Content.ReadFromJsonAsync<HetznerPrimaryIpActionResponse>(cancellationToken: cancellationToken);
+            action = result?.Action is { } current && current.Id == initial.Id
+                ? current
+                : throw new ProviderApiException($"Hetzner did not return Primary IP action {initial.Id}.",
+                    response.StatusCode, Provider);
+        }
+
+        return action.Status switch
+        {
+            "success" or "error" => action,
+            "running" => null,
+            _ => throw new ProviderApiException(
+                $"Hetzner Primary IP action {initial.Id} returned an unrecognized status.", provider: Provider)
+        };
     }
 
     private sealed class HetznerPrimaryIpResponse
@@ -154,6 +203,9 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         [JsonPropertyName("datacenter")]
         public string? Datacenter { get; set; }
 
+        [JsonPropertyName("location")]
+        public HetznerPrimaryIpLocationDto? Location { get; set; }
+
         [JsonPropertyName("auto_delete")]
         public bool? AutoDelete { get; set; }
 
@@ -162,6 +214,45 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
 
         [JsonPropertyName("assignee_type")]
         public string? AssigneeType { get; set; }
+    }
+
+    private sealed class HetznerPrimaryIpLocationDto
+    {
+        [JsonPropertyName("name")]
+        public string? Name { get; set; }
+    }
+
+    private sealed class HetznerPrimaryIpActionResponse
+    {
+        [JsonPropertyName("action")]
+        public HetznerPrimaryIpAction? Action { get; set; }
+    }
+
+    private sealed class HetznerPrimaryIpAction
+    {
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("status")]
+        public string? Status { get; set; }
+
+        [JsonPropertyName("error")]
+        public HetznerPrimaryIpActionError? Error { get; set; }
+    }
+
+    private sealed class HetznerPrimaryIpActionError
+    {
+        [JsonPropertyName("code")]
+        public string? Code { get; set; }
+    }
+
+    private sealed class HetznerAssignPrimaryIpPayload
+    {
+        [JsonPropertyName("assignee_id")]
+        public long AssigneeId { get; set; }
+
+        [JsonPropertyName("assignee_type")]
+        public string AssigneeType { get; set; } = string.Empty;
     }
 
     private sealed class HetznerUpdatePrimaryIpPayload
