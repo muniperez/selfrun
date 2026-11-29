@@ -383,8 +383,9 @@ public class SnapshotProviderTests
         {
             Assert.Equal("fsn1", createPayload.RootElement.GetProperty("location").GetString());
             var publicNet = createPayload.RootElement.GetProperty("public_net");
-            Assert.False(publicNet.GetProperty("enable_ipv4").GetBoolean());
+            Assert.True(publicNet.GetProperty("enable_ipv4").GetBoolean());
             Assert.False(publicNet.GetProperty("enable_ipv6").GetBoolean());
+            Assert.Equal(21, publicNet.GetProperty("ipv4").GetInt64());
             Assert.False(createPayload.RootElement.TryGetProperty("datacenter", out _));
         }
         else if (provider == CloudProvider.DigitalOcean)

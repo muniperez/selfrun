@@ -424,6 +424,18 @@ public sealed class EnvironmentWakeProcessor(
                 ?? throw new InvalidOperationException("The retained address is missing.");
             var addressClient = context.AddressProvider
                 ?? throw new InvalidOperationException("The provider does not support retained addresses.");
+            var offlineClient = context.Provider as IVpsProviderOfflineAddressClient;
+            if (offlineClient is not null &&
+                await offlineClient.RequiresOfflineAssignmentAsync(address.ProviderAddressId, address.Ipv4, server.Id, ct))
+            {
+                await EnsureRestoreIdentityAsync(operation, context, server.Id, ct);
+                if (await offlineClient.RequiresOfflineAssignmentAsync(address.ProviderAddressId, address.Ipv4, server.Id, ct))
+                {
+                    await EnsureOwnedAsync(operation, ct);
+                    await context.Snapshots.PowerOffAsync(server.Id, ct);
+                    await EnsureRestoreIdentityAsync(operation, context, server.Id, ct);
+                }
+            }
             await EnsureOwnedAsync(operation, ct);
             await addressClient.AssignRetainedAddressAsync(address.ProviderAddressId, server.Id, ct);
             var observed = await addressClient.GetRetainedAddressAsync(address.ProviderAddressId, ct);
@@ -431,6 +443,22 @@ public sealed class EnvironmentWakeProcessor(
                 observed.Ipv4Address != address.Ipv4)
                 throw new InvalidOperationException("The retained address could not be verified after server restore.");
             retainedIpv4 = observed.Ipv4Address;
+            if (offlineClient is not null)
+            {
+                if (await offlineClient.RequiresOfflineAssignmentAsync(address.ProviderAddressId, address.Ipv4, server.Id, ct))
+                    throw new InvalidOperationException("The retained address is not assigned to the restored server.");
+                var powerStatus = await context.Provider.GetServerStatusAsync(server.Id, ct);
+                if (powerStatus.Id != server.Id)
+                    throw new InvalidOperationException("The provider returned a different server identity during restore.");
+                if (powerStatus.Status == "off")
+                {
+                    await EnsureRestoreIdentityAsync(operation, context, server.Id, ct);
+                    if (await offlineClient.RequiresOfflineAssignmentAsync(address.ProviderAddressId, address.Ipv4, server.Id, ct))
+                        throw new InvalidOperationException("The retained address is not assigned to the restored server.");
+                    await EnsureOwnedAsync(operation, ct);
+                    await context.Snapshots.PowerOnAsync(server.Id, ct);
+                }
+            }
         }
 
         var status = await WaitForServerReadyAsync(context, server, retainedIpv4, ct);
@@ -442,6 +470,21 @@ public sealed class EnvironmentWakeProcessor(
             Required(status.Ipv4Address, "Restored server address is missing."), ct);
         await AttachVolumesAsync(operation, context, status.Id, ct);
         return true;
+    }
+
+    private async Task EnsureRestoreIdentityAsync(
+        ClaimedOperation operation, WakeContext context, string serverId, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        var current = await context.Snapshots.FindRestoredServerAsync(context.Snapshot.ServerName, operation.Id, ct);
+        if (current is null || current.Id != serverId ||
+            current.Labels?.GetValueOrDefault("selfrun-restore-operation") != operation.Id)
+            throw new InvalidOperationException("The restored server identity could not be verified before power or address changes.");
+        VerifyServerOwnership(context, current);
+        var status = await context.Provider.GetServerStatusAsync(serverId, ct);
+        if (status.Id != serverId || status.Status == "not_found")
+            throw new InvalidOperationException("The restored server identity could not be verified before power or address changes.");
+        await EnsureOwnedAsync(operation, ct);
     }
 
     private async Task SaveRestoreDispatchIntentAsync(ClaimedOperation operation, CancellationToken ct)

@@ -19,7 +19,7 @@ public class RetainedAddressProviderTests
     [Fact]
     public async Task HetznerRetainServerAddressDisablesAutoDeleteAndUsesLocation()
     {
-        _handler.QueueJsonResponse("""{"server":{"location":{"name":"fsn1"},"public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}""");
+        _handler.QueueJsonResponse("""{"server":{"id":14,"location":{"name":"fsn1"},"public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}""");
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"server","assignee_id":14,"auto_delete":true}}""");
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"server","assignee_id":14,"auto_delete":true}}""");
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"server","assignee_id":14,"auto_delete":false}}""");
@@ -48,6 +48,17 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
+    public async Task HetznerRetainRejectsMismatchedServerBeforeMutatingItsAddress()
+    {
+        _handler.QueueJsonResponse("""{"server":{"id":99,"public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}""");
+
+        await Assert.ThrowsAsync<ProviderApiException>(() => CreateHetznerClient().RetainServerAddressAsync("14"));
+
+        Assert.Single(_handler.RecordedRequests);
+        Assert.Equal(HttpMethod.Get, _handler.RecordedRequests[0].Method);
+    }
+
+    [Fact]
     public async Task HetznerEnsureAndReleaseAreIdempotentWhenAlreadySafeOrMissing()
     {
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":false}}""");
@@ -62,7 +73,7 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
-    public async Task HetznerCreateWithRetainedAddressUsesLocationAndDefersAssignment()
+    public async Task HetznerCreateWithRetainedAddressUsesLocationAndExistingPrimaryIp()
     {
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}""");
         _handler.QueueJsonResponse("""{"server":{"id":22,"name":"sleeping","status":"initializing","location":{"name":"fsn1"}}}""", HttpStatusCode.Created);
@@ -74,9 +85,9 @@ public class RetainedAddressProviderTests
         var payload = create.RootElement;
         Assert.Equal("fsn1", payload.GetProperty("location").GetString());
         var publicNet = payload.GetProperty("public_net");
-        Assert.False(publicNet.GetProperty("enable_ipv4").GetBoolean());
+        Assert.True(publicNet.GetProperty("enable_ipv4").GetBoolean());
         Assert.False(publicNet.GetProperty("enable_ipv6").GetBoolean());
-        Assert.False(publicNet.TryGetProperty("ipv4", out _));
+        Assert.Equal(21, publicNet.GetProperty("ipv4").GetInt64());
         Assert.False(payload.TryGetProperty("datacenter", out _));
     }
 
@@ -92,6 +103,30 @@ public class RetainedAddressProviderTests
         Assert.Single(_handler.RecordedRequests);
         Assert.Equal(HttpMethod.Get, _handler.RecordedRequests[0].Method);
         Assert.Equal("/v1/primary_ips/21", new Uri(_handler.RecordedRequests[0].Uri).PathAndQuery);
+    }
+
+    [Fact]
+    public async Task HetznerDetachedAssignmentRejectsMismatchedPrimaryIpBeforeMutation()
+    {
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":99,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"unassigned","assignee_id":null}}""");
+
+        await Assert.ThrowsAsync<ProviderApiException>(() =>
+            CreateHetznerClient().RequiresOfflineAssignmentAsync("21", "192.0.2.21", "22"));
+
+        Assert.Single(_handler.RecordedRequests);
+        Assert.Equal(HttpMethod.Get, _handler.RecordedRequests[0].Method);
+    }
+
+    [Fact]
+    public async Task HetznerAssignmentRejectsMismatchedPrimaryIpBeforeMutation()
+    {
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":99,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"unassigned","assignee_id":null}}""");
+
+        await Assert.ThrowsAsync<ProviderApiException>(() =>
+            CreateHetznerClient().AssignRetainedAddressAsync("21", "22"));
+
+        Assert.Single(_handler.RecordedRequests);
+        Assert.Equal(HttpMethod.Get, _handler.RecordedRequests[0].Method);
     }
 
     [Fact]
