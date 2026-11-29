@@ -146,7 +146,8 @@ public sealed class RuntimeCollector(AgentConfig config, IProcessRunner processR
             using var document = JsonDocument.Parse(line.AsMemory(jsonStart));
             var root = document.RootElement;
             if (!root.TryGetProperty("logger", out var logger) ||
-                !string.Equals(logger.GetString(), "http.log.access", StringComparison.Ordinal))
+                logger.ValueKind != JsonValueKind.String ||
+                !IsCaddyAccessLogger(logger.GetString()))
             {
                 return false;
             }
@@ -178,6 +179,10 @@ public sealed class RuntimeCollector(AgentConfig config, IProcessRunner processR
             return false;
         }
     }
+
+    private static bool IsCaddyAccessLogger(string? logger) =>
+        string.Equals(logger, "http.log.access", StringComparison.Ordinal) ||
+        logger?.StartsWith("http.log.access.", StringComparison.Ordinal) == true;
 
     private static string? NormalizeHostname(string hostname)
     {
