@@ -291,6 +291,13 @@ public sealed class EnvironmentSleepPolicyService(
         var keepAwake = keepAwakeMinutes ?? DefaultKeepAwakeMinutes;
         if (keepAwake is < 30 or > 1_440)
             throw InvalidPolicy("keepAwakeMinutes must be between 30 and 1440.");
+        if (env.DeletionStatus is not null ||
+            (env.ApplicationId is not null && await db.Applications.AnyAsync(x =>
+                x.Id == env.ApplicationId && x.DeletionStatus != null, ct)))
+        {
+            throw new EnvironmentSleepException("app_deleting",
+                "The environment or application is being deleted.");
+        }
 
         var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(x => x.EnvironmentId == env.Id, ct);
         var currentWake = await db.EnvironmentPowerOperations

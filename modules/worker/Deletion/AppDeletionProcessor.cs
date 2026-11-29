@@ -57,7 +57,8 @@ public sealed class AppDeletionProcessor(
                      x.Status == EnvironmentPowerOperationStatuses.Running ||
                      x.Status == EnvironmentPowerOperationStatuses.Cancelling), ct))
                 {
-                    throw new InvalidOperationException("An active environment power operation must finish before deletion.");
+                    throw new DeletionDeferredException(
+                        "Deletion is waiting for active environment power work to finish; retrying.");
                 }
                 var databaseBlocker = await DatabaseLifecycleGuards.AppDeletionBlockerAsync(db, app.Id, ct, allowManagedServerDeletion: true);
                 if (databaseBlocker is not null) { throw new InvalidOperationException(databaseBlocker); }
@@ -137,7 +138,7 @@ public sealed class AppDeletionProcessor(
                 db.Apps.Remove(app);
                 await db.SaveChangesAsync(ct);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not DeletionDeferredException)
             {
                 logger.LogError(ex, "Deletion failed for application {AppId}", app.Id);
                 // Roll back local deletes while retaining all resource identities for retry.
@@ -161,6 +162,27 @@ public sealed class AppDeletionProcessor(
                     {
                         failedApplication.DeletionStatus = "failed";
                         failedApplication.DeletionError = failed.DeletionError;
+                    }
+                }
+                await db.SaveChangesAsync(ct);
+                return true;
+            }
+            catch (DeletionDeferredException ex)
+            {
+                logger.LogInformation("Application deletion for {AppId} is deferred: {Reason}", app.Id, ex.Message);
+                await transaction.RollbackAsync(ct);
+                await transaction.DisposeAsync();
+                db.ChangeTracker.Clear();
+                var deferred = await db.Apps.SingleAsync(x => x.Id == app.Id, ct);
+                deferred.DeletionStatus = "queued";
+                deferred.DeletionError = ex.Message;
+                if (deferred.ApplicationId is not null)
+                {
+                    var parent = await db.Applications.SingleOrDefaultAsync(x => x.Id == deferred.ApplicationId, ct);
+                    if (parent?.DeletionStatus is not null)
+                    {
+                        parent.DeletionStatus = "queued";
+                        parent.DeletionError = ex.Message;
                     }
                 }
                 await db.SaveChangesAsync(ct);
@@ -220,22 +242,7 @@ public sealed class AppDeletionProcessor(
                 await (accountClients ?? throw new InvalidOperationException("Account client resolution is unavailable."))
                     .CreateAsync(app.OrganizationId, target.AccountId, ct);
             if (client.Provider != target.Provider) { throw new InvalidOperationException("Registered provider type does not match its account."); }
-            var organization = await db.Organizations.AsNoTracking().SingleAsync(x => x.Id == app.OrganizationId, ct);
-            var serverName = ManagedServerName.ForApp(organization.Slug, app.Slug);
-            await RetryBillableCleanupAsync(
-                $"provider server {target.Id}",
-                async () =>
-                {
-                    await client.DeleteServerAsync(target.Id, ct);
-                    var found = await client.FindServerAsync(serverName, ct);
-                    if (found is not null)
-                    {
-                        if (found.Id != target.Id)
-                            throw new InvalidOperationException("A different provider server now owns the environment name.");
-                        throw new InvalidOperationException("The provider server is still present after deletion.");
-                    }
-                },
-                ct);
+            await DeleteServerAndConfirmAbsentAsync(client, target.Id, ct);
         }
 
         foreach (var domain in domains)
@@ -399,6 +406,73 @@ public sealed class AppDeletionProcessor(
         return client;
     }
 
+    private async Task DeleteServerAndConfirmAbsentAsync(
+        IVpsProviderClient client, string serverId, CancellationToken ct)
+    {
+        ProviderServerStatus status;
+        try
+        {
+            status = await client.GetServerStatusAsync(serverId, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Provider status for server {ServerId} could not be verified.", serverId);
+            throw new DeletionDeferredException(
+                $"Deletion is waiting for provider server {serverId} status verification; recovery resources are retained.");
+        }
+
+        if (IsConfirmedServerAbsence(status, serverId))
+            return;
+        if (status.Id != serverId || string.IsNullOrWhiteSpace(status.Status))
+        {
+            throw new DeletionDeferredException(
+                $"Deletion is waiting for provider server {serverId} status verification; recovery resources are retained.");
+        }
+
+        try
+        {
+            await client.DeleteServerAsync(serverId, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Provider server {ServerId} deletion is pending confirmation.", serverId);
+        }
+
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            try
+            {
+                status = await client.GetServerStatusAsync(serverId, ct);
+                if (IsConfirmedServerAbsence(status, serverId))
+                    return;
+                if (status.Id != serverId || string.IsNullOrWhiteSpace(status.Status))
+                {
+                    throw new DeletionDeferredException(
+                        $"Deletion is waiting for provider server {serverId} absence confirmation; recovery resources are retained.");
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (DeletionDeferredException) { throw; }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "Provider status for server {ServerId} remains unconfirmed.", serverId);
+            }
+
+            if (attempt < 5)
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
+        }
+
+        throw new DeletionDeferredException(
+            $"Deletion is waiting for provider server {serverId} absence confirmation; recovery resources are retained.");
+    }
+
+    private static bool IsConfirmedServerAbsence(ProviderServerStatus status, string serverId) =>
+        status.Id == serverId &&
+        string.Equals(status.Status, "not_found", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(status.RawStatus, "404", StringComparison.Ordinal);
+
     private static void VerifySnapshotOwnership(
         ProviderSnapshot snapshot, IReadOnlyDictionary<string, string> labels, CloudProvider provider)
     {
@@ -444,4 +518,6 @@ public sealed class AppDeletionProcessor(
     {
         public IReadOnlyList<string> Resources { get; } = resources;
     }
+
+    private sealed class DeletionDeferredException(string message) : Exception(message) { }
 }

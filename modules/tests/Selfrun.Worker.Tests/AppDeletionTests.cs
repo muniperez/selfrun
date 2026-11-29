@@ -516,8 +516,10 @@ public sealed class AppDeletionTests
         Assert.Empty(await db.Apps.ToListAsync());
     }
 
-    [Fact]
-    public async Task VmDeleteFailurePreservesSnapshotAndAddress()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnconfirmedVmDeletionPreservesSnapshotAndAddress(bool deleteFails)
     {
         await using var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
@@ -577,7 +579,11 @@ public sealed class AppDeletionTests
         });
         await db.SaveChangesAsync();
 
-        var provider = new FakeProvider { DeleteFailures = 3 };
+        var provider = new FakeProvider
+        {
+            DeleteFailures = deleteFails ? 3 : 0,
+            ServerStatusOverride = new ProviderServerStatus("vm-failure-id", "deleting", RawStatus: "deleting")
+        };
         provider.Snapshots["vm-failure-image"] = new Dictionary<string, string>
         {
             ["managed-by"] = "selfrun",
@@ -589,7 +595,15 @@ public sealed class AppDeletionTests
             NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
 
         Assert.True(await processor.ProcessNextAsync(default));
-        Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Equal("queued", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Contains("provider server vm-failure-id", (await db.Apps.SingleAsync()).DeletionError);
+        if (deleteFails)
+            Assert.Empty(provider.Deleted);
+        else
+            Assert.Equal(["vm-failure-id"], provider.Deleted);
+        Assert.Equal(6, provider.ServerStatusChecks.Count);
+        Assert.All(provider.ServerStatusChecks, status => Assert.Equal("vm-failure-id", status.Id));
+        Assert.Empty(provider.Lookups);
         Assert.Single(await db.ServerInstances.ToListAsync());
         Assert.Single(await db.EnvironmentSnapshots.ToListAsync());
         Assert.Single(await db.EnvironmentRetainedAddresses.ToListAsync());
@@ -731,7 +745,8 @@ public sealed class AppDeletionTests
         var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
             NullLogger<AppDeletionProcessor>.Instance);
         Assert.True(await processor.ProcessNextAsync(default));
-        Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Equal("queued", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Contains("active environment power work", (await db.Apps.SingleAsync()).DeletionError);
         Assert.Empty(provider.Deleted);
         Assert.Single(await db.ServerInstances.ToListAsync());
         Assert.Single(await db.EnvironmentPowerOperations.ToListAsync());
@@ -793,6 +808,8 @@ public sealed class AppDeletionTests
         public int SnapshotFailures { get; set; }
         public int AddressFailures { get; set; }
         public int DeleteFailures { get; set; }
+        public ProviderServerStatus? ServerStatusOverride { get; set; }
+        public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
         public bool FailLookup { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
@@ -814,7 +831,20 @@ public sealed class AppDeletionTests
             return Task.FromResult(FoundServer);
         }
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
+        {
+            if (ServerStatusOverride is { } overridden)
+            {
+                var observed = overridden with { Id = id };
+                ServerStatusChecks.Add(observed);
+                return Task.FromResult(observed);
+            }
+            var status = Deleted.Contains(id)
+                ? new ProviderServerStatus(id, "not_found", RawStatus: "404")
+                : new ProviderServerStatus(id, "running", IsRunning: true, RawStatus: "running");
+            ServerStatusChecks.Add(status);
+            return Task.FromResult(status);
+        }
         public Task PowerOffAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
         public Task PowerOnAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
         public Task<ProviderSnapshot> CreateSnapshotAsync(string serverId, string description,

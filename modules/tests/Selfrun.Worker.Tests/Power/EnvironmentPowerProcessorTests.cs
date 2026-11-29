@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Api.Auth;
 using Selfrun.Api.Services;
+using Selfrun.Common.Auth;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Common;
@@ -445,6 +446,28 @@ public sealed class EnvironmentPowerProcessorTests
             : await retry.RequestApplicationDeletionAsync(retryPrincipal, application.Id, "app", default);
         Assert.Null(retryResult);
         Assert.Equal("queued", (await retryDb.Apps.SingleAsync()).DeletionStatus);
+
+        fixture.Db.ChangeTracker.Clear();
+        var preparations = new DeploymentPreparationService(fixture.Db,
+            new DeploymentLifecycleService(new IdGenerator(), TimeProvider.System), TimeProvider.System);
+        var wakePolicy = new EnvironmentSleepPolicyService(
+            fixture.Db,
+            new IdGenerator(),
+            TimeProvider.System,
+            null!,
+            null!,
+            null!,
+            null!,
+            Options.Create(new ManagedDomainOptions()),
+            Options.Create(new CloudflareOptions()));
+        var wakeActor = new ActorIdentity("api_key", null, "key", application.OrganizationId, new HashSet<string>());
+        var wakeError = await Assert.ThrowsAsync<EnvironmentSleepException>(() =>
+            preparations.LockedAsync(app.Id, async () =>
+            {
+                var latest = await fixture.Db.Apps.SingleAsync(x => x.Id == app.Id);
+                return await wakePolicy.RequestWakeAsync(latest, wakeActor, null, default);
+            }, default));
+        Assert.Equal("app_deleting", wakeError.Code);
     }
 
     private static AppDeletionService CreateDeletionService(Selfrun.Common.Data.SelfrunDbContext db)
