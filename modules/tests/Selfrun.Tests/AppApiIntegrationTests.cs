@@ -16,6 +16,7 @@ using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Extensibility;
+using Selfrun.Common.Providers.Models;
 using Selfrun.Api.Services;
 using Selfrun.Common.Services;
 
@@ -168,6 +169,20 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow
             });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_address_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-address",
+                IpAddress = "192.0.2.10",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
             await db.SaveChangesAsync();
         }
 
@@ -180,42 +195,78 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal("retained", retained.Sleep!.AddressMode);
         Assert.Null(retained.Sleep.RetainedAddress);
         Assert.Null(retained.Sleep.Policy.SleepAfterMinutes);
-        Assert.True(retained.Sleep.Eligible);
-        Assert.Null(retained.Sleep.IneligibleReason);
+        Assert.True(retained.Sleep.PolicyEligible);
+        Assert.Null(retained.Sleep.PolicyIneligibleReason);
+        Assert.False(retained.Sleep.ManualSleepReady);
+        Assert.Contains("retained address", retained.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        await using (var capabilityScope = _factory.Services.CreateAsyncScope())
+        {
+            Assert.IsType<SnapshotTestProviderRegistry>(
+                capabilityScope.ServiceProvider.GetRequiredService<IVpsProviderRegistry>()).SupportsSnapshots = false;
+        }
+        var unsupported = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(unsupported.Sleep!.PolicyEligible);
+        Assert.Contains("snapshots", unsupported.Sleep.PolicyIneligibleReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.False(unsupported.Sleep.ManualSleepReady);
+        var unsupportedEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.Conflict, unsupportedEnable.StatusCode);
+
+        await using (var capabilityScope = _factory.Services.CreateAsyncScope())
+        {
+            Assert.IsType<SnapshotTestProviderRegistry>(
+                capabilityScope.ServiceProvider.GetRequiredService<IVpsProviderRegistry>()).SupportsSnapshots = true;
+            var db = capabilityScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var key = await db.ApiKeys.SingleAsync(x => x.OrganizationId == seed.OrganizationId);
+            key.ScopesJson = JsonSerializer.Serialize(new[] { ApiKeyScopes.AppsRead, ApiKeyScopes.DeploymentsCreate });
+            await db.SaveChangesAsync();
+        }
+        var unauthorizedEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.Forbidden, unauthorizedEnable.StatusCode);
+        await using (var authorizationScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = authorizationScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var key = await db.ApiKeys.SingleAsync(x => x.OrganizationId == seed.OrganizationId);
+            key.ScopesJson = JsonSerializer.Serialize(new[]
+            {
+                ApiKeyScopes.AppsRead, ApiKeyScopes.AppsWrite, ApiKeyScopes.DeploymentsCreate, ApiKeyScopes.DeploymentsRead
+            });
+            await db.SaveChangesAsync();
+        }
 
         var customEnable = await client.PatchAsync(url, JsonContent.Create(new
         {
             sleep = new { policy = new { enabled = true, revision = 0 } }
         }));
-        Assert.Equal(HttpStatusCode.Conflict, customEnable.StatusCode);
-        Assert.Contains("address_reservation_failed", await customEnable.Content.ReadAsStringAsync());
+        Assert.True(customEnable.StatusCode == HttpStatusCode.OK, await customEnable.Content.ReadAsStringAsync());
+        var enabledRetained = (await customEnable.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
+        Assert.Equal(120, enabledRetained.Sleep!.Policy.SleepAfterMinutes);
+        Assert.Equal("retained", enabledRetained.Sleep.AddressMode);
+        Assert.NotNull(enabledRetained.Sleep.RetainedAddress);
+        Assert.Equal("203.0.113.60", enabledRetained.Sleep.RetainedAddress!.Ipv4);
+        Assert.Equal("assigned", enabledRetained.Sleep.RetainedAddress.State);
+        Assert.True(enabledRetained.Sleep.ManualSleepReady);
+        Assert.Null(enabledRetained.Sleep.ManualSleepIneligibleReason);
 
         await using (var reservationVerifyScope = _factory.Services.CreateAsyncScope())
         {
             var db = reservationVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-            var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(x => x.EnvironmentId == seed.AppId);
-            Assert.Null(settings);
-            Assert.False(await db.EnvironmentRetainedAddresses.AnyAsync(x => x.EnvironmentId == seed.AppId));
+            var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal(120, settings.SleepAfterMinutes);
+            Assert.Equal(1, settings.Revision);
+            var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal("203.0.113.60", address.Ipv4);
+            Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+            var server = await db.ServerInstances.SingleAsync(x => x.AppId == seed.AppId && x.Status == "active");
+            Assert.Equal("203.0.113.60", server.IpAddress);
         }
 
-        await using (var scope = _factory.Services.CreateAsyncScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-            db.Domains.Remove(await db.Domains.SingleAsync(x => x.Id == "sleep_custom_domain"));
-            await db.SaveChangesAsync();
-        }
-        var dynamicEnable = await client.PatchAsync(url, JsonContent.Create(new
-        {
-            sleep = new { policy = new { enabled = true, revision = 0 } }
-        }));
-        Assert.True(dynamicEnable.StatusCode == HttpStatusCode.OK, await dynamicEnable.Content.ReadAsStringAsync());
-        var dynamicEnvironment = (await dynamicEnable.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
-        Assert.Equal("dynamic", dynamicEnvironment.Sleep!.AddressMode);
-        Assert.Null(dynamicEnvironment.Sleep.RetainedAddress);
-        Assert.Equal(120, dynamicEnvironment.Sleep.Policy.SleepAfterMinutes);
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        Assert.False(await verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>()
-            .EnvironmentRetainedAddresses.AnyAsync(x => x.EnvironmentId == seed.AppId));
     }
 
     [Fact]
@@ -1428,13 +1479,59 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 services.AddSingleton<ISecretStore, FixtureSecretStore>();
                 services.RemoveAll<IVpsProviderRegistry>();
                 services.AddSingleton<IVpsProviderRegistry, SnapshotTestProviderRegistry>();
+                services.RemoveAll<ProviderAccountClientFactory>();
+                services.AddSingleton<ProviderAccountClientFactory, FakeAddressProviderAccountFactory>();
             });
         }
+    }
+
+    private sealed class FakeAddressProviderAccountFactory()
+        : ProviderAccountClientFactory(null!, null!, null!, null!, null!, null!, null!)
+    {
+        public override Task<IVpsProviderClient> CreateAsync(
+            string organizationId,
+            string providerAccountId,
+            CancellationToken ct,
+            bool allowDisabled = true) =>
+            Task.FromResult<IVpsProviderClient>(new FakeAddressProvider());
+    }
+
+    private sealed class FakeAddressProvider : IVpsProviderClient, IVpsProviderAddressClient
+    {
+        public CloudProvider Provider => CloudProvider.Hetzner;
+
+        public Task<ProviderServerInfo?> FindServerAsync(string serverName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<ProviderServerInfo?>(null);
+
+        public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ProviderRetainedAddress("fake-address-id", "203.0.113.60", "nbg1", "nbg1-dc3"));
+
+        public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<ProviderRetainedAddress?>(new ProviderRetainedAddress(addressId, "203.0.113.60", "nbg1", "nbg1-dc3"));
+
+        public Task EnsureSurvivesServerDeletionAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class SnapshotTestProviderRegistry : IVpsProviderRegistry
     {
         private readonly IVpsProviderRegistry _inner = VpsProviderRegistry.CreateDefault();
+        public bool SupportsSnapshots { get; set; } = true;
 
         public IReadOnlyList<ProviderDescriptor> GetAll() => _inner.GetAll();
         public IReadOnlyList<ProviderDescriptor> GetSupported() => _inner.GetSupported();
@@ -1442,7 +1539,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         {
             if (_inner.TryGet(provider, out var inner))
             {
-                registration = new SnapshotTestProviderRegistration(inner);
+                registration = new SnapshotTestProviderRegistration(inner, this);
                 return true;
             }
             registration = null!;
@@ -1452,7 +1549,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         {
             if (_inner.TryGetByWireType(wireType, out var inner))
             {
-                registration = new SnapshotTestProviderRegistration(inner);
+                registration = new SnapshotTestProviderRegistration(inner, this);
                 return true;
             }
             registration = null!;
@@ -1461,19 +1558,21 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public bool IsSupported(CloudProvider provider) => _inner.IsSupported(provider);
         public bool IsSupported(string wireType) => _inner.IsSupported(wireType);
         public IVpsProviderRegistration GetRequired(CloudProvider provider) =>
-            new SnapshotTestProviderRegistration(_inner.GetRequired(provider));
+            new SnapshotTestProviderRegistration(_inner.GetRequired(provider), this);
         public IVpsProviderRegistration GetRequiredByWireType(string wireType) =>
-            new SnapshotTestProviderRegistration(_inner.GetRequiredByWireType(wireType));
+            new SnapshotTestProviderRegistration(_inner.GetRequiredByWireType(wireType), this);
         public bool TryParseBuiltIn(string wireType, out CloudProvider provider) =>
             _inner.TryParseBuiltIn(wireType, out provider);
         public string GetWireType(CloudProvider provider) => _inner.GetWireType(provider);
     }
 
-    private sealed class SnapshotTestProviderRegistration(IVpsProviderRegistration inner) : IVpsProviderRegistration
+    private sealed class SnapshotTestProviderRegistration(
+        IVpsProviderRegistration inner,
+        SnapshotTestProviderRegistry owner) : IVpsProviderRegistration
     {
         public ProviderDescriptor Descriptor => inner.Descriptor with
         {
-            Capabilities = inner.Descriptor.Capabilities with { SupportsSnapshots = true }
+            Capabilities = inner.Descriptor.Capabilities with { SupportsSnapshots = owner.SupportsSnapshots }
         };
         public IProviderErrorClassifier ErrorClassifier => inner.ErrorClassifier;
         public bool IsEnabledByOptions => inner.IsEnabledByOptions;

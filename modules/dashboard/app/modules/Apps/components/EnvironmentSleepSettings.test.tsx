@@ -44,8 +44,10 @@ function environment(overrides: Partial<ApplicationEnvironment> = {}): Applicati
       lastHttpRequestAt: null,
       keepAwakeUntil: null,
       sleepsAt: null,
-      eligible: true,
-      ineligibleReason: null,
+      policyEligible: true,
+      policyIneligibleReason: null,
+      manualSleepReady: true,
+      manualSleepIneligibleReason: null,
       addressMode: "dynamic",
       retainedAddress: null,
       snapshot: null,
@@ -117,8 +119,10 @@ describe("EnvironmentSleepSettings", () => {
     renderSettings(environment({
       sleep: {
         ...environment().sleep!,
-        eligible: true,
-        ineligibleReason: null,
+        policyEligible: true,
+        policyIneligibleReason: null,
+        manualSleepReady: false,
+        manualSleepIneligibleReason: "Reserve and assign the retained address before sleeping this environment.",
         addressMode: "retained",
         retainedAddress: null,
       },
@@ -139,8 +143,10 @@ describe("EnvironmentSleepSettings", () => {
     const env = environment({
       sleep: {
         ...environment().sleep!,
-        eligible: false,
-        ineligibleReason: "Provider snapshots are unavailable.",
+        policyEligible: false,
+        policyIneligibleReason: "Provider snapshots are unavailable.",
+        manualSleepReady: false,
+        manualSleepIneligibleReason: "Provider snapshots are unavailable.",
         addressMode: "retained",
         retainedAddress: { ipv4: "203.0.113.20", state: "assigned", previousIpv4: "203.0.113.10" },
       },

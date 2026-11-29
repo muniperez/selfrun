@@ -49,7 +49,8 @@ public sealed class EnvironmentSleepPolicyService(
             .Where(x => x.EnvironmentId == environmentId && x.State != EnvironmentRetainedAddressStates.Released)
             .SingleOrDefaultAsync(ct);
         var mode = GetAddressMode(domains, retainedAddress);
-        var eligibility = await GetEligibilityAsync(env, mode, checkSleepReadiness: false, ct);
+        var policyEligibility = await GetEligibilityAsync(env, mode, checkSleepReadiness: false, ct);
+        var manualSleepReadiness = await GetEligibilityAsync(env, mode, checkSleepReadiness: true, ct);
         var state = settings?.PowerState ?? EnvironmentPowerStates.Awake;
         var stateChangedAt = settings?.StateChangedAt ?? env.CreatedAt;
         var lastActivityAt = settings?.LastActivityAt;
@@ -84,8 +85,10 @@ public sealed class EnvironmentSleepPolicyService(
             settings?.LastHttpRequestAt,
             settings?.KeepAwakeUntil,
             sleepsAt,
-            eligibility.IsEligible,
-            eligibility.Reason,
+            policyEligibility.IsEligible,
+            policyEligibility.IsEligible ? null : EligibilityMessage(policyEligibility.Reason ?? "environment_ineligible"),
+            manualSleepReadiness.IsEligible,
+            manualSleepReadiness.IsEligible ? null : EligibilityMessage(manualSleepReadiness.Reason ?? "environment_ineligible"),
             mode,
             retainedAddress is null ? null : new EnvironmentRetainedAddressResponse(
                 retainedAddress.Ipv4, retainedAddress.State, retainedAddress.PreviousIpv4),

@@ -73,7 +73,8 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
   const inProgress = pendingState === "sleeping" || pendingState === "waking" || Boolean(activeOperation);
   const failed = pendingState === "sleep_failed" || pendingState === "wake_failed";
   const enabled = sleep.policy.sleepAfterMinutes !== null;
-  const ineligible = !sleep.eligible;
+  const manualSleepReady = sleep.manualSleepReady;
+  const manualSleepIneligibleReason = sleep.manualSleepIneligibleReason;
 
   async function runAction(action: "sleep" | "wake" | "keep-awake") {
     setBusy(true);
@@ -117,8 +118,8 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
           {inProgress && operation?.step ? (
             <p className="mt-1 text-xs text-muted-foreground">Current step: {humanize(operation.step)}.</p>
           ) : null}
-          {ineligible && pendingState === "awake" ? (
-            <p className="mt-1 text-xs text-muted-foreground">Sleep unavailable: {sleep.ineligibleReason ?? "this environment is not eligible."}</p>
+          {!manualSleepReady && pendingState === "awake" ? (
+            <p className="mt-1 text-xs text-muted-foreground">Sleep unavailable: {manualSleepIneligibleReason ?? "the environment is not ready to sleep."}</p>
           ) : null}
         </div>
 
@@ -139,7 +140,7 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
                   Keep awake
                 </Button>
               ) : null}
-              <Button type="button" variant="outline" disabled={busy || ineligible || inProgress} onClick={() => { setError(null); setDialog("sleep"); }}>
+              <Button type="button" variant="outline" disabled={busy || !manualSleepReady || inProgress} onClick={() => { setError(null); setDialog("sleep"); }}>
                 Sleep now
               </Button>
             </>
@@ -190,7 +191,11 @@ function statusDescription(sleep: EnvironmentSleep, now: number, operation: Envi
   }
   if (sleep.state === "sleep_failed" || sleep.state === "wake_failed") return "Environment power operation failed.";
   if (sleep.policy.sleepAfterMinutes === null) return "Awake · sleep is disabled.";
-  if (!sleep.eligible || !sleep.sleepsAt) return "Sleep is enabled · waiting for eligibility.";
+  if (!sleep.manualSleepReady || !sleep.sleepsAt) {
+    return sleep.manualSleepIneligibleReason
+      ? `Sleep is enabled · waiting: ${sleep.manualSleepIneligibleReason}`
+      : "Sleep is enabled · waiting for readiness.";
+  }
   const remaining = Date.parse(sleep.sleepsAt) - now;
   return `Sleeps in about ${formatRemaining(remaining)} · keep awake extends the timer by 4 hours.`;
 }

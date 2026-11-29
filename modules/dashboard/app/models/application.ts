@@ -59,8 +59,10 @@ export type EnvironmentSleep = {
   lastHttpRequestAt: string | null;
   keepAwakeUntil: string | null;
   sleepsAt: string | null;
-  eligible: boolean;
-  ineligibleReason: string | null;
+  policyEligible: boolean;
+  policyIneligibleReason: string | null;
+  manualSleepReady: boolean;
+  manualSleepIneligibleReason: string | null;
   addressMode: "dynamic" | "retained" | string;
   retainedAddress: { ipv4: string; state: string; previousIpv4: string | null } | null;
   snapshot: { createdAt: string; sizeGb: number | null; pendingPurge: boolean } | null;
