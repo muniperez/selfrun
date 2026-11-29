@@ -79,6 +79,15 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
     }
 
     [Fact]
+    public void BuildWakeCloudInitQuotesConfiguredSshPublicKey()
+    {
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAA comment: #", "echo enrolled");
+
+        Assert.Contains("      - 'ssh-ed25519 AAA comment: #'", cloudInit);
+    }
+
+    [Fact]
     public async Task ReusesExistingServerWhenPresentInDb()
     {
         var (org, app) = await _harness.SeedOrgAndAppAsync("reuse");

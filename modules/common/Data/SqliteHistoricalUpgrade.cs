@@ -12,28 +12,34 @@ internal static class SqliteHistoricalUpgrade
     private const string SourceFingerprint = "F9550969B6E4E82FF4819CE56F5DC0B5228B7585C29EE444469F7804D31DC76F";
     // Exact sqlite_schema emitted by the previous API binary at coordinator base 85f1932.
     private const string CoordinatorBaseRuntimeFingerprint = "EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1";
+    // Exact sqlite_schema emitted by the #432 API binary at coordinator base 14bee23.
+    private const string CoordinatorRetryScheduleRuntimeFingerprint = "D3F01D6AF16D25896AC7C854EEC48C454E747AFE28B6CA6B87351064E7A192F8";
+    // Exact sqlite_schema emitted by the #431 API binary at f78e4bc, based on #432.
+    private const string CoordinatorRetainedAddressRecoveryRuntimeFingerprint = "1C05A4C56A3F0285B12EA8A7245733D28253CAA3FB9D5B2D06266AED15155DD1";
     // Exact SQLite schemas emitted by the tagged workspace-bearing release and integrated predecessors.
     private const string ReleasedRuntimeFingerprint = "F7400C688D72C482635EFBA98322B66C86557F875B96B789537317F8F89C65DC";
     private const string ReleasedWorkspaceFingerprint = "A4641789575D4026DCE7B3F723AE83934BA2767A06B7D05C8A1C405CFD61C9F2";
-    private const string DeletionRuntimeFingerprint = "D3F01D6AF16D25896AC7C854EEC48C454E747AFE28B6CA6B87351064E7A192F8";
-    private const string RecoveryRuntimeFingerprint = "1C05A4C56A3F0285B12EA8A7245733D28253CAA3FB9D5B2D06266AED15155DD1";
 
     internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) => Fingerprint(schema) == SourceFingerprint;
 
     internal static bool IsCoordinatorBaseRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
         Fingerprint(schema) == CoordinatorBaseRuntimeFingerprint;
 
+    internal static bool IsCoordinatorRetryScheduleRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorRetryScheduleRuntimeFingerprint;
+
+    internal static bool IsCoordinatorRetainedAddressRecoveryRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorRetainedAddressRecoveryRuntimeFingerprint;
+
+    internal static bool IsPreRestoreRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        IsCoordinatorRetryScheduleRuntimeSchema(schema) ||
+        IsCoordinatorRetainedAddressRecoveryRuntimeSchema(schema);
+
     internal static bool IsReleasedRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
         Fingerprint(schema) == ReleasedRuntimeFingerprint;
 
     internal static bool IsReleasedWorkspaceSchema(IReadOnlyList<SchemaObject> schema) =>
         Fingerprint(schema) == ReleasedWorkspaceFingerprint;
-
-    internal static bool IsPreRestoreRuntimeSchema(IReadOnlyList<SchemaObject> schema)
-    {
-        var fingerprint = Fingerprint(schema);
-        return fingerprint == DeletionRuntimeFingerprint || fingerprint == RecoveryRuntimeFingerprint;
-    }
 
     internal static bool IsReleasedWorkspaceObject(SchemaObject entry) =>
         entry.TableName.StartsWith("development_workspace", StringComparison.Ordinal);

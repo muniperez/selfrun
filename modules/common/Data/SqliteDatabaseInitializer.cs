@@ -19,17 +19,7 @@ public static class SqliteDatabaseInitializer
         await reference.OpenAsync(cancellationToken);
         await ExecuteAsync(reference, null, script, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
-        var recoveryPrerequisite = await ReadRecoveryPrerequisiteAsync(script, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
-        var beforeRetry = await ReadSchemaWithoutColumnsAsync(script,
-            [("apps", "deletion_next_attempt_at")], cancellationToken);
-        var beforeRetryAndRecovery = await ReadSchemaWithoutColumnsAsync(script,
-            [
-                ("apps", "deletion_next_attempt_at"),
-                ("environment_retained_addresses", "allocation_intent_id"),
-                ("environment_retained_addresses", "last_error_code"),
-                ("environment_retained_addresses", "last_error_message")
-            ], cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
         var historySchema = (await ReadSchemaAsync(reference, null, cancellationToken))
             .Single(entry => entry.Name == "__EFMigrationsHistory");
@@ -82,9 +72,7 @@ public static class SqliteDatabaseInitializer
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
                         connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
-                         SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual) ||
-                         actual.SequenceEqual(beforeRetryAndRecovery) || actual.SequenceEqual(beforeRetry) ||
-                         actual.SequenceEqual(recoveryPrerequisite))
+                         SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
@@ -93,10 +81,9 @@ public static class SqliteDatabaseInitializer
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
-                        "immediately before environment power persistence, the SQLite runtime schema immediately before " +
-                        "AppDeletionRetryScheduling (including before retained-address recovery metadata), the exact SQLite " +
-                        "runtime schemas from the tagged workspace-bearing release, coordinator base 85f1932 and the " +
-                        "integrated deletion/recovery predecessors, and the Selfrun SQLite schema based on source feb8073.");
+                        "immediately before environment power persistence; exact runtime schemas from coordinator bases " +
+                        "85f1932, 14bee235, and f78e4bc and the tagged workspace-bearing release; and the Selfrun SQLite " +
+                        "schema based on source feb8073.");
 
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -160,22 +147,6 @@ public static class SqliteDatabaseInitializer
         return await ReadSchemaAsync(previous, null, cancellationToken);
     }
 
-    private static async Task<List<SchemaObject>> ReadSchemaWithoutColumnsAsync(
-        string currentSchemaScript, IReadOnlyList<(string Table, string Column)> removedColumns,
-        CancellationToken cancellationToken)
-    {
-        await using var previous = new SqliteConnection("Data Source=:memory:");
-        await previous.OpenAsync(cancellationToken);
-        await ExecuteAsync(previous, null, currentSchemaScript, cancellationToken);
-        foreach (var (table, column) in removedColumns)
-        {
-            if (await HasColumnAsync(previous, table, column, cancellationToken))
-                await ExecuteAsync(previous, null,
-                    $"ALTER TABLE {QuoteIdentifier(table)} DROP COLUMN {QuoteIdentifier(column)};", cancellationToken);
-        }
-        return await ReadSchemaAsync(previous, null, cancellationToken);
-    }
-
     private static async Task<bool> HasColumnAsync(
         SqliteConnection connection, string table, string column, CancellationToken cancellationToken)
     {
@@ -206,20 +177,6 @@ public static class SqliteDatabaseInitializer
         while (await reader.ReadAsync(cancellationToken))
             schema.Add(new(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
         return schema;
-    }
-
-    private static async Task<List<SchemaObject>> ReadRecoveryPrerequisiteAsync(
-        string currentSchemaScript, CancellationToken cancellationToken)
-    {
-        await using var previous = new SqliteConnection("Data Source=:memory:");
-        await previous.OpenAsync(cancellationToken);
-        await ExecuteAsync(previous, null, currentSchemaScript, cancellationToken);
-        await ExecuteAsync(previous, null, """
-            ALTER TABLE environment_retained_addresses DROP COLUMN allocation_intent_id;
-            ALTER TABLE environment_retained_addresses DROP COLUMN last_error_code;
-            ALTER TABLE environment_retained_addresses DROP COLUMN last_error_message;
-            """, cancellationToken);
-        return await ReadSchemaAsync(previous, null, cancellationToken);
     }
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);

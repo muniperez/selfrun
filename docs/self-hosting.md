@@ -69,25 +69,33 @@ database. Repeating initialization, or opening a database created by
 `EnsureCreated` with the same current model, preserves existing rows and does
 not rerun seeds.
 
-The supported populated upgrade prerequisite is the **complete SQLite
-`EnsureCreated` schema from source revision
-`feb807325b371d813ffb2613135a16da2426f220`**, before T30 identity/session changes.
-That revision's `modules/tests/Selfrun.Tests/SqliteTestHarness.cs` uses the
-actual SQLite runtime model with EF Core 10.0.5. The regression fixture
-`modules/tests/Selfrun.Tests/Fixtures/Sqlite-feb8073.sql` freezes its full
-provider-generated schema. This is a verified source prerequisite, not a
-published SQLite server release or a hand-created subset of tables.
+Supported populated upgrade prerequisites are the exact SQLite runtime
+schemas emitted by the Selfrun API binaries at source revisions
+`85f1932619ff0812d342f203a22ceb17830de5e3`, `14bee235cdb6a87965a052e60859d7c1b50608d4`,
+`f78e4bcf9b9300ca9570827d85429fe4e221343e`, and the tagged workspace-bearing
+release at `7502b06e5f8d378d61245075edbb7d9bc6944e52`, plus the complete
+SQLite `EnsureCreated` schema from `feb807325b371d813ffb2613135a16da2426f220`
+before T30 identity/session changes. Each runtime schema is recognized by its
+full provider-generated `sqlite_schema` fingerprint; generated partial
+combinations of columns are not accepted as historical prerequisites. The
+`feb8073` regression fixture at
+`modules/tests/Selfrun.Tests/Fixtures/Sqlite-feb8073.sql` freezes its complete
+provider-generated schema.
 
-The upgrade recognizes that exact table/index schema and runs explicit
-conversions in a single writer transaction. It preserves internal user and
-organization IDs, memberships, API/runtime credential hashes, applications,
-environments, secrets and deployment children. It adds current tables and
-seeds only newly introduced tables, initializes SSH selection as `none`, and
-backfills deployment numbers by organization and UTC day with timestamp/ID
-ordering. As required by T30, it retires `firebase_uid`, leaves new Kratos
-bindings null, and does not recreate owners or import passwords. Existing
-operators require the explicit verified [`bind-operator`](bootstrap.md)
-procedure; schema migration alone does not admit browser login.
+The `feb8073` conversion runs explicit transformations in a single writer
+transaction. It preserves internal user and organization IDs, memberships,
+API/runtime credential hashes, applications, environments, secrets and
+deployment children. It adds current tables and seeds only newly introduced
+tables, initializes SSH selection as `none`, backfills deployment numbers by
+organization and UTC day with timestamp/ID ordering, retires `firebase_uid`,
+and leaves new Kratos bindings null. It does not recreate owners or import
+passwords. Existing operators require the explicit verified
+[`bind-operator`](bootstrap.md) procedure; schema migration alone does not
+admit browser login.
+
+The tagged workspace-bearing release uses its own exact runtime fingerprint.
+Only fully retired workspaces are accepted; their tables and data are preserved
+while the Selfrun identity columns are migrated.
 
 Optional `__EFMigrationsHistory` is retained unchanged when its table schema
 matches EF's SQLite history table and its entries form a known contiguous

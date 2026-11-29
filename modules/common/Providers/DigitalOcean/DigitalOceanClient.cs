@@ -234,6 +234,10 @@ public sealed partial class DigitalOceanClient : IVpsProviderClient, IVpsProvide
         {
             return new ProviderServerStatus(serverId, "not_found", null, null, false, RawStatus: "empty");
         }
+        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var expectedId) ||
+            expectedId <= 0 || droplet.Id != expectedId)
+            throw new ProviderApiException(
+                $"DigitalOcean API returned Droplet {droplet.Id} for requested Droplet {serverId}.", provider: Provider);
 
         var status = droplet.Status ?? "unknown";
         var isRunning = string.Equals(status, "active", StringComparison.OrdinalIgnoreCase);
@@ -306,7 +310,7 @@ public sealed partial class DigitalOceanClient : IVpsProviderClient, IVpsProvide
         var publicV6 = droplet.Networks?.V6?.FirstOrDefault(n => string.Equals(n.Type, "public", StringComparison.OrdinalIgnoreCase))?.IpAddress;
         var status = droplet.Status ?? "unknown";
 
-        return new ProviderServerInfo(id, name, publicV4, status, publicV6);
+        return new ProviderServerInfo(id, name, publicV4, status, publicV6, Tags: droplet.Tags);
     }
 
     private sealed class DigitalOceanCreateDropletPayload

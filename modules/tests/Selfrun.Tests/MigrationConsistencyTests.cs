@@ -26,6 +26,35 @@ public sealed class MigrationConsistencyTests
     }
 
     [Fact]
+    public void RestoreReconciliationFollowsTheRetainedAddressAndRetrySchemaUnion()
+    {
+        using var db = CreateContext();
+        const string retainedAddressMigration = "20261129032200_AddRetainedAddressRecoveryIntent";
+        const string retryMigration = "20261129035539_AppDeletionRetryScheduling";
+        const string restoreMigration = "20261129040703_EnvironmentPowerRestoreReconciliation";
+        var migrations = db.Database.GetMigrations().ToArray();
+
+        Assert.Equal(
+            [retainedAddressMigration, retryMigration, restoreMigration],
+            migrations.Where(id => id is retainedAddressMigration or retryMigration or restoreMigration));
+
+        var assembly = db.GetService<IMigrationsAssembly>();
+        var retryTarget = assembly.CreateMigration(assembly.Migrations[retryMigration], db.Database.ProviderName!)
+            .TargetModel;
+        var restoreTarget = assembly.CreateMigration(assembly.Migrations[restoreMigration], db.Database.ProviderName!)
+            .TargetModel;
+        foreach (var target in new[] { retryTarget, restoreTarget })
+        {
+            var retainedAddress = target.FindEntityType(typeof(EnvironmentRetainedAddress))!;
+            Assert.NotNull(retainedAddress.FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
+            Assert.NotNull(retainedAddress.FindProperty(nameof(EnvironmentRetainedAddress.LastErrorCode)));
+            Assert.NotNull(retainedAddress.FindProperty(nameof(EnvironmentRetainedAddress.LastErrorMessage)));
+            Assert.NotNull(target.FindEntityType(typeof(SelfrunApp))!
+                .FindProperty(nameof(SelfrunApp.DeletionNextAttemptAt)));
+        }
+    }
+
+    [Fact]
     public void FreshPostgresMigrationIncludesPortalSessionsAndExcludesWorkspaceTables()
     {
         using var db = CreateContext();

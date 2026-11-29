@@ -18,24 +18,25 @@ public sealed partial class DigitalOceanClient : IVpsProviderAddressClient
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(serverId);
+        var dropletId = ParseDropletId(serverId);
 
-        var existing = await FindReservedAddressForDropletAsync(serverId, cancellationToken);
+        var existing = await FindReservedAddressForDropletAsync(dropletId, cancellationToken);
         if (existing is not null)
             return MapRetainedAddress(existing);
 
         var droplet = await ReadDropletForAddressAsync(serverId, cancellationToken);
-        if (droplet.Id <= 0)
-            throw new ProviderApiException($"DigitalOcean Droplet {serverId} did not report a valid ID for Reserved IP creation.", provider: Provider);
+        if (droplet.Id != dropletId)
+            throw new ProviderApiException($"DigitalOcean Droplet response did not match requested ID {serverId}.", provider: Provider);
 
         using var request = CreateRequest(HttpMethod.Post, "reserved_ips");
         request.Options.Set(ProviderHttpOptions.NoRetry, true);
-        request.Content = JsonContent.Create(new DigitalOceanCreateReservedIpPayload { DropletId = droplet.Id });
+        request.Content = JsonContent.Create(new DigitalOceanCreateReservedIpPayload { DropletId = dropletId });
         using var response = await SendAsync(request, cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
         var created = (await response.Content.ReadFromJsonAsync<DigitalOceanReservedIpResponse>(cancellationToken: cancellationToken))?.ReservedIp;
         if (created is null)
             throw new ProviderApiException("DigitalOcean API returned an empty Reserved IP in the create response.", response.StatusCode, Provider);
-        if (created.Droplet?.Id != droplet.Id)
+        if (created.Droplet?.Id != dropletId)
             throw new ProviderApiException(
                 $"DigitalOcean Reserved IP was created but not assigned to Droplet {serverId}.",
                 response.StatusCode,
@@ -70,8 +71,7 @@ public sealed partial class DigitalOceanClient : IVpsProviderAddressClient
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(addressId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serverId);
-        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var dropletId) || dropletId <= 0)
-            throw new ArgumentException("DigitalOcean Droplet references must be numeric IDs.", nameof(serverId));
+        var dropletId = ParseDropletId(serverId);
 
         var reservedIp = await ReadReservedIpAsync(addressId, cancellationToken)
             ?? throw new ProviderApiException($"DigitalOcean Reserved IP {addressId} was not found.", HttpStatusCode.NotFound, Provider);
@@ -208,8 +208,15 @@ public sealed partial class DigitalOceanClient : IVpsProviderAddressClient
             ?? throw new ProviderApiException($"DigitalOcean API returned an empty Droplet {serverId}.", response.StatusCode, Provider);
     }
 
+    private static long ParseDropletId(string serverId)
+    {
+        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var dropletId) || dropletId <= 0)
+            throw new ArgumentException("DigitalOcean Droplet references must be numeric IDs.", nameof(serverId));
+        return dropletId;
+    }
+
     private async Task<DigitalOceanReservedIpDto?> FindReservedAddressForDropletAsync(
-        string serverId,
+        long dropletId,
         CancellationToken cancellationToken)
     {
         const int pageSize = 200;
@@ -222,8 +229,7 @@ public sealed partial class DigitalOceanClient : IVpsProviderAddressClient
             var result = await response.Content.ReadFromJsonAsync<DigitalOceanReservedIpListResponse>(cancellationToken: cancellationToken);
             var pageIps = result?.ReservedIps
                 ?? throw new ProviderApiException("DigitalOcean API returned an empty Reserved IP list.", response.StatusCode, Provider);
-            var matching = pageIps.FirstOrDefault(x =>
-                string.Equals(x.Droplet?.Id.ToString(CultureInfo.InvariantCulture), serverId, StringComparison.Ordinal));
+            var matching = pageIps.FirstOrDefault(x => x.Droplet?.Id == dropletId);
             if (matching is not null)
                 return matching;
 

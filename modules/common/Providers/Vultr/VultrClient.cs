@@ -196,6 +196,9 @@ public sealed partial class VultrClient : IVpsProviderClient, IVpsProviderSshKey
         {
             return new ProviderServerStatus(serverId, "not_found", null, null, false, RawStatus: "empty");
         }
+        if (!string.Equals(instance.Id, serverId, StringComparison.Ordinal))
+            throw new ProviderApiException(
+                $"Vultr API returned instance {instance.Id} for requested instance {serverId}.", provider: Provider);
 
         var status = instance.Status ?? "unknown";
         var powerStatus = instance.PowerStatus ?? "unknown";
@@ -296,7 +299,7 @@ public sealed partial class VultrClient : IVpsProviderClient, IVpsProviderSshKey
         var ipv6 = !string.IsNullOrWhiteSpace(instance.V6MainIp) ? instance.V6MainIp : null;
         var status = instance.Status ?? "unknown";
 
-        return new ProviderServerInfo(id, name, ipv4, status, ipv6);
+        return new ProviderServerInfo(id, name, ipv4, status, ipv6, Tags: instance.Tags);
     }
 
     private sealed class VultrCreateInstancePayload

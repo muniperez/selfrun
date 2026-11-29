@@ -10,5 +10,6 @@ public interface IVpsProviderSnapshotClient
     Task<ProviderSnapshot?> GetSnapshotAsync(string snapshotId, CancellationToken ct);
     Task<IReadOnlyList<ProviderSnapshot>> ListSnapshotsAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct);
     Task DeleteSnapshotAsync(string snapshotId, CancellationToken ct);
+    Task<ProviderServerInfo?> FindRestoredServerAsync(string serverName, string restoreOperationId, CancellationToken ct);
     Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct);
 }

@@ -44,7 +44,7 @@ public sealed partial class HetznerClient : IPrivateNetworkProvider
         using var before = await VolumeRequestAsync(HttpMethod.Get, "servers/" + Uri.EscapeDataString(serverId), null, ct);
         if (before is null) { throw new InvalidOperationException("Provider server disappeared."); }
         var server = before.RootElement.GetProperty("server");
-        var zone = server.GetProperty("datacenter").GetProperty("location").GetProperty("network_zone").GetString();
+        var zone = server.GetProperty("location").GetProperty("network_zone").GetString();
         if (zone != network.NetworkZone) { throw new InvalidOperationException("Server and network zones differ."); }
         var existing = ReadPrivateAddress(server, networkId, network.NetworkZone);
         if (existing is not null) { return existing; }

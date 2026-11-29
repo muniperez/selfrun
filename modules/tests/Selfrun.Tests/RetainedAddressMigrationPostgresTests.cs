@@ -120,7 +120,7 @@ public sealed class RetainedAddressMigrationPostgresTests
         finally
         {
             if (started)
-                await Docker("rm", "-f", container);
+                await Docker("rm", "-f", "-v", container);
         }
     }
 

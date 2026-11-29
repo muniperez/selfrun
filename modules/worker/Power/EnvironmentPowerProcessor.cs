@@ -11,7 +11,9 @@ using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
+using Selfrun.Common.Validation;
 using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Power;
@@ -23,6 +25,8 @@ public sealed class EnvironmentPowerOptions
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(20);
     public TimeSpan SnapshotTimeout { get; set; } = TimeSpan.FromHours(1);
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(2);
+    public TimeSpan RestoreDiscoveryTimeout { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan SshReadyTimeout { get; set; } = TimeSpan.FromMinutes(10);
     public int SnapshotDeleteAttempts { get; set; } = 3;
 }
 
@@ -612,11 +616,94 @@ public sealed class EnvironmentPowerProcessor(
                 .OrderByDescending(x => x.CreatedAt)
                 .Select(x => x.SshProviderReferencesJson)
                 .FirstOrDefault();
+        var server = context.Server;
+        if (string.IsNullOrWhiteSpace(server.ProviderServerId) ||
+            string.IsNullOrWhiteSpace(server.ProviderAccountId))
+            throw new InvalidOperationException("The sleeping server has no verified provider identity.");
+        var buildTarget = await BuildTargetLineageAsync(context, ct);
         return new
         {
             volumeIds = volumes.Where(x => x.ProviderVolumeId is not null).Select(x => x.ProviderVolumeId).ToArray(),
-            sshKeyReferences = ParseSshReferences(sshReferences)
+            sshKeyReferences = ParseSshReferences(sshReferences),
+            snapshotSource = new
+            {
+                serverInstanceId = server.Id,
+                providerServerId = server.ProviderServerId,
+                providerAccountId = server.ProviderAccountId,
+                provider = server.Provider,
+                region = server.Region
+            },
+            buildTarget
         };
+    }
+
+    private async Task<ImageBuildTargetSnapshotLineage?> BuildTargetLineageAsync(
+        EnvironmentContext context, CancellationToken ct)
+    {
+        var server = context.Server;
+        if (server.BuildPlatformObservedAt is not { } observedAt ||
+            server.BuildPlatform is not { } platform ||
+            !ImagePublicationValidation.IsPlatform(platform) ||
+            string.IsNullOrWhiteSpace(server.ProviderServerId) ||
+            string.IsNullOrWhiteSpace(server.ProviderAccountId))
+            return null;
+
+        var canonicalServerInstanceId = server.Id;
+        var canonicalProviderServerId = server.ProviderServerId;
+        var currentSnapshot = await db.EnvironmentSnapshots.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.EnvironmentId == context.App.Id &&
+            x.OrganizationId == context.App.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current &&
+            x.ProviderImageId != null, ct);
+        if (currentSnapshot is not null)
+        {
+            ImageBuildTargetSnapshotLineage? priorLineage;
+            try
+            {
+                priorLineage = ImageBuildTargetSnapshotLineageJson.Read(currentSnapshot.PlacementJson);
+            }
+            catch (JsonException)
+            {
+                priorLineage = null;
+            }
+            if (priorLineage is not null &&
+                priorLineage.Version == 1 &&
+                priorLineage.RestoredServerInstanceId == server.Id &&
+                priorLineage.RestoredProviderServerId == server.ProviderServerId &&
+                priorLineage.ProviderAccountId == server.ProviderAccountId &&
+                string.Equals(priorLineage.Provider, server.Provider, StringComparison.OrdinalIgnoreCase) &&
+                priorLineage.Region == server.Region &&
+                priorLineage.Sku == (server.Sku ?? "unknown") &&
+                priorLineage.Platform == platform &&
+                observedAt >= priorLineage.PlatformObservedAt &&
+                string.Equals(currentSnapshot.Provider, server.Provider, StringComparison.OrdinalIgnoreCase) &&
+                currentSnapshot.ProviderAccountId == server.ProviderAccountId &&
+                currentSnapshot.Region == server.Region &&
+                currentSnapshot.Sku == (server.Sku ?? "unknown") &&
+                await db.EnvironmentPowerOperations.AsNoTracking().AnyAsync(x =>
+                    x.Id == currentSnapshot.Id &&
+                    x.EnvironmentId == context.App.Id &&
+                    x.OrganizationId == context.App.OrganizationId &&
+                    x.Kind == "sleep" &&
+                    x.Status == EnvironmentPowerOperationStatuses.Completed, ct))
+            {
+                canonicalServerInstanceId = priorLineage.ServerInstanceId;
+                canonicalProviderServerId = priorLineage.ProviderServerId;
+            }
+        }
+
+        return new ImageBuildTargetSnapshotLineage(
+            1,
+            canonicalServerInstanceId,
+            canonicalProviderServerId,
+            server.Id,
+            server.ProviderServerId,
+            server.ProviderAccountId,
+            server.Provider,
+            server.Region,
+            server.Sku ?? "unknown",
+            platform,
+            observedAt);
     }
 
     private static IReadOnlyList<string> ParseSshReferences(string? json)
@@ -804,16 +891,52 @@ public sealed class EnvironmentPowerProcessor(
 
         var domains = await db.Domains.AsNoTracking().Where(x =>
             x.AppId == operation.EnvironmentId &&
-            x.OrganizationId == operation.OrganizationId &&
-            x.Status != DomainBindingService.StatusDisabled).ToListAsync(ct);
+            x.OrganizationId == operation.OrganizationId).ToListAsync(ct);
         foreach (var domain in domains)
         {
             if (domain.Kind != DomainBindingService.KindSelfrunSubdomain ||
                 !managedDomains.Value.Contains(domain.Hostname))
+            {
+                if (domain.Status == DomainBindingService.StatusDisabled)
+                    continue;
                 throw new InvalidOperationException("Dynamic address mode contains a hostname not managed by Selfrun.");
-            await EnsureOwnedAsync(operation, ct);
-            await dns.DeleteDnsRecordsAsync(domain.Hostname, ct);
+            }
+            if (!await RemoveManagedDnsIfStillOwnedAsync(operation, domain, ct))
+                throw new InvalidOperationException(
+                    "Managed DNS ownership changed before cleanup; the powered-off server was retained.");
         }
+    }
+
+    private async Task<bool> RemoveManagedDnsIfStillOwnedAsync(
+        ClaimedOperation operation, Domain candidate, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var scope = scopes.CreateAsyncScope();
+        var mutationDb = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var preparations = scope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
+        var ownership = scope.ServiceProvider.GetRequiredService<ManagedDomainDnsOwnershipService>();
+        var cleanup = new ManagedDomainDnsCleanupService(
+            mutationDb, dns, ownership, Options.Create(managedDomains.Value), scopes);
+
+        return await preparations.LockedAsync(candidate.AppId, async () =>
+        {
+            var now = clock.GetUtcNow();
+            var currentOperation = await mutationDb.EnvironmentPowerOperations.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == operation.Id &&
+                    x.OrganizationId == operation.OrganizationId &&
+                    x.EnvironmentId == operation.EnvironmentId &&
+                    x.OwnershipToken == operation.OwnerToken &&
+                    x.Status == EnvironmentPowerOperationStatuses.Running, ct);
+            if (currentOperation?.LeaseExpiresAt is not { } leaseExpiresAt || leaseExpiresAt <= now)
+                throw new UnauthorizedAccessException("Sleep operation ownership changed before DNS cleanup.");
+
+            var current = await ownership.FindCurrentOwnedBindingAsync(
+                candidate.Id, candidate.AppId, candidate.OrganizationId, candidate.Hostname, ct);
+            if (current is null)
+                return false;
+            await authority.EnsureCommitAuthorityAsync(mutationDb, ct);
+            return await cleanup.RemoveIfOwnedAsync(current, ct);
+        }, ct);
     }
 
     private async Task DeleteOwnedServerAsync(ClaimedOperation operation, CancellationToken ct)
@@ -937,7 +1060,7 @@ public sealed class EnvironmentPowerProcessor(
                 context.Server.HostKeyFingerprint),
             sshOptions.Value.Username,
             GetPrivateKey(),
-            StartServicesCommand(context.App.Slug),
+            await BuildStartServicesCommandAsync(context.App.Id, context.App.Slug, ct),
             (_, _) => Task.CompletedTask,
             ct);
         if (result != 0)
@@ -1360,23 +1483,38 @@ public sealed class EnvironmentPowerProcessor(
         throw new InvalidOperationException("Worker SSH credentials are unavailable.");
     }
 
-    private static string QuiesceCommand(string appSlug)
-    {
-        var project = $"selfrun-{appSlug}";
-        var compose = $"/opt/selfrun/apps/{appSlug}/app.compose.json";
-        return $"docker compose -p {Quote(project)} -f {Quote(compose)} stop && " +
-            "sudo systemctl stop selfrun-agent.service && sync";
-    }
+    private static string QuiesceCommand(string appSlug) =>
+        EnvironmentComposeCommands.StopServices(appSlug);
 
-    private static string StartServicesCommand(string appSlug)
+    private async Task<string> BuildStartServicesCommandAsync(
+        string appId, string appSlug, CancellationToken ct)
     {
-        var project = $"selfrun-{appSlug}";
-        var compose = $"/opt/selfrun/apps/{appSlug}/app.compose.json";
-        return $"docker compose -p {Quote(project)} -f {Quote(compose)} up -d && " +
-            "sudo systemctl start selfrun-agent.service";
+        var successfulDeployments = await db.Deployments.AsNoTracking()
+            .Where(x => x.AppId == appId && x.Status == DeploymentStatus.Succeeded &&
+                x.AssetReleaseId == null && x.Services.Any())
+            .Select(x => new { x.Id, x.CompletedAt, x.CreatedAt })
+            .ToListAsync(ct);
+        var deploymentId = successfulDeployments
+            .OrderByDescending(x => x.CompletedAt)
+            .ThenByDescending(x => x.CreatedAt)
+            .Select(x => x.Id)
+            .FirstOrDefault();
+        var services = deploymentId is null
+            ? new List<DeploymentService>()
+            : await db.DeploymentServices.AsNoTracking()
+                .Where(x => x.DeploymentId == deploymentId)
+                .OrderBy(x => x.Name)
+                .ToListAsync(ct);
+        var healthChecks = services.Select((service, index) => (service, index))
+            .Where(x => x.service.Public)
+            .Select(x => (Port: 18080 + x.index, x.service.HealthPath))
+            .ToArray();
+        var storageVolumeIds = await db.AppStorageVolumes.AsNoTracking()
+            .Where(x => x.AppId == appId && x.ProviderVolumeId != null)
+            .Select(x => x.ProviderVolumeId!)
+            .ToListAsync(ct);
+        return EnvironmentComposeCommands.StartServices(appSlug, healthChecks, storageVolumeIds);
     }
-
-    private static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     private static string Required(string? value, string message) =>
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidOperationException(message);

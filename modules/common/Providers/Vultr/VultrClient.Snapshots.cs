@@ -75,6 +75,27 @@ public sealed partial class VultrClient : IVpsProviderSnapshotClient
             await EnsureSuccessAsync(response, ct);
     }
 
+    public async Task<ProviderServerInfo?> FindRestoredServerAsync(
+        string serverName, string restoreOperationId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serverName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(restoreOperationId);
+        var tag = $"selfrun-restore-{restoreOperationId}";
+        using var request = CreateRequest(HttpMethod.Get, $"instances?tag={Uri.EscapeDataString(tag)}");
+        using var response = await SendAsync(request, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        await EnsureSuccessAsync(response, ct);
+        var result = await response.Content.ReadFromJsonAsync<VultrInstanceListResponse>(cancellationToken: ct);
+        var matches = (result?.Instances ?? [])
+            .Where(instance => instance.Tags?.Contains(tag, StringComparer.Ordinal) == true)
+            .ToArray();
+        if (matches.Length > 1)
+            throw new ProviderApiException("Vultr returned multiple instances for one restore operation.",
+                provider: Provider, isAmbiguousOutcome: true);
+        return matches.Length == 0 ? null : MapInstanceInfo(matches[0]);
+    }
+
     public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
     {
         SnapshotOperations.ValidateRestore(snapshotId, retainedAddressId);

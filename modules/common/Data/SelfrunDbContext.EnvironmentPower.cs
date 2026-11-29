@@ -39,6 +39,8 @@ public sealed partial class SelfrunDbContext
                 table.HasCheckConstraint("ck_environment_power_operation_kind", "kind IN ('sleep', 'wake')");
                 table.HasCheckConstraint("ck_environment_power_operation_status",
                     $"status IN ('{EnvironmentPowerOperationStatuses.Queued}', '{EnvironmentPowerOperationStatuses.Running}', '{EnvironmentPowerOperationStatuses.Cancelling}') OR status IN {terminal}");
+                table.HasCheckConstraint("ck_environment_power_restore_dispatch_state",
+                    $"restore_dispatch_state IS NULL OR restore_dispatch_state IN ('{EnvironmentRestoreDispatchStates.Dispatching}', '{EnvironmentRestoreDispatchStates.Ambiguous}', '{EnvironmentRestoreDispatchStates.Acknowledged}', '{EnvironmentRestoreDispatchStates.Rejected}')");
             });
             entity.HasKey(x => x.Id);
             entity.Property(x => x.OwnershipToken).IsConcurrencyToken();

@@ -1649,6 +1649,22 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("ownership_token");
 
+                    b.Property<string>("RestoreDispatchState")
+                        .HasColumnType("text")
+                        .HasColumnName("restore_dispatch_state");
+
+                    b.Property<DateTimeOffset?>("RestoreDispatchedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("restore_dispatched_at");
+
+                    b.Property<string>("RestoreProviderServerId")
+                        .HasColumnType("text")
+                        .HasColumnName("restore_provider_server_id");
+
+                    b.Property<DateTimeOffset?>("RestoreReconcileAfter")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("restore_reconcile_after");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasColumnType("text")
@@ -1685,6 +1701,8 @@ namespace Selfrun.Common.Migrations
                             t.HasCheckConstraint("ck_environment_power_operation_kind", "kind IN ('sleep', 'wake')");
 
                             t.HasCheckConstraint("ck_environment_power_operation_status", "status IN ('queued', 'running', 'cancelling') OR status IN ('completed', 'failed', 'cancelled')");
+
+                            t.HasCheckConstraint("ck_environment_power_restore_dispatch_state", "restore_dispatch_state IS NULL OR restore_dispatch_state IN ('dispatching', 'ambiguous', 'acknowledged', 'rejected')");
                         });
                 });
 

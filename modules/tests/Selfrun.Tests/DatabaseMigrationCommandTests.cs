@@ -58,7 +58,7 @@ public sealed class DatabaseMigrationCommandTests
     }
 
     [Fact]
-    public async Task Sqlite_production_migrate_upgrades_previous_coordinator_schema_and_preserves_retained_address()
+    public async Task Sqlite_production_migrate_rejects_a_mixed_version_schema_without_changing_data()
     {
         using var files = new SqliteFiles();
         await using (var db = files.Context())
@@ -99,22 +99,11 @@ public sealed class DatabaseMigrationCommandTests
         }
 
         var original = await files.SnapshotAsync();
-        await files.InitializeAsync(startup: false);
+        var error = await files.RunApiMigrateCommandAsync(expectSuccess: false);
 
-        Assert.Equal(original, await files.SnapshotAsync(original.Keys));
-        await using (var db = files.Context())
-        {
-            var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
-            Assert.Equal("existing-retained-address", address.Id);
-            Assert.Equal("existing-provider-address", address.ProviderAddressId);
-            Assert.Equal("192.0.2.20", address.Ipv4);
-            Assert.Null(address.AllocationIntentId);
-            Assert.Null(address.LastErrorCode);
-            Assert.Null(address.LastErrorMessage);
-            Assert.Equal("operator@example.test", (await db.Users.AsNoTracking().SingleAsync()).Email);
-        }
-        Assert.Equal(0L, await files.ScalarAsync(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE name = '__EFMigrationsHistory'"));
+        Assert.Contains("not a recognized upgrade prerequisite", error);
+        Assert.Equal(original, await files.SnapshotAsync());
+        Assert.DoesNotContain("allocation_intent_id", await files.RetainedAddressColumnsAsync());
     }
 
     [Fact]
@@ -141,43 +130,17 @@ public sealed class DatabaseMigrationCommandTests
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task Sqlite_api_migrate_preserves_data_across_supported_pre_retry_schemas(
+    public async Task Sqlite_api_migrate_rejects_mixed_version_retry_schemas_without_changing_data(
         bool history, bool retainedAddressRecovery)
     {
         using var files = new SqliteFiles();
         await files.CreatePreRetrySchemaAsync(history, retainedAddressRecovery);
-        var targetHasRecovery = files.TargetHasRetainedAddressRecovery();
         var before = await files.SnapshotAsync();
+        var error = await files.RunApiMigrateCommandAsync(expectSuccess: false);
 
-        if (targetHasRecovery || !retainedAddressRecovery)
-        {
-            await files.RunApiMigrateCommandAsync();
-
-            await using var db = files.Context();
-            var app = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == "existing-app");
-            Assert.Equal("queued", app.DeletionStatus);
-            Assert.Null(app.DeletionNextAttemptAt);
-            Assert.Equal("Preserved organization", (await db.Organizations.SingleAsync()).Name);
-            Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
-            var retainedAddress = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
-            Assert.Equal("existing-retained-address", retainedAddress.Id);
-            Assert.Equal("existing-provider-address", retainedAddress.ProviderAddressId);
-            Assert.Equal("192.0.2.20", retainedAddress.Ipv4);
-            if (targetHasRecovery)
-            {
-                Assert.Equal(0L, await files.ScalarAsync("""
-                    SELECT COUNT(*) FROM environment_retained_addresses
-                    WHERE allocation_intent_id IS NOT NULL OR last_error_code IS NOT NULL OR last_error_message IS NOT NULL
-                    """));
-            }
-        }
-        else
-        {
-            var error = await files.RunApiMigrateCommandAsync(expectSuccess: false);
-            Assert.Contains("not a recognized upgrade prerequisite", error);
-            Assert.Equal(before, await files.SnapshotAsync());
-            Assert.DoesNotContain("deletion_next_attempt_at", await files.AppColumnsAsync());
-        }
+        Assert.Contains("not a recognized upgrade prerequisite", error);
+        Assert.Equal(before, await files.SnapshotAsync());
+        Assert.DoesNotContain("deletion_next_attempt_at", await files.AppColumnsAsync());
     }
 
     [Fact]
@@ -615,15 +578,6 @@ public sealed class DatabaseMigrationCommandTests
                         $"""INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion") VALUES ({migration}, '10.0.5')""");
                 }
             }
-        }
-
-        public bool TargetHasRetainedAddressRecovery()
-        {
-            using var db = Context();
-            var entity = db.Model.FindEntityType(typeof(EnvironmentRetainedAddress))
-                ?? throw new InvalidOperationException("Environment retained-address model is missing.");
-            return new[] { "AllocationIntentId", "LastErrorCode", "LastErrorMessage" }
-                .All(property => entity.FindProperty(property) is not null);
         }
 
         public async Task CreatePreEnvironmentPowerSchemaAsync()

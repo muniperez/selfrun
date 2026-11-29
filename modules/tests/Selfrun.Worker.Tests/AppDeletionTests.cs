@@ -1636,6 +1636,9 @@ public sealed class AppDeletionTests
         }
         public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request,
             string snapshotId, string? retainedAddressId, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderServerInfo?> FindRestoredServerAsync(
+            string serverName, string restoreOperationId, CancellationToken ct) =>
+            Task.FromResult<ProviderServerInfo?>(null);
         public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default) =>
             throw new NotImplementedException();
         public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default)

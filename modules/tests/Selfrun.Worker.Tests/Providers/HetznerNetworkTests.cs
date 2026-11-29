@@ -29,7 +29,7 @@ public sealed class HetznerNetworkTests
     {
         var handler = new TestHttpMessageHandler();
         handler.QueueJsonResponse("{\"network\":" + Network + "}");
-        handler.QueueJsonResponse("""{"server":{"id":123,"datacenter":{"location":{"network_zone":"eu-central"}},"private_net":[]}}""");
+        handler.QueueJsonResponse("""{"server":{"id":123,"location":{"network_zone":"eu-central"},"private_net":[]}}""");
         handler.QueueJsonResponse("""{"action":{"id":9,"status":"success"}}""");
         handler.QueueJsonResponse("""{"server":{"id":123,"private_net":[{"network":901,"ip":"10.72.1.10"}]}}""");
         var attached = await Client(handler).AttachPrivateNetworkAsync("901", "123", default);
@@ -44,11 +44,11 @@ public sealed class HetznerNetworkTests
     {
         var handler = new TestHttpMessageHandler();
         handler.QueueJsonResponse("{\"network\":" + Network + "}");
-        handler.QueueJsonResponse("""{"server":{"id":123,"datacenter":{"location":{"network_zone":"eu-central"}},"private_net":[{"network":901,"ip":"10.72.1.10"}]}}""");
+        handler.QueueJsonResponse("""{"server":{"id":123,"location":{"network_zone":"eu-central"},"private_net":[{"network":901,"ip":"10.72.1.10"}]}}""");
         Assert.Equal("10.72.1.10", (await Client(handler).AttachPrivateNetworkAsync("901", "123", default)).IpAddress);
         Assert.Equal(2, handler.RecordedRequests.Count);
         handler.QueueJsonResponse("{\"network\":" + Network + "}");
-        handler.QueueJsonResponse("""{"server":{"id":124,"datacenter":{"location":{"network_zone":"us-east"}},"private_net":[]}}""");
+        handler.QueueJsonResponse("""{"server":{"id":124,"location":{"network_zone":"us-east"},"private_net":[]}}""");
         await Assert.ThrowsAsync<InvalidOperationException>(() => Client(handler).AttachPrivateNetworkAsync("901", "124", default));
         Assert.Equal(4, handler.RecordedRequests.Count);
     }
