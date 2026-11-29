@@ -8,6 +8,16 @@ so existing server, deployment, domain, storage, and secret-store references sur
 This is a maintenance-window upgrade. Local migration tests do not qualify a hosted
 installation or authorize running this procedure against production.
 
+For SQLite installations from the tagged workspace-bearing release, retire all
+workspaces with that release before upgrading. The upgrade retains the retired
+workspace tables and their data; unretired workspaces and unknown schemas are rejected.
+To rehearse with built old and new API binaries on a synthetic database, run:
+
+```sh
+python3 scripts/self-hosting/sqlite_upgrade.py --old-api /path/to/Minicloud.Api.dll \
+  --old-connection-key ConnectionStrings__Minicloud --new-api /path/to/Selfrun.Api.dll
+```
+
 ## Before migration
 
 1. Back up PostgreSQL and verify restoration on a disposable installation. Keep the
