@@ -1262,17 +1262,6 @@ public sealed class EnvironmentWakeProcessor(
                 snapshotSourceServer.Region != source.Region)
                 throw new InvalidDataException("The retired server does not match the snapshot source identity.");
         }
-        else if (activeServers.Count == 0)
-        {
-            var retired = await db.ServerInstances.AsNoTracking().Where(x =>
-                x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
-                x.Status == ServerInstance.RetiredStatus).ToListAsync(ct);
-            if (retired.Count != 1)
-                throw new InvalidOperationException(
-                    "Wake cannot select a retired snapshot source without exact lineage metadata.");
-            snapshotSourceServer = retired[0];
-        }
-
         var server = activeServers.SingleOrDefault() ?? snapshotSourceServer
             ?? throw new InvalidOperationException("Wake requires an active registration or exact retired snapshot source.");
         var runtime = await db.RuntimeServers.AsNoTracking().SingleAsync(x =>

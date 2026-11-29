@@ -235,27 +235,17 @@ public sealed class EnvironmentPowerProcessorTests
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
-        fixture.Db.ChangeTracker.Clear();
-        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
-        {
-            Id = "wake-operation",
-            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
-            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
-            Kind = "wake",
-            Trigger = "manual_cli",
-            Status = EnvironmentPowerOperationStatuses.Queued,
-            Step = "restore_server",
-            CreatedAt = DateTimeOffset.UtcNow,
-            UpdatedAt = DateTimeOffset.UtcNow
-        });
-        await fixture.Db.SaveChangesAsync();
+        await EnqueueWakeAsync(fixture);
+        await PersistExpiredWakeClaimAsync(fixture, "restore_server");
 
         Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
 
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
         Assert.Equal(1, fixture.Events.Count(x => x == "restore_server"));
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+        Assert.Equal(2, operation.AttemptCount);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, operation.Status);
     }
 
     [Fact]
@@ -288,18 +278,13 @@ public sealed class EnvironmentPowerProcessorTests
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         await EnqueueWakeAsync(fixture);
-        fixture.Db.ChangeTracker.Clear();
-        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
-        operation.Step = "restore_pending";
-        operation.RestoreDispatchState = EnvironmentRestoreDispatchStates.Dispatching;
-        operation.RestoreDispatchedAt = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(20);
-        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(1);
-        await fixture.Db.SaveChangesAsync();
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
+            EnvironmentRestoreDispatchStates.Dispatching);
 
         Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
-        operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
         Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
         Assert.Equal(EnvironmentRestoreDispatchStates.Ambiguous, operation.RestoreDispatchState);
         Assert.Equal("provider_restore_reconciliation_required", operation.ErrorCode);
@@ -555,20 +540,13 @@ public sealed class EnvironmentPowerProcessorTests
         var wakeProcessor = CreateWakeProcessor(fixture);
         Assert.True(await wakeProcessor.ProcessNextAsync(default));
 
-        fixture.Db.ChangeTracker.Clear();
-        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
-        operation.Status = EnvironmentPowerOperationStatuses.Running;
-        operation.OwnershipToken = "expired-wake-owner";
-        operation.LeaseExpiresAt = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(1);
-        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(1);
-        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
-        settings.PowerState = EnvironmentPowerStates.Waking;
-        await fixture.Db.SaveChangesAsync();
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
+            EnvironmentRestoreDispatchStates.Dispatching);
 
         Assert.True(await wakeProcessor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
-        operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed, operation.Status);
         Assert.Equal(2, operation.AttemptCount);
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
@@ -587,6 +565,8 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.True(await wakeProcessor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
         var firstRestored = await fixture.Db.ServerInstances.SingleAsync(x =>
             x.Status != ServerInstance.RetiredStatus);
         var firstSnapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync();
@@ -616,6 +596,9 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x =>
+                x.Id == "sleep-operation-second")).Status);
         var secondSnapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x =>
             x.Status == EnvironmentSnapshotStatuses.Current);
         using (var secondPlacement = System.Text.Json.JsonDocument.Parse(secondSnapshot.PlacementJson))
@@ -639,8 +622,41 @@ public sealed class EnvironmentPowerProcessorTests
                 x.Id == "wake-operation-second")).Status);
         Assert.Equal(2, await fixture.Db.ServerInstances.CountAsync(x =>
             x.Status == ServerInstance.RetiredStatus));
-        Assert.Equal("restored-server-2", (await fixture.Db.ServerInstances.SingleAsync(x =>
-            x.Status != ServerInstance.RetiredStatus)).ProviderServerId);
+        var currentRegistration = await fixture.Db.ServerInstances.SingleAsync(x =>
+            x.Status != ServerInstance.RetiredStatus);
+        Assert.Equal("restored-server-2", currentRegistration.ProviderServerId);
+        Assert.Contains(await fixture.Db.ServerInstances.AsNoTracking().ToListAsync(),
+            server => server.Id == firstRestored.Id && server.Status == ServerInstance.RetiredStatus);
+        Assert.Contains(await fixture.Db.ServerInstances.AsNoTracking().ToListAsync(),
+            server => server.Id == "server-instance" && server.Status == ServerInstance.RetiredStatus);
+    }
+
+    [Fact]
+    public async Task WakeDoesNotGuessRetiredServerWhenCurrentSnapshotLacksSourceLineage()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(
+            x => x.Status == EnvironmentSnapshotStatuses.Current);
+        var placement = System.Text.Json.Nodes.JsonNode.Parse(snapshot.PlacementJson)!.AsObject();
+        placement.Remove("snapshotSource");
+        placement.Remove("buildTarget");
+        snapshot.PlacementJson = placement.ToJsonString();
+        await fixture.Db.SaveChangesAsync();
+        await EnqueueWakeAsync(fixture);
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var wake = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, wake.Status);
+        Assert.Equal(0, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(EnvironmentSnapshotStatuses.Current,
+            (await fixture.Db.EnvironmentSnapshots.SingleAsync()).Status);
+        Assert.Single(await fixture.Db.ServerInstances.AsNoTracking().Where(x =>
+            x.Status == ServerInstance.RetiredStatus).ToListAsync());
     }
 
     [Fact]
@@ -906,6 +922,26 @@ public sealed class EnvironmentPowerProcessorTests
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow
         });
+        await fixture.Db.SaveChangesAsync();
+    }
+
+    private static async Task PersistExpiredWakeClaimAsync(
+        Fixture fixture, string step, string? dispatchState = null)
+    {
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        var now = DateTimeOffset.UtcNow;
+        operation.Status = EnvironmentPowerOperationStatuses.Running;
+        operation.Step = step;
+        operation.OwnershipToken = "expired-wake-owner";
+        operation.LeaseExpiresAt = now - TimeSpan.FromSeconds(1);
+        operation.AttemptCount = 1;
+        operation.RestoreDispatchState = dispatchState;
+        operation.RestoreDispatchedAt = dispatchState is null ? null : now - TimeSpan.FromMinutes(20);
+        operation.RestoreReconcileAfter = dispatchState is null ? null : now - TimeSpan.FromSeconds(1);
+        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
+        settings.PowerState = EnvironmentPowerStates.Waking;
+        settings.StateChangedAt = now - TimeSpan.FromSeconds(1);
         await fixture.Db.SaveChangesAsync();
     }
 
