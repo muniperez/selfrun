@@ -901,9 +901,42 @@ public sealed class EnvironmentPowerProcessor(
                     continue;
                 throw new InvalidOperationException("Dynamic address mode contains a hostname not managed by Selfrun.");
             }
-            await EnsureOwnedAsync(operation, ct);
-            await dns.DeleteDnsRecordsAsync(domain.Hostname, ct);
+            if (!await RemoveManagedDnsIfStillOwnedAsync(operation, domain, ct))
+                throw new InvalidOperationException(
+                    "Managed DNS ownership changed before cleanup; the powered-off server was retained.");
         }
+    }
+
+    private async Task<bool> RemoveManagedDnsIfStillOwnedAsync(
+        ClaimedOperation operation, Domain candidate, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var scope = scopes.CreateAsyncScope();
+        var mutationDb = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var preparations = scope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
+        var ownership = scope.ServiceProvider.GetRequiredService<ManagedDomainDnsOwnershipService>();
+        var cleanup = new ManagedDomainDnsCleanupService(
+            mutationDb, dns, ownership, Options.Create(managedDomains.Value), scopes);
+
+        return await preparations.LockedAsync(candidate.AppId, async () =>
+        {
+            var now = clock.GetUtcNow();
+            var currentOperation = await mutationDb.EnvironmentPowerOperations.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == operation.Id &&
+                    x.OrganizationId == operation.OrganizationId &&
+                    x.EnvironmentId == operation.EnvironmentId &&
+                    x.OwnershipToken == operation.OwnerToken &&
+                    x.Status == EnvironmentPowerOperationStatuses.Running, ct);
+            if (currentOperation?.LeaseExpiresAt is not { } leaseExpiresAt || leaseExpiresAt <= now)
+                throw new UnauthorizedAccessException("Sleep operation ownership changed before DNS cleanup.");
+
+            var current = await ownership.FindCurrentOwnedBindingAsync(
+                candidate.Id, candidate.AppId, candidate.OrganizationId, candidate.Hostname, ct);
+            if (current is null)
+                return false;
+            await authority.EnsureCommitAuthorityAsync(mutationDb, ct);
+            return await cleanup.RemoveIfOwnedAsync(current, ct);
+        }, ct);
     }
 
     private async Task DeleteOwnedServerAsync(ClaimedOperation operation, CancellationToken ct)

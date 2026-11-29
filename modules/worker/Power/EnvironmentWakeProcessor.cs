@@ -196,7 +196,9 @@ public sealed class EnvironmentWakeProcessor(
             if (operation.DeploymentId is { } deploymentId &&
                 !await db.Deployments.AnyAsync(x => x.Id == deploymentId &&
                     x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
-                    x.Status == DeploymentStatus.Queued && x.OwnershipToken == null, ct))
+                    (x.Status == DeploymentStatus.Queued ||
+                     x.Status == DeploymentStatus.WaitingForBuild) &&
+                    x.OwnershipToken == null, ct))
             {
                 FailClaim(operation, settings, now, "deployment_wake_cancelled",
                     "The deployment that requested wake is no longer queued.");
@@ -344,7 +346,6 @@ public sealed class EnvironmentWakeProcessor(
         var server = existing;
         if (server is null)
         {
-            await SavePendingRestoreLineageAsync(operation, context, registration.Id, ct);
             var placement = ParsePlacement(context.Snapshot.PlacementJson);
             var sshReferences = placement.SshKeyReferences
                 ?? throw new InvalidDataException("Snapshot SSH key placement metadata is missing.");
@@ -489,34 +490,6 @@ public sealed class EnvironmentWakeProcessor(
         await SaveOwnedAsync(operation, ct);
     }
 
-    private async Task SavePendingRestoreLineageAsync(
-        ClaimedOperation operation, WakeContext context, string serverInstanceId, CancellationToken ct)
-    {
-        await EnsureOwnedAsync(operation, ct);
-        await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        db.ChangeTracker.Clear();
-        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
-        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
-            x.Id == context.Snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
-            x.OrganizationId == operation.OrganizationId &&
-            x.Status == EnvironmentSnapshotStatuses.Current, ct);
-        var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
-        if (lineage is not null)
-        {
-            var pending = lineage.PendingRestore;
-            if (pending is not null &&
-                (pending.WakeOperationId != operation.Id || pending.SnapshotId != snapshot.Id ||
-                 pending.ServerInstanceId != serverInstanceId))
-                throw new InvalidDataException("Snapshot lineage contains a different pending restore.");
-            if (pending is null)
-                snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetPendingRestore(
-                    snapshot.PlacementJson, operation.Id, snapshot.Id, serverInstanceId);
-            await authority.EnsureCommitAuthorityAsync(db, ct);
-            await db.SaveChangesAsync(ct);
-        }
-        await transaction.CommitAsync(ct);
-    }
-
     private async Task SaveRestoreAmbiguityAsync(ClaimedOperation operation, CancellationToken ct)
     {
         await EnsureOwnedAsync(operation, ct);
@@ -598,6 +571,10 @@ public sealed class EnvironmentWakeProcessor(
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         db.ChangeTracker.Clear();
         _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
+            x.Id == context.Snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current, ct);
         var active = await db.ServerInstances.Where(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
             x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
@@ -616,6 +593,9 @@ public sealed class EnvironmentWakeProcessor(
             if (registration.HostKeyFingerprint is null &&
                 string.IsNullOrWhiteSpace(registration.HostKeyEnrollmentSecret))
                 throw new InvalidOperationException("The pending restore registration has no host-key enrollment secret.");
+            SavePendingRestoreLineage(snapshot, operation, registration.Id);
+            await authority.EnsureCommitAuthorityAsync(db, ct);
+            await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
             return registration;
         }
@@ -655,10 +635,28 @@ public sealed class EnvironmentWakeProcessor(
             UpdatedAt = now
         };
         db.ServerInstances.Add(created);
+        SavePendingRestoreLineage(snapshot, operation, created.Id);
         await authority.EnsureCommitAuthorityAsync(db, ct);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
         return created;
+    }
+
+    private static void SavePendingRestoreLineage(
+        EnvironmentSnapshot snapshot, ClaimedOperation operation, string serverInstanceId)
+    {
+        var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+        if (lineage is null)
+            return;
+
+        var pending = lineage.PendingRestore;
+        if (pending is not null &&
+            (pending.WakeOperationId != operation.Id || pending.SnapshotId != snapshot.Id ||
+             pending.ServerInstanceId != serverInstanceId))
+            throw new InvalidDataException("Snapshot lineage contains a different pending restore.");
+        if (pending is null)
+            snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetPendingRestore(
+                snapshot.PlacementJson, operation.Id, snapshot.Id, serverInstanceId);
     }
 
     private async Task<byte[]> ReadEnrollmentSecretAsync(string serverInstanceId, CancellationToken ct)
@@ -802,10 +800,6 @@ public sealed class EnvironmentWakeProcessor(
         }
         var runtime = await db.RuntimeServers.SingleAsync(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
-        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
-            x.Id == context.Snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
-            x.OrganizationId == operation.OrganizationId &&
-            x.Status == EnvironmentSnapshotStatuses.Current, ct);
         var placement = ParsePlacement(snapshot.PlacementJson);
         var source = context.SnapshotSourceServer;
         if (placement.SnapshotSource is { } sourceIdentity &&
@@ -815,36 +809,36 @@ public sealed class EnvironmentWakeProcessor(
              !string.Equals(sourceIdentity.Provider, source.Provider, StringComparison.OrdinalIgnoreCase) ||
              sourceIdentity.Region != source.Region))
             throw new InvalidDataException("The selected retired server does not match snapshot source metadata.");
-        if (placement.BuildTarget is { } lineage)
+        if (placement.BuildTarget is { } buildTarget)
         {
             if (source is null ||
-                lineage.Version != 1 ||
-                lineage.SnapshotSourceServerInstanceId != source.Id ||
-                lineage.SnapshotSourceProviderServerId != source.ProviderServerId ||
-                lineage.ProviderAccountId != source.ProviderAccountId ||
-                !string.Equals(lineage.Provider, source.Provider, StringComparison.OrdinalIgnoreCase) ||
-                lineage.Region != source.Region ||
-                lineage.Sku != (source.Sku ?? "unknown") ||
-                lineage.ProviderAccountId != snapshot.ProviderAccountId ||
-                !string.Equals(lineage.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
-                lineage.Region != snapshot.Region ||
-                lineage.Sku != snapshot.Sku)
+                buildTarget.Version != 1 ||
+                buildTarget.SnapshotSourceServerInstanceId != source.Id ||
+                buildTarget.SnapshotSourceProviderServerId != source.ProviderServerId ||
+                buildTarget.ProviderAccountId != source.ProviderAccountId ||
+                !string.Equals(buildTarget.Provider, source.Provider, StringComparison.OrdinalIgnoreCase) ||
+                buildTarget.Region != source.Region ||
+                buildTarget.Sku != (source.Sku ?? "unknown") ||
+                buildTarget.ProviderAccountId != snapshot.ProviderAccountId ||
+                !string.Equals(buildTarget.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+                buildTarget.Region != snapshot.Region ||
+                buildTarget.Sku != snapshot.Sku)
                 throw new InvalidDataException("Build-target lineage does not match the retired snapshot source.");
             if (!await db.EnvironmentPowerOperations.AsNoTracking().AnyAsync(x =>
                     x.Id == snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
                     x.OrganizationId == operation.OrganizationId && x.Kind == "sleep" &&
                     x.Status == EnvironmentPowerOperationStatuses.Completed, ct))
                 throw new InvalidDataException("Build-target lineage does not belong to a completed sleep snapshot.");
-            var pending = lineage.PendingRestore;
-            var alreadyRestored = lineage.RestoredServerInstanceId == server.Id &&
-                lineage.RestoredProviderServerId == status.Id;
-            if (!alreadyRestored && (pending?.WakeOperationId != operation.Id ||
+            var pending = buildTarget.PendingRestore;
+            var alreadyRestored = buildTarget.RestoredServerInstanceId == server.Id &&
+                buildTarget.RestoredProviderServerId == status.Id;
+            if (!alreadyRestored && (pending is null || pending.WakeOperationId != operation.Id ||
                 pending.SnapshotId != snapshot.Id || pending.ServerInstanceId != server.Id))
                 throw new InvalidDataException("Snapshot lineage is not bound to this restore operation.");
             snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetRestoredServer(
                 snapshot.PlacementJson, server.Id, status.Id);
-            server.BuildPlatform = lineage.Platform;
-            server.BuildPlatformObservedAt = lineage.PlatformObservedAt;
+            server.BuildPlatform = buildTarget.Platform;
+            server.BuildPlatformObservedAt = buildTarget.PlatformObservedAt;
         }
         if (server.ProviderAccountId != context.Account.Id ||
             !string.Equals(server.Provider, context.Snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
@@ -1029,13 +1023,18 @@ public sealed class EnvironmentWakeProcessor(
                 x.Kind == DomainBindingService.KindSelfrunSubdomain).ToListAsync(ct);
             foreach (var domain in managed)
             {
-                if (managedDomains.Value.ManageDnsRecords)
+                if (managedDomains.Value.ManageDnsRecords &&
+                    !managedDomains.Value.Contains(domain.Hostname))
+                    throw new InvalidOperationException("A Selfrun domain is outside the configured managed DNS suffix.");
+                var published = await WithCurrentOwnedManagedBindingAsync(operation, domain, async (_, current) =>
                 {
-                    await EnsureOwnedAsync(operation, ct);
-                    await dns.UpsertDnsRecordAsync(domain.Hostname, address, ct);
-                }
+                    if (managedDomains.Value.ManageDnsRecords)
+                        await dns.UpsertDnsRecordAsync(current.Hostname, address, ct);
+                }, ct);
+                if (!published)
+                    continue;
                 await dns.WaitForPropagationAsync(domain.Hostname, address, TimeSpan.FromSeconds(30), ct);
-                await SaveDomainTargetAsync(operation, domain.Id, address, ct);
+                await SaveDomainTargetIfStillOwnedAsync(operation, domain, address, ct);
             }
 
             var custom = await db.Domains.Where(x =>
@@ -1064,33 +1063,58 @@ public sealed class EnvironmentWakeProcessor(
         {
             if (!managedDomains.Value.Contains(domain.Hostname))
                 throw new InvalidOperationException("A Selfrun domain is outside the configured managed DNS suffix.");
-            await EnsureOwnedAsync(operation, ct);
-            await dns.UpsertDnsRecordAsync(domain.Hostname, address, ct);
+            var published = await WithCurrentOwnedManagedBindingAsync(operation, domain,
+                (_, current) => dns.UpsertDnsRecordAsync(current.Hostname, address, ct), ct);
+            if (!published)
+                continue;
             await dns.WaitForPropagationAsync(domain.Hostname, address, TimeSpan.FromSeconds(30), ct);
-            await EnsureOwnedAsync(operation, ct);
-            db.ChangeTracker.Clear();
-            var current = await db.Domains.SingleAsync(x =>
-                x.Id == domain.Id && x.AppId == operation.EnvironmentId &&
-                x.OrganizationId == operation.OrganizationId, ct);
-            current.TargetIp = address;
-            current.DnsStatus = DomainBindingService.DnsVerified;
-            current.UpdatedAt = clock.GetUtcNow();
-            await SaveOwnedAsync(operation, ct);
+            await SaveDomainTargetIfStillOwnedAsync(operation, domain, address, ct);
         }
     }
 
-    private async Task SaveDomainTargetAsync(
-        ClaimedOperation operation, string domainId, string address, CancellationToken ct)
+    private async Task<bool> WithCurrentOwnedManagedBindingAsync(
+        ClaimedOperation operation, Domain candidate,
+        Func<SelfrunDbContext, Domain, Task> mutation, CancellationToken ct)
     {
         await EnsureOwnedAsync(operation, ct);
-        db.ChangeTracker.Clear();
-        var current = await db.Domains.SingleAsync(x =>
-            x.Id == domainId && x.AppId == operation.EnvironmentId &&
-            x.OrganizationId == operation.OrganizationId, ct);
-        current.TargetIp = address;
-        current.DnsStatus = DomainBindingService.DnsVerified;
-        current.UpdatedAt = clock.GetUtcNow();
-        await SaveOwnedAsync(operation, ct);
+        await using var scope = scopes.CreateAsyncScope();
+        var mutationDb = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var preparations = scope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
+        var ownership = scope.ServiceProvider.GetRequiredService<ManagedDomainDnsOwnershipService>();
+        return await preparations.LockedAsync(candidate.AppId, async () =>
+        {
+            var now = clock.GetUtcNow();
+            var currentOperation = await mutationDb.EnvironmentPowerOperations.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == operation.Id &&
+                    x.OrganizationId == operation.OrganizationId &&
+                    x.EnvironmentId == operation.EnvironmentId &&
+                    x.OwnershipToken == operation.OwnerToken &&
+                    x.Status == EnvironmentPowerOperationStatuses.Running, ct);
+            if (currentOperation?.LeaseExpiresAt is not { } leaseExpiresAt || leaseExpiresAt <= now)
+                throw new UnauthorizedAccessException("Wake operation ownership changed before DNS publication.");
+
+            var current = await ownership.FindCurrentOwnedBindingAsync(
+                candidate.Id, candidate.AppId, candidate.OrganizationId, candidate.Hostname, ct);
+            if (current is null || current.Status == DomainBindingService.StatusDisabled)
+                return false;
+            await authority.EnsureCommitAuthorityAsync(mutationDb, ct);
+            await mutation(mutationDb, current);
+            return true;
+        }, ct);
+    }
+
+    private async Task SaveDomainTargetIfStillOwnedAsync(
+        ClaimedOperation operation, Domain candidate, string address, CancellationToken ct)
+    {
+        await WithCurrentOwnedManagedBindingAsync(operation, candidate, async (mutationDb, current) =>
+        {
+            var tracked = await mutationDb.Domains.SingleAsync(x =>
+                x.Id == current.Id && x.AppId == current.AppId &&
+                x.OrganizationId == current.OrganizationId && x.Hostname == current.Hostname, ct);
+            tracked.TargetIp = address;
+            tracked.DnsStatus = DomainBindingService.DnsVerified;
+            tracked.UpdatedAt = clock.GetUtcNow();
+        }, ct);
     }
 
     private async Task FinishWakeAsync(ClaimedOperation operation, CancellationToken ct)
@@ -1213,7 +1237,8 @@ public sealed class EnvironmentWakeProcessor(
         var deployment = await db.Deployments.SingleOrDefaultAsync(x =>
             x.Id == deploymentId && x.AppId == operation.EnvironmentId &&
             x.OrganizationId == operation.OrganizationId, ct);
-        if (deployment is null || deployment.Status != DeploymentStatus.Queued ||
+        if (deployment is null ||
+            deployment.Status is not (DeploymentStatus.Queued or DeploymentStatus.WaitingForBuild) ||
             deployment.OwnershipToken is not null)
             return;
         deployment.Status = DeploymentStatus.Failed;

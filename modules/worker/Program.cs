@@ -241,6 +241,7 @@ builder.Services.AddHostedService<Selfrun.Worker.Deletion.AppDeletionWorker>();
 builder.Services.AddScoped<Selfrun.Worker.Databases.DatabaseOperationProcessor>();
 builder.Services.AddScoped<DeploymentLifecycleService>();
 builder.Services.AddScoped<DeploymentPreparationService>();
+builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<IAppSecretService, AppSecretService>();
 builder.Services.AddScoped<DatabaseManagementService>();
 builder.Services.AddScoped<DatabaseNetworkService>();

@@ -5,6 +5,8 @@ using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Selfrun.Common.Auth;
+using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Common;
@@ -12,6 +14,7 @@ using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
+using Selfrun.Common.Validation;
 using Selfrun.Worker.Power;
 using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Ssh;
@@ -264,6 +267,119 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
         Assert.Equal(2, operation.AttemptCount);
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed, operation.Status);
+    }
+
+    [Fact]
+    public async Task WakeClaimsLinkedWaitingForBuildDeployment()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var deploymentId = await AddWaitingForBuildDeploymentAsync(fixture);
+        await EnqueueWakeAsync(fixture, deploymentId: deploymentId);
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+        Assert.Equal(DeploymentStatus.WaitingForBuild,
+            (await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId)).Status);
+    }
+
+    [Fact]
+    public async Task WakeFailureFailsLinkedWaitingForBuildDeployment()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var deploymentId = await AddWaitingForBuildDeploymentAsync(fixture);
+        await EnqueueWakeAsync(fixture, deploymentId: deploymentId);
+        fixture.Provider.RestoreFailure = new ProviderApiException(
+            "Synthetic definitive restore rejection.", HttpStatusCode.BadRequest, fixture.Provider.Provider,
+            isAmbiguousOutcome: false);
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        var deployment = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal(DeploymentStatus.Failed, deployment.Status);
+        Assert.Equal("environment_wake_failed", deployment.FailureCode);
+        Assert.NotNull(deployment.CompletedAt);
+    }
+
+    [Fact]
+    public async Task RestoreLineageIsAtomicAndAllowsActualPublicationWhileProviderCreateIsPaused()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        var source = await fixture.Db.ServerInstances.SingleAsync();
+        source.BuildPlatform = "linux/amd64";
+        source.BuildPlatformObservedAt = DateTimeOffset.UtcNow;
+        await fixture.Db.SaveChangesAsync();
+        var target = await CreateBuildTargets(fixture.Db).ResolveAsync(
+            await fixture.Db.Apps.SingleAsync(), default);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+
+        var providerEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProvider = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Provider.BeforeRestoreCreate = async () =>
+        {
+            providerEntered.TrySetResult(true);
+            await releaseProvider.Task;
+        };
+        var processing = CreateWakeProcessor(fixture).ProcessNextAsync(default);
+        await providerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await using var publicationDb = fixture.Harness.CreateDbContext();
+            var app = await publicationDb.Apps.SingleAsync();
+            var registration = await publicationDb.ServerInstances.SingleAsync(x =>
+                x.Status != ServerInstance.RetiredStatus);
+            var snapshot = await publicationDb.EnvironmentSnapshots.SingleAsync(x =>
+                x.Status == EnvironmentSnapshotStatuses.Current);
+            var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+            var operation = await publicationDb.EnvironmentPowerOperations.SingleAsync(x =>
+                x.Id == "wake-operation");
+            Assert.Equal("provisioning", registration.Status);
+            Assert.Null(registration.ProviderServerId);
+            Assert.Equal(operation.Id, lineage?.PendingRestore?.WakeOperationId);
+            Assert.Equal(snapshot.Id, lineage?.PendingRestore?.SnapshotId);
+            Assert.Equal(registration.Id, lineage?.PendingRestore?.ServerInstanceId);
+            Assert.Equal(EnvironmentRestoreDispatchStates.Dispatching, operation.RestoreDispatchState);
+
+            var options = Options.Create(new RegistryOptions
+            {
+                Enabled = true,
+                PublicUrl = "https://registry.example.invalid"
+            });
+            var ids = new IdGenerator();
+            var clock = TimeProvider.System;
+            var targets = new ImageBuildTargetService(
+                publicationDb, options, Options.Create(new ProviderPlanOptions()));
+            var publications = new ImagePublicationService(
+                publicationDb, options, targets,
+                new ImagePublicationLifecycleService(ids, clock),
+                new RegistryClient(new HttpClient(), options, new RegistryTokens(options, clock), clock),
+                new ControlPlaneAuthorization(publicationDb), ids, clock,
+                new AuditEventService(publicationDb, ids, clock));
+            var actor = new ActorIdentity("api_key", null, "synthetic-key", app.OrganizationId, new HashSet<string>());
+            var publication = await publications.CreateAsync(app,
+                new CreateImagePublicationRequest("web", new string('b', 64), target,
+                    Guid.NewGuid().ToString("D")), actor, default);
+            Assert.Equal(target.Version, publication.TargetVersion);
+        }
+        finally
+        {
+            releaseProvider.TrySetResult(true);
+        }
+        Assert.True(await processing);
+        fixture.Db.ChangeTracker.Clear();
+        var restoredTarget = await CreateBuildTargets(fixture.Db).ResolveAsync(
+            await fixture.Db.Apps.SingleAsync(), default);
+        Assert.Equal(target, restoredTarget);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }
 
     [Fact]
@@ -577,6 +693,8 @@ public sealed class EnvironmentPowerProcessorTests
     public async Task WakeSelectsExactRetiredSnapshotSourceAfterTwoSleepWakeCycles()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        var app = await fixture.Db.Apps.SingleAsync();
+        var originalTarget = await CreateBuildTargets(fixture.Db).ResolveAsync(app, default);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         var wakeProcessor = CreateWakeProcessor(fixture);
         await EnqueueWakeAsync(fixture);
@@ -587,6 +705,11 @@ public sealed class EnvironmentPowerProcessorTests
             (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
         var firstRestored = await fixture.Db.ServerInstances.SingleAsync(x =>
             x.Status != ServerInstance.RetiredStatus);
+        var laterObservation = firstRestored.BuildPlatformObservedAt!.Value.AddMinutes(1);
+        firstRestored.BuildPlatformObservedAt = laterObservation;
+        await fixture.Db.SaveChangesAsync();
+        Assert.Equal(originalTarget,
+            await CreateBuildTargets(fixture.Db).ResolveAsync(app, default));
         var firstSnapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync();
         using (var firstPlacement = System.Text.Json.JsonDocument.Parse(firstSnapshot.PlacementJson))
         {
@@ -626,8 +749,13 @@ public sealed class EnvironmentPowerProcessorTests
             Assert.Equal(firstRestored.ProviderServerId, source.GetProperty("providerServerId").GetString());
             var lineage = secondPlacement.RootElement.GetProperty("buildTarget");
             Assert.Equal("server-instance", lineage.GetProperty("serverInstanceId").GetString());
+            Assert.Equal("provider-server", lineage.GetProperty("providerServerId").GetString());
             Assert.Equal(firstRestored.Id,
                 lineage.GetProperty("snapshotSourceServerInstanceId").GetString());
+            Assert.Equal(firstRestored.ProviderServerId,
+                lineage.GetProperty("snapshotSourceProviderServerId").GetString());
+            Assert.Equal(laterObservation,
+                lineage.GetProperty("platformObservedAt").GetDateTimeOffset());
         }
 
         await EnqueueWakeAsync(fixture, "wake-operation-second");
@@ -643,6 +771,8 @@ public sealed class EnvironmentPowerProcessorTests
         var currentRegistration = await fixture.Db.ServerInstances.SingleAsync(x =>
             x.Status != ServerInstance.RetiredStatus);
         Assert.Equal("restored-server-2", currentRegistration.ProviderServerId);
+        Assert.Equal(originalTarget,
+            await CreateBuildTargets(fixture.Db).ResolveAsync(app, default));
         Assert.Contains(await fixture.Db.ServerInstances.AsNoTracking().ToListAsync(),
             server => server.Id == firstRestored.Id && server.Status == ServerInstance.RetiredStatus);
         Assert.Contains(await fixture.Db.ServerInstances.AsNoTracking().ToListAsync(),
@@ -926,7 +1056,8 @@ public sealed class EnvironmentPowerProcessorTests
         return new Fixture(harness, db, provider, dns, ssh, processor);
     }
 
-    private static async Task EnqueueWakeAsync(Fixture fixture, string operationId = "wake-operation")
+    private static async Task EnqueueWakeAsync(
+        Fixture fixture, string operationId = "wake-operation", string? deploymentId = null)
     {
         fixture.Db.ChangeTracker.Clear();
         fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
@@ -935,13 +1066,34 @@ public sealed class EnvironmentPowerProcessorTests
             OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
             EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
             Kind = "wake",
-            Trigger = "manual_cli",
+            Trigger = deploymentId is null ? "manual_cli" : "deployment",
             Status = EnvironmentPowerOperationStatuses.Queued,
+            DeploymentId = deploymentId,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow
         });
         await fixture.Db.SaveChangesAsync();
     }
+
+    private static async Task<string> AddWaitingForBuildDeploymentAsync(Fixture fixture)
+    {
+        var app = await fixture.Db.Apps.SingleAsync();
+        var deployment = new Deployment
+        {
+            Id = "waiting-build-deployment",
+            AppId = app.Id,
+            OrganizationId = app.OrganizationId,
+            Status = DeploymentStatus.WaitingForBuild,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+        fixture.Db.Deployments.Add(deployment);
+        await fixture.Db.SaveChangesAsync();
+        return deployment.Id;
+    }
+
+    private static ImageBuildTargetService CreateBuildTargets(Selfrun.Common.Data.SelfrunDbContext db) =>
+        new(db, Options.Create(new RegistryOptions()), Options.Create(new ProviderPlanOptions()));
 
     private static async Task PersistExpiredWakeClaimAsync(
         Fixture fixture, string step, string? dispatchState = null)
@@ -1095,6 +1247,8 @@ public sealed class EnvironmentPowerProcessorTests
         public string? ServerStatusIpOverride { get; set; }
         public bool FailSnapshotCreation { get; set; }
         public bool FailAfterRestoreCreation { get; set; }
+        public Exception? RestoreFailure { get; set; }
+        public Func<Task>? BeforeRestoreCreate { get; set; }
         public ProviderRetainedAddress? RetainedAddress { get; set; }
         public Func<Task>? AfterSnapshotCreated { get; set; }
         public CreateServerRequest? LastRestoreRequest { get; private set; }
@@ -1217,6 +1371,13 @@ public sealed class EnvironmentPowerProcessorTests
             Events.Add("restore_server");
             LastRestoreRequest = request;
             RestoreCreateCount++;
+            if (BeforeRestoreCreate is not null)
+                await BeforeRestoreCreate();
+            if (RestoreFailure is { } restoreFailure)
+            {
+                RestoreFailure = null;
+                throw restoreFailure;
+            }
             RestoreOperationId = request.Labels?.GetValueOrDefault("selfrun-restore-operation");
             RestoreLabels = request.Labels;
             RestoreTags = request.Tags;
