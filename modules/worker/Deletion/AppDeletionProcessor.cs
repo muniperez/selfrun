@@ -16,10 +16,11 @@ public sealed class AppDeletionProcessor(
     SelfrunDbContext db, VpsProviderClientResolver providers,
     ICloudflareDnsClient dns, ILogger<AppDeletionProcessor> logger, IOptions<ManagedDomainOptions>? managedDomains = null,
     ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null, ManagedDomainDnsOwnershipService? dnsOwnership = null)
 {
     private static readonly TimeSpan DeferredRetryDelay = TimeSpan.FromMinutes(1);
     private readonly ManagedDomainOptions _managedDomains = managedDomains?.Value ?? new();
+    private readonly ManagedDomainDnsOwnershipService _dnsOwnership = dnsOwnership ?? new(db);
     private readonly MaintenanceParticipant _maintenance = maintenance ?? MaintenanceParticipant.CreateLocal("worker", TimeProvider.System);
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     public async Task<bool> ProcessNextAsync(CancellationToken ct)
@@ -263,6 +264,27 @@ public sealed class AppDeletionProcessor(
                 throw new InvalidOperationException("Domain ownership does not match.");
             }
         }
+        foreach (var domain in domains)
+        {
+            if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
+            {
+                var resource = $"managed DNS record {domain.Hostname}";
+                var cleaned = await RetryBillableCleanupAsync(
+                    resource,
+                    async () =>
+                    {
+                        var currentBinding = await _dnsOwnership.FindCurrentOwnedBindingAsync(
+                            domain.Id, app.Id, app.OrganizationId, domain.Hostname, ct);
+                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                            throw new OutstandingBillableResourcesException([resource]);
+                        await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, ct);
+                    },
+                    ct,
+                    throwOnFailure: false);
+                if (!cleaned)
+                    throw new OutstandingBillableResourcesException([resource]);
+            }
+        }
         foreach (var target in targets)
         {
             if (app.PlanId is not null && target.AccountId is null)
@@ -272,17 +294,6 @@ public sealed class AppDeletionProcessor(
                     .CreateAsync(app.OrganizationId, target.AccountId, ct);
             if (client.Provider != target.Provider) { throw new InvalidOperationException("Registered provider type does not match its account."); }
             await DeleteServerAndConfirmAbsentAsync(client, target.Id, ct);
-        }
-
-        foreach (var domain in domains)
-        {
-            if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
-            {
-                await RetryBillableCleanupAsync(
-                    $"managed DNS record {domain.Hostname}",
-                    async () => await dns.DeleteDnsRecordsAsync(domain.Hostname, ct),
-                    ct);
-            }
         }
 
         var outstandingSnapshots = await DeleteOwnedSnapshotsAsync(app, ct);
@@ -527,6 +538,7 @@ public sealed class AppDeletionProcessor(
             }
             catch (OperationCanceledException) { throw; }
             catch (UnauthorizedAccessException) { throw; }
+            catch (OutstandingBillableResourcesException) { throw; }
             catch (Exception ex)
             {
                 if (attempt < 3)

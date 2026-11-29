@@ -80,9 +80,9 @@ public sealed class AppDeletionTests
         var processor = new AppDeletionProcessor(db, _ => provider, dns, NullLogger<AppDeletionProcessor>.Instance,
             Options.Create(new Selfrun.Common.Services.ManagedDomainOptions { ManageDnsRecords = manageDnsRecords }));
         Assert.True(await processor.ProcessNextAsync(default));
-        Assert.Equal(["owned"], provider.Deleted);
         if (failDns && manageDnsRecords)
         {
+            Assert.Empty(provider.Deleted);
             Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
             Assert.Single(await db.ServerInstances.ToListAsync());
             dns.Fail = false;
@@ -90,6 +90,7 @@ public sealed class AppDeletionTests
             await db.SaveChangesAsync();
             await processor.ProcessNextAsync(default);
         }
+        Assert.Equal(["owned"], provider.Deleted);
         Assert.Empty(await db.Apps.ToListAsync());
         Assert.Empty(await db.ServerInstances.ToListAsync());
         Assert.Empty(await db.Domains.ToListAsync());
@@ -1008,12 +1009,14 @@ public sealed class AppDeletionTests
             ["environment-id"] = app.Id,
             ["operation-id"] = "dns-failure-snapshot"
         };
-        var processor = new AppDeletionProcessor(db, _ => provider, new Dns { Fail = true },
+        var dns = new Dns { Fail = true };
+        var processor = new AppDeletionProcessor(db, _ => provider, dns,
             NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
 
         Assert.True(await processor.ProcessNextAsync(default));
         Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
-        Assert.Equal(["dns-failure-id"], provider.Deleted);
+        Assert.Equal(3, dns.DeleteCalls);
+        Assert.Empty(provider.Deleted);
         Assert.Empty(provider.DeletedSnapshots);
         Assert.Empty(provider.ReleasedAddresses);
         Assert.Single(await db.EnvironmentSnapshots.ToListAsync());
@@ -1412,7 +1415,12 @@ public sealed class AppDeletionTests
     private sealed class Dns : ICloudflareDnsClient
     {
         public bool Fail { get; set; }
-        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default) => Fail ? throw new Exception("DNS unavailable") : Task.CompletedTask;
+        public int DeleteCalls { get; private set; }
+        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default)
+        {
+            DeleteCalls++;
+            return Fail ? throw new Exception("DNS unavailable") : Task.CompletedTask;
+        }
         public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task WaitForPropagationAsync(string hostname, string ipAddress, TimeSpan timeout, CancellationToken cancellationToken = default) => throw new NotImplementedException();
     }
