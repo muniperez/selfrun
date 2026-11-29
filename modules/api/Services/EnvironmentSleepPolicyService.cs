@@ -384,17 +384,44 @@ public sealed class EnvironmentSleepPolicyService(
         var server = await db.ServerInstances
             .SingleOrDefaultAsync(x => x.AppId == env.Id && x.OrganizationId == env.OrganizationId && x.Status == "active", ct);
 
+        if (server is null)
+            throw ReservationFailed("An active server is required before Selfrun can reserve a retained address.");
+        if (string.IsNullOrWhiteSpace(server.ProviderServerId))
+            throw ReservationFailed("The environment's provider server ID is unavailable.");
+
+        var providerAccountId = server.ProviderAccountId ?? env.SelectedPlan?.ProviderAccountId;
+        if (providerAccountId is null)
+            throw ReservationFailed("The environment has no provider account for address reservation.");
+
+        var needsAllocation = current is null ||
+            current.State == EnvironmentRetainedAddressStates.Unassigned ||
+            (current.State == EnvironmentRetainedAddressStates.Failed &&
+                current.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal));
+
         if (current is null)
         {
-            if (server is null)
-                throw ReservationFailed("An active server is required before Selfrun can reserve a retained address.");
-            if (string.IsNullOrWhiteSpace(server.ProviderServerId))
-                throw ReservationFailed("The environment's provider server ID is unavailable.");
+            var intentId = ids.NewId("retained-intent");
+            current = new EnvironmentRetainedAddress
+            {
+                Id = ids.NewId("retained"),
+                EnvironmentId = env.Id,
+                OrganizationId = env.OrganizationId,
+                Provider = server.Provider,
+                ProviderAccountId = providerAccountId,
+                ProviderAddressId = $"pending:{intentId}",
+                Ipv4 = $"pending:{intentId}",
+                Region = server.Region,
+                Datacenter = server.Region,
+                State = EnvironmentRetainedAddressStates.Unassigned,
+                AllocationIntentId = intentId,
+                CreatedAt = timeProvider.GetUtcNow()
+            };
+            db.EnvironmentRetainedAddresses.Add(current);
+            await db.SaveChangesAsync(ct);
+        }
 
-            var providerAccountId = server.ProviderAccountId ?? env.SelectedPlan?.ProviderAccountId;
-            if (providerAccountId is null)
-                throw ReservationFailed("The environment has no provider account for address reservation.");
-
+        if (needsAllocation)
+        {
             try
             {
                 var provider = await providerClients.CreateAsync(env.OrganizationId, providerAccountId, ct);
@@ -402,56 +429,68 @@ public sealed class EnvironmentSleepPolicyService(
                     throw ReservationFailed("The selected provider does not support retained addresses.");
 
                 var address = await addressClient.RetainServerAddressAsync(server.ProviderServerId, ct);
-                current = new EnvironmentRetainedAddress
-                {
-                    Id = ids.NewId("retained"),
-                    EnvironmentId = env.Id,
-                    OrganizationId = env.OrganizationId,
-                    Provider = server.Provider,
-                    ProviderAccountId = providerAccountId,
-                    ProviderAddressId = address.Id,
-                    Ipv4 = address.Ipv4Address,
-                    Region = address.Region ?? server.Region,
-                    Datacenter = address.Datacenter,
-                    PreviousIpv4 = !string.Equals(server.IpAddress, address.Ipv4Address, StringComparison.Ordinal)
-                        ? server.IpAddress : null,
-                    State = EnvironmentRetainedAddressStates.Assigned,
-                    CreatedAt = timeProvider.GetUtcNow()
-                };
-                db.EnvironmentRetainedAddresses.Add(current);
+                current.ProviderAddressId = address.Id;
+                current.Ipv4 = address.Ipv4Address;
+                current.Region = address.Region ?? server.Region;
+                current.Datacenter = address.Datacenter;
+                current.PreviousIpv4 = !string.Equals(server.IpAddress, address.Ipv4Address, StringComparison.Ordinal)
+                    ? server.IpAddress : null;
+                current.State = EnvironmentRetainedAddressStates.Assigned;
+                current.LastErrorCode = null;
+                current.LastErrorMessage = null;
                 server.IpAddress = address.Ipv4Address;
+                await db.SaveChangesAsync(ct);
             }
-            catch (SecretStoreUnavailableException)
+            catch (SecretStoreUnavailableException ex)
             {
+                await MarkRetainedAddressFailedAsync(current, "provider_credentials_unavailable", ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
-                    "Provider credentials are temporarily unavailable; the retained address was not reserved.",
+                    "Provider credentials are temporarily unavailable; a recoverable retained-address allocation is persisted.",
                     StatusCodes.Status503ServiceUnavailable);
+            }
+            catch (EnvironmentSleepException ex)
+            {
+                await MarkRetainedAddressFailedAsync(current, ex.Code, ex.Message, ct);
+                throw;
             }
             catch (ProviderCatalogException ex)
             {
+                await MarkRetainedAddressFailedAsync(current, ex.Code, ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed", ex.Message,
                     ex.Code == "provider_disabled" ? StatusCodes.Status409Conflict : StatusCodes.Status400BadRequest);
             }
             catch (HttpRequestException ex)
             {
+                await MarkRetainedAddressFailedAsync(current, "provider_http_error", ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     $"The provider could not reserve an address: {ex.Message}");
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
             {
+                await MarkRetainedAddressFailedAsync(current, "provider_timeout", ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     $"The provider address request timed out: {ex.Message}", StatusCodes.Status503ServiceUnavailable);
             }
             catch (InvalidOperationException ex)
             {
+                await MarkRetainedAddressFailedAsync(current, "provider_invalid_response", ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     $"The provider could not reserve an address: {ex.Message}");
             }
         }
 
-        if (server is not null)
+        try
         {
             server.IpAddress = current.Ipv4;
+            var provider = await providerClients.CreateAsync(env.OrganizationId, providerAccountId, ct);
+            if (provider is IVpsProviderAddressClient addressClient &&
+                !current.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal))
+            {
+                await addressClient.EnsureSurvivesServerDeletionAsync(current.ProviderAddressId, ct);
+                await addressClient.AssignRetainedAddressAsync(current.ProviderAddressId, server.ProviderServerId, ct);
+            }
+            await db.SaveChangesAsync(ct);
+
             var managed = domains.Where(x => _managedDomains.ManageDnsRecords && _managedDomains.Contains(x.Hostname)).ToArray();
             if (managed.Length > 0)
             {
@@ -486,6 +525,64 @@ public sealed class EnvironmentSleepPolicyService(
                 domain.TargetIp = current.Ipv4;
                 domain.UpdatedAt = timeProvider.GetUtcNow();
             }
+            current.State = EnvironmentRetainedAddressStates.Assigned;
+            current.LastErrorCode = null;
+            current.LastErrorMessage = null;
+            await db.SaveChangesAsync(ct);
+        }
+        catch (EnvironmentSleepException ex)
+        {
+            await MarkRetainedAddressFailedAsync(current, ex.Code, ex.Message, ct);
+            throw;
+        }
+        catch (SecretStoreUnavailableException ex)
+        {
+            await MarkRetainedAddressFailedAsync(current, "provider_credentials_unavailable", ex.Message, ct);
+            throw new EnvironmentSleepException("address_reservation_failed",
+                "Provider credentials are temporarily unavailable; retained-address ownership is persisted.",
+                StatusCodes.Status503ServiceUnavailable);
+        }
+        catch (ProviderCatalogException ex)
+        {
+            await MarkRetainedAddressFailedAsync(current, ex.Code, ex.Message, ct);
+            throw new EnvironmentSleepException("address_reservation_failed", ex.Message,
+                ex.Code == "provider_disabled" ? StatusCodes.Status409Conflict : StatusCodes.Status400BadRequest);
+        }
+        catch (HttpRequestException ex)
+        {
+            await MarkRetainedAddressFailedAsync(current, "provider_http_error", ex.Message, ct);
+            throw ReservationFailed($"Managed DNS or retained-address provider operations failed: {ex.Message}");
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            await MarkRetainedAddressFailedAsync(current, "provider_timeout", ex.Message, ct);
+            throw new EnvironmentSleepException("address_reservation_failed",
+                $"Managed DNS or retained-address provider operations timed out: {ex.Message}",
+                StatusCodes.Status503ServiceUnavailable);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await MarkRetainedAddressFailedAsync(current, "provider_invalid_response", ex.Message, ct);
+            throw ReservationFailed($"Managed DNS or retained-address provider operations failed: {ex.Message}");
+        }
+    }
+
+    private async Task MarkRetainedAddressFailedAsync(
+        EnvironmentRetainedAddress address,
+        string code,
+        string message,
+        CancellationToken ct)
+    {
+        address.State = EnvironmentRetainedAddressStates.Failed;
+        address.LastErrorCode = code;
+        address.LastErrorMessage = message;
+        try
+        {
+            await db.SaveChangesAsync(ct);
+        }
+        catch
+        {
+            // The external allocation remains discoverable by the provider; the caller may retry.
         }
     }
 

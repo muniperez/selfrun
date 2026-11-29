@@ -108,6 +108,9 @@ public sealed class EnvironmentRetainedAddress
     public string? Datacenter { get; set; }
     public string? PreviousIpv4 { get; set; }
     public string State { get; set; } = EnvironmentRetainedAddressStates.Unassigned;
+    public string? AllocationIntentId { get; set; }
+    public string? LastErrorCode { get; set; }
+    public string? LastErrorMessage { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? ReleasedAt { get; set; }
 }

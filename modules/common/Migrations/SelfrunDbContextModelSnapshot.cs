@@ -32,6 +32,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
 
+                    b.Property<string>("AllocationIntentId")
+                        .HasColumnType("text")
+                        .HasColumnName("allocation_intent_id");
+
                     b.Property<DateTimeOffset?>("ExpiresAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("expires_at");
@@ -1711,6 +1715,14 @@ namespace Selfrun.Common.Migrations
                         .IsRequired()
                         .HasColumnType("text")
                         .HasColumnName("ipv4");
+
+                    b.Property<string>("LastErrorCode")
+                        .HasColumnType("text")
+                        .HasColumnName("last_error_code");
+
+                    b.Property<string>("LastErrorMessage")
+                        .HasColumnType("text")
+                        .HasColumnName("last_error_message");
 
                     b.Property<string>("OrganizationId")
                         .IsRequired()
