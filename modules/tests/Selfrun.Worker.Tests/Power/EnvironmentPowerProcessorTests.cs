@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Auth;
@@ -97,24 +98,129 @@ public sealed class EnvironmentPowerProcessorTests
             TargetIp = "203.0.113.20"
         });
         await fixture.Db.SaveChangesAsync();
-        fixture.Provider.AfterSnapshotCreated = async () =>
-        {
-            await using var reassignDb = fixture.Harness.CreateDbContext();
-            var binding = await reassignDb.Domains.SingleAsync(x => x.Id == "disabled-reassigned-domain");
-            binding.OrganizationId = newOrganization.Id;
-            binding.AppId = newApp.Id;
-            await reassignDb.SaveChangesAsync();
-        };
 
-        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var scopeFactory = new CallbackScopeFactory(
+            fixture.Harness.CreateScopeFactory(),
+            () => fixture.Provider.Events.Contains("create_snapshot"),
+            () =>
+            {
+                using var reassignDb = fixture.Harness.CreateDbContext();
+                var binding = reassignDb.Domains.Single(x => x.Id == "disabled-reassigned-domain");
+                binding.OrganizationId = newOrganization.Id;
+                binding.AppId = newApp.Id;
+                reassignDb.SaveChanges();
+            });
+
+        Assert.True(await CreateSleepProcessor(fixture, scopeFactory).ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
         var bindingAfterSleep = await fixture.Db.Domains.SingleAsync(x => x.Id == "disabled-reassigned-domain");
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
         Assert.Equal(newOrganization.Id, bindingAfterSleep.OrganizationId);
         Assert.Equal(newApp.Id, bindingAfterSleep.AppId);
         Assert.DoesNotContain("legacy.example.apps.example.com", fixture.Dns.Deleted);
         Assert.Contains("app.example.apps.example.com", fixture.Dns.Deleted);
-        AssertBefore(fixture.Events, "dns:app.example.apps.example.com", "delete_server");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Equal("remove_dns", operation.Step);
+        Assert.True(fixture.Provider.ServerExists);
+        Assert.DoesNotContain("delete_server", fixture.Events);
+    }
+
+    [Fact]
+    public async Task WakeDoesNotPublishDnsForBindingReassignedAfterCandidateRead()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var (newOrganization, newApp) = await fixture.Harness.SeedOrgAndAppAsync("new-wake-dns-owner");
+        var allowReassignment = false;
+        var reassigned = false;
+        fixture.Ssh.AfterCommand = command =>
+        {
+            if (command.Contains("compose up", StringComparison.Ordinal))
+                allowReassignment = true;
+        };
+
+        var scopeFactory = new CallbackScopeFactory(
+            fixture.Harness.CreateScopeFactory(),
+            () => allowReassignment && !reassigned,
+            () =>
+            {
+                using var reassignDb = fixture.Harness.CreateDbContext();
+                var binding = reassignDb.Domains.Single(x => x.Hostname == "app.example.apps.example.com");
+                binding.OrganizationId = newOrganization.Id;
+                binding.AppId = newApp.Id;
+                reassignDb.SaveChanges();
+                reassigned = true;
+            });
+
+        Assert.True(await CreateWakeProcessor(fixture, scopeFactory).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var bindingAfterWake = await fixture.Db.Domains.SingleAsync(x =>
+            x.Hostname == "app.example.apps.example.com");
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.True(reassigned);
+        Assert.Equal(newOrganization.Id, bindingAfterWake.OrganizationId);
+        Assert.Equal(newApp.Id, bindingAfterWake.AppId);
+        Assert.DoesNotContain("dns_upsert:app.example.apps.example.com", fixture.Events);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, operation.Status);
+    }
+
+    [Fact]
+    public async Task WakeExplicitlyVerifiesCustomDomainAgainstRestoredServer()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        var app = await fixture.Db.Apps.SingleAsync();
+        var now = DateTimeOffset.UtcNow;
+        const string token = "selfrun-domain-verification=synthetic-token";
+        fixture.Db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+        {
+            Id = "custom-domain-registration",
+            OrganizationId = app.OrganizationId,
+            AppId = app.Id,
+            Hostname = "example.com",
+            VerificationToken = token,
+            Status = "verified",
+            CreatedAt = now,
+            UpdatedAt = now
+        });
+        fixture.Db.Domains.Add(new Domain
+        {
+            Id = "custom-domain-binding",
+            OrganizationId = app.OrganizationId,
+            AppId = app.Id,
+            CustomDomainRegistrationId = "custom-domain-registration",
+            ServiceName = "web",
+            Hostname = "app.example.com",
+            Kind = DomainBindingService.KindCustomDomain,
+            VerificationToken = token,
+            TargetIp = "203.0.113.20",
+            DnsStatus = DomainBindingService.DnsVerified,
+            ApplyStatus = DomainBindingService.ApplyApplied,
+            SslStatus = DomainBindingService.SslReady,
+            Status = DomainBindingService.StatusActive,
+            CreatedAt = now,
+            UpdatedAt = now
+        });
+        await fixture.Db.SaveChangesAsync();
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var resolver = new FakeCustomDomainDnsResolver(token, "203.0.113.20");
+        var verifier = new CustomDomainVerificationService(fixture.Db, resolver, TimeProvider.System);
+
+        Assert.True(await CreateWakeProcessor(
+            fixture, customDomainVerification: verifier).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var binding = await fixture.Db.Domains.SingleAsync(x => x.Id == "custom-domain-binding");
+        Assert.Contains(("_selfrun-verification.example.com", 16), resolver.Queries);
+        Assert.Contains(("app.example.com", 1), resolver.Queries);
+        Assert.Contains(("app.example.com", 28), resolver.Queries);
+        Assert.Equal(DomainBindingService.DnsVerified, binding.DnsStatus);
+        Assert.Equal("203.0.113.20", binding.TargetIp);
+        Assert.NotNull(binding.LastCheckedAt);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
     }
 
     [Fact]
@@ -1323,7 +1429,30 @@ public sealed class EnvironmentPowerProcessorTests
             $"Expected '{before}' before '{after}'. Actual order: {string.Join(", ", events)}");
     }
 
-    private static EnvironmentWakeProcessor CreateWakeProcessor(Fixture fixture) =>
+    private static EnvironmentPowerProcessor CreateSleepProcessor(
+        Fixture fixture, IServiceScopeFactory scopes) =>
+        new(
+            fixture.Db,
+            new FakeAccountClientFactory(fixture.Provider),
+            fixture.Dns,
+            fixture.Ssh,
+            Options.Create(new SshDeploymentOptions { PrivateKeyContent = "synthetic-private-key" }),
+            Options.Create(new ManagedDomainOptions { Suffix = "apps.example.com", ManageDnsRecords = true }),
+            Options.Create(new EnvironmentPowerOptions
+            {
+                HeartbeatInterval = TimeSpan.FromHours(1),
+                SnapshotTimeout = TimeSpan.FromSeconds(1),
+                PollInterval = TimeSpan.FromMilliseconds(1),
+                SnapshotDeleteAttempts = 1
+            }),
+            scopes,
+            TimeProvider.System,
+            NullLogger<EnvironmentPowerProcessor>.Instance,
+            MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System));
+
+    private static EnvironmentWakeProcessor CreateWakeProcessor(
+        Fixture fixture, IServiceScopeFactory? scopeFactory = null,
+        CustomDomainVerificationService? customDomainVerification = null) =>
         new(
             fixture.Db,
             new FakeAccountClientFactory(fixture.Provider),
@@ -1340,10 +1469,11 @@ public sealed class EnvironmentPowerProcessorTests
                 SshReadyTimeout = TimeSpan.FromSeconds(1),
                 SnapshotDeleteAttempts = 1
             }),
-            fixture.Harness.CreateScopeFactory(),
+            scopeFactory ?? fixture.Harness.CreateScopeFactory(),
             TimeProvider.System,
             NullLogger<EnvironmentWakeProcessor>.Instance,
             MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System),
+            customDomainVerification: customDomainVerification,
             deploymentOptions: Options.Create(new DeploymentPipelineOptions
             {
                 SshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHsynthetic selfrun@test"
@@ -1371,6 +1501,21 @@ public sealed class EnvironmentPowerProcessorTests
             Provider.Guest.Dispose();
             await Db.DisposeAsync();
             await Harness.DisposeAsync();
+        }
+    }
+
+    private sealed class CallbackScopeFactory(
+        IServiceScopeFactory inner,
+        Func<bool> shouldInvoke,
+        Action callback) : IServiceScopeFactory
+    {
+        private int invoked;
+
+        public IServiceScope CreateScope()
+        {
+            if (shouldInvoke() && Interlocked.Exchange(ref invoked, 1) == 0)
+                callback();
+            return inner.CreateScope();
         }
     }
 
@@ -1665,11 +1810,31 @@ public sealed class EnvironmentPowerProcessorTests
         }
     }
 
+    private sealed class FakeCustomDomainDnsResolver(string token, string ipv4Address)
+        : ICustomDomainDnsResolver
+    {
+        public List<(string Hostname, int Type)> Queries { get; } = [];
+
+        public Task<IReadOnlyList<string>> QueryAsync(
+            string hostname, int type, CancellationToken cancellationToken)
+        {
+            Queries.Add((hostname, type));
+            IReadOnlyList<string> answers = type switch
+            {
+                16 => [$"\"{token}\""],
+                1 => [ipv4Address],
+                _ => []
+            };
+            return Task.FromResult(answers);
+        }
+    }
+
     private sealed class FakeSsh(List<string> events) : ISshDeploymentClient
     {
         public List<string> Commands { get; } = [];
         public List<SshTarget> Targets { get; } = [];
         public bool FailServiceStart { get; set; }
+        public Action<string>? AfterCommand { get; set; }
 
         public Task<SshDeploymentResult> ExecuteDeploymentAsync(
             SshDeploymentRequest request, Func<string, string, Task> onLogLine, CancellationToken cancellationToken) =>
@@ -1684,6 +1849,7 @@ public sealed class EnvironmentPowerProcessorTests
             events.Add(command.Contains(" compose ") && command.Contains(" stop", StringComparison.Ordinal)
                 ? "quiesce"
                 : "start_services");
+            AfterCommand?.Invoke(command);
             return Task.FromResult(FailServiceStart && command.Contains("compose up", StringComparison.Ordinal)
                 ? 1
                 : 0);
