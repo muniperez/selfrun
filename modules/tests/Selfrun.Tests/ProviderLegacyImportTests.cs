@@ -131,6 +131,9 @@ public sealed class ProviderLegacyImportTests : IAsyncLifetime
         Assert.Empty(await _db.ServerInstances.ToListAsync());
         Assert.Empty(await _db.RuntimeServers.ToListAsync());
         Assert.Equal(["server-recovery"], _provider.Deleted);
+        Assert.Equal(
+            ["GET server-recovery", "DELETE server-recovery", "GET server-recovery"],
+            _provider.ServerRequests);
         Assert.Equal(1, _provider.Mutations);
         if (provider == CloudProvider.Hetzner)
         {
@@ -343,6 +346,7 @@ public sealed class ProviderLegacyImportTests : IAsyncLifetime
         _provider.Servers[Name(app)] = new ProviderServerInfo("server-" + id, Name(app), "192.0.2.40", "running",
             Labels: new Dictionary<string, string> { ["managed-by"] = "selfrun", ["customer"] = _org.Slug,
                 ["app"] = app.Slug, ["env"] = "production" });
+        _provider.ExistingServerIds.Add("server-" + id);
         await _db.SaveChangesAsync();
         return app;
     }
@@ -367,16 +371,34 @@ public sealed class ProviderLegacyImportTests : IAsyncLifetime
         public CloudProvider Provider { get; set; } = CloudProvider.Hetzner;
         public Dictionary<string, ProviderServerInfo> Servers { get; } = [];
         public Dictionary<string, ProviderStorageVolume> Volumes { get; } = [];
+        public HashSet<string> ExistingServerIds { get; } = [];
         public int Mutations;
         public int ServerReads;
         public List<string> Deleted { get; } = [];
+        public List<string> ServerRequests { get; } = [];
         public Task<ProviderServerInfo?> FindServerAsync(string serverName, CancellationToken ct = default)
         { ServerReads++; return Task.FromResult(Servers.GetValueOrDefault(serverName)); }
-        public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken ct = default)
+        {
+            ServerRequests.Add($"GET {serverId}");
+            var exists = ExistingServerIds.Contains(serverId);
+            return Task.FromResult(exists
+                ? new ProviderServerStatus(serverId, Provider == CloudProvider.Vultr ? "active" : "running",
+                    "192.0.2.40", null, true,
+                    Provider == CloudProvider.Vultr ? "active/running" : "running")
+                : new ProviderServerStatus(serverId, "not_found", null, null, false, "404"));
+        }
         public Task<ProviderStorageVolume?> GetVolumeAsync(string id, CancellationToken ct) => Task.FromResult(Volumes.GetValueOrDefault(id));
         public Task<ProviderStorageVolume?> FindVolumeAsync(string name, CancellationToken ct) => Task.FromResult(Volumes.Values.SingleOrDefault(x => x.Name == name));
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken ct = default) { Mutations++; throw new NotSupportedException(); }
-        public Task DeleteServerAsync(string serverId, CancellationToken ct = default) { Mutations++; Deleted.Add(serverId); return Task.CompletedTask; }
+        public Task DeleteServerAsync(string serverId, CancellationToken ct = default)
+        {
+            ServerRequests.Add($"DELETE {serverId}");
+            Mutations++;
+            if (ExistingServerIds.Remove(serverId))
+                Deleted.Add(serverId);
+            return Task.CompletedTask;
+        }
         public Task<ProviderStorageVolume> CreateVolumeAsync(string name, int sizeGb, string region, IReadOnlyDictionary<string, string> labels, CancellationToken ct) { Mutations++; throw new NotSupportedException(); }
         public Task AttachVolumeAsync(string id, string serverId, CancellationToken ct) { Mutations++; throw new NotSupportedException(); }
         public Task ResizeVolumeAsync(string id, int sizeGb, CancellationToken ct) { Mutations++; throw new NotSupportedException(); }
