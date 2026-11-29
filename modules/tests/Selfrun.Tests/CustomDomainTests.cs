@@ -98,7 +98,7 @@ public sealed class CustomDomainTests : IAsyncLifetime
             row.UpdatedAt = DateTimeOffset.UtcNow.AddSeconds(1);
             await other.SaveChangesAsync();
         };
-        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default);
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: true);
         Assert.Equal("disabled", binding.Status);
     }
 
@@ -118,7 +118,7 @@ public sealed class CustomDomainTests : IAsyncLifetime
         var originalStatus = binding.Status;
         var originalCheckedAt = binding.LastCheckedAt;
         var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
-        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default);
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: true);
         Assert.Equal(originalStatus, binding.Status);
         Assert.Equal(originalCheckedAt, binding.LastCheckedAt);
 
@@ -136,8 +136,36 @@ public sealed class CustomDomainTests : IAsyncLifetime
             row.PowerState = EnvironmentPowerStates.Asleep;
             await other.SaveChangesAsync();
         };
-        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default);
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: true);
         Assert.Equal("active", binding.Status);
+    }
+
+    [Fact]
+    public async Task ExplicitVerificationRunsWhileAwakeOrWakingAndIsNotPeriodicSleepGated()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = app.Id,
+            PowerState = EnvironmentPowerStates.Waking,
+            StateChangedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
+        dns.OnQuery = async () =>
+        {
+            await using var other = harness.CreateDbContext();
+            var row = await other.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
+            row.PowerState = EnvironmentPowerStates.Awake;
+            await other.SaveChangesAsync();
+        };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: false);
+
+        Assert.Equal("verified", binding.DnsStatus);
+        Assert.Equal("pending_apply", binding.Status);
+        Assert.Equal("192.0.2.10", binding.TargetIp);
     }
 
     [Fact]

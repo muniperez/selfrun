@@ -94,7 +94,7 @@ public sealed class CustomDomainDnsWorker(IServiceScopeFactory scopes, ILogger<C
             var binding = await db.Domains.SingleOrDefaultAsync(x => x.Id == id, ct);
             if (binding is not null)
             {
-                await scope.ServiceProvider.GetRequiredService<CustomDomainVerificationService>().VerifyAsync(binding, ct);
+                await scope.ServiceProvider.GetRequiredService<CustomDomainVerificationService>().VerifyAsync(binding, ct, periodic: true);
             }
         });
     }

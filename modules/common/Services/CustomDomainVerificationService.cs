@@ -9,17 +9,17 @@ namespace Selfrun.Common.Services;
 public sealed class CustomDomainVerificationService(
     SelfrunDbContext db, ICustomDomainDnsResolver dns, TimeProvider clock, AuditEventService? audit = null)
 {
-    public async Task VerifyAsync(Domain binding, CancellationToken cancellationToken)
+    public async Task VerifyAsync(Domain binding, CancellationToken cancellationToken, bool periodic = false)
     {
         if (binding.Kind != DomainBindingService.KindCustomDomain || binding.Status == DomainBindingService.StatusDisabled)
         {
             return;
         }
-        if (await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken))
+        if (periodic && await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken))
         {
             return;
         }
-        if (await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken))
+        if (periodic && await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken))
         {
             return;
         }
@@ -62,8 +62,8 @@ public sealed class CustomDomainVerificationService(
         await db.Entry(binding).ReloadAsync(cancellationToken);
         if (db.Entry(binding).State == EntityState.Detached || binding.Status == DomainBindingService.StatusDisabled || binding.UpdatedAt != originalUpdatedAt ||
             await db.Apps.AnyAsync(x => x.Id == binding.AppId && x.DeletionStatus != null, cancellationToken) ||
-            await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken) ||
-            await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken))
+            (periodic && await db.Deployments.AnyAsync(x => x.AppId == binding.AppId && x.OwnershipToken != null, cancellationToken)) ||
+            (periodic && await PeriodicWorkBlockedAsync(binding.AppId, cancellationToken)))
         {
             return;
         }

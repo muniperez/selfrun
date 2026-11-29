@@ -423,6 +423,7 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
             if (nextStatus == DeploymentStatus.Succeeded)
             {
                 deployment.CompletedAt = now;
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
                 deployment.WorkerId = null;
                 deployment.OwnershipToken = null;
                 deployment.OwnershipAcquiredAt = null;
