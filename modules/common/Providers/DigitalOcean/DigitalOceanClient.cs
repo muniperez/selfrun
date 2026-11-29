@@ -306,7 +306,7 @@ public sealed partial class DigitalOceanClient : IVpsProviderClient, IVpsProvide
         var publicV6 = droplet.Networks?.V6?.FirstOrDefault(n => string.Equals(n.Type, "public", StringComparison.OrdinalIgnoreCase))?.IpAddress;
         var status = droplet.Status ?? "unknown";
 
-        return new ProviderServerInfo(id, name, publicV4, status, publicV6);
+        return new ProviderServerInfo(id, name, publicV4, status, publicV6, Tags: droplet.Tags);
     }
 
     private sealed class DigitalOceanCreateDropletPayload

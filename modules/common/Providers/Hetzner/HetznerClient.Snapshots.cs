@@ -84,6 +84,29 @@ public sealed partial class HetznerClient : IVpsProviderSnapshotClient
             await EnsureSuccessAsync(response, ct);
     }
 
+    public async Task<ProviderServerInfo?> FindRestoredServerAsync(
+        string serverName, string restoreOperationId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serverName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(restoreOperationId);
+        var selector = $"selfrun-restore-operation={restoreOperationId}";
+        using var request = CreateRequest(HttpMethod.Get,
+            $"servers?label_selector={Uri.EscapeDataString(selector)}&per_page=50");
+        using var response = await SendAsync(request, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        await EnsureSuccessAsync(response, ct);
+        var result = await response.Content.ReadFromJsonAsync<HetznerServerListResponse>(cancellationToken: ct);
+        var matches = (result?.Servers ?? [])
+            .Where(server => server.Labels?.TryGetValue("selfrun-restore-operation", out var value) == true &&
+                value == restoreOperationId)
+            .ToArray();
+        if (matches.Length > 1)
+            throw new ProviderApiException("Hetzner returned multiple servers for one restore operation.",
+                provider: Provider, isAmbiguousOutcome: true);
+        return matches.Length == 0 ? null : MapServerInfo(matches[0]);
+    }
+
     public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
     {
         SnapshotOperations.ValidateRestore(snapshotId, retainedAddressId);

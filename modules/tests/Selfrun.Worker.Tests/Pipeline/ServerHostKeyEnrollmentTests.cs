@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Selfrun.Worker.Tests.Power;
 using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Worker.Ssh;
 
@@ -59,6 +60,43 @@ public sealed class ServerHostKeyEnrollmentTests
         Assert.Contains($"SERVER_ID = \"{ServerId}\"", cloudInit);
         Assert.Contains("runcmd:\n  - python3 /run/selfrun/host-enrollment.py; rm -f /run/selfrun/host-enrollment.py\n  - |\n    if [ ! -f /swapfile ]", cloudInit);
         Assert.DoesNotContain("host-enrollment", ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 AAAAKEY"));
+    }
+
+    [Fact]
+    public async Task RestoreCloudInitReplacesOnlyPriorSelfrunEnrollmentAndRotatesTheHostKey()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3") || !File.Exists("/usr/bin/ssh-keygen"))
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(ServerId, secret, "/"));
+        var observation = await guest.BootFromCloudInitAsync(cloudInit);
+
+        Assert.False(guest.PriorHostKeyBlob.SequenceEqual(observation.KeyBlob));
+        Assert.NotEqual(guest.PriorBanner, observation.Banner);
+        Assert.NotNull(ServerHostKeyEnrollment.Verify(ServerId, secret, observation));
+        Assert.Equal($"Banner {guest.CurrentBannerPath}\n", await File.ReadAllTextAsync(guest.CurrentConfigPath));
+    }
+
+    [Fact]
+    public async Task OrdinaryEnrollmentRefusesSnapshotResidueWithoutChangingIt()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3"))
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var priorObservation = guest.ReadObservation();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.CloudInitScript(ServerId, ServerHostKeyEnrollment.CreateSecret()));
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("Existing SSH banner retained", result.StandardError);
+        Assert.Equal(guest.PriorBanner, await File.ReadAllTextAsync(guest.CurrentBannerPath));
+        Assert.True(priorObservation!.KeyBlob.SequenceEqual(guest.ReadObservation()!.KeyBlob));
     }
 
     [Fact]

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Renci.SshNet;
 using Renci.SshNet.Common;
@@ -77,19 +78,41 @@ public static class ServerHostKeyEnrollment
     /// generated the host keys, and changes nothing but an added sshd Banner drop-in.
     /// </summary>
     public static string CloudInitScript(string serverId, byte[] secret)
+        => BuildCloudInitScript(serverId, secret, replacePriorEnrollment: false, filesystemRoot: null);
+
+    public static string RestoreCloudInitScript(string serverId, byte[] secret)
+        => BuildCloudInitScript(serverId, secret, replacePriorEnrollment: true, filesystemRoot: null);
+
+    internal static string RestoreCloudInitScriptForTest(string serverId, byte[] secret, string filesystemRoot)
+        => BuildCloudInitScript(serverId, secret, replacePriorEnrollment: true, filesystemRoot);
+
+    private static string BuildCloudInitScript(
+        string serverId, byte[] secret, bool replacePriorEnrollment, string? filesystemRoot)
     {
         if (!IsValidServerId(serverId) || secret.Length != SecretLength)
         {
             throw new ArgumentException("Invalid SSH host enrollment material.");
         }
 
+        var root = JsonSerializer.Serialize(filesystemRoot ?? "/");
         return $$"""
 #!/usr/bin/python3
-import hashlib, hmac, pathlib, subprocess
+import hashlib, hmac, pathlib, re, subprocess
 
 PROTOCOL = "{{Protocol}}"
 SERVER_ID = "{{serverId}}"
 SECRET = bytes.fromhex("{{Convert.ToHexString(secret).ToLowerInvariant()}}")
+RESTORE_MODE = {{(replacePriorEnrollment ? "True" : "False")}}
+ROOT = pathlib.Path({{root}})
+
+def root_path(path):
+    return ROOT / path.lstrip("/")
+
+HOST_PUBLIC_KEY = root_path("/etc/ssh/ssh_host_ed25519_key.pub")
+HOST_PRIVATE_KEY = root_path("/etc/ssh/ssh_host_ed25519_key")
+BANNER_PATH = root_path("/etc/ssh/selfrun-host-enrollment")
+CONFIG_PATH = root_path("/etc/ssh/sshd_config.d/01-selfrun-host-enrollment.conf")
+SSHD_PATH = root_path("/usr/sbin/sshd")
 
 def proof(public_key_line):
     key_type, blob, *_ = public_key_line.split()
@@ -99,26 +122,69 @@ def proof(public_key_line):
     return hmac.new(SECRET, message, hashlib.sha256).hexdigest()
 
 def effective_banner():
-    settings = subprocess.check_output(["/usr/sbin/sshd", "-T"], text=True)
-    return next(line.split(maxsplit=1)[1] for line in settings.splitlines() if line.startswith("banner "))
+    settings = subprocess.check_output([str(SSHD_PATH), "-T"], text=True)
+    return next((line.split(maxsplit=1)[1] for line in settings.splitlines() if line.startswith("banner ")), "none")
+
+def clear_prior_enrollment():
+    banner_exists = BANNER_PATH.exists() or BANNER_PATH.is_symlink()
+    config_exists = CONFIG_PATH.exists() or CONFIG_PATH.is_symlink()
+    if not banner_exists and not config_exists:
+        if effective_banner() != "none":
+            raise RuntimeError("Unexpected SSH banner retained; host enrollment blocked.")
+        return
+    if not RESTORE_MODE:
+        raise RuntimeError("Existing SSH enrollment retained; host enrollment blocked.")
+    if banner_exists != config_exists or BANNER_PATH.is_symlink() or CONFIG_PATH.is_symlink() or \
+       not BANNER_PATH.is_file() or not CONFIG_PATH.is_file():
+        raise RuntimeError("Prior SSH enrollment files are incomplete or not regular files.")
+    if CONFIG_PATH.read_text() != f"Banner {BANNER_PATH}\n" or \
+       re.fullmatch(r"selfrun-server-host-v1 [0-9a-f]{64}\n", BANNER_PATH.read_text()) is None or \
+       effective_banner() != str(BANNER_PATH):
+        raise RuntimeError("Prior SSH enrollment files do not match Selfrun's expected configuration.")
+    CONFIG_PATH.unlink()
+    BANNER_PATH.unlink()
+    if effective_banner() != "none":
+        raise RuntimeError("An unexpected SSH banner remains after removing prior Selfrun enrollment.")
+
+def rotate_host_key():
+    private_exists = HOST_PRIVATE_KEY.exists() or HOST_PRIVATE_KEY.is_symlink()
+    public_exists = HOST_PUBLIC_KEY.exists() or HOST_PUBLIC_KEY.is_symlink()
+    if private_exists != public_exists or HOST_PRIVATE_KEY.is_symlink() or HOST_PUBLIC_KEY.is_symlink():
+        raise RuntimeError("The prior SSH host key pair is incomplete or not a regular file.")
+    if private_exists:
+        if not HOST_PRIVATE_KEY.is_file() or not HOST_PUBLIC_KEY.is_file():
+            raise RuntimeError("The prior SSH host key pair is incomplete or not a regular file.")
+        HOST_PRIVATE_KEY.unlink()
+        HOST_PUBLIC_KEY.unlink()
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(HOST_PRIVATE_KEY)], check=True)
+    if not HOST_PRIVATE_KEY.is_file() or not HOST_PUBLIC_KEY.is_file():
+        raise RuntimeError("A fresh Ed25519 SSH host key pair was not generated.")
 
 def main():
-    value = proof(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text())
-    banner = pathlib.Path("/etc/ssh/selfrun-host-enrollment")
-    config = pathlib.Path("/etc/ssh/sshd_config.d/01-selfrun-host-enrollment.conf")
-    pathlib.Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
-    if effective_banner() != "none":
+    root_path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
+    if RESTORE_MODE:
+        clear_prior_enrollment()
+        rotate_host_key()
+    elif effective_banner() != "none":
         raise RuntimeError("Existing SSH banner retained; host enrollment blocked.")
-    with banner.open("x") as stream:
-        stream.write(f"{PROTOCOL} {value}\n")
-    with config.open("x") as stream:
-        stream.write(f"Banner {banner}\n")
+    value = proof(HOST_PUBLIC_KEY.read_text())
+    created_banner = False
+    created_config = False
     try:
-        if effective_banner() != str(banner):
+        with BANNER_PATH.open("x") as stream:
+            stream.write(f"{PROTOCOL} {value}\n")
+        created_banner = True
+        with CONFIG_PATH.open("x") as stream:
+            stream.write(f"Banner {BANNER_PATH}\n")
+        created_config = True
+        if effective_banner() != str(BANNER_PATH):
             raise RuntimeError("SSH configuration did not activate host enrollment.")
         subprocess.run(["systemctl", "reload-or-restart", "ssh.service"], check=True)
     except (RuntimeError, subprocess.SubprocessError, OSError):
-        config.unlink()
+        if created_config:
+            CONFIG_PATH.unlink(missing_ok=True)
+        if created_banner:
+            BANNER_PATH.unlink(missing_ok=True)
         raise
 
 if __name__ == "__main__":

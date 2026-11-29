@@ -12,7 +12,9 @@ using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
+using Selfrun.Common.Validation;
 using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Worker.Ssh;
@@ -109,6 +111,8 @@ public sealed class EnvironmentWakeProcessor(
                         OR (power.status IN ('running', 'cancelling')
                             AND (power.lease_expires_at IS NULL OR power.lease_expires_at <= {now}))
                       )
+                      AND (power.status <> 'queued' OR power.step IS DISTINCT FROM 'restore_pending'
+                        OR power.restore_reconcile_after IS NULL OR power.restore_reconcile_after <= {now})
                       AND NOT EXISTS (
                         SELECT 1 FROM environment_power_operations sleep
                         WHERE sleep.environment_id = power.environment_id
@@ -137,6 +141,9 @@ public sealed class EnvironmentWakeProcessor(
                     .ToListAsync(ct))
                     .Where(x => x.Status == EnvironmentPowerOperationStatuses.Queued ||
                         x.LeaseExpiresAt is null || x.LeaseExpiresAt <= now)
+                    .Where(x => x.Status != EnvironmentPowerOperationStatuses.Queued ||
+                        x.Step != RestorePending || x.RestoreReconcileAfter is null ||
+                        x.RestoreReconcileAfter <= now)
                     .OrderBy(x => x.UpdatedAt)
                     .ThenBy(x => x.CreatedAt);
                 operation = null;
@@ -165,9 +172,13 @@ public sealed class EnvironmentWakeProcessor(
                     x.Id == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
             var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(
                 x => x.EnvironmentId == operation.EnvironmentId, ct);
+            var expiredLeaseReclaim =
+                (operation.Status is EnvironmentPowerOperationStatuses.Running or EnvironmentPowerOperationStatuses.Cancelling) &&
+                (operation.LeaseExpiresAt is null || operation.LeaseExpiresAt <= now);
             if (app is null || app.DeletionStatus is not null || settings is null ||
-                settings.PowerState is not (EnvironmentPowerStates.Asleep or
-                    EnvironmentPowerStates.SleepFailed or EnvironmentPowerStates.WakeFailed) ||
+                (settings.PowerState is not (EnvironmentPowerStates.Asleep or
+                    EnvironmentPowerStates.SleepFailed or EnvironmentPowerStates.WakeFailed) &&
+                 !(settings.PowerState == EnvironmentPowerStates.Waking && expiredLeaseReclaim)) ||
                 !await db.EnvironmentSnapshots.AnyAsync(x => x.EnvironmentId == operation.EnvironmentId &&
                     x.OrganizationId == operation.OrganizationId &&
                     x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct))
@@ -243,11 +254,13 @@ public sealed class EnvironmentWakeProcessor(
         switch (current.Step)
         {
             case Restore:
-                await RestoreServerAsync(operation, allowCreate: true, ct);
+                if (!await RestoreServerAsync(operation, ct))
+                    return;
                 await SaveStepAsync(operation, StartServices, ct);
                 goto case StartServices;
             case RestorePending:
-                await RestoreServerAsync(operation, allowCreate: false, ct);
+                if (!await RestoreServerAsync(operation, ct))
+                    return;
                 await SaveStepAsync(operation, StartServices, ct);
                 goto case StartServices;
             case StartServices:
@@ -266,33 +279,72 @@ public sealed class EnvironmentWakeProcessor(
         }
     }
 
-    private async Task RestoreServerAsync(
-        ClaimedOperation operation, bool allowCreate, CancellationToken ct)
+    private async Task<bool> RestoreServerAsync(ClaimedOperation operation, CancellationToken ct)
     {
         var context = await LoadContextAsync(operation, ct);
         _ = await LoadVerifiedSnapshotAsync(context, ct);
-        var existing = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
-        if (existing is null && !allowCreate)
+        var dispatch = await db.EnvironmentPowerOperations.AsNoTracking()
+            .Where(x => x.Id == operation.Id && x.OrganizationId == operation.OrganizationId &&
+                x.EnvironmentId == operation.EnvironmentId && x.OwnershipToken == operation.OwnerToken)
+            .Select(x => new { x.Step, x.RestoreDispatchState, x.RestoreProviderServerId })
+            .SingleAsync(ct);
+
+        ProviderServerInfo? existing = null;
+        var acknowledgedByCreateResponse = false;
+        if (dispatch.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged &&
+            !string.IsNullOrWhiteSpace(dispatch.RestoreProviderServerId))
         {
-            var deadline = clock.GetUtcNow() + options.RestoreDiscoveryTimeout;
-            while (existing is null && clock.GetUtcNow() < deadline)
+            try
             {
-                await Task.Delay(options.PollInterval, clock, ct);
-                existing = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
+                var serverStatus = await context.Provider.GetServerStatusAsync(dispatch.RestoreProviderServerId, ct);
+                if (serverStatus.Id == dispatch.RestoreProviderServerId && serverStatus.Status != "not_found")
+                {
+                    existing = new ProviderServerInfo(
+                        serverStatus.Id, context.Snapshot.ServerName, serverStatus.Ipv4Address ?? string.Empty,
+                        serverStatus.Status);
+                    acknowledgedByCreateResponse = true;
+                }
+            }
+            catch (ProviderApiException error) when (error.StatusCode == HttpStatusCode.NotFound)
+            {
+                // Continue with operation-tag discovery; an acknowledged create is never repeated.
             }
         }
 
-        if (existing is not null)
+        existing ??= await context.Snapshots.FindRestoredServerAsync(
+            context.Snapshot.ServerName, operation.Id, ct);
+        if (existing is null && dispatch.RestoreDispatchState is
+            EnvironmentRestoreDispatchStates.Dispatching or
+            EnvironmentRestoreDispatchStates.Ambiguous or
+            EnvironmentRestoreDispatchStates.Acknowledged ||
+            existing is null && dispatch.Step == RestorePending &&
+            dispatch.RestoreDispatchState is null)
+        {
+            return await DeferRestoreReconciliationAsync(operation, ct);
+        }
+
+        if (existing is not null && !acknowledgedByCreateResponse)
             VerifyServerOwnership(context, existing);
+        if (existing is not null)
+            await SaveRestoreAcknowledgementAsync(operation, existing.Id, ct);
+
+        if (existing is null && dispatch.RestoreDispatchState == EnvironmentRestoreDispatchStates.Rejected)
+            throw new InvalidOperationException(
+                "The provider definitively rejected the previous restore request; start a new wake after correcting the provider error.");
+
+        if (existing is null)
+        {
+            var nameConflict = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
+            if (nameConflict is not null)
+                throw new InvalidOperationException(
+                    "A server with the restore name exists without this wake operation's identity tag; it was not adopted and no replacement was created.");
+        }
 
         var registration = await PrepareRestoredRegistrationAsync(operation, context, existing?.Id, ct);
-        ProviderServerInfo server;
-        if (existing is not null)
+        var server = existing;
+        if (server is null)
         {
-            server = existing;
-        }
-        else
-        {
+            await SavePendingRestoreLineageAsync(operation, context, registration.Id, ct);
             var placement = ParsePlacement(context.Snapshot.PlacementJson);
             var sshReferences = placement.SshKeyReferences
                 ?? throw new InvalidDataException("Snapshot SSH key placement metadata is missing.");
@@ -306,33 +358,57 @@ public sealed class EnvironmentWakeProcessor(
             {
                 cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
                     deployment.SshPublicKey,
-                    ServerHostKeyEnrollment.CloudInitScript(registration.Id, enrollmentSecret));
+                    ServerHostKeyEnrollment.RestoreCloudInitScript(registration.Id, enrollmentSecret));
             }
             finally
             {
                 CryptographicOperations.ZeroMemory(enrollmentSecret);
             }
+            var restoreTag = $"selfrun-restore-{operation.Id}";
+            var labels = new Dictionary<string, string>
+            {
+                ["managed-by"] = "selfrun",
+                ["customer"] = context.Organization.Slug,
+                ["app"] = context.App.Slug,
+                ["env"] = "production",
+                ["selfrun-restore-operation"] = operation.Id
+            };
             var request = new CreateServerRequest(
                 context.Snapshot.ServerName,
                 context.Snapshot.Sku,
                 context.Snapshot.Region,
                 sshReferences,
                 cloudInit,
-                new Dictionary<string, string>
-                {
-                    ["managed-by"] = "selfrun",
-                    ["customer"] = context.Organization.Slug,
-                    ["app"] = context.App.Slug,
-                    ["env"] = "production"
-                },
+                labels,
                 [$"selfrun-customer-{context.Organization.Slug}",
-                 $"selfrun-app-{context.App.Slug}", "selfrun-env-production"],
+                 $"selfrun-app-{context.App.Slug}", "selfrun-env-production", restoreTag],
                 Image: context.Snapshot.ProviderImageId,
                 RetainedAddressId: retainedAddressId);
-            await SaveStepAsync(operation, RestorePending, ct);
-            await EnsureOwnedAsync(operation, ct);
-            server = await context.Snapshots.CreateServerFromSnapshotAsync(
-                request, context.Snapshot.ProviderImageId!, retainedAddressId, ct);
+            await SaveRestoreDispatchIntentAsync(operation, ct);
+            try
+            {
+                server = await context.Snapshots.CreateServerFromSnapshotAsync(
+                    request, context.Snapshot.ProviderImageId!, retainedAddressId, ct);
+                if (string.IsNullOrWhiteSpace(server.Id))
+                    throw new ProviderApiException(
+                        "The provider accepted a restore but did not return its server identity.",
+                        provider: context.Provider.Provider, isAmbiguousOutcome: true);
+                await SaveRestoreAcknowledgementAsync(operation, server.Id, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception error) when (IsDefinitiveRestoreRejection(error))
+            {
+                await SaveRestoreRejectionAsync(operation, ct);
+                throw;
+            }
+            catch (Exception)
+            {
+                await SaveRestoreAmbiguityAsync(operation, ct);
+                throw;
+            }
             VerifyServerOwnership(context, server);
         }
 
@@ -360,6 +436,155 @@ public sealed class EnvironmentWakeProcessor(
         await EnrollRestoredHostKeyAsync(operation, registration.Id,
             Required(status.Ipv4Address, "Restored server address is missing."), ct);
         await AttachVolumesAsync(operation, context, status.Id, ct);
+        return true;
+    }
+
+    private async Task SaveRestoreDispatchIntentAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        db.ChangeTracker.Clear();
+        var row = await db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id, ct);
+        if (row.RestoreDispatchState is not null)
+            throw new InvalidOperationException("A restore dispatch intent already exists for this wake operation.");
+        var now = clock.GetUtcNow();
+        row.Step = RestorePending;
+        row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Dispatching;
+        row.RestoreDispatchedAt = now;
+        row.RestoreReconcileAfter = now + options.PollInterval;
+        row.UpdatedAt = now;
+        await SaveOwnedAsync(operation, ct);
+    }
+
+    private async Task SaveRestoreAcknowledgementAsync(
+        ClaimedOperation operation, string providerServerId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(providerServerId))
+            throw new ArgumentException("A provider server ID is required.", nameof(providerServerId));
+        await EnsureOwnedAsync(operation, ct);
+        db.ChangeTracker.Clear();
+        var row = await db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id, ct);
+        if (row.RestoreProviderServerId is not null && row.RestoreProviderServerId != providerServerId)
+            throw new InvalidOperationException("The restore operation is already bound to a different provider server.");
+        row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Acknowledged;
+        row.RestoreProviderServerId = providerServerId;
+        row.RestoreReconcileAfter = null;
+        row.ErrorCode = null;
+        row.ErrorMessage = null;
+        row.UpdatedAt = clock.GetUtcNow();
+        await SaveOwnedAsync(operation, ct);
+    }
+
+    private async Task SaveRestoreRejectionAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        db.ChangeTracker.Clear();
+        var row = await db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id, ct);
+        row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Rejected;
+        row.RestoreReconcileAfter = null;
+        row.UpdatedAt = clock.GetUtcNow();
+        await SaveOwnedAsync(operation, ct);
+    }
+
+    private async Task SavePendingRestoreLineageAsync(
+        ClaimedOperation operation, WakeContext context, string serverInstanceId, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
+            x.Id == context.Snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current, ct);
+        var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+        if (lineage is not null)
+        {
+            var pending = lineage.PendingRestore;
+            if (pending is not null &&
+                (pending.WakeOperationId != operation.Id || pending.SnapshotId != snapshot.Id ||
+                 pending.ServerInstanceId != serverInstanceId))
+                throw new InvalidDataException("Snapshot lineage contains a different pending restore.");
+            if (pending is null)
+                snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetPendingRestore(
+                    snapshot.PlacementJson, operation.Id, snapshot.Id, serverInstanceId);
+            await authority.EnsureCommitAuthorityAsync(db, ct);
+            await db.SaveChangesAsync(ct);
+        }
+        await transaction.CommitAsync(ct);
+    }
+
+    private async Task SaveRestoreAmbiguityAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        db.ChangeTracker.Clear();
+        var row = await db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id, ct);
+        if (row.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged)
+            row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Ambiguous;
+        row.RestoreReconcileAfter = clock.GetUtcNow() + options.PollInterval;
+        row.UpdatedAt = clock.GetUtcNow();
+        await SaveOwnedAsync(operation, ct);
+    }
+
+    private async Task<bool> DeferRestoreReconciliationAsync(
+        ClaimedOperation operation, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        var row = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(
+            x => x.EnvironmentId == operation.EnvironmentId, ct);
+        var now = clock.GetUtcNow();
+        var legacyAmbiguous = row.RestoreDispatchState is null && row.Step == RestorePending;
+        if (row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Dispatching || legacyAmbiguous)
+            row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Ambiguous;
+        var beyondDiscoveryPeriod = row.RestoreDispatchedAt is { } dispatchedAt &&
+            now >= dispatchedAt + options.RestoreDiscoveryTimeout;
+        var code = legacyAmbiguous
+            ? "provider_restore_legacy_ambiguous"
+            : beyondDiscoveryPeriod
+            ? "provider_restore_reconciliation_required"
+            : "provider_restore_outcome_ambiguous";
+        var tag = $"selfrun-restore-{operation.Id}";
+        var message = legacyAmbiguous
+            ? $"Wake operation {operation.Id} was left at restore_pending without durable dispatch evidence by an older worker. Its provider create outcome cannot be proven. Selfrun will not create or adopt a name-only server; inspect the provider for the expected restore and reconcile manually while preserving the snapshot."
+            : row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged
+            ? $"The provider acknowledged restored server {row.RestoreProviderServerId}, but it is not currently visible. No second create will be sent; inspect that exact provider server ID and reconcile wake operation {operation.Id}."
+            : $"The restore request may have been accepted, but no server with operation tag {tag} is visible. Selfrun will continue exact-tag discovery and will not send another create. If unresolved, inspect the provider account for this tag and reconcile operation {operation.Id}; the current snapshot and restore intent are retained.";
+        if (beyondDiscoveryPeriod && row.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged)
+            message = $"Automatic restore reconciliation is unresolved beyond the discovery interval. No second create will be sent. Inspect the provider account for tag {tag}, reconcile wake operation {operation.Id}, and retain the current snapshot and restore intent.";
+        row.Step = RestorePending;
+        row.Status = EnvironmentPowerOperationStatuses.Queued;
+        row.ErrorCode = code;
+        row.ErrorMessage = message;
+        row.CompletedAt = null;
+        row.OwnershipToken = null;
+        row.LeaseExpiresAt = null;
+        row.RestoreReconcileAfter = now + options.PollInterval;
+        row.UpdatedAt = now;
+        settings.PowerState = EnvironmentPowerStates.WakeFailed;
+        settings.StateChangedAt = now;
+        settings.LastErrorCode = code;
+        settings.LastErrorMessage = message;
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        logger?.LogWarning(
+            "Wake operation {OperationId} is waiting for exact provider restore reconciliation; no new create will be sent.",
+            operation.Id);
+        return false;
+    }
+
+    private static bool IsDefinitiveRestoreRejection(Exception error)
+    {
+        if (error is ProviderApiException { IsAmbiguousOutcome: true })
+            return false;
+        if (error is ProviderApiException { IsAmbiguousOutcome: false })
+            return true;
+        if (error is ProviderApiException { StatusCode: { } status })
+            return (int)status is >= 400 and < 500 &&
+                status is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests);
+        return error is ArgumentException or NotSupportedException;
     }
 
     private async Task<ServerInstance> PrepareRestoredRegistrationAsync(
@@ -522,6 +747,10 @@ public sealed class EnvironmentWakeProcessor(
         await EnsureOwnedAsync(operation, ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         db.ChangeTracker.Clear();
+        var powerOperation = await GetOwnedOperationForUpdateAsync(operation, ct);
+        if (powerOperation.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged ||
+            powerOperation.RestoreProviderServerId != status.Id)
+            throw new InvalidOperationException("The restored provider server has no durable acknowledgement for this wake operation.");
         var servers = await db.ServerInstances.Where(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
             x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
@@ -530,6 +759,50 @@ public sealed class EnvironmentWakeProcessor(
         var server = servers[0];
         var runtime = await db.RuntimeServers.SingleAsync(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
+        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
+            x.Id == context.Snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current, ct);
+        var placement = ParsePlacement(snapshot.PlacementJson);
+        var source = context.SnapshotSourceServer;
+        if (placement.SnapshotSource is { } sourceIdentity &&
+            (source is null || sourceIdentity.ServerInstanceId != source.Id ||
+             sourceIdentity.ProviderServerId != source.ProviderServerId ||
+             sourceIdentity.ProviderAccountId != source.ProviderAccountId ||
+             !string.Equals(sourceIdentity.Provider, source.Provider, StringComparison.OrdinalIgnoreCase) ||
+             sourceIdentity.Region != source.Region))
+            throw new InvalidDataException("The selected retired server does not match snapshot source metadata.");
+        if (placement.BuildTarget is { } lineage)
+        {
+            if (source is null ||
+                lineage.Version != 1 ||
+                lineage.SnapshotSourceServerInstanceId != source.Id ||
+                lineage.SnapshotSourceProviderServerId != source.ProviderServerId ||
+                lineage.ProviderAccountId != source.ProviderAccountId ||
+                !string.Equals(lineage.Provider, source.Provider, StringComparison.OrdinalIgnoreCase) ||
+                lineage.Region != source.Region ||
+                lineage.Sku != (source.Sku ?? "unknown") ||
+                lineage.ProviderAccountId != snapshot.ProviderAccountId ||
+                !string.Equals(lineage.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+                lineage.Region != snapshot.Region ||
+                lineage.Sku != snapshot.Sku)
+                throw new InvalidDataException("Build-target lineage does not match the retired snapshot source.");
+            if (!await db.EnvironmentPowerOperations.AsNoTracking().AnyAsync(x =>
+                    x.Id == snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
+                    x.OrganizationId == operation.OrganizationId && x.Kind == "sleep" &&
+                    x.Status == EnvironmentPowerOperationStatuses.Completed, ct))
+                throw new InvalidDataException("Build-target lineage does not belong to a completed sleep snapshot.");
+            var pending = lineage.PendingRestore;
+            var alreadyRestored = lineage.RestoredServerInstanceId == server.Id &&
+                lineage.RestoredProviderServerId == status.Id;
+            if (!alreadyRestored && (pending?.WakeOperationId != operation.Id ||
+                pending.SnapshotId != snapshot.Id || pending.ServerInstanceId != server.Id))
+                throw new InvalidDataException("Snapshot lineage is not bound to this restore operation.");
+            snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetRestoredServer(
+                snapshot.PlacementJson, server.Id, status.Id);
+            server.BuildPlatform = lineage.Platform;
+            server.BuildPlatformObservedAt = lineage.PlatformObservedAt;
+        }
         if (server.ProviderAccountId != context.Account.Id ||
             !string.Equals(server.Provider, context.Snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
             (server.ProviderServerId is not null && server.ProviderServerId != status.Id) ||
@@ -822,8 +1095,21 @@ public sealed class EnvironmentWakeProcessor(
             current.Status != EnvironmentPowerOperationStatuses.Running)
             return;
 
-        var code = FailureCode(current.Step, error);
-        var message = current.Step switch
+        var reconciliationPending = current.Step == RestorePending &&
+            current.RestoreDispatchState is
+                EnvironmentRestoreDispatchStates.Dispatching or
+                EnvironmentRestoreDispatchStates.Ambiguous or
+                EnvironmentRestoreDispatchStates.Acknowledged;
+        var beyondDiscoveryPeriod = current.RestoreDispatchedAt is { } dispatchedAt &&
+            clock.GetUtcNow() >= dispatchedAt + options.RestoreDiscoveryTimeout;
+        var code = reconciliationPending
+            ? beyondDiscoveryPeriod
+                ? "provider_restore_reconciliation_required"
+                : "provider_restore_outcome_ambiguous"
+            : FailureCode(current.Step, error);
+        var message = reconciliationPending
+            ? $"The provider restore outcome is unresolved for wake operation {operation.Id}. Selfrun will only reconcile provider resources tagged selfrun-restore-{operation.Id}; it will never submit a second create. If unresolved, inspect that exact tag in the configured provider account and retain the current snapshot."
+            : current.Step switch
         {
             Restore => "The environment could not be restored; the current snapshot was retained for retry.",
             StartServices => "The restored server could not start healthy services.",
@@ -836,10 +1122,18 @@ public sealed class EnvironmentWakeProcessor(
         var settings = await db.EnvironmentSleepSettings.SingleAsync(
             x => x.EnvironmentId == operation.EnvironmentId, ct);
         var now = clock.GetUtcNow();
-        var terminal = IsTerminalFailure(error);
+        var terminal = row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Rejected ||
+            (!reconciliationPending && IsTerminalFailure(error));
         row.Status = terminal
             ? EnvironmentPowerOperationStatuses.Failed
             : EnvironmentPowerOperationStatuses.Queued;
+        if (reconciliationPending)
+        {
+            row.Step = RestorePending;
+            if (row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Dispatching)
+                row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Ambiguous;
+            row.RestoreReconcileAfter = now + options.PollInterval;
+        }
         row.ErrorCode = code;
         row.ErrorMessage = message;
         row.CompletedAt = terminal ? now : null;
@@ -911,18 +1205,76 @@ public sealed class EnvironmentWakeProcessor(
         var snapshot = await db.EnvironmentSnapshots.AsNoTracking().SingleAsync(x =>
             x.EnvironmentId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
             x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct);
-        var servers = await db.ServerInstances.AsNoTracking().Where(x =>
+        var activeServers = await db.ServerInstances.AsNoTracking().Where(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
             x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
-        if (servers.Count == 0)
+        if (activeServers.Count > 1)
+            throw new InvalidOperationException("Wake found multiple active server registrations.");
+
+        var placement = ParsePlacement(snapshot.PlacementJson);
+        var source = placement.SnapshotSource;
+        if (placement.BuildTarget is { } lineage)
         {
-            servers = await db.ServerInstances.AsNoTracking().Where(x =>
+            if (lineage.Version != 1 ||
+                string.IsNullOrWhiteSpace(lineage.ServerInstanceId) ||
+                string.IsNullOrWhiteSpace(lineage.ProviderServerId) ||
+                string.IsNullOrWhiteSpace(lineage.ProviderAccountId) ||
+                string.IsNullOrWhiteSpace(lineage.Provider) ||
+                string.IsNullOrWhiteSpace(lineage.Region) ||
+                !ImagePublicationValidation.IsPlatform(lineage.Platform) ||
+                lineage.ProviderAccountId != snapshot.ProviderAccountId ||
+                !string.Equals(lineage.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+                lineage.Region != snapshot.Region || lineage.Sku != snapshot.Sku)
+                throw new InvalidDataException("Build-target lineage does not match the current snapshot placement.");
+            if (source is not null &&
+                (source.ServerInstanceId != lineage.SnapshotSourceServerInstanceId ||
+                 source.ProviderServerId != lineage.SnapshotSourceProviderServerId ||
+                 source.ProviderAccountId != lineage.ProviderAccountId ||
+                 !string.Equals(source.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) ||
+                 source.Region != lineage.Region))
+                throw new InvalidDataException("Snapshot source identity conflicts with build-target lineage.");
+            source ??= new SnapshotSource(
+                lineage.SnapshotSourceServerInstanceId,
+                lineage.SnapshotSourceProviderServerId,
+                lineage.ProviderAccountId,
+                lineage.Provider,
+                lineage.Region);
+        }
+        ServerInstance? snapshotSourceServer = null;
+        if (source is not null)
+        {
+            if (string.IsNullOrWhiteSpace(source.ServerInstanceId) ||
+                string.IsNullOrWhiteSpace(source.ProviderServerId) ||
+                string.IsNullOrWhiteSpace(source.ProviderAccountId) ||
+                string.IsNullOrWhiteSpace(source.Provider) ||
+                string.IsNullOrWhiteSpace(source.Region) ||
+                source.ProviderAccountId != snapshot.ProviderAccountId ||
+                !string.Equals(source.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+                source.Region != snapshot.Region)
+                throw new InvalidDataException("Snapshot source identity is incomplete or does not match provider placement.");
+            snapshotSourceServer = await db.ServerInstances.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.Id == source.ServerInstanceId && x.AppId == operation.EnvironmentId &&
+                x.OrganizationId == operation.OrganizationId && x.Status == ServerInstance.RetiredStatus, ct)
+                ?? throw new InvalidOperationException("The exact retired snapshot source registration is missing.");
+            if (snapshotSourceServer.ProviderServerId != source.ProviderServerId ||
+                snapshotSourceServer.ProviderAccountId != source.ProviderAccountId ||
+                !string.Equals(snapshotSourceServer.Provider, source.Provider, StringComparison.OrdinalIgnoreCase) ||
+                snapshotSourceServer.Region != source.Region)
+                throw new InvalidDataException("The retired server does not match the snapshot source identity.");
+        }
+        else if (activeServers.Count == 0)
+        {
+            var retired = await db.ServerInstances.AsNoTracking().Where(x =>
                 x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
                 x.Status == ServerInstance.RetiredStatus).ToListAsync(ct);
+            if (retired.Count != 1)
+                throw new InvalidOperationException(
+                    "Wake cannot select a retired snapshot source without exact lineage metadata.");
+            snapshotSourceServer = retired[0];
         }
-        if (servers.Count != 1)
-            throw new InvalidOperationException("Wake requires exactly one server registration.");
-        var server = servers[0];
+
+        var server = activeServers.SingleOrDefault() ?? snapshotSourceServer
+            ?? throw new InvalidOperationException("Wake requires an active registration or exact retired snapshot source.");
         var runtime = await db.RuntimeServers.AsNoTracking().SingleAsync(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
         if (server.ProviderAccountId is null ||
@@ -961,7 +1313,8 @@ public sealed class EnvironmentWakeProcessor(
             throw new InvalidOperationException("The registered provider does not expose retained-address operations.");
 
         return new WakeContext(app, organization, settings, snapshot, server, runtime, client,
-            snapshots, addressClient, address, account, ManagedServerName.ForApp(organization.Slug, app.Slug));
+            snapshots, addressClient, address, account, ManagedServerName.ForApp(organization.Slug, app.Slug),
+            snapshotSourceServer);
     }
 
     private async Task<ServerInstance> LoadActiveServerAsync(ClaimedOperation operation, CancellationToken ct)
@@ -1119,7 +1472,17 @@ public sealed class EnvironmentWakeProcessor(
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidOperationException(message);
 
     private sealed record ClaimedOperation(string Id, string OrganizationId, string EnvironmentId, string OwnerToken);
-    private sealed record Placement(string[]? VolumeIds, string[]? SshKeyReferences);
+    private sealed record Placement(
+        string[]? VolumeIds,
+        string[]? SshKeyReferences,
+        SnapshotSource? SnapshotSource,
+        ImageBuildTargetSnapshotLineage? BuildTarget);
+    private sealed record SnapshotSource(
+        string? ServerInstanceId,
+        string? ProviderServerId,
+        string? ProviderAccountId,
+        string? Provider,
+        string? Region);
     private sealed record WakeContext(
         SelfrunApp App,
         Organization Organization,
@@ -1132,5 +1495,6 @@ public sealed class EnvironmentWakeProcessor(
         IVpsProviderAddressClient? AddressProvider,
         EnvironmentRetainedAddress? Address,
         ProviderAccount Account,
-        string ServerName);
+        string ServerName,
+        ServerInstance? SnapshotSourceServer);
 }

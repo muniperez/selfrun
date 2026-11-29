@@ -296,7 +296,7 @@ public sealed partial class VultrClient : IVpsProviderClient, IVpsProviderSshKey
         var ipv6 = !string.IsNullOrWhiteSpace(instance.V6MainIp) ? instance.V6MainIp : null;
         var status = instance.Status ?? "unknown";
 
-        return new ProviderServerInfo(id, name, ipv4, status, ipv6);
+        return new ProviderServerInfo(id, name, ipv4, status, ipv6, Tags: instance.Tags);
     }
 
     private sealed class VultrCreateInstancePayload

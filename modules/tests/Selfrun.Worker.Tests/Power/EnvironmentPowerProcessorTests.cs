@@ -217,6 +217,9 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.NotEqual(retired.HostKeyFingerprint, server.HostKeyFingerprint);
         Assert.Equal("ready", server.BootstrapStatus);
         Assert.Null(server.HostKeyEnrollmentSecret);
+        var guestObservation = fixture.Provider.Guest.ReadObservation()!;
+        Assert.False(fixture.Provider.Guest.PriorHostKeyBlob.SequenceEqual(guestObservation.KeyBlob));
+        Assert.Equal(ServerHostKeyEnrollment.Fingerprint(guestObservation.KeyBlob), server.HostKeyFingerprint);
         Assert.Equal(server.ProviderServerId, runtime.ProviderServerId);
         Assert.Contains("ssh_authorized_keys:", fixture.Provider.LastRestoreRequest!.UserDataCloudInit);
         Assert.Contains("selfrun-server-host-v1", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
@@ -228,7 +231,7 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
-    public async Task WakeRecoversRestorePendingCrashBeforeProviderCreate()
+    public async Task WakeRecoversCrashBeforeDurableRestoreDispatchIntent()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
@@ -241,7 +244,7 @@ public sealed class EnvironmentPowerProcessorTests
             Kind = "wake",
             Trigger = "manual_cli",
             Status = EnvironmentPowerOperationStatuses.Queued,
-            Step = "restore_pending",
+            Step = "restore_server",
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow
         });
@@ -250,8 +253,60 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
 
         Assert.Equal(1, fixture.Events.Count(x => x == "restore_server"));
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
             (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+    }
+
+    [Fact]
+    public async Task WakeHoldsLegacyRestorePendingWithoutDispatchEvidenceForManualReconciliation()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        operation.Step = "restore_pending";
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Ambiguous, operation.RestoreDispatchState);
+        Assert.Equal("provider_restore_legacy_ambiguous", operation.ErrorCode);
+        Assert.Contains("will not create or adopt a name-only server", operation.ErrorMessage);
+        Assert.Equal(0, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(EnvironmentSnapshotStatuses.Current,
+            (await fixture.Db.EnvironmentSnapshots.SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task WakeDoesNotRedispatchAfterPersistedIntentWithoutProviderAcknowledgement()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        operation.Step = "restore_pending";
+        operation.RestoreDispatchState = EnvironmentRestoreDispatchStates.Dispatching;
+        operation.RestoreDispatchedAt = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(20);
+        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(1);
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Ambiguous, operation.RestoreDispatchState);
+        Assert.Equal("provider_restore_reconciliation_required", operation.ErrorCode);
+        Assert.Contains("No second create will be sent", operation.ErrorMessage);
+        Assert.Equal(0, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(EnvironmentSnapshotStatuses.Current,
+            (await fixture.Db.EnvironmentSnapshots.SingleAsync()).Status);
     }
 
     [Fact]
@@ -443,7 +498,7 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
-    public async Task WakeAdoptsServerAfterRestoreResponseIsLost()
+    public async Task WakeReconcilesLateTaggedRestoreWithoutCreatingADuplicateAfterDiscoveryInterval()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
@@ -461,18 +516,131 @@ public sealed class EnvironmentPowerProcessorTests
         });
         await fixture.Db.SaveChangesAsync();
         fixture.Provider.FailAfterRestoreCreation = true;
+        fixture.Provider.RestoreVisible = false;
         var wakeProcessor = CreateWakeProcessor(fixture);
 
         Assert.True(await wakeProcessor.ProcessNextAsync(default));
         fixture.Db.ChangeTracker.Clear();
-        Assert.Equal("restore_pending",
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Step);
+        var pending = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, pending.Status);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Ambiguous, pending.RestoreDispatchState);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+
+        await Task.Delay(TimeSpan.FromMilliseconds(10));
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        pending = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal("provider_restore_reconciliation_required", pending.ErrorCode);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(EnvironmentSnapshotStatuses.Current,
+            (await fixture.Db.EnvironmentSnapshots.SingleAsync()).Status);
+        fixture.Provider.RestoreVisible = true;
+        await Task.Delay(TimeSpan.FromMilliseconds(5));
 
         Assert.True(await wakeProcessor.ProcessNextAsync(default));
 
         Assert.Equal(1, fixture.Events.Count(x => x == "restore_server"));
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
             (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+    }
+
+    [Fact]
+    public async Task WakeReclaimsExpiredRunningWakingOperationAndReconcilesItsOriginalAllocation()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        fixture.Provider.FailAfterRestoreCreation = true;
+        var wakeProcessor = CreateWakeProcessor(fixture);
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        operation.Status = EnvironmentPowerOperationStatuses.Running;
+        operation.OwnershipToken = "expired-wake-owner";
+        operation.LeaseExpiresAt = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(1);
+        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(1);
+        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
+        settings.PowerState = EnvironmentPowerStates.Waking;
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, operation.Status);
+        Assert.Equal(2, operation.AttemptCount);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.Equal("restored-server", operation.RestoreProviderServerId);
+        Assert.Equal(EnvironmentPowerStates.Awake,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+    }
+
+    [Fact]
+    public async Task WakeSelectsExactRetiredSnapshotSourceAfterTwoSleepWakeCycles()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var wakeProcessor = CreateWakeProcessor(fixture);
+        await EnqueueWakeAsync(fixture);
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var firstRestored = await fixture.Db.ServerInstances.SingleAsync(x =>
+            x.Status != ServerInstance.RetiredStatus);
+        var firstSnapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync();
+        using (var firstPlacement = System.Text.Json.JsonDocument.Parse(firstSnapshot.PlacementJson))
+        {
+            var lineage = firstPlacement.RootElement.GetProperty("buildTarget");
+            Assert.Equal(firstRestored.Id, lineage.GetProperty("restoredServerInstanceId").GetString());
+            Assert.Equal(firstRestored.ProviderServerId,
+                lineage.GetProperty("restoredProviderServerId").GetString());
+        }
+
+        var organizationId = (await fixture.Db.Organizations.SingleAsync()).Id;
+        var environmentId = (await fixture.Db.Apps.SingleAsync()).Id;
+        var now = DateTimeOffset.UtcNow;
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "sleep-operation-second",
+            OrganizationId = organizationId,
+            EnvironmentId = environmentId,
+            Kind = "sleep",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = now,
+            UpdatedAt = now
+        });
+        await fixture.Db.SaveChangesAsync();
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var secondSnapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x =>
+            x.Status == EnvironmentSnapshotStatuses.Current);
+        using (var secondPlacement = System.Text.Json.JsonDocument.Parse(secondSnapshot.PlacementJson))
+        {
+            var source = secondPlacement.RootElement.GetProperty("snapshotSource");
+            Assert.Equal(firstRestored.Id, source.GetProperty("serverInstanceId").GetString());
+            Assert.Equal(firstRestored.ProviderServerId, source.GetProperty("providerServerId").GetString());
+            var lineage = secondPlacement.RootElement.GetProperty("buildTarget");
+            Assert.Equal("server-instance", lineage.GetProperty("serverInstanceId").GetString());
+            Assert.Equal(firstRestored.Id,
+                lineage.GetProperty("snapshotSourceServerInstanceId").GetString());
+        }
+
+        await EnqueueWakeAsync(fixture, "wake-operation-second");
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(2, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x =>
+                x.Id == "wake-operation-second")).Status);
+        Assert.Equal(2, await fixture.Db.ServerInstances.CountAsync(x =>
+            x.Status == ServerInstance.RetiredStatus));
+        Assert.Equal("restored-server-2", (await fixture.Db.ServerInstances.SingleAsync(x =>
+            x.Status != ServerInstance.RetiredStatus)).ProviderServerId);
     }
 
     [Fact]
@@ -570,6 +738,8 @@ public sealed class EnvironmentPowerProcessorTests
             Sku = "cx22",
             Status = "active",
             BootstrapStatus = "ready",
+            BuildPlatform = "linux/amd64",
+            BuildPlatformObservedAt = now,
             HostKeyFingerprint = "SHA256:synthetic"
         });
         db.RuntimeServers.Add(new RuntimeServer
@@ -722,12 +892,12 @@ public sealed class EnvironmentPowerProcessorTests
         return new Fixture(harness, db, provider, dns, ssh, processor);
     }
 
-    private static async Task EnqueueWakeAsync(Fixture fixture)
+    private static async Task EnqueueWakeAsync(Fixture fixture, string operationId = "wake-operation")
     {
         fixture.Db.ChangeTracker.Clear();
         fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
         {
-            Id = "wake-operation",
+            Id = operationId,
             OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
             EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
             Kind = "wake",
@@ -833,6 +1003,7 @@ public sealed class EnvironmentPowerProcessorTests
 
         public async ValueTask DisposeAsync()
         {
+            Provider.Guest.Dispose();
             await Db.DisposeAsync();
             await Harness.DisposeAsync();
         }
@@ -852,6 +1023,7 @@ public sealed class EnvironmentPowerProcessorTests
         private readonly Dictionary<string, ProviderSnapshot> snapshots = new(StringComparer.Ordinal);
         private readonly Dictionary<string, ProviderStorageVolume> volumes = new(StringComparer.Ordinal);
         public CloudProvider Provider => providerType;
+        public SyntheticRestoreGuest Guest { get; } = new();
         public IVpsProviderSnapshotClient? SnapshotAdapter { get; set; }
         public IVpsProviderAddressClient? AddressAdapter { get; set; }
         public string ServerName => ManagedServerName.ForApp(organizationSlug, appSlug);
@@ -859,7 +1031,12 @@ public sealed class EnvironmentPowerProcessorTests
         public List<string> Events { get; } = [];
         public bool ServerExists { get; set; } = true;
         public bool ServerRunning { get; set; } = true;
+        public bool RestoreVisible { get; set; } = true;
         public string ServerId { get; set; } = "provider-server";
+        public string? RestoreOperationId { get; private set; }
+        public int RestoreCreateCount { get; private set; }
+        private IReadOnlyDictionary<string, string>? RestoreLabels { get; set; }
+        private IReadOnlyList<string>? RestoreTags { get; set; }
         public string ServerIp { get; set; } = "203.0.113.20";
         public string? ServerStatusIpOverride { get; set; }
         public bool FailSnapshotCreation { get; set; }
@@ -898,7 +1075,17 @@ public sealed class EnvironmentPowerProcessorTests
                     ["customer"] = organizationSlug,
                     ["app"] = appSlug,
                     ["env"] = "production"
-                }));
+                }, Tags: RestoreTags));
+        }
+
+        public Task<ProviderServerInfo?> FindRestoredServerAsync(
+            string serverName, string restoreOperationId, CancellationToken cancellationToken)
+        {
+            if (!ServerExists || !RestoreVisible || RestoreOperationId != restoreOperationId)
+                return Task.FromResult<ProviderServerInfo?>(null);
+            return Task.FromResult<ProviderServerInfo?>(new ProviderServerInfo(
+                ServerId, serverName, ServerIp, ServerRunning ? "running" : "off",
+                Labels: RestoreLabels, Tags: RestoreTags));
         }
 
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) =>
@@ -975,6 +1162,10 @@ public sealed class EnvironmentPowerProcessorTests
         {
             Events.Add("restore_server");
             LastRestoreRequest = request;
+            RestoreCreateCount++;
+            RestoreOperationId = request.Labels?.GetValueOrDefault("selfrun-restore-operation");
+            RestoreLabels = request.Labels;
+            RestoreTags = request.Tags;
             if (SnapshotAdapter is not null)
             {
                 var created = await SnapshotAdapter.CreateServerFromSnapshotAsync(
@@ -983,15 +1174,17 @@ public sealed class EnvironmentPowerProcessorTests
                 ServerRunning = true;
                 ServerId = created.Id;
                 ServerIp = created.Ipv4Address;
-                return created;
+                await Guest.BootFromCloudInitAsync(request.UserDataCloudInit);
+                return created with { Tags = request.Tags };
             }
 
             ServerExists = true;
             ServerRunning = true;
-            ServerId = "restored-server";
+            ServerId = RestoreCreateCount == 1 ? "restored-server" : $"restored-server-{RestoreCreateCount}";
             ServerIp = retainedAddressId is null ? "203.0.113.21" : "203.0.113.20";
             var restored = new ProviderServerInfo(ServerId, request.Name, ServerIp, "running",
-                Labels: request.Labels);
+                Labels: request.Labels, Tags: request.Tags);
+            await Guest.BootFromCloudInitAsync(request.UserDataCloudInit);
             if (FailAfterRestoreCreation)
             {
                 FailAfterRestoreCreation = false;
@@ -1126,31 +1319,7 @@ public sealed class EnvironmentPowerProcessorTests
     private sealed class FakeHostKeyProbe(FakeProvider provider) : IServerHostKeyProbe
     {
         public Task<SshHostKeyObservation?> ObserveAsync(
-            string host, int port, TimeSpan timeout, CancellationToken cancellationToken)
-        {
-            var userData = provider.LastRestoreRequest?.UserDataCloudInit
-                ?? throw new InvalidOperationException("The fake restore request has no cloud-init.");
-            var scriptStart = userData.IndexOf("SERVER_ID = \"", StringComparison.Ordinal);
-            var serverIdStart = scriptStart + "SERVER_ID = \"".Length;
-            var serverIdEnd = userData.IndexOf('"', serverIdStart);
-            var serverId = userData[serverIdStart..serverIdEnd];
-            var secretStart = userData.IndexOf("SECRET = bytes.fromhex(\"", StringComparison.Ordinal) +
-                "SECRET = bytes.fromhex(\"".Length;
-            var secretEnd = userData.IndexOf('"', secretStart);
-            var secret = Convert.FromHexString(userData[secretStart..secretEnd]);
-            var keyType = Encoding.ASCII.GetBytes(ServerHostKeyEnrollment.HostKeyAlgorithm);
-            var keyBlob = new byte[4 + keyType.Length + 4 + 32];
-            BinaryPrimitives.WriteInt32BigEndian(keyBlob.AsSpan(0, 4), keyType.Length);
-            keyType.CopyTo(keyBlob.AsSpan(4));
-            BinaryPrimitives.WriteInt32BigEndian(keyBlob.AsSpan(4 + keyType.Length, 4), 32);
-            RandomNumberGenerator.Fill(keyBlob.AsSpan(8 + keyType.Length));
-            var message = Encoding.ASCII.GetBytes(
-                $"{ServerHostKeyEnrollment.Protocol}\n{serverId}\n{ServerHostKeyEnrollment.HostKeyAlgorithm} {Convert.ToBase64String(keyBlob)}");
-            var proof = Convert.ToHexString(HMACSHA256.HashData(secret, message)).ToLowerInvariant();
-            CryptographicOperations.ZeroMemory(secret);
-            return Task.FromResult<SshHostKeyObservation?>(new SshHostKeyObservation(
-                ServerHostKeyEnrollment.HostKeyAlgorithm, keyBlob,
-                $"{ServerHostKeyEnrollment.Protocol} {proof}\n"));
-        }
+            string host, int port, TimeSpan timeout, CancellationToken cancellationToken) =>
+            Task.FromResult(provider.Guest.ReadObservation());
     }
 }

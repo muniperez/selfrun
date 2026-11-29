@@ -236,6 +236,65 @@ public class SnapshotProviderTests
     }
 
     [Theory]
+    [InlineData(CloudProvider.Hetzner, "/v1/servers?label_selector=selfrun-restore-operation%3Doperation-42&per_page=50")]
+    [InlineData(CloudProvider.DigitalOcean, "/v2/droplets?tag_name=selfrun-restore-operation-42&per_page=200")]
+    [InlineData(CloudProvider.Vultr, "/v2/instances?tag=selfrun-restore-operation-42")]
+    public async Task RestoreDiscoveryUsesExactOperationIdentityAndReturnsProviderTags(
+        CloudProvider provider, string expectedPath)
+    {
+        const string operationId = "operation-42";
+        const string tag = "selfrun-restore-operation-42";
+        switch (provider)
+        {
+            case CloudProvider.Hetzner:
+                _handler.QueueJsonResponse(
+                    """{"servers":[{"id":14,"name":"production","status":"running","labels":{"selfrun-restore-operation":"operation-42"}}]}""");
+                break;
+            case CloudProvider.DigitalOcean:
+                _handler.QueueJsonResponse(
+                    """{"droplets":[{"id":14,"name":"production","status":"active","tags":["selfrun-restore-operation-42"],"networks":{"v4":[{"type":"public","ip_address":"203.0.113.14"}]}}]}""");
+                break;
+            case CloudProvider.Vultr:
+                _handler.QueueJsonResponse(
+                    """{"instances":[{"id":"14","label":"production","status":"active","power_status":"running","main_ip":"203.0.113.14","tags":["selfrun-restore-operation-42"]}]}""");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(provider));
+        }
+
+        var server = await CreateClient(provider).FindRestoredServerAsync("production", operationId, default);
+
+        Assert.NotNull(server);
+        Assert.Equal("14", server.Id);
+        Assert.Equal("production", server.Name);
+        if (provider == CloudProvider.Hetzner)
+            Assert.Equal(operationId, server.Labels?["selfrun-restore-operation"]);
+        else
+            Assert.Contains(tag, server.Tags!);
+        AssertRequests(("GET", expectedPath));
+    }
+
+    [Theory]
+    [InlineData(CloudProvider.Hetzner)]
+    [InlineData(CloudProvider.DigitalOcean)]
+    [InlineData(CloudProvider.Vultr)]
+    public async Task RestoreDiscoveryRejectsMultipleExactOperationMatches(CloudProvider provider)
+    {
+        var response = provider switch
+        {
+            CloudProvider.Hetzner => """{"servers":[{"id":14,"labels":{"selfrun-restore-operation":"operation-42"}},{"id":15,"labels":{"selfrun-restore-operation":"operation-42"}}]}""",
+            CloudProvider.DigitalOcean => """{"droplets":[{"id":14,"tags":["selfrun-restore-operation-42"]},{"id":15,"tags":["selfrun-restore-operation-42"]}]}""",
+            _ => """{"instances":[{"id":"14","tags":["selfrun-restore-operation-42"]},{"id":"15","tags":["selfrun-restore-operation-42"]}]}"""
+        };
+        _handler.QueueJsonResponse(response);
+
+        var error = await Assert.ThrowsAsync<ProviderApiException>(() =>
+            CreateClient(provider).FindRestoredServerAsync("production", "operation-42", default));
+
+        Assert.True(error.IsAmbiguousOutcome);
+    }
+
+    [Theory]
     [InlineData(CloudProvider.Hetzner)]
     [InlineData(CloudProvider.DigitalOcean)]
     [InlineData(CloudProvider.Vultr)]

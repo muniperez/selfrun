@@ -12,7 +12,7 @@ internal static class EnvironmentComposeCommands
         var databaseAccessFile = $"{appDirectory}/compose.database-access.json";
         var project = $"selfrun-{appSlug}";
 
-        return "compose() { " +
+        return "set -o pipefail; compose() { " +
             "local -a args=(); " +
             $"args+=(-p {Quote(project)}); " +
             $"if [ -f {Quote(infraFile)} ]; then args+=(-f {Quote(infraFile)}); fi; " +
@@ -30,14 +30,18 @@ internal static class EnvironmentComposeCommands
         IEnumerable<string> storageVolumeIds)
     {
         var preflight = BuildStorageMountCommand(storageVolumeIds);
-        var health = string.Join(" && ", healthChecks.Select(BuildHealthCheckCommand));
+        var targets = healthChecks.ToArray();
+        var healthFunctions = string.Join("; ", targets.Select((target, index) =>
+            BuildHealthCheckFunction(target, index)));
+        var health = string.Join(" && ", targets.Select((_, index) => $"health_check_{index}"));
         var checks = health.Length == 0 ? string.Empty : $" && {health}";
+        var functionSeparator = healthFunctions.Length == 0 ? string.Empty : "; ";
 
         return Build(appSlug,
-            $"{preflight}compose up -d --wait --wait-timeout 300 && " +
+            $"{healthFunctions}{functionSeparator}start_services() {{ {preflight}compose up -d --wait --wait-timeout 300 && " +
             "compose ps --format json | jq -e 'all(.[]; .State == \"running\" and (.Health == null or .Health == \"\" or .Health == \"healthy\"))' >/dev/null" +
             checks +
-            " && sudo systemctl start selfrun-agent.service");
+            " && sudo systemctl start selfrun-agent.service; }; start_services");
     }
 
     private static string BuildStorageMountCommand(IEnumerable<string> storageVolumeIds)
@@ -62,7 +66,7 @@ internal static class EnvironmentComposeCommands
         return "sudo mount -a && " + string.Join(" && ", checks) + " && ";
     }
 
-    private static string BuildHealthCheckCommand((int Port, string HealthPath) target)
+    private static string BuildHealthCheckFunction((int Port, string HealthPath) target, int index)
     {
         if (target.Port is < 1 or > 65535 ||
             !target.HealthPath.StartsWith("/", StringComparison.Ordinal) ||
@@ -70,9 +74,9 @@ internal static class EnvironmentComposeCommands
             throw new InvalidOperationException("The current deployment contains an invalid service health check.");
 
         var url = Quote($"http://127.0.0.1:{target.Port}{target.HealthPath}");
-        return $"healthy=0; for attempt in $(seq 1 30); do " +
-            $"if curl -fsS --max-time 5 {url} >/dev/null; then healthy=1; break; fi; " +
-            "sleep 2; done; test \"$healthy\" -eq 1";
+        return $"health_check_{index}() {{ local attempt; for attempt in $(seq 1 30); do " +
+            $"if curl -fsS --max-time 5 {url} >/dev/null; then return 0; fi; " +
+            "sleep 2; done; return 1; }";
     }
 
     private static string Quote(string value) =>

@@ -48,10 +48,22 @@ public sealed class EnvironmentPowerOperation
     public int AttemptCount { get; set; }
     public string? ErrorCode { get; set; }
     public string? ErrorMessage { get; set; }
+    public string? RestoreDispatchState { get; set; }
+    public string? RestoreProviderServerId { get; set; }
+    public DateTimeOffset? RestoreDispatchedAt { get; set; }
+    public DateTimeOffset? RestoreReconcileAfter { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public string? DeploymentId { get; set; }
+}
+
+public static class EnvironmentRestoreDispatchStates
+{
+    public const string Dispatching = "dispatching";
+    public const string Ambiguous = "ambiguous";
+    public const string Acknowledged = "acknowledged";
+    public const string Rejected = "rejected";
 }
 
 public static class EnvironmentPowerOperationStatuses

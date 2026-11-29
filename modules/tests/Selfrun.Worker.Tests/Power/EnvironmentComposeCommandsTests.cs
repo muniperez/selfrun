@@ -1,0 +1,163 @@
+using System.Diagnostics;
+using Selfrun.Worker.Tests.Pipeline;
+using Selfrun.Worker.Power;
+
+namespace Selfrun.Worker.Tests.Power;
+
+public sealed class EnvironmentComposeCommandsTests
+{
+    [Fact]
+    public async Task MountFailureStopsComposeStartup()
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [], ["123456"]),
+            new Dictionary<string, string> { ["MOUNT_EXIT"] = "7" });
+
+        Assert.True(result.ExitCode == 7, result.StandardError);
+        Assert.Contains("sudo:mount -a", trace);
+        Assert.DoesNotContain("docker:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Fact]
+    public async Task SuccessfulStorageMountPrecedesComposeHealthAndAgentStartup()
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], ["123456"]),
+            new Dictionary<string, string>());
+
+        Assert.True(result.ExitCode == 0, result.StandardError);
+        Assert.True(trace.IndexOf("sudo:mount -a", StringComparison.Ordinal) <
+            trace.IndexOf("docker:compose -p selfrun-demo", StringComparison.Ordinal), trace);
+        Assert.True(trace.IndexOf("docker:compose -p selfrun-demo", StringComparison.Ordinal) <
+            trace.IndexOf("curl:http://127.0.0.1:18080/ready", StringComparison.Ordinal), trace);
+        Assert.True(trace.IndexOf("curl:http://127.0.0.1:18080/ready", StringComparison.Ordinal) <
+            trace.IndexOf("agent-start", StringComparison.Ordinal), trace);
+    }
+
+    [Fact]
+    public async Task ComposeUpFailureStopsHealthChecksAndAgentStartup()
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
+            new Dictionary<string, string> { ["DOCKER_UP_EXIT"] = "9" });
+
+        Assert.True(result.ExitCode == 9, result.StandardError);
+        Assert.Contains("docker:compose -p selfrun-demo", trace);
+        Assert.DoesNotContain("curl:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Fact]
+    public async Task ComposeHealthPipelineFailureIsNotMaskedBySuccessfulJq()
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
+            new Dictionary<string, string> { ["DOCKER_PS_EXIT"] = "8" });
+
+        Assert.True(result.ExitCode == 8, result.StandardError);
+        Assert.Contains("docker:compose -p selfrun-demo", trace);
+        Assert.DoesNotContain("curl:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Fact]
+    public async Task EarlierHealthFailureIsNotOverwrittenByLaterSuccessfulEndpoint()
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices(
+                "demo", [(18080, "/first"), (18081, "/second")], []),
+            new Dictionary<string, string> { ["FIRST_HEALTH_EXIT"] = "1" });
+
+        Assert.True(result.ExitCode != 0, result.StandardError);
+        Assert.True(trace.Contains("curl:http://127.0.0.1:18080/first", StringComparison.Ordinal),
+            $"{result.StandardError}\n{trace}");
+        Assert.DoesNotContain("curl:http://127.0.0.1:18081/second", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Fact]
+    public async Task AgentStartFailurePropagatesAfterComposeHealthSucceeds()
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [], []),
+            new Dictionary<string, string> { ["AGENT_EXIT"] = "6" });
+
+        Assert.True(result.ExitCode == 6, result.StandardError);
+        Assert.Contains("agent-start", trace);
+    }
+
+    private static async Task<(CommandResult Result, string Trace)> ExecuteAsync(
+        string command, IReadOnlyDictionary<string, string> environment)
+    {
+        var directory = ServerHostKeyEnrollmentTests.CreateFixtureDirectory("compose-command-");
+        try
+        {
+            var tracePath = Path.Combine(directory.FullName, "trace.log");
+            var script = $$"""
+                docker() {
+                  printf 'docker:%s\n' "$*" >> "$TRACE_PATH"
+                  case " $* " in
+                    *" up "*) return "${DOCKER_UP_EXIT:-0}" ;;
+                    *" ps "*) printf '[{"State":"running","Health":"healthy"}]\n'; return "${DOCKER_PS_EXIT:-0}" ;;
+                    *) return 0 ;;
+                  esac
+                }
+                jq() { cat >/dev/null; return "${JQ_EXIT:-0}"; }
+                sudo() {
+                  printf 'sudo:%s\n' "$*" >> "$TRACE_PATH"
+                  case "$*" in
+                    "mount -a") return "${MOUNT_EXIT:-0}" ;;
+                    "systemctl start selfrun-agent.service") echo agent-start >> "$TRACE_PATH"; return "${AGENT_EXIT:-0}" ;;
+                    *) return 0 ;;
+                  esac
+                }
+                findmnt() {
+                  printf 'findmnt:%s\n' "$*" >> "$TRACE_PATH"
+                  case " $* " in
+                    *" TARGET "*) printf '%s\n' "${EXPECTED_MOUNT_PATH:-/var/lib/selfrun/customer-storage/123456}" ;;
+                    *" SOURCE "*) printf '%s\n' "${EXPECTED_DEVICE:-/dev/disk/by-id/scsi-0HC_Volume_123456}" ;;
+                    *) return 1 ;;
+                  esac
+                }
+                readlink() { printf '%s\n' "$2"; }
+                curl() {
+                  url="${@: -1}"
+                  printf 'curl:%s\n' "$url" >> "$TRACE_PATH"
+                  case "$url" in
+                    */first) return "${FIRST_HEALTH_EXIT:-0}" ;;
+                    */second) return "${SECOND_HEALTH_EXIT:-0}" ;;
+                    *) return "${HEALTH_EXIT:-0}" ;;
+                  esac
+                }
+                sleep() { return 0; }
+                TRACE_PATH='{{tracePath}}'
+                {{command}}
+                """;
+            var start = new ProcessStartInfo("/bin/bash")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add(script);
+            start.Environment["TRACE_PATH"] = tracePath;
+            foreach (var (key, value) in environment)
+                start.Environment[key] = value;
+            using var process = Process.Start(start)
+                ?? throw new InvalidOperationException("Could not start Bash for the generated Compose command.");
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            var result = new CommandResult(process.ExitCode, await stdout, await stderr);
+            var trace = File.Exists(tracePath) ? await File.ReadAllTextAsync(tracePath) : string.Empty;
+            return (result, trace);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private sealed record CommandResult(int ExitCode, string StandardOutput, string StandardError);
+}

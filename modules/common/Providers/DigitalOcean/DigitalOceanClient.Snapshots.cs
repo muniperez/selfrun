@@ -83,6 +83,28 @@ public sealed partial class DigitalOceanClient : IVpsProviderSnapshotClient
             await EnsureSuccessAsync(response, ct);
     }
 
+    public async Task<ProviderServerInfo?> FindRestoredServerAsync(
+        string serverName, string restoreOperationId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serverName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(restoreOperationId);
+        var tag = $"selfrun-restore-{restoreOperationId}";
+        using var request = CreateRequest(HttpMethod.Get,
+            $"droplets?tag_name={Uri.EscapeDataString(tag)}&per_page=200");
+        using var response = await SendAsync(request, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        await EnsureSuccessAsync(response, ct);
+        var result = await response.Content.ReadFromJsonAsync<DigitalOceanDropletListResponse>(cancellationToken: ct);
+        var matches = (result?.Droplets ?? [])
+            .Where(droplet => droplet.Tags?.Contains(tag, StringComparer.Ordinal) == true)
+            .ToArray();
+        if (matches.Length > 1)
+            throw new ProviderApiException("DigitalOcean returned multiple droplets for one restore operation.",
+                provider: Provider, isAmbiguousOutcome: true);
+        return matches.Length == 0 ? null : MapDropletInfo(matches[0]);
+    }
+
     public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
     {
         SnapshotOperations.ValidateRestore(snapshotId, retainedAddressId);
