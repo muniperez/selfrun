@@ -43,9 +43,15 @@ internal static class EnvironmentComposeCommands
 
         return Build(appSlug,
             $"{healthFunctions}{functionSeparator}start_services() {{ {preflight}compose up -d --wait --wait-timeout 300 && " +
-            "compose ps --format json | jq -s -e '(if length == 1 and (.[0] | type) == \"array\" then .[0] else . end) | " +
-            "length > 0 and all(.[]; type == \"object\" and .State == \"running\" and " +
-            "(.Health == null or .Health == \"\" or .Health == \"healthy\"))' >/dev/null" +
+            "compose_services=\"$(compose config --services | jq -R -s 'split(\"\\n\") | map(select(length > 0))')\" && " +
+            "compose ps --all --format json | jq -s -e --argjson expected \"$compose_services\" " +
+            "'(if length == 1 and (.[0] | type) == \"array\" then .[0] else . end) as $containers | " +
+            "($expected | length) > 0 and all($containers[]; type == \"object\") and " +
+            "all($expected[]; . as $service | " +
+            "[$containers[] | select(.Service == $service and " +
+            "(((.Labels // \"\") | contains(\"com.docker.compose.oneoff=True\")) | not))] as $matches | " +
+            "($matches | length) > 0 and all($matches[]; .State == \"running\" and " +
+            "(.Health == null or .Health == \"\" or .Health == \"healthy\")))' >/dev/null" +
             checks +
             " && sudo systemctl start selfrun-agent.service; }; start_services");
     }

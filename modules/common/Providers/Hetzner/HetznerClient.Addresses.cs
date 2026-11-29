@@ -47,7 +47,7 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         await EnsureSuccessAsync(response, cancellationToken);
         var primaryIp = (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpResponse>(cancellationToken: cancellationToken))?.PrimaryIp
             ?? throw new ProviderApiException($"Hetzner API returned an empty Primary IP response for {addressId}.", response.StatusCode, Provider);
-        return MapRetainedAddress(primaryIp);
+        return MapRetainedAddress(EnsurePrimaryIpMatchesRequestedId(addressId, primaryIp));
     }
 
     public async Task EnsureSurvivesServerDeletionAsync(
@@ -139,8 +139,9 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
             return null;
 
         await EnsureSuccessAsync(response, cancellationToken);
-        return (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpResponse>(cancellationToken: cancellationToken))?.PrimaryIp
+        var primaryIp = (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpResponse>(cancellationToken: cancellationToken))?.PrimaryIp
             ?? throw new ProviderApiException($"Hetzner API returned an empty Primary IP response for {addressId}.", response.StatusCode, Provider);
+        return EnsurePrimaryIpMatchesRequestedId(addressId, primaryIp);
     }
 
     private async Task WaitForPrimaryIpActionAsync(
@@ -205,6 +206,20 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
             primaryIp.Id.ToString(CultureInfo.InvariantCulture),
             primaryIp.Ip,
             primaryIp.Location?.Name ?? primaryIp.Datacenter);
+    }
+
+    private HetznerPrimaryIpDto EnsurePrimaryIpMatchesRequestedId(
+        string addressId,
+        HetznerPrimaryIpDto primaryIp)
+    {
+        if (!long.TryParse(addressId, NumberStyles.None, CultureInfo.InvariantCulture, out var expectedId) ||
+            expectedId <= 0 ||
+            primaryIp.Id != expectedId)
+            throw new ProviderApiException(
+                $"Hetzner API returned Primary IP {primaryIp.Id} for requested Primary IP {addressId}.",
+                provider: Provider);
+
+        return primaryIp;
     }
 
     private sealed class HetznerPrimaryIpResponse

@@ -81,6 +81,20 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
+    public async Task HetznerCreateRejectsAMismatchedRetainedPrimaryIpIdBeforeCreatingServer()
+    {
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":99,"ip":"192.0.2.99","location":{"name":"fsn1"},"assignee_type":"unassigned","assignee_id":null}}""");
+
+        await Assert.ThrowsAsync<ProviderApiException>(() =>
+            CreateHetznerClient().CreateServerAsync(
+                new CreateServerRequest("sleeping", "cx23", "fsn1", [], "", RetainedAddressId: "21")));
+
+        Assert.Single(_handler.RecordedRequests);
+        Assert.Equal(HttpMethod.Get, _handler.RecordedRequests[0].Method);
+        Assert.Equal("/v1/primary_ips/21", new Uri(_handler.RecordedRequests[0].Uri).PathAndQuery);
+    }
+
+    [Fact]
     public async Task HetznerAssignmentUsesActionApiAndVerifiesTheRestoredServerOwnsThePrimaryIp()
     {
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"assignee_type":"unassigned","assignee_id":null}}""");

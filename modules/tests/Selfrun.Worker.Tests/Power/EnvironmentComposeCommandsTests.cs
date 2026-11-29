@@ -81,6 +81,7 @@ public sealed class EnvironmentComposeCommandsTests
     [Theory]
     [InlineData("stream")]
     [InlineData("array")]
+    [InlineData("orphan")]
     public async Task SuccessfulStorageMountPrecedesComposeHealthAndAgentStartup(string composePsOutput)
     {
         var (result, trace) = await ExecuteAsync(
@@ -88,6 +89,8 @@ public sealed class EnvironmentComposeCommandsTests
             new Dictionary<string, string> { ["DOCKER_PS_OUTPUT"] = composePsOutput });
 
         Assert.True(result.ExitCode == 0, result.StandardError);
+        Assert.Contains(" config --services", trace);
+        Assert.Contains(" ps --all --format json", trace);
         Assert.True(trace.IndexOf("sudo:mount -a", StringComparison.Ordinal) <
             trace.IndexOf("docker:compose -p selfrun-demo", StringComparison.Ordinal), trace);
         Assert.True(trace.IndexOf("docker:compose -p selfrun-demo", StringComparison.Ordinal) <
@@ -118,9 +121,32 @@ public sealed class EnvironmentComposeCommandsTests
     {
         var (result, trace) = await ExecuteAsync(
             EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
-            new Dictionary<string, string> { ["DOCKER_PS_OUTPUT"] = composePsOutput });
+            new Dictionary<string, string>
+            {
+                ["COMPOSE_SERVICES"] = "web",
+                ["DOCKER_PS_OUTPUT"] = composePsOutput
+            });
 
         Assert.NotEqual(0, result.ExitCode);
+        Assert.DoesNotContain("curl:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("stopped-service")]
+    public async Task MissingOrStoppedCurrentComposeServiceStopsStartup(string composePsOutput)
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
+            new Dictionary<string, string>
+            {
+                ["COMPOSE_SERVICES"] = "web\ndb\nworker",
+                ["DOCKER_PS_OUTPUT"] = composePsOutput
+            });
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(" ps --all --format json", trace);
         Assert.DoesNotContain("curl:", trace);
         Assert.DoesNotContain("agent-start", trace);
     }
@@ -175,6 +201,14 @@ public sealed class EnvironmentComposeCommandsTests
                 docker() {
                   printf 'docker:%s\n' "$*" >> "$TRACE_PATH"
                   case " $* " in
+                    *" config --services "*)
+                      if [ -n "${COMPOSE_SERVICES:-}" ]; then
+                        printf '%s\n' "$COMPOSE_SERVICES"
+                      else
+                        printf 'web\ndb\n'
+                      fi
+                      return "${DOCKER_CONFIG_EXIT:-0}"
+                      ;;
                     *" up "*) return "${DOCKER_UP_EXIT:-0}" ;;
                     *" ps "*)
                       case "${DOCKER_PS_OUTPUT:-stream}" in
@@ -187,6 +221,15 @@ public sealed class EnvironmentComposeCommandsTests
                           ;;
                         array)
                           printf '%s\n' '[{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"healthy"},{"ID":"b2","Name":"selfrun-demo-db-1","Service":"db","State":"running","Health":"healthy"}]'
+                          ;;
+                        orphan)
+                          printf '%s\n' '[{"Service":"web","State":"running","Health":"healthy"},{"Service":"db","State":"running","Health":""},{"Service":"old-api","State":"exited","Health":""}]'
+                          ;;
+                        missing)
+                          printf '%s\n' '[{"Service":"web","State":"running","Health":"healthy"},{"Service":"db","State":"running","Health":""}]'
+                          ;;
+                        stopped-service)
+                          printf '%s\n' '[{"Service":"web","State":"running","Health":"healthy"},{"Service":"db","State":"running","Health":""},{"Service":"worker","State":"exited","Health":""}]'
                           ;;
                         empty) printf '%s\n' '[]' ;;
                         unhealthy) printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"unhealthy"}' ;;
