@@ -363,6 +363,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
             deployment.CompletedAt = now;
             deployment.UpdatedAt = now;
             deployment.WorkerId = null;
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, token);
             deployment.OwnershipToken = null;
             deployment.OwnershipAcquiredAt = null;
             Pipeline.Steps.PipelineDb.AddEvent(db, id, EventLevel.Info,
@@ -473,6 +474,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     deployment.FailureMessage = failureMessage;
                     deployment.CompletedAt = now;
                     deployment.UpdatedAt = now;
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
                     if (releaseOwnership)
                     {
                         deployment.WorkerId = null;
@@ -569,6 +571,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                         ownedStale.FailureCode = "worker_lost";
                         ownedStale.FailureMessage = "Deployment stopped updating after the worker deadline; the remote lease grace elapsed and ownership was released.";
                         ownedStale.CompletedAt = now;
+                        await DeploymentMutation.RecordEnvironmentActivityAsync(db, ownedStale.AppId, now, cancellationToken);
                     }
                     ownedStale.WorkerId = null;
                     ownedStale.OwnershipToken = null;
@@ -626,6 +629,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     deployment.FailureMessage = "The CLI stopped reporting local build progress. Run deploy again.";
                     deployment.CompletedAt = now;
                     deployment.UpdatedAt = now;
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
                     await db.SaveChangesAsync(ct);
                 }
             }

@@ -98,8 +98,134 @@ public sealed class CustomDomainTests : IAsyncLifetime
             row.UpdatedAt = DateTimeOffset.UtcNow.AddSeconds(1);
             await other.SaveChangesAsync();
         };
-        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default);
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: true);
         Assert.Equal("disabled", binding.Status);
+    }
+
+    [Fact]
+    public async Task AsleepEnvironmentDefersPeriodicVerificationAndInFlightSleepCannotPersistPending()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = app.Id,
+            PowerState = EnvironmentPowerStates.Asleep,
+            StateChangedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var originalStatus = binding.Status;
+        var originalCheckedAt = binding.LastCheckedAt;
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: true);
+        Assert.Equal(originalStatus, binding.Status);
+        Assert.Equal(originalCheckedAt, binding.LastCheckedAt);
+
+        binding.Status = "active";
+        binding.UpdatedAt = TimeProvider.System.GetUtcNow();
+        await db.SaveChangesAsync();
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
+        settings.PowerState = EnvironmentPowerStates.Awake;
+        await db.SaveChangesAsync();
+
+        dns.OnQuery = async () =>
+        {
+            await using var other = harness.CreateDbContext();
+            var row = await other.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
+            row.PowerState = EnvironmentPowerStates.Asleep;
+            await other.SaveChangesAsync();
+        };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: true);
+        Assert.Equal("active", binding.Status);
+    }
+
+    [Fact]
+    public async Task RetiredSourceAndNewActiveRegistrationVerifyCurrentTarget()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        var active = await db.ServerInstances.SingleAsync(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus);
+        active.ProviderServerId = "restored-provider-id";
+        active.IpAddress = "192.0.2.20";
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "retired-server",
+            AppId = app.Id,
+            OrganizationId = app.OrganizationId,
+            Provider = "hetzner",
+            ProviderServerId = "retired-provider-id",
+            IpAddress = "192.0.2.10",
+            Region = "test",
+            Status = ServerInstance.RetiredStatus,
+            BootstrapStatus = "retired"
+        });
+        await db.SaveChangesAsync();
+
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.20"] };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: false);
+
+        Assert.Equal("verified", binding.DnsStatus);
+        Assert.Equal("pending_apply", binding.Status);
+        Assert.Equal("192.0.2.20", binding.TargetIp);
+        Assert.Equal(3, dns.Names.Count);
+        Assert.Contains("_selfrun-verification.example.com", dns.Names);
+        Assert.Contains("example.com", dns.Names);
+    }
+
+    [Fact]
+    public async Task ManualVerificationSkipsActualOwnedDeployment()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        db.Deployments.Add(new Deployment
+        {
+            Id = "owned-deployment",
+            OrganizationId = app.OrganizationId,
+            AppId = app.Id,
+            Status = DeploymentStatus.Deploying,
+            OwnershipToken = "active-worker-owner",
+            CreatedAt = TimeProvider.System.GetUtcNow(),
+            UpdatedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var originalStatus = binding.Status;
+        var originalCheckedAt = binding.LastCheckedAt;
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: false);
+
+        Assert.Equal(originalStatus, binding.Status);
+        Assert.Equal(originalCheckedAt, binding.LastCheckedAt);
+        Assert.Empty(dns.Names);
+    }
+
+    [Fact]
+    public async Task ExplicitVerificationRunsWhileAwakeOrWakingAndIsNotPeriodicSleepGated()
+    {
+        await using var db = harness.CreateDbContext();
+        var (app, binding) = await SeedAsync(db);
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = app.Id,
+            PowerState = EnvironmentPowerStates.Waking,
+            StateChangedAt = TimeProvider.System.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var dns = new Dns { Token = binding.VerificationToken, Ips = ["192.0.2.10"] };
+        dns.OnQuery = async () =>
+        {
+            await using var other = harness.CreateDbContext();
+            var row = await other.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
+            row.PowerState = EnvironmentPowerStates.Awake;
+            await other.SaveChangesAsync();
+        };
+        await new CustomDomainVerificationService(db, dns, TimeProvider.System).VerifyAsync(binding, default, periodic: false);
+
+        Assert.Equal("verified", binding.DnsStatus);
+        Assert.Equal("pending_apply", binding.Status);
+        Assert.Equal("192.0.2.10", binding.TargetIp);
     }
 
     [Fact]
