@@ -1,7 +1,5 @@
 using System.Net;
 using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -79,37 +77,47 @@ public sealed class DatabaseMigrationCommandTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Sqlite_api_migrate_upgrades_the_supported_pre_retry_schema(bool history)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Sqlite_api_migrate_preserves_data_across_supported_pre_retry_schemas(
+        bool history, bool retainedAddressRecovery)
     {
         using var files = new SqliteFiles();
-        await files.CreatePreRetrySchemaAsync(history);
-        Assert.Equal("EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1",
-            await files.SchemaFingerprintAsync());
+        await files.CreatePreRetrySchemaAsync(history, retainedAddressRecovery);
+        var targetHasRecovery = files.TargetHasRetainedAddressRecovery();
+        var before = await files.SnapshotAsync();
 
-        await files.RunApiMigrateCommandAsync();
+        if (targetHasRecovery || !retainedAddressRecovery)
+        {
+            await files.RunApiMigrateCommandAsync();
 
-        await using var db = files.Context();
-        var app = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == "existing-app");
-        Assert.Equal("queued", app.DeletionStatus);
-        Assert.Null(app.DeletionNextAttemptAt);
-        Assert.Equal("Preserved organization", (await db.Organizations.SingleAsync()).Name);
-        Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
-    }
-
-    [Fact]
-    public async Task Sqlite_schema_after_retained_address_intent_has_a_distinct_pre_retry_fingerprint()
-    {
-        using var files = new SqliteFiles();
-        await files.CreatePreRetrySchemaAsync(history: false, retainedAddressIntent: true);
-        Assert.Equal("7A6217818C4F69DBFBB7BEDB97B9F2E26D99F83795EA47232195228F6543E297",
-            await files.SchemaFingerprintAsync());
-
-        var error = await files.RunApiMigrateCommandAsync(expectSuccess: false);
-        Assert.Contains("retained-address intent newer than this API", error);
-        Assert.Contains("allocation_intent_id", await files.RetainedAddressColumnsAsync());
-        Assert.DoesNotContain("deletion_next_attempt_at", await files.AppColumnsAsync());
+            await using var db = files.Context();
+            var app = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == "existing-app");
+            Assert.Equal("queued", app.DeletionStatus);
+            Assert.Null(app.DeletionNextAttemptAt);
+            Assert.Equal("Preserved organization", (await db.Organizations.SingleAsync()).Name);
+            Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
+            var retainedAddress = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
+            Assert.Equal("existing-retained-address", retainedAddress.Id);
+            Assert.Equal("existing-provider-address", retainedAddress.ProviderAddressId);
+            Assert.Equal("192.0.2.20", retainedAddress.Ipv4);
+            if (targetHasRecovery)
+            {
+                Assert.Equal(0L, await files.ScalarAsync("""
+                    SELECT COUNT(*) FROM environment_retained_addresses
+                    WHERE allocation_intent_id IS NOT NULL OR last_error_code IS NOT NULL OR last_error_message IS NOT NULL
+                    """));
+            }
+        }
+        else
+        {
+            var error = await files.RunApiMigrateCommandAsync(expectSuccess: false);
+            Assert.Contains("not a recognized upgrade prerequisite", error);
+            Assert.Equal(before, await files.SnapshotAsync());
+            Assert.DoesNotContain("deletion_next_attempt_at", await files.AppColumnsAsync());
+        }
     }
 
     [Fact]
@@ -118,8 +126,6 @@ public sealed class DatabaseMigrationCommandTests
         using var files = new SqliteFiles();
         await files.CreatePreEnvironmentPowerSchemaAsync();
 
-        Assert.Equal("7621B710AD42E3A68069CBD752F584F85911A6432325CE475322477C9BFE52EB",
-            await files.SchemaFingerprintAsync());
         await files.RunApiMigrateCommandAsync();
 
         await using var db = files.Context();
@@ -463,7 +469,7 @@ public sealed class DatabaseMigrationCommandTests
 
         public SqliteConnection Connection() => new(connectionString);
 
-        public async Task CreatePreRetrySchemaAsync(bool history, bool retainedAddressIntent = false)
+        public async Task CreatePreRetrySchemaAsync(bool history, bool retainedAddressRecovery = false)
         {
             await using var db = Context();
             await db.Database.EnsureCreatedAsync();
@@ -473,6 +479,17 @@ public sealed class DatabaseMigrationCommandTests
                 Id = "existing-organization",
                 Name = "Preserved organization",
                 Slug = "existing",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.ProviderAccounts.Add(new ProviderAccount
+            {
+                Id = "existing-provider",
+                OrganizationId = "existing-organization",
+                Name = "Synthetic provider",
+                ProviderType = Selfrun.Common.Providers.CloudProvider.Hetzner,
+                CredentialPath = "/synthetic/provider",
+                CredentialGeneration = "synthetic-generation",
                 CreatedAt = now,
                 UpdatedAt = now
             });
@@ -488,20 +505,65 @@ public sealed class DatabaseMigrationCommandTests
                 CreatedAt = now,
                 UpdatedAt = now
             });
+            db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+            {
+                Id = "existing-retained-address",
+                EnvironmentId = "existing-app",
+                OrganizationId = "existing-organization",
+                Provider = "Hetzner",
+                ProviderAccountId = "existing-provider",
+                ProviderAddressId = "existing-provider-address",
+                Ipv4 = "192.0.2.20",
+                Region = "nbg1",
+                State = EnvironmentRetainedAddressStates.Assigned,
+                CreatedAt = now
+            });
             await db.SaveChangesAsync();
             await db.Database.ExecuteSqlRawAsync("ALTER TABLE apps DROP COLUMN deletion_next_attempt_at");
-            if (retainedAddressIntent)
-                await db.Database.ExecuteSqlRawAsync("ALTER TABLE environment_retained_addresses ADD COLUMN allocation_intent_id TEXT NULL");
+            var recoveryColumns = await RetainedAddressColumnsAsync();
+            var recoveryColumnSql = new[]
+            {
+                ("allocation_intent_id",
+                    """ALTER TABLE environment_retained_addresses ADD COLUMN allocation_intent_id TEXT NULL;""",
+                    """ALTER TABLE environment_retained_addresses DROP COLUMN allocation_intent_id;"""),
+                ("last_error_code",
+                    """ALTER TABLE environment_retained_addresses ADD COLUMN last_error_code TEXT NULL;""",
+                    """ALTER TABLE environment_retained_addresses DROP COLUMN last_error_code;"""),
+                ("last_error_message",
+                    """ALTER TABLE environment_retained_addresses ADD COLUMN last_error_message TEXT NULL;""",
+                    """ALTER TABLE environment_retained_addresses DROP COLUMN last_error_message;""")
+            };
+            foreach (var (column, addSql, dropSql) in recoveryColumnSql)
+            {
+                var exists = recoveryColumns.Contains(column, StringComparer.Ordinal);
+                if (retainedAddressRecovery && !exists)
+                    await db.Database.ExecuteSqlRawAsync(addSql);
+                else if (!retainedAddressRecovery && exists)
+                    await db.Database.ExecuteSqlRawAsync(dropSql);
+            }
             if (history)
             {
                 await db.Database.ExecuteSqlRawAsync(db.GetService<IHistoryRepository>().GetCreateScript());
-                foreach (var migration in db.Database.GetMigrations()
-                             .TakeWhile(id => id != "20261129035539_AppDeletionRetryScheduling"))
+                var migrations = db.Database.GetMigrations().ToArray();
+                var migrationBoundary = retainedAddressRecovery ||
+                    !migrations.Contains("20261129033844_AddRetainedAddressRecoveryIntent", StringComparer.Ordinal)
+                    ? "20261129035539_AppDeletionRetryScheduling"
+                    : "20261129033844_AddRetainedAddressRecoveryIntent";
+                foreach (var migration in migrations.TakeWhile(id => id != migrationBoundary))
                 {
                     await db.Database.ExecuteSqlInterpolatedAsync(
                         $"""INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion") VALUES ({migration}, '10.0.5')""");
                 }
             }
+        }
+
+        public bool TargetHasRetainedAddressRecovery()
+        {
+            using var db = Context();
+            var entity = db.Model.FindEntityType(typeof(EnvironmentRetainedAddress))
+                ?? throw new InvalidOperationException("Environment retained-address model is missing.");
+            return new[] { "AllocationIntentId", "LastErrorCode", "LastErrorMessage" }
+                .All(property => entity.FindProperty(property) is not null);
         }
 
         public async Task CreatePreEnvironmentPowerSchemaAsync()
@@ -569,23 +631,6 @@ public sealed class DatabaseMigrationCommandTests
             while (await reader.ReadAsync())
                 columns.Add(reader.GetString(1));
             return columns.ToArray();
-        }
-
-        public async Task<string> SchemaFingerprintAsync()
-        {
-            await using var connection = Connection();
-            await connection.OpenAsync();
-            await using var command = connection.CreateCommand();
-            command.CommandText = """
-                SELECT type, name, sql FROM sqlite_schema
-                WHERE name NOT GLOB 'sqlite_*' AND name != '__EFMigrationsHistory'
-                ORDER BY type, name
-                """;
-            await using var reader = await command.ExecuteReaderAsync();
-            var schema = new List<string>();
-            while (await reader.ReadAsync())
-                schema.Add($"{reader.GetString(0)}\0{reader.GetString(1)}\0{(reader.IsDBNull(2) ? null : reader.GetString(2))}");
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', schema))));
         }
 
         public async Task CreateHistoricalAsync(bool history)

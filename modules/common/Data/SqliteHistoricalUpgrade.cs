@@ -10,19 +10,8 @@ internal static class SqliteHistoricalUpgrade
 {
     // Based on the SQLite runtime model at feb8073 with Selfrun identifiers.
     private const string SourceFingerprint = "F9550969B6E4E82FF4819CE56F5DC0B5228B7585C29EE444469F7804D31DC76F";
-    // Runtime schema immediately before environment power persistence and deletion retry scheduling.
-    private const string EnvironmentPowerSourceFingerprint = "7621B710AD42E3A68069CBD752F584F85911A6432325CE475322477C9BFE52EB";
-    // Runtime schemas before AppDeletionRetryScheduling, with and without #431's earlier allocation-intent migration.
-    private const string AppDeletionRetrySourceFingerprint = "EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1";
-    private const string RetainedAddressIntentRetrySourceFingerprint = "7A6217818C4F69DBFBB7BEDB97B9F2E26D99F83795EA47232195228F6543E297";
 
     internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) => Fingerprint(schema) == SourceFingerprint;
-
-    internal static bool IsEnvironmentPowerPredecessor(IReadOnlyList<SchemaObject> schema) =>
-        Fingerprint(schema) == EnvironmentPowerSourceFingerprint;
-
-    internal static bool IsAppDeletionRetryPredecessor(IReadOnlyList<SchemaObject> schema) =>
-        Fingerprint(schema) is AppDeletionRetrySourceFingerprint or RetainedAddressIntentRetrySourceFingerprint;
 
     private static string Fingerprint(IReadOnlyList<SchemaObject> schema) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
@@ -46,26 +35,43 @@ internal static class SqliteHistoricalUpgrade
         }
     }
 
-    internal static async Task AddAppDeletionRetrySchedulingAsync(
+    internal static async Task AddRetryAndRetainedAddressRecoveryAsync(
         SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
         IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
     {
         await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
         var sourceAddressColumns = await ColumnsAsync(connection, transaction, "environment_retained_addresses", cancellationToken);
         var targetAddressColumns = await ColumnsAsync(reference, null, "environment_retained_addresses", cancellationToken);
-        var hasSourceIntent = sourceAddressColumns.Contains("allocation_intent_id", StringComparer.Ordinal);
-        var hasTargetIntent = targetAddressColumns.Contains("allocation_intent_id", StringComparer.Ordinal);
-        if (hasSourceIntent && !hasTargetIntent)
-            throw new InvalidOperationException("SQLite schema includes retained-address intent newer than this API; refusing to downgrade existing data.");
-        if (hasTargetIntent && !hasSourceIntent)
+        var retainedAddressAdditions = new Dictionary<string, string>();
+        foreach (var column in new[] { "allocation_intent_id", "last_error_code", "last_error_message" })
+        {
+            var sourceHasColumn = sourceAddressColumns.Contains(column, StringComparer.Ordinal);
+            var targetHasColumn = targetAddressColumns.Contains(column, StringComparer.Ordinal);
+            if (sourceHasColumn && !targetHasColumn)
+                throw new InvalidOperationException(
+                    $"SQLite schema includes retained-address column {column} newer than this API; refusing to downgrade existing data.");
+            if (targetHasColumn && !sourceHasColumn)
+                retainedAddressAdditions[column] = "NULL";
+        }
+        if (retainedAddressAdditions.Count > 0)
         {
             await RebuildAsync(connection, transaction, reference, target, "environment_retained_addresses",
-                new Dictionary<string, string> { ["allocation_intent_id"] = "NULL" }, [], cancellationToken);
+                retainedAddressAdditions, [], cancellationToken);
             await RecreateIndexesAsync(connection, transaction, target, "environment_retained_addresses", cancellationToken);
         }
-        await RebuildAsync(connection, transaction, reference, target, "apps",
-            new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
-        await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+
+        var sourceAppColumns = await ColumnsAsync(connection, transaction, "apps", cancellationToken);
+        var targetAppColumns = await ColumnsAsync(reference, null, "apps", cancellationToken);
+        var hasSourceRetry = sourceAppColumns.Contains("deletion_next_attempt_at", StringComparer.Ordinal);
+        var hasTargetRetry = targetAppColumns.Contains("deletion_next_attempt_at", StringComparer.Ordinal);
+        if (hasSourceRetry && !hasTargetRetry)
+            throw new InvalidOperationException("SQLite schema includes app deletion retry scheduling newer than this API; refusing to downgrade existing data.");
+        if (hasTargetRetry && !hasSourceRetry)
+        {
+            await RebuildAsync(connection, transaction, reference, target, "apps",
+                new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+        }
     }
 
     private static async Task RecreateIndexesAsync(SqliteConnection connection, SqliteTransaction transaction,
