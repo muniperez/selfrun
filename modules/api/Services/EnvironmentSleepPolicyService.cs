@@ -222,7 +222,7 @@ public sealed class EnvironmentSleepPolicyService(
         return new(requestedMinutes, httpTrafficIsActivity, true, addressMode, domains);
     }
 
-    public async Task EnsureRetainedAddressForCustomDomainAsync(SelfrunApp env, CancellationToken ct)
+    public async Task PrepareRetainedAddressForCustomDomainAsync(SelfrunApp env, CancellationToken ct)
     {
         var settings = await db.EnvironmentSleepSettings.AsNoTracking()
             .SingleOrDefaultAsync(x => x.EnvironmentId == env.Id, ct);
@@ -231,7 +231,20 @@ public sealed class EnvironmentSleepPolicyService(
 
         var domains = await ActiveDomainsAsync(env.Id, ct);
         await EnsureRetainedAddressAsync(env, domains, ct);
-        settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == env.Id, ct);
+    }
+
+    public async Task ApplyRetainedAddressForCustomDomainAsync(string environmentId, CancellationToken ct)
+    {
+        var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(x =>
+            x.EnvironmentId == environmentId, ct);
+        if (settings?.SleepAfterMinutes is null)
+            return;
+
+        var hasAssignedAddress = await db.EnvironmentRetainedAddresses.AnyAsync(x =>
+            x.EnvironmentId == environmentId && x.State == EnvironmentRetainedAddressStates.Assigned, ct);
+        if (!hasAssignedAddress)
+            throw ReservationFailed("The retained address is not assigned; retry connecting the custom domain after reservation recovery.");
+
         settings.AddressMode = EnvironmentAddressModes.Retained;
         settings.Revision++;
         settings.LastActivityAt = timeProvider.GetUtcNow();
