@@ -660,6 +660,93 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
+    public async Task WakeAssignsHetznerPrimaryIpThroughCurrentActionApi()
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+
+        var retainedAddress = await fixture.Db.EnvironmentRetainedAddresses.SingleAsync();
+        retainedAddress.ProviderAddressId = "21";
+        retainedAddress.Region = "nbg1";
+        retainedAddress.Datacenter = null;
+        await fixture.Db.SaveChangesAsync();
+
+        var handler = new Selfrun.Worker.Tests.Providers.TestHttpMessageHandler();
+        var hetzner = new Selfrun.Common.Providers.Hetzner.HetznerClient(
+            new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic" });
+        fixture.Provider.SnapshotAdapter = hetzner;
+        fixture.Provider.AddressAdapter = hetzner;
+        handler.QueueJsonResponse(
+            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}""");
+        handler.QueueResponse(request =>
+        {
+            using var requestBody = System.Text.Json.JsonDocument.Parse(
+                request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var body = requestBody.RootElement;
+            var responseBody = new
+            {
+                server = new
+                {
+                    id = 601,
+                    name = body.GetProperty("name").GetString(),
+                    status = "initializing",
+                    location = new { name = "nbg1" },
+                    labels = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
+                        body.GetProperty("labels").GetRawText())
+                }
+            };
+            return new HttpResponseMessage(HttpStatusCode.Created)
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(responseBody)
+            };
+        });
+        handler.QueueJsonResponse(
+            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}""");
+        handler.QueueJsonResponse(
+            """{"action":{"id":12,"status":"success"}}""",
+            HttpStatusCode.Accepted);
+        for (var index = 0; index < 2; index++)
+        {
+            handler.QueueJsonResponse(
+                """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"assignee_type":"server","assignee_id":601,"auto_delete":false}}""");
+        }
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var wakeOperation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x =>
+            x.Id == "wake-operation");
+        Assert.True(wakeOperation.Status == EnvironmentPowerOperationStatuses.Completed,
+            $"Wake did not complete: step={wakeOperation.Step}, error={wakeOperation.ErrorCode}: {wakeOperation.ErrorMessage}");
+
+        var restored = await fixture.Db.ServerInstances.SingleAsync(x =>
+            x.Status != ServerInstance.RetiredStatus);
+        Assert.Equal("203.0.113.20", restored.IpAddress);
+        Assert.Equal("21", fixture.Provider.LastRestoreRequest!.RetainedAddressId);
+        AssertBefore(fixture.Events, "assign_address", "start_services");
+        Assert.Equal(
+            [
+                ("GET", "/v1/primary_ips/21"),
+                ("POST", "/v1/servers"),
+                ("GET", "/v1/primary_ips/21"),
+                ("POST", "/v1/primary_ips/21/actions/assign"),
+                ("GET", "/v1/primary_ips/21"),
+                ("GET", "/v1/primary_ips/21")
+            ],
+            handler.RecordedRequests.Select(request =>
+                (request.Method.Method, new Uri(request.Uri).PathAndQuery)));
+        using var create = System.Text.Json.JsonDocument.Parse(handler.RecordedRequests[1].Body!);
+        Assert.Equal("nbg1", create.RootElement.GetProperty("location").GetString());
+        Assert.False(create.RootElement.TryGetProperty("datacenter", out _));
+        using var assignment = System.Text.Json.JsonDocument.Parse(handler.RecordedRequests[3].Body!);
+        Assert.Equal(601, assignment.RootElement.GetProperty("assignee_id").GetInt64());
+        Assert.Equal("server", assignment.RootElement.GetProperty("assignee_type").GetString());
+    }
+
+    [Fact]
     public async Task WakeRetriesDnsWithoutCreatingADuplicateRestoredServer()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
@@ -1040,13 +1127,12 @@ public sealed class EnvironmentPowerProcessorTests
                 ProviderAddressId = addressId,
                 Ipv4 = "203.0.113.20",
                 Region = region,
-                Datacenter = providerType == CloudProvider.Hetzner ? "nbg1-dc3" : null,
+                Datacenter = null,
                 State = EnvironmentRetainedAddressStates.Assigned,
                 CreatedAt = now
             });
             provider.RetainedAddress = new ProviderRetainedAddress(
-                addressId, "203.0.113.20", region,
-                providerType == CloudProvider.Hetzner ? "nbg1-dc3" : null);
+                addressId, "203.0.113.20", region);
         }
         else
         {

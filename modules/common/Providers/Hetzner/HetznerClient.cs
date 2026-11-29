@@ -112,24 +112,24 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
             ? null
             : await GetRetainedAddressAsync(request.RetainedAddressId, cancellationToken)
                 ?? throw new ProviderApiException($"Hetzner Primary IP {request.RetainedAddressId} was not found.", provider: Provider);
-        if (retainedAddress is not null && string.IsNullOrWhiteSpace(retainedAddress.Datacenter))
-            throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has no datacenter.", provider: Provider);
-        long retainedAddressNumericId = 0;
+        if (retainedAddress is not null && string.IsNullOrWhiteSpace(retainedAddress.Region))
+            throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has no location.", provider: Provider);
         if (retainedAddress is not null &&
-            !long.TryParse(retainedAddress.Id, NumberStyles.None, CultureInfo.InvariantCulture, out retainedAddressNumericId))
+            (!long.TryParse(retainedAddress.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var retainedAddressNumericId) ||
+             retainedAddressNumericId <= 0))
             throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has an invalid ID.", provider: Provider);
 
         var payload = new HetznerCreateServerPayload
         {
             Name = request.Name,
             ServerType = request.Plan,
-            Location = retainedAddress is null ? request.Region : null,
-            Datacenter = retainedAddress?.Datacenter,
+            Location = retainedAddress?.Region ?? request.Region,
             PublicNet = retainedAddress is null
                 ? null
                 : new HetznerCreateServerPublicNet
                 {
-                    Ipv4 = retainedAddressNumericId
+                    EnableIpv4 = false,
+                    EnableIpv6 = false
                 },
             Image = snapshotId ?? (string.IsNullOrWhiteSpace(request.Image) ? "ubuntu-24.04" : request.Image),
             UserData = request.UserDataCloudInit,
@@ -269,10 +269,6 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Location { get; set; }
 
-        [JsonPropertyName("datacenter")]
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public string? Datacenter { get; set; }
-
         [JsonPropertyName("public_net")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public HetznerCreateServerPublicNet? PublicNet { get; set; }
@@ -296,8 +292,11 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
 
     private sealed class HetznerCreateServerPublicNet
     {
-        [JsonPropertyName("ipv4")]
-        public long Ipv4 { get; set; }
+        [JsonPropertyName("enable_ipv4")]
+        public bool EnableIpv4 { get; set; }
+
+        [JsonPropertyName("enable_ipv6")]
+        public bool EnableIpv6 { get; set; }
     }
 
     private sealed class HetznerCreateSshKeyPayload

@@ -338,9 +338,9 @@ public class SnapshotProviderTests
         {
             case CloudProvider.Hetzner:
                 _handler.QueueJsonResponse(
-                    """{"primary_ip":{"id":21,"ip":"203.0.113.60","datacenter":"fsn1-dc14","auto_delete":false}}""");
+                    """{"primary_ip":{"id":21,"ip":"203.0.113.60","location":{"name":"fsn1"},"assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}""");
                 _handler.QueueJsonResponse(
-                    """{"server":{"id":22,"name":"sleeping","status":"initializing","public_net":{"ipv4":{"id":21,"ip":"203.0.113.60"}}}}""",
+                    """{"server":{"id":22,"name":"sleeping","status":"initializing","location":{"name":"fsn1"}}}""",
                     HttpStatusCode.Created);
                 break;
             case CloudProvider.DigitalOcean:
@@ -375,14 +375,17 @@ public class SnapshotProviderTests
             request, snapshotId, addressId, default);
 
         Assert.Equal(serverId, server.Id);
-        Assert.Equal(retainedIpv4, server.Ipv4Address);
+        Assert.Equal(provider == CloudProvider.Hetzner ? string.Empty : retainedIpv4, server.Ipv4Address);
         AssertRequests(expectedRequests);
         var createIndex = provider == CloudProvider.Hetzner ? 1 : provider == CloudProvider.DigitalOcean ? 0 : 1;
         using var createPayload = ReadBody(createIndex);
         if (provider == CloudProvider.Hetzner)
         {
-            Assert.Equal(21, createPayload.RootElement.GetProperty("public_net").GetProperty("ipv4").GetInt32());
-            Assert.Equal("fsn1-dc14", createPayload.RootElement.GetProperty("datacenter").GetString());
+            Assert.Equal("fsn1", createPayload.RootElement.GetProperty("location").GetString());
+            var publicNet = createPayload.RootElement.GetProperty("public_net");
+            Assert.False(publicNet.GetProperty("enable_ipv4").GetBoolean());
+            Assert.False(publicNet.GetProperty("enable_ipv6").GetBoolean());
+            Assert.False(createPayload.RootElement.TryGetProperty("datacenter", out _));
         }
         else if (provider == CloudProvider.DigitalOcean)
         {
