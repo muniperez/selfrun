@@ -195,8 +195,6 @@ public sealed class AppDeletionProcessor(
             catch (DeletionDeferredException ex)
             {
                 logger.LogInformation("Application deletion for {AppId} is deferred: {Reason}", app.Id, ex.Message);
-                await transaction.RollbackAsync(ct);
-                await transaction.DisposeAsync();
                 db.ChangeTracker.Clear();
                 var deferred = await db.Apps.SingleAsync(x => x.Id == app.Id, ct);
                 deferred.DeletionStatus = "queued";
@@ -211,7 +209,12 @@ public sealed class AppDeletionProcessor(
                         parent.DeletionError = ex.Message;
                     }
                 }
+                logger.LogInformation(
+                    "Application deletion retry schedule for {AppId} is ready to persist at {NextAttemptAt}.",
+                    deferred.Id, deferred.DeletionNextAttemptAt);
                 await db.SaveChangesAsync(ct);
+                // Keep the claim transaction open through retry persistence so another worker cannot reclaim this row.
+                await transaction.CommitAsync(ct);
                 return true;
             }
             await transaction.CommitAsync(ct);

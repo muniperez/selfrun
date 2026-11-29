@@ -1,4 +1,7 @@
 using System.Net;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -73,6 +76,58 @@ public sealed class DatabaseMigrationCommandTests
         Assert.Equal(before, await files.SchemaVersionAsync());
         Assert.Equal("Legacy organization", await files.ScalarAsync("SELECT name FROM organizations WHERE id = 'legacy'"));
         Assert.Equal(1L, await files.ScalarAsync("SELECT COUNT(*) FROM \"__EFMigrationsHistory\""));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Sqlite_api_migrate_upgrades_the_supported_pre_retry_schema(bool history)
+    {
+        using var files = new SqliteFiles();
+        await files.CreatePreRetrySchemaAsync(history);
+        Assert.Equal("EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1",
+            await files.SchemaFingerprintAsync());
+
+        await files.RunApiMigrateCommandAsync();
+
+        await using var db = files.Context();
+        var app = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == "existing-app");
+        Assert.Equal("queued", app.DeletionStatus);
+        Assert.Null(app.DeletionNextAttemptAt);
+        Assert.Equal("Preserved organization", (await db.Organizations.SingleAsync()).Name);
+        Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
+    }
+
+    [Fact]
+    public async Task Sqlite_schema_after_retained_address_intent_has_a_distinct_pre_retry_fingerprint()
+    {
+        using var files = new SqliteFiles();
+        await files.CreatePreRetrySchemaAsync(history: false, retainedAddressIntent: true);
+        Assert.Equal("7A6217818C4F69DBFBB7BEDB97B9F2E26D99F83795EA47232195228F6543E297",
+            await files.SchemaFingerprintAsync());
+
+        var error = await files.RunApiMigrateCommandAsync(expectSuccess: false);
+        Assert.Contains("retained-address intent newer than this API", error);
+        Assert.Contains("allocation_intent_id", await files.RetainedAddressColumnsAsync());
+        Assert.DoesNotContain("deletion_next_attempt_at", await files.AppColumnsAsync());
+    }
+
+    [Fact]
+    public async Task Sqlite_api_migrate_upgrades_the_supported_pre_environment_power_schema()
+    {
+        using var files = new SqliteFiles();
+        await files.CreatePreEnvironmentPowerSchemaAsync();
+
+        Assert.Equal("7621B710AD42E3A68069CBD752F584F85911A6432325CE475322477C9BFE52EB",
+            await files.SchemaFingerprintAsync());
+        await files.RunApiMigrateCommandAsync();
+
+        await using var db = files.Context();
+        Assert.Equal("queued", (await db.Apps.AsNoTracking().SingleAsync(x => x.Id == "existing-app")).DeletionStatus);
+        Assert.Null(await db.Apps.AsNoTracking().Where(x => x.Id == "existing-app")
+            .Select(x => x.DeletionNextAttemptAt).SingleAsync());
+        Assert.Equal(1, await db.EnvironmentSleepSettings.CountAsync());
+        Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
     }
 
     [Theory]
@@ -407,6 +462,131 @@ public sealed class DatabaseMigrationCommandTests
             new(new DbContextOptionsBuilder<SelfrunDbContext>().UseSqlite(connectionString).Options);
 
         public SqliteConnection Connection() => new(connectionString);
+
+        public async Task CreatePreRetrySchemaAsync(bool history, bool retainedAddressIntent = false)
+        {
+            await using var db = Context();
+            await db.Database.EnsureCreatedAsync();
+            var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+            db.Organizations.Add(new Organization
+            {
+                Id = "existing-organization",
+                Name = "Preserved organization",
+                Slug = "existing",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Apps.Add(new SelfrunApp
+            {
+                Id = "existing-app",
+                OrganizationId = "existing-organization",
+                Name = "Preserved app",
+                Slug = "existing",
+                Plan = AppPlan.P0V0,
+                Database = DatabaseMode.None,
+                DeletionStatus = "queued",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE apps DROP COLUMN deletion_next_attempt_at");
+            if (retainedAddressIntent)
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE environment_retained_addresses ADD COLUMN allocation_intent_id TEXT NULL");
+            if (history)
+            {
+                await db.Database.ExecuteSqlRawAsync(db.GetService<IHistoryRepository>().GetCreateScript());
+                foreach (var migration in db.Database.GetMigrations()
+                             .TakeWhile(id => id != "20261129035539_AppDeletionRetryScheduling"))
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync(
+                        $"""INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion") VALUES ({migration}, '10.0.5')""");
+                }
+            }
+        }
+
+        public async Task CreatePreEnvironmentPowerSchemaAsync()
+        {
+            await CreatePreRetrySchemaAsync(history: false);
+            await using var db = Context();
+            await db.Database.ExecuteSqlRawAsync("""
+                DROP TABLE environment_power_operations;
+                DROP TABLE environment_retained_addresses;
+                DROP TABLE environment_sleep_settings;
+                DROP TABLE environment_snapshots;
+                """);
+        }
+
+        public async Task<string> RunApiMigrateCommandAsync(bool expectSuccess = true)
+        {
+            var assembly = typeof(Program).Assembly.Location;
+            var start = new ProcessStartInfo("dotnet")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = Path.GetDirectoryName(assembly)!
+            };
+            start.ArgumentList.Add(assembly);
+            start.ArgumentList.Add("migrate");
+            start.Environment["ASPNETCORE_ENVIRONMENT"] = "Development";
+            start.Environment["DOTNET_ENVIRONMENT"] = "Development";
+            start.Environment["Database__Provider"] = "Sqlite";
+            start.Environment["Database__PasswordFile"] = "";
+            start.Environment["ConnectionStrings__Selfrun"] = connectionString;
+
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Selfrun.Api.dll migrate.");
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await process.WaitForExitAsync(timeout.Token);
+            var output = await stdout;
+            var errors = await stderr;
+            var result = $"Selfrun.Api.dll migrate exited with code {process.ExitCode}.{Environment.NewLine}{output}{Environment.NewLine}{errors}";
+            Assert.Equal(expectSuccess, process.ExitCode == 0);
+            return result;
+        }
+
+        public async Task<string[]> AppColumnsAsync()
+        {
+            await using var connection = Connection();
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA table_info(apps)";
+            await using var reader = await command.ExecuteReaderAsync();
+            var columns = new List<string>();
+            while (await reader.ReadAsync())
+                columns.Add(reader.GetString(1));
+            return columns.ToArray();
+        }
+
+        public async Task<string[]> RetainedAddressColumnsAsync()
+        {
+            await using var connection = Connection();
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA table_info(environment_retained_addresses)";
+            await using var reader = await command.ExecuteReaderAsync();
+            var columns = new List<string>();
+            while (await reader.ReadAsync())
+                columns.Add(reader.GetString(1));
+            return columns.ToArray();
+        }
+
+        public async Task<string> SchemaFingerprintAsync()
+        {
+            await using var connection = Connection();
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT type, name, sql FROM sqlite_schema
+                WHERE name NOT GLOB 'sqlite_*' AND name != '__EFMigrationsHistory'
+                ORDER BY type, name
+                """;
+            await using var reader = await command.ExecuteReaderAsync();
+            var schema = new List<string>();
+            while (await reader.ReadAsync())
+                schema.Add($"{reader.GetString(0)}\0{reader.GetString(1)}\0{(reader.IsDBNull(2) ? null : reader.GetString(2))}");
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', schema))));
+        }
 
         public async Task CreateHistoricalAsync(bool history)
         {

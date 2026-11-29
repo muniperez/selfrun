@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Data;
@@ -761,7 +762,7 @@ public sealed class AppDeletionTests
     }
 
     [Fact]
-    public async Task ConcurrentWorkersSkipLockedDeferredDeletionAndCompleteNextRunnableDeletion()
+    public async Task ConcurrentWorkersSkipDeferredDeletionUntilRetryCommitsAndFreshWorkerResumesWhenDue()
     {
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
         var provider = new FakeProvider
@@ -769,20 +770,16 @@ public sealed class AppDeletionTests
             DeleteAcceptedButStillPresent = true,
             ServerStatusOverride = new ProviderServerStatus("first-vm-id", "deleting", RawStatus: "deleting")
         };
-        var providerStatusEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseProviderStatus = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        provider.BeforeGetServerStatusAsync = async (id, cancellationToken) =>
-        {
-            if (id == "first-vm-id")
-            {
-                providerStatusEntered.TrySetResult();
-                await releaseProviderStatus.Task.WaitAsync(cancellationToken);
-            }
-        };
+        var retryScheduleReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var persistRetrySchedule = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await WithPostgres(async options =>
+        await WithPostgres(async connectionString =>
         {
-            await using (var seedDb = new SelfrunDbContext(options))
+            DbContextOptions<SelfrunDbContext> OptionsFor(string worker) =>
+                new DbContextOptionsBuilder<SelfrunDbContext>()
+                    .UseNpgsql($"{connectionString};Application Name={worker}").Options;
+
+            await using (var seedDb = new SelfrunDbContext(OptionsFor("deletion-seed")))
             {
                 await seedDb.Database.MigrateAsync();
                 var now = clock.GetUtcNow();
@@ -829,23 +826,61 @@ public sealed class AppDeletionTests
                     Status = "ready",
                     BootstrapStatus = "ready"
                 });
+                seedDb.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+                {
+                    Id = "first-snapshot-record",
+                    EnvironmentId = "a-deferred",
+                    OrganizationId = "org_deletion_fairness",
+                    Provider = "hetzner",
+                    ProviderAccountId = "deletion-fairness-account",
+                    ProviderImageId = "first-image-id",
+                    Region = "nbg1",
+                    Sku = "cx23",
+                    ServerName = "first-vm",
+                    AddressMode = EnvironmentAddressModes.Retained,
+                    Status = EnvironmentSnapshotStatuses.Current,
+                    CreatedAt = now
+                });
+                seedDb.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+                {
+                    Id = "first-address-record",
+                    EnvironmentId = "a-deferred",
+                    OrganizationId = "org_deletion_fairness",
+                    Provider = "hetzner",
+                    ProviderAccountId = "deletion-fairness-account",
+                    ProviderAddressId = "first-address-id",
+                    Ipv4 = "192.0.2.44",
+                    Region = "nbg1",
+                    State = EnvironmentRetainedAddressStates.Assigned,
+                    CreatedAt = now
+                });
                 await seedDb.SaveChangesAsync();
             }
 
-            await using var firstDb = new SelfrunDbContext(options);
-            await using var secondDb = new SelfrunDbContext(options);
+            await using var firstDb = new SelfrunDbContext(OptionsFor("deletion-worker-one"));
+            await using var secondDb = new SelfrunDbContext(OptionsFor("deletion-worker-two"));
             var firstProcessor = new AppDeletionProcessor(firstDb, _ => provider, new Dns(),
-                NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider), timeProvider: clock);
+                new DeferredScheduleGateLogger<AppDeletionProcessor>(retryScheduleReady, persistRetrySchedule),
+                accountClients: new AccountFactory(provider), timeProvider: clock);
             var secondProcessor = new AppDeletionProcessor(secondDb, _ => provider, new Dns(),
                 NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider), timeProvider: clock);
 
-            var firstWorker = firstProcessor.ProcessNextAsync(default);
+            var firstWorker = Task.Run(() => firstProcessor.ProcessNextAsync(default));
             Exception? secondWorkerFailure = null;
             var secondWorkerCompleted = false;
             try
             {
-                await providerStatusEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                await retryScheduleReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
                 secondWorkerCompleted = await secondProcessor.ProcessNextAsync(default).WaitAsync(TimeSpan.FromSeconds(15));
+                Assert.Equal(6, provider.ServerStatusChecks.Count);
+                Assert.Single(provider.Deleted);
+                await using var verifyDuringDeferral = new SelfrunDbContext(OptionsFor("deletion-observer"));
+                Assert.Null(await verifyDuringDeferral.Apps.SingleOrDefaultAsync(x => x.Id == "z-runnable"));
+                Assert.Equal("queued", (await verifyDuringDeferral.Apps.SingleAsync(x => x.Id == "a-deferred")).DeletionStatus);
+                Assert.Single(await verifyDuringDeferral.EnvironmentSnapshots.ToListAsync());
+                Assert.Single(await verifyDuringDeferral.EnvironmentRetainedAddresses.ToListAsync());
+                Assert.Empty(provider.DeletedSnapshots);
+                Assert.Empty(provider.ReleasedAddresses);
             }
             catch (Exception ex)
             {
@@ -853,17 +888,41 @@ public sealed class AppDeletionTests
             }
             finally
             {
-                releaseProviderStatus.TrySetResult();
+                persistRetrySchedule.TrySetResult();
             }
 
-            Assert.True(await firstWorker);
+            Assert.True(await firstWorker.WaitAsync(TimeSpan.FromSeconds(15)));
             Assert.Null(secondWorkerFailure);
             Assert.True(secondWorkerCompleted);
-            await using var verifyDb = new SelfrunDbContext(options);
-            Assert.Null(await verifyDb.Apps.SingleOrDefaultAsync(x => x.Id == "z-runnable"));
-            var deferred = await verifyDb.Apps.SingleAsync(x => x.Id == "a-deferred");
-            Assert.Equal("queued", deferred.DeletionStatus);
-            Assert.Equal(clock.GetUtcNow().AddMinutes(1), deferred.DeletionNextAttemptAt);
+            var retryAt = clock.GetUtcNow().AddMinutes(1);
+            await using (var committedDb = new SelfrunDbContext(OptionsFor("deletion-commit-check")))
+            {
+                var deferred = await committedDb.Apps.SingleAsync(x => x.Id == "a-deferred");
+                Assert.Equal("queued", deferred.DeletionStatus);
+                Assert.Equal(retryAt, deferred.DeletionNextAttemptAt);
+                Assert.Single(await committedDb.EnvironmentSnapshots.ToListAsync());
+                Assert.Single(await committedDb.EnvironmentRetainedAddresses.ToListAsync());
+            }
+
+            await using (var earlyDb = new SelfrunDbContext(OptionsFor("deletion-restart-early")))
+            {
+                var earlyWorker = CreateDeletionProcessor(earlyDb, provider, clock);
+                Assert.False(await earlyWorker.ProcessNextAsync(default));
+            }
+            Assert.Equal(6, provider.ServerStatusChecks.Count);
+
+            clock.Advance(retryAt - clock.GetUtcNow());
+            await using var retryDb = new SelfrunDbContext(OptionsFor("deletion-restart-due"));
+            var retryWorker = CreateDeletionProcessor(retryDb, provider, clock);
+            Assert.True(await retryWorker.ProcessNextAsync(default));
+            Assert.Equal(12, provider.ServerStatusChecks.Count);
+            Assert.Equal("queued", (await retryDb.Apps.SingleAsync(x => x.Id == "a-deferred")).DeletionStatus);
+            Assert.Equal(clock.GetUtcNow().AddMinutes(1),
+                (await retryDb.Apps.SingleAsync(x => x.Id == "a-deferred")).DeletionNextAttemptAt);
+            Assert.Single(await retryDb.EnvironmentSnapshots.ToListAsync());
+            Assert.Single(await retryDb.EnvironmentRetainedAddresses.ToListAsync());
+            Assert.Empty(provider.DeletedSnapshots);
+            Assert.Empty(provider.ReleasedAddresses);
         });
     }
 
@@ -1152,7 +1211,26 @@ public sealed class AppDeletionTests
         new(db, _ => provider, new Dns(), NullLogger<AppDeletionProcessor>.Instance,
             accountClients: new AccountFactory(provider), timeProvider: timeProvider);
 
-    private static async Task WithPostgres(Func<DbContextOptions<SelfrunDbContext>, Task> test)
+    private sealed class DeferredScheduleGateLogger<T>(
+        TaskCompletionSource scheduleReady,
+        TaskCompletionSource persistSchedule) : ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Information &&
+                formatter(state, exception).StartsWith("Application deletion retry schedule for ", StringComparison.Ordinal))
+            {
+                scheduleReady.TrySetResult();
+                persistSchedule.Task.GetAwaiter().GetResult();
+            }
+        }
+    }
+
+    private static async Task WithPostgres(Func<string, Task> test)
     {
         var name = "selfrun-app-deletion-" + Guid.NewGuid().ToString("N");
         var containerStarted = false;
@@ -1162,15 +1240,15 @@ public sealed class AppDeletionTests
                 "-p", "127.0.0.1::5432", "postgres:16-alpine");
             containerStarted = true;
             var port = (await Docker("port", name, "5432/tcp")).Trim().Split(':')[^1];
-            var options = new DbContextOptionsBuilder<SelfrunDbContext>()
-                .UseNpgsql($"Host=127.0.0.1;Port={port};Database=postgres;Username=postgres;Password={name}").Options;
+            var connectionString = $"Host=127.0.0.1;Port={port};Database=postgres;Username=postgres;Password={name}";
             for (var attempt = 0; attempt < 60; attempt++)
             {
-                await using var probe = new SelfrunDbContext(options);
+                await using var probe = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>()
+                    .UseNpgsql(connectionString).Options);
                 if (await probe.Database.CanConnectAsync()) break;
                 await Task.Delay(250);
             }
-            await test(options);
+            await test(connectionString);
         }
         finally
         {
@@ -1226,7 +1304,6 @@ public sealed class AppDeletionTests
         public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
         public bool FailLookup { get; set; }
-        public Func<string, CancellationToken, Task>? BeforeGetServerStatusAsync { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
         public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default)
         {
@@ -1247,10 +1324,8 @@ public sealed class AppDeletionTests
             return Task.FromResult(FoundServer);
         }
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public async Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
+        public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
         {
-            if (BeforeGetServerStatusAsync is { } beforeGetServerStatus)
-                await beforeGetServerStatus(id, cancellationToken);
             if (ServerStatusFailures > 0)
             {
                 ServerStatusFailures--;
@@ -1260,24 +1335,24 @@ public sealed class AppDeletionTests
             {
                 var observed = queued with { Id = id };
                 ServerStatusChecks.Add(observed);
-                return observed;
+                return Task.FromResult(observed);
             }
             if (ServerStatusOverrides.TryGetValue(id, out var overriddenById))
             {
                 ServerStatusChecks.Add(overriddenById);
-                return overriddenById;
+                return Task.FromResult(overriddenById);
             }
             if (ServerStatusOverride is { } overridden)
             {
                 var observed = overridden with { Id = id };
                 ServerStatusChecks.Add(observed);
-                return observed;
+                return Task.FromResult(observed);
             }
             var status = Deleted.Contains(id) && !DeleteAcceptedButStillPresent
                 ? new ProviderServerStatus(id, "not_found", RawStatus: "404")
                 : new ProviderServerStatus(id, "running", IsRunning: true, RawStatus: "running");
             ServerStatusChecks.Add(status);
-            return status;
+            return Task.FromResult(status);
         }
         public Task PowerOffAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
         public Task PowerOnAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();

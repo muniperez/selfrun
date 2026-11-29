@@ -54,15 +54,21 @@ public static class SqliteDatabaseInitializer
             }
             else if (!actual.SequenceEqual(expected))
             {
-                if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))))
-                    await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(connection, transaction, expected, cancellationToken);
+                if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                    SqliteHistoricalUpgrade.IsEnvironmentPowerPredecessor(actual))
+                    await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
+                        connection, transaction, reference, expected, cancellationToken);
+                else if (SqliteHistoricalUpgrade.IsAppDeletionRetryPredecessor(actual))
+                    await SqliteHistoricalUpgrade.AddAppDeletionRetrySchedulingAsync(
+                        connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
                     await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, expected, cancellationToken);
                 else
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
-                        "immediately before environment power persistence and the Selfrun SQLite schema based on source feb8073.");
+                        "immediately before environment power persistence, the SQLite runtime schema immediately before " +
+                        "AppDeletionRetryScheduling, and the Selfrun SQLite schema based on source feb8073.");
 
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");

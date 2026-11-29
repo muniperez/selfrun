@@ -10,20 +10,70 @@ internal static class SqliteHistoricalUpgrade
 {
     // Based on the SQLite runtime model at feb8073 with Selfrun identifiers.
     private const string SourceFingerprint = "F9550969B6E4E82FF4819CE56F5DC0B5228B7585C29EE444469F7804D31DC76F";
+    // Runtime schema immediately before environment power persistence and deletion retry scheduling.
+    private const string EnvironmentPowerSourceFingerprint = "7621B710AD42E3A68069CBD752F584F85911A6432325CE475322477C9BFE52EB";
+    // Runtime schemas before AppDeletionRetryScheduling, with and without #431's earlier allocation-intent migration.
+    private const string AppDeletionRetrySourceFingerprint = "EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1";
+    private const string RetainedAddressIntentRetrySourceFingerprint = "7A6217818C4F69DBFBB7BEDB97B9F2E26D99F83795EA47232195228F6543E297";
 
-    internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) =>
+    internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) => Fingerprint(schema) == SourceFingerprint;
+
+    internal static bool IsEnvironmentPowerPredecessor(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == EnvironmentPowerSourceFingerprint;
+
+    internal static bool IsAppDeletionRetryPredecessor(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) is AppDeletionRetrySourceFingerprint or RetainedAddressIntentRetrySourceFingerprint;
+
+    private static string Fingerprint(IReadOnlyList<SchemaObject> schema) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
-            schema.Select(entry => $"{entry.Type}\0{entry.Name}\0{entry.Sql}"))))) == SourceFingerprint;
+            schema.Select(entry => $"{entry.Type}\0{entry.Name}\0{entry.Sql}")))));
 
     internal static bool IsEnvironmentPowerTable(string table) => table is
         "environment_sleep_settings" or "environment_power_operations" or "environment_snapshots" or "environment_retained_addresses";
 
     internal static async Task AddEnvironmentPowerAsync(SqliteConnection connection, SqliteTransaction transaction,
-        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
     {
         foreach (var entry in target.Where(entry => IsEnvironmentPowerTable(entry.TableName)).OrderBy(entry => entry.Type != "table"))
             await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
+        if (!(await ColumnsAsync(connection, transaction, "apps", cancellationToken))
+            .Contains("deletion_next_attempt_at", StringComparer.Ordinal))
+        {
+            await RebuildAsync(connection, transaction, reference, target, "apps",
+                new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+        }
+    }
+
+    internal static async Task AddAppDeletionRetrySchedulingAsync(
+        SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        var sourceAddressColumns = await ColumnsAsync(connection, transaction, "environment_retained_addresses", cancellationToken);
+        var targetAddressColumns = await ColumnsAsync(reference, null, "environment_retained_addresses", cancellationToken);
+        var hasSourceIntent = sourceAddressColumns.Contains("allocation_intent_id", StringComparer.Ordinal);
+        var hasTargetIntent = targetAddressColumns.Contains("allocation_intent_id", StringComparer.Ordinal);
+        if (hasSourceIntent && !hasTargetIntent)
+            throw new InvalidOperationException("SQLite schema includes retained-address intent newer than this API; refusing to downgrade existing data.");
+        if (hasTargetIntent && !hasSourceIntent)
+        {
+            await RebuildAsync(connection, transaction, reference, target, "environment_retained_addresses",
+                new Dictionary<string, string> { ["allocation_intent_id"] = "NULL" }, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "environment_retained_addresses", cancellationToken);
+        }
+        await RebuildAsync(connection, transaction, reference, target, "apps",
+            new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
+        await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+    }
+
+    private static async Task RecreateIndexesAsync(SqliteConnection connection, SqliteTransaction transaction,
+        IReadOnlyList<SchemaObject> target, string table, CancellationToken cancellationToken)
+    {
+        foreach (var index in target.Where(entry => entry.Type == "index" &&
+                     entry.Sql!.Contains($"ON \"{table}\"", StringComparison.Ordinal)))
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
     }
 
     private static Task BackfillEnvironmentSleepSettingsAsync(SqliteConnection connection, SqliteTransaction transaction,
@@ -82,7 +132,8 @@ internal static class SqliteHistoricalUpgrade
                 ["ssh_registration_state"] = "'not_registered'",
                 ["ssh_revision"] = "0",
                 ["ssh_selected_by"] = "NULL",
-                ["ssh_selected_at"] = "NULL"
+                ["ssh_selected_at"] = "NULL",
+                ["deletion_next_attempt_at"] = "NULL"
             }, [], cancellationToken);
         await RebuildAsync(connection, transaction, reference, target, "deployments",
             new Dictionary<string, string>
