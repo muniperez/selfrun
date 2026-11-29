@@ -518,6 +518,76 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
         Assert.Empty((await client.GetFromJsonAsync<Selfrun.Common.Contracts.CustomDomainRegistrationResponse[]>($"/api/custom-domains?appId={a.AppId}"))!);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedDnsMustBeRemovedBeforeBindingIsDisabledOrDeletedAndCanBeRetried(bool delete)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_managed_dns_lifecycle", "app_managed_dns_lifecycle", now);
+        const string bindingId = "dom_managed_dns_lifecycle";
+        const string hostname = "managed-dns-lifecycle.app.muni.dev";
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var key = await db.ApiKeys.SingleAsync(x => x.OrganizationId == seed.OrganizationId);
+            key.ScopesJson = JsonSerializer.Serialize(new[] { ApiKeyScopes.AppsRead, ApiKeyScopes.AppsWrite });
+            db.Domains.Add(new Domain
+            {
+                Id = bindingId,
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "api",
+                Hostname = hostname,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                PathPrefix = "/",
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        _factory.ManagedDns.Records.Add(hostname);
+        _factory.ManagedDns.FailDeletes = true;
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", seed.ApiKeyToken);
+        var path = $"/api/domains/{bindingId}?appId={seed.AppId}";
+
+        using var failed = delete
+            ? await client.DeleteAsync(path)
+            : await client.PatchAsJsonAsync(path, new { disabled = true });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        Assert.Contains(hostname, _factory.ManagedDns.Records);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            Assert.Equal(DomainBindingService.StatusActive, (await db.Domains.SingleAsync(x => x.Id == bindingId)).Status);
+        }
+
+        _factory.ManagedDns.FailDeletes = false;
+        using var retried = delete
+            ? await client.DeleteAsync(path)
+            : await client.PatchAsJsonAsync(path, new { disabled = true });
+        Assert.Equal(delete ? HttpStatusCode.NoContent : HttpStatusCode.OK, retried.StatusCode);
+        Assert.DoesNotContain(hostname, _factory.ManagedDns.Records);
+        Assert.Equal(2, _factory.ManagedDns.DeleteAttempts);
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        if (delete)
+        {
+            Assert.False(await verifyDb.Domains.AnyAsync(x => x.Id == bindingId));
+        }
+        else
+        {
+            Assert.Equal(DomainBindingService.StatusDisabled,
+                (await verifyDb.Domains.SingleAsync(x => x.Id == bindingId)).Status);
+        }
+    }
+
     [Fact]
     public async Task CustomDomainRequiresProofAndIsScopedToAppAndRuntime()
     {
@@ -760,7 +830,9 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
                     ["Database:Provider"] = "Sqlite",
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
-                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:"
+                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
+                    ["ManagedDomains:ManageDnsRecords"] = "true",
+                    ["ManagedDomains:Suffix"] = "app.muni.dev"
                 });
             });
 
@@ -768,9 +840,36 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
             {
                 services.RemoveAll<ICustomDomainDnsResolver>();
                 services.AddSingleton<ICustomDomainDnsResolver>(Dns);
+                services.RemoveAll<ICloudflareDnsClient>();
+                services.AddSingleton<ICloudflareDnsClient>(ManagedDns);
                 services.UseSharedSqliteConnection(connection);
             });
         }
+
+        public TestManagedDns ManagedDns { get; } = new();
+    }
+
+    public sealed class TestManagedDns : ICloudflareDnsClient
+    {
+        public HashSet<string> Records { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool FailDeletes { get; set; }
+        public int DeleteAttempts { get; private set; }
+
+        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DeleteAttempts++;
+            if (FailDeletes)
+                throw new InvalidOperationException("Synthetic DNS failure.");
+            Records.Remove(hostname);
+            return Task.CompletedTask;
+        }
+
+        public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task WaitForPropagationAsync(string hostname, string expectedIp, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private static MeterListener CreateListener(ConcurrentBag<MetricPoint> points, string meterName)
