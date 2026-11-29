@@ -28,6 +28,8 @@ public sealed class EnvironmentSleepPolicyService(
     TimeProvider timeProvider,
     ProviderAccountClientFactory providerClients,
     ICloudflareDnsClient dns,
+    ManagedDomainDnsOwnershipService dnsOwnership,
+    DeploymentPreparationService preparations,
     ICustomDomainDnsResolver customDomainDns,
     IVpsProviderRegistry providers,
     IOptions<ManagedDomainOptions> managedDomains,
@@ -439,6 +441,7 @@ public sealed class EnvironmentSleepPolicyService(
                 Datacenter = server.Region,
                 State = EnvironmentRetainedAddressStates.Unassigned,
                 AllocationIntentId = intentId,
+                LastErrorCode = AllocationNotDispatched,
                 CreatedAt = timeProvider.GetUtcNow()
             };
             db.EnvironmentRetainedAddresses.Add(current);
@@ -508,30 +511,30 @@ public sealed class EnvironmentSleepPolicyService(
             }
             catch (EnvironmentSleepException ex)
             {
-                await MarkRetainedAddressFailedAsync(current, ex.Code, ex.Message, ct);
+                await MarkRetainedAddressFailedAsync(current, dispatchStarted ? ex.Code : AllocationNotDispatched, ex.Message, ct);
                 throw;
             }
             catch (ProviderCatalogException ex)
             {
-                await MarkRetainedAddressFailedAsync(current, ex.Code, ex.Message, ct);
+                await MarkRetainedAddressFailedAsync(current, dispatchStarted ? ex.Code : AllocationNotDispatched, ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed", ex.Message,
                     ex.Code == "provider_disabled" ? StatusCodes.Status409Conflict : StatusCodes.Status400BadRequest);
             }
             catch (HttpRequestException ex)
             {
-                await MarkRetainedAddressFailedAsync(current, "provider_http_error", ex.Message, ct);
+                await MarkRetainedAddressFailedAsync(current, dispatchStarted ? "provider_http_error" : AllocationNotDispatched, ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     $"The provider could not reserve an address: {ex.Message}");
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
             {
-                await MarkRetainedAddressFailedAsync(current, "provider_timeout", ex.Message, ct);
+                await MarkRetainedAddressFailedAsync(current, dispatchStarted ? "provider_timeout" : AllocationNotDispatched, ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     $"The provider address request timed out: {ex.Message}", StatusCodes.Status503ServiceUnavailable);
             }
             catch (InvalidOperationException ex)
             {
-                await MarkRetainedAddressFailedAsync(current, "provider_invalid_response", ex.Message, ct);
+                await MarkRetainedAddressFailedAsync(current, dispatchStarted ? "provider_invalid_response" : AllocationNotDispatched, ex.Message, ct);
                 throw new EnvironmentSleepException("address_reservation_failed",
                     $"The provider could not reserve an address: {ex.Message}");
             }
@@ -556,11 +559,28 @@ public sealed class EnvironmentSleepPolicyService(
                     throw ReservationFailed("Managed DNS is not configured, so managed hostnames could not be repointed.");
                 try
                 {
-                    foreach (var domain in managed)
+                    await preparations.LockedAsync(env.Id, async () =>
                     {
-                        await dns.UpsertDnsRecordAsync(domain.Hostname, current.Ipv4, ct);
-                        await dns.WaitForPropagationAsync(domain.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
-                    }
+                        foreach (var domain in managed)
+                        {
+                            var currentBinding = await dnsOwnership.FindCurrentOwnedBindingAsync(
+                                domain.Id, env.Id, env.OrganizationId, domain.Hostname, ct);
+                            if (currentBinding is null ||
+                                currentBinding.Status == DomainBindingService.StatusDisabled ||
+                                !_managedDomains.Contains(currentBinding.Hostname))
+                                throw ReservationFailed("Managed DNS ownership changed before the retained address could be published.");
+                            await dns.UpsertDnsRecordAsync(currentBinding.Hostname, current.Ipv4, ct);
+                            await dns.WaitForPropagationAsync(currentBinding.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
+                        }
+
+                        foreach (var domain in managed)
+                        {
+                            await db.Entry(domain).ReloadAsync(ct);
+                            domain.TargetIp = current.Ipv4;
+                            domain.UpdatedAt = timeProvider.GetUtcNow();
+                        }
+                        return true;
+                    }, ct);
                 }
                 catch (HttpRequestException ex)
                 {
@@ -578,7 +598,7 @@ public sealed class EnvironmentSleepPolicyService(
                 }
             }
 
-            foreach (var domain in domains)
+            foreach (var domain in domains.Except(managed))
             {
                 domain.TargetIp = current.Ipv4;
                 domain.UpdatedAt = timeProvider.GetUtcNow();
