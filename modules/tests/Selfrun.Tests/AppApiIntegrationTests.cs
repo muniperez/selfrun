@@ -978,19 +978,21 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     [InlineData("deployment", "environment_power_busy", "Finish or cancel active environment work")]
     [InlineData("database", "environment_power_busy", "Finish or cancel active environment work")]
     [InlineData("digitalocean_dns", "custom_domain_not_repointed", "Point do.example.test to the retained address")]
+    [InlineData("digitalocean_dns_ipv6", "custom_domain_not_repointed", "Point do.example.test to the retained address")]
     public async Task ManualSleepReadinessMatchesAdmissionBlockers(
         string blocker,
         string expectedErrorCode,
         string expectedReason)
     {
         var now = DateTimeOffset.UtcNow;
+        var digitalOcean = blocker.StartsWith("digitalocean_dns", StringComparison.Ordinal);
         var seed = await SeedAsync($"org_sleep_readiness_{blocker}", $"app_sleep_readiness_{blocker}", now);
         await using (var scope = _factory!.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
             var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
             await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
-                .BindAsync(app, "p0", default);
+                .BindAsync(app, digitalOcean ? "p0-d-0" : "p0", default);
             var doAccount = await db.ProviderAccounts.SingleAsync(x =>
                 x.OrganizationId == seed.OrganizationId && x.ProviderType == CloudProvider.DigitalOcean);
             db.ServerInstances.Add(new ServerInstance
@@ -998,11 +1000,11 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 Id = $"sleep_readiness_server_{blocker}",
                 OrganizationId = seed.OrganizationId,
                 AppId = seed.AppId,
-                ProviderAccountId = blocker == "digitalocean_dns" ? doAccount.Id : null,
-                Provider = blocker == "digitalocean_dns" ? "DigitalOcean" : "Hetzner",
+                ProviderAccountId = digitalOcean ? doAccount.Id : null,
+                Provider = digitalOcean ? "DigitalOcean" : "Hetzner",
                 ProviderServerId = "600",
                 IpAddress = "192.0.2.12",
-                Region = "nbg1",
+                Region = digitalOcean ? "nyc3" : "nbg1",
                 Status = "active",
                 BootstrapStatus = "ready",
                 CreatedAt = now,
@@ -1055,7 +1057,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     ProviderAccountId = doAccount.Id,
                     ProviderAddressId = "do-reserved-ip",
                     Ipv4 = "203.0.113.61",
-                    Region = "nyc1",
+                    Region = "nyc3",
                     State = EnvironmentRetainedAddressStates.Assigned,
                     CreatedAt = now
                 });
@@ -1074,6 +1076,12 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     CreatedAt = now,
                     UpdatedAt = now
                 });
+                if (blocker == "digitalocean_dns_ipv6")
+                {
+                    var resolver = scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>();
+                    resolver.ARecords = ["203.0.113.61"];
+                    resolver.AaaaRecords = ["2001:db8::1"];
+                }
             }
 
             await db.SaveChangesAsync();
@@ -1090,7 +1098,35 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
 
         using var rejected = await client.PostAsync(url + "/sleep", content: null);
         Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
-        Assert.Contains(expectedErrorCode, await rejected.Content.ReadAsStringAsync());
+        var error = (await rejected.Content.ReadFromJsonAsync<ErrorResponse>())!.Error;
+        Assert.Equal(expectedErrorCode, error.Code);
+        Assert.Equal(environment.Sleep.ManualSleepIneligibleReason, error.Message);
+
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            if (blocker == "deployment")
+                (await db.Deployments.SingleAsync(x => x.AppId == seed.AppId)).Status = DeploymentStatus.Succeeded;
+            else if (blocker == "database")
+                (await db.DatabaseOperations.SingleAsync(x => x.Id == "sleep_readiness_database_operation")).Status = "completed";
+            else
+            {
+                var resolver = scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>();
+                resolver.ARecords = ["203.0.113.61"];
+                resolver.AaaaRecords = [];
+            }
+            await db.SaveChangesAsync();
+        }
+
+        var ready = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.True(ready.Sleep!.PolicyEligible);
+        Assert.True(ready.Sleep.ManualSleepReady);
+        Assert.Null(ready.Sleep.ManualSleepIneligibleReason);
+        using var accepted = await client.PostAsync(url + "/sleep", content: null);
+        Assert.True(accepted.StatusCode == HttpStatusCode.Accepted, await accepted.Content.ReadAsStringAsync());
+        var queued = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(queued.Sleep!.ManualSleepReady);
+        Assert.Contains("Finish or cancel active environment work", queued.Sleep.ManualSleepIneligibleReason);
     }
 
     [Fact]
@@ -2467,12 +2503,19 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     private sealed class FakeCustomDomainDnsResolver : ICustomDomainDnsResolver
     {
         public string? Token { get; set; }
+        public IReadOnlyList<string>? ARecords { get; set; }
+        public IReadOnlyList<string>? AaaaRecords { get; set; }
 
         public Task<IReadOnlyList<string>> QueryAsync(
             string hostname,
             int type,
             CancellationToken cancellationToken) =>
-            Task.FromResult<IReadOnlyList<string>>(Token is null ? [] : [Token]);
+            Task.FromResult<IReadOnlyList<string>>(type switch
+            {
+                1 when ARecords is not null => ARecords,
+                28 when AaaaRecords is not null => AaaaRecords,
+                _ => Token is null ? [] : [Token]
+            });
     }
 
     private sealed class SnapshotTestProviderRegistry : IVpsProviderRegistry
