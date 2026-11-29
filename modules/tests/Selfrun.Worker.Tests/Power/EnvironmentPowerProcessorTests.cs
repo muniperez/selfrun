@@ -41,34 +41,6 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
-    public async Task SleepRemovesDnsForPreexistingDisabledManagedBindings()
-    {
-        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
-        var app = await fixture.Db.Apps.SingleAsync();
-        fixture.Db.Domains.Add(new Domain
-        {
-            Id = "disabled-managed-domain",
-            OrganizationId = app.OrganizationId,
-            AppId = app.Id,
-            ServiceName = "legacy",
-            Hostname = "legacy.example.apps.example.com",
-            Kind = DomainBindingService.KindSelfrunSubdomain,
-            Status = DomainBindingService.StatusDisabled,
-            DnsStatus = DomainBindingService.DnsPending,
-            ApplyStatus = DomainBindingService.ApplyPending,
-            SslStatus = DomainBindingService.SslPending,
-            TargetIp = "203.0.113.20"
-        });
-        await fixture.Db.SaveChangesAsync();
-
-        Assert.True(await fixture.Processor.ProcessNextAsync(default));
-
-        Assert.Contains("app.example.apps.example.com", fixture.Dns.Deleted);
-        Assert.Contains("legacy.example.apps.example.com", fixture.Dns.Deleted);
-        AssertBefore(fixture.Events, "dns:legacy.example.apps.example.com", "delete_server");
-    }
-
-    [Fact]
     public async Task DnsFailureLeavesPoweredOffServerForIdempotentRetry()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);

@@ -804,16 +804,13 @@ public sealed class EnvironmentPowerProcessor(
 
         var domains = await db.Domains.AsNoTracking().Where(x =>
             x.AppId == operation.EnvironmentId &&
-            x.OrganizationId == operation.OrganizationId).ToListAsync(ct);
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status != DomainBindingService.StatusDisabled).ToListAsync(ct);
         foreach (var domain in domains)
         {
             if (domain.Kind != DomainBindingService.KindSelfrunSubdomain ||
                 !managedDomains.Value.Contains(domain.Hostname))
-            {
-                if (domain.Status == DomainBindingService.StatusDisabled)
-                    continue;
                 throw new InvalidOperationException("Dynamic address mode contains a hostname not managed by Selfrun.");
-            }
             await EnsureOwnedAsync(operation, ct);
             await dns.DeleteDnsRecordsAsync(domain.Hostname, ct);
         }
