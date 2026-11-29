@@ -294,6 +294,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             Assert.Equal("203.0.113.60", server.IpAddress);
         }
 
+        string? allocationIntentBeforePolicyEdit;
         await using (var sleepingScope = _factory.Services.CreateAsyncScope())
         {
             var db = sleepingScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
@@ -303,15 +304,18 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             server.Status = "retired";
             var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
             address.State = EnvironmentRetainedAddressStates.Unassigned;
+            allocationIntentBeforePolicyEdit = address.AllocationIntentId;
             await db.SaveChangesAsync();
         }
         int retainCallsBeforePolicyEdit;
         int assignmentCallsBeforePolicyEdit;
+        int allocationsBeforePolicyEdit;
         await using (var providerScope = _factory.Services.CreateAsyncScope())
         {
             var provider = providerScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
             retainCallsBeforePolicyEdit = provider.RetainCalls;
             assignmentCallsBeforePolicyEdit = provider.AssignmentCalls;
+            allocationsBeforePolicyEdit = provider.AllocationCount;
         }
         using var policyOnlyEdit = await client.PatchAsync(url, JsonContent.Create(new
         {
@@ -328,10 +332,19 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             var db = policyEditVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
             var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
             Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, address.State);
+            Assert.Equal($"provider_{seed.OrganizationId}_Hetzner", address.ProviderAccountId);
             Assert.Equal("provider-address-1", address.ProviderAddressId);
+            Assert.Equal("203.0.113.60", address.Ipv4);
+            Assert.Equal("nbg1", address.Region);
+            Assert.Equal("nbg1-dc3", address.Datacenter);
+            Assert.False(string.IsNullOrWhiteSpace(allocationIntentBeforePolicyEdit));
+            Assert.Equal(allocationIntentBeforePolicyEdit, address.AllocationIntentId);
             var provider = policyEditVerifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
             Assert.Equal(retainCallsBeforePolicyEdit, provider.RetainCalls);
             Assert.Equal(assignmentCallsBeforePolicyEdit, provider.AssignmentCalls);
+            Assert.Equal(allocationsBeforePolicyEdit, provider.AllocationCount);
+            Assert.Equal("retired",
+                (await db.ServerInstances.SingleAsync(x => x.Id == "sleep_address_server")).Status);
             Assert.DoesNotContain(await db.ServerInstances.Where(x => x.AppId == seed.AppId).ToListAsync(),
                 server => server.Status == "active");
         }
