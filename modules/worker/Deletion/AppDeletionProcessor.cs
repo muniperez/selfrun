@@ -52,6 +52,13 @@ public sealed class AppDeletionProcessor(
                 {
                     throw new InvalidOperationException("An active deployment must finish before deletion.");
                 }
+                if (await db.EnvironmentPowerOperations.AnyAsync(x => x.EnvironmentId == app.Id &&
+                    (x.Status == EnvironmentPowerOperationStatuses.Queued ||
+                     x.Status == EnvironmentPowerOperationStatuses.Running ||
+                     x.Status == EnvironmentPowerOperationStatuses.Cancelling), ct))
+                {
+                    throw new InvalidOperationException("An active environment power operation must finish before deletion.");
+                }
                 var databaseBlocker = await DatabaseLifecycleGuards.AppDeletionBlockerAsync(db, app.Id, ct, allowManagedServerDeletion: true);
                 if (databaseBlocker is not null) { throw new InvalidOperationException(databaseBlocker); }
                 var sourceDatabases = await db.ManagedDatabases.Where(x => x.AppId == app.Id).ToListAsync(ct);

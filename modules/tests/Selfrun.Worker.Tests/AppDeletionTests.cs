@@ -692,6 +692,52 @@ public sealed class AppDeletionTests
     }
 
     [Theory]
+    [InlineData(EnvironmentPowerOperationStatuses.Queued)]
+    [InlineData(EnvironmentPowerOperationStatuses.Running)]
+    [InlineData(EnvironmentPowerOperationStatuses.Cancelling)]
+    public async Task ActivePowerOperationBlocksDeletionBeforeProviderCleanup(string status)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "active-power-operation",
+            OrganizationId = org.Id,
+            EnvironmentId = app.Id,
+            Kind = "wake",
+            Trigger = "manual_dashboard",
+            Status = status,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "active-power-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderServerId = "must-not-delete",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance);
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Empty(provider.Deleted);
+        Assert.Single(await db.ServerInstances.ToListAsync());
+        Assert.Single(await db.EnvironmentPowerOperations.ToListAsync());
+    }
+
+    [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
     [InlineData(true, true, false)]
