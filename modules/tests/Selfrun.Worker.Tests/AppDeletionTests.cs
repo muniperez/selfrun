@@ -259,6 +259,263 @@ public sealed class AppDeletionTests
         Assert.Equal(["owned"], provider.Deleted);
     }
 
+    [Fact]
+    public async Task AsleepEnvironmentRetainsRuntimeRecordButNoVmForDeletion()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "sleep-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/sleep",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "retired-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "stale-asleep-id",
+            Region = "nbg1",
+            Status = ServerInstance.RetiredStatus,
+            BootstrapStatus = "ready"
+        });
+        db.RuntimeServers.Add(new RuntimeServer
+        {
+            Id = "runtime",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = null
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "sleep-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "snapshot-1",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "sleep-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "sleep-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "address-1",
+            Ipv4 = "192.0.2.10",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Unassigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        provider.Snapshots["snapshot-1"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "sleep-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Empty(await db.Apps.ToListAsync());
+        Assert.Empty(await db.ServerInstances.ToListAsync());
+        Assert.Empty(await db.EnvironmentSnapshots.ToListAsync());
+        Assert.Empty(await db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(provider.Deleted);
+        Assert.Equal(["snapshot-1"], provider.DeletedSnapshots);
+        Assert.Equal(["address-1"], provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task WakeRestoredEnvironmentDeletesActiveVmSnapshotAndAddress()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "wake-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/wake",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "active-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-after-wake",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.RuntimeServers.Add(new RuntimeServer
+        {
+            Id = "runtime",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-after-wake"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "wake-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "snapshot-after-wake",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "wake-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "wake-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "address-after-wake",
+            Ipv4 = "192.0.2.11",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        provider.Snapshots["snapshot-after-wake"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "wake-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal(["vm-after-wake"], provider.Deleted);
+        Assert.Equal(["snapshot-after-wake"], provider.DeletedSnapshots);
+        Assert.Equal(["address-after-wake"], provider.ReleasedAddresses);
+        Assert.Empty(await db.Apps.ToListAsync());
+    }
+
+    [Fact]
+    public async Task NoVmEnvironmentDeletionDoesNotRequireProviderConfiguration()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        (await db.Apps.SingleAsync()).DeletionStatus = "queued";
+        await db.SaveChangesAsync();
+        var processor = new AppDeletionProcessor(db, _ => throw new Exception("Provider should not be used"),
+            new Dns(), NullLogger<AppDeletionProcessor>.Instance);
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Empty(await db.Apps.ToListAsync());
+    }
+
+    [Fact]
+    public async Task RetriesTransientSnapshotAndAddressCleanup()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "retry-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/retry",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "retry-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "retry-snapshot-id",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "retry-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "retry-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "retry-address-id",
+            Ipv4 = "192.0.2.12",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Unassigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider { SnapshotFailures = 2, AddressFailures = 2 };
+        provider.Snapshots["retry-snapshot-id"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "retry-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal(["retry-snapshot-id"], provider.DeletedSnapshots);
+        Assert.Equal(["retry-address-id"], provider.ReleasedAddresses);
+        Assert.Empty(await db.Apps.ToListAsync());
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
@@ -305,10 +562,15 @@ public sealed class AppDeletionTests
         }
     }
 
-    private sealed class FakeProvider : IVpsProviderClient
+    private sealed class FakeProvider : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient
     {
         public List<string> Deleted { get; } = [];
         public List<string> Lookups { get; } = [];
+        public List<string> DeletedSnapshots { get; } = [];
+        public List<string> ReleasedAddresses { get; } = [];
+        public Dictionary<string, IReadOnlyDictionary<string, string>> Snapshots { get; } = new(StringComparer.Ordinal);
+        public int SnapshotFailures { get; set; }
+        public int AddressFailures { get; set; }
         public ProviderServerInfo? FoundServer { get; set; }
         public bool FailLookup { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
@@ -321,6 +583,59 @@ public sealed class AppDeletionTests
         }
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default) => throw new NotImplementedException();
+        public Task PowerOffAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
+        public Task PowerOnAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderSnapshot> CreateSnapshotAsync(string serverId, string description,
+            IReadOnlyDictionary<string, string> labels, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderSnapshot?> GetSnapshotAsync(string snapshotId, CancellationToken ct)
+        {
+            Snapshots.TryGetValue(snapshotId, out var labels);
+            labels ??= new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["managed-by"] = "selfrun",
+                ["operation-id"] = snapshotId
+            };
+            return Task.FromResult<ProviderSnapshot?>(new ProviderSnapshot(
+                snapshotId, "synthetic", true, 10, DateTimeOffset.UtcNow, ["nbg1"], labels));
+        }
+        public Task<IReadOnlyList<ProviderSnapshot>> ListSnapshotsAsync(
+            IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<ProviderSnapshot>>([]);
+        public Task DeleteSnapshotAsync(string snapshotId, CancellationToken ct)
+        {
+            if (SnapshotFailures > 0)
+            {
+                SnapshotFailures--;
+                throw new HttpRequestException("Synthetic transient snapshot failure");
+            }
+            DeletedSnapshots.Add(snapshotId);
+            return Task.CompletedTask;
+        }
+        public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(CreateServerRequest request,
+            string snapshotId, string? retainedAddressId, CancellationToken ct) => throw new NotImplementedException();
+        public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotImplementedException();
+        public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default)
+        {
+            var ipv4 = addressId == "address-1" ? "192.0.2.10" :
+                addressId == "address-after-wake" ? "192.0.2.11" :
+                addressId == "retry-address-id" ? "192.0.2.12" : "192.0.2.99";
+            return Task.FromResult<ProviderRetainedAddress?>(new ProviderRetainedAddress(addressId, ipv4, "nbg1"));
+        }
+        public Task EnsureSurvivesServerDeletionAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotImplementedException();
+        public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default)
+        {
+            if (AddressFailures > 0)
+            {
+                AddressFailures--;
+                throw new HttpRequestException("Synthetic transient address failure");
+            }
+            ReleasedAddresses.Add(addressId);
+            return Task.CompletedTask;
+        }
     }
     private sealed class Dns : ICloudflareDnsClient
     {
