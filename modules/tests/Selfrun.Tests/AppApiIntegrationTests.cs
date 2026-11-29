@@ -803,6 +803,69 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Contains(stored.Events, x => x.Message == "Deployment queued.");
     }
 
+    [Fact]
+    public async Task LocalBuildPreparation_StartsAndJoinsWakeForAsleepEnvironment()
+    {
+        var seed = await SeedAsync("org_local_prepare_asleep", "app_local_prepare_asleep", DateTimeOffset.UtcNow);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var account = await db.ProviderAccounts.SingleAsync(x =>
+                x.OrganizationId == seed.OrganizationId &&
+                x.ProviderType == Selfrun.Common.Providers.CloudProvider.Hetzner);
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId,
+                PowerState = EnvironmentPowerStates.Asleep,
+                StateChangedAt = DateTimeOffset.UtcNow
+            });
+            db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+            {
+                Id = "snapshot_local_prepare_asleep",
+                EnvironmentId = seed.AppId,
+                OrganizationId = seed.OrganizationId,
+                Provider = "hetzner",
+                ProviderAccountId = account.Id,
+                ProviderImageId = "synthetic-snapshot",
+                Region = "nbg1",
+                Sku = "cx23",
+                ServerName = seed.AppId,
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                Status = EnvironmentSnapshotStatuses.Current,
+                CreatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var start = new StartDeploymentPreparationRequest(seed.AppId, Guid.NewGuid().ToString("D"), ["api"]);
+        var response = await client.PostAsJsonAsync("/api/deployments/preparations", start);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var preparation = (await response.Content.ReadFromJsonAsync<DeploymentCreateResponse>())!;
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var operation = await verifyDb.EnvironmentPowerOperations.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal("wake", operation.Kind);
+        Assert.Equal("deployment", operation.Trigger);
+        Assert.Equal(preparation.Id, operation.DeploymentId);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+
+        var replay = await client.PostAsJsonAsync("/api/deployments/preparations", start);
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        Assert.Equal(preparation.Id, (await replay.Content.ReadFromJsonAsync<DeploymentCreateResponse>())!.Id);
+        var deploymentRequest = new CreateDeploymentRequest(seed.AppId, "sqlite", null,
+            [new DeploymentServiceRequest("api", "example/api:latest", 8080, true, "/", "/health")],
+            PreparationId: preparation.Id);
+        var deploymentResponse = await client.PostAsJsonAsync("/api/deployments", deploymentRequest);
+        Assert.Equal(HttpStatusCode.Created, deploymentResponse.StatusCode);
+        Assert.Equal(preparation.Id, (await deploymentResponse.Content.ReadFromJsonAsync<DeploymentCreateResponse>())!.Id);
+        var operations = await verifyDb.EnvironmentPowerOperations.Where(x => x.EnvironmentId == seed.AppId).ToListAsync();
+        Assert.Single(operations);
+        Assert.Equal(preparation.Id, operations[0].DeploymentId);
+    }
+
     [Theory]
     [InlineData("failed", "failed", "local_build_failed")]
     [InlineData("canceled", "canceled", null)]
