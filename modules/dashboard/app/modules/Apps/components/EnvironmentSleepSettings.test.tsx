@@ -44,8 +44,10 @@ function environment(overrides: Partial<ApplicationEnvironment> = {}): Applicati
       lastHttpRequestAt: null,
       keepAwakeUntil: null,
       sleepsAt: null,
-      eligible: true,
-      ineligibleReason: null,
+      policyEligible: true,
+      policyIneligibleReason: null,
+      manualSleepReady: true,
+      manualSleepIneligibleReason: null,
       addressMode: "dynamic",
       retainedAddress: null,
       snapshot: null,
@@ -105,12 +107,46 @@ describe("EnvironmentSleepSettings", () => {
     }));
   });
 
+  it("allows first-time enablement for a retained custom-domain environment", async () => {
+    vi.mocked(updateEnvironment).mockResolvedValueOnce(environment({
+      sleep: {
+        ...environment().sleep!,
+        addressMode: "retained",
+        retainedAddress: { ipv4: "203.0.113.20", state: "assigned", previousIpv4: "203.0.113.10" },
+        policy: { sleepAfterMinutes: 120, httpTrafficIsActivity: true, revision: 8 },
+      },
+    }));
+    renderSettings(environment({
+      sleep: {
+        ...environment().sleep!,
+        policyEligible: true,
+        policyIneligibleReason: null,
+        manualSleepReady: false,
+        manualSleepIneligibleReason: "Reserve and assign the retained address before sleeping this environment.",
+        addressMode: "retained",
+        retainedAddress: null,
+      },
+    }));
+
+    const sleepSwitch = screen.getByRole("switch", { name: "Sleep when idle" });
+    expect(sleepSwitch).toBeEnabled();
+    expect(sleepSwitch).not.toBeChecked();
+    fireEvent.click(sleepSwitch);
+    fireEvent.click(screen.getByRole("button", { name: "Save sleep settings" }));
+
+    await waitFor(() => expect(updateEnvironment).toHaveBeenCalledWith("app_1", "env_stage", {
+      sleep: { policy: { enabled: true, sleepAfterMinutes: 120, httpTrafficIsActivity: true, revision: 7 } },
+    }));
+  });
+
   it("explains address changes and disables controls when the environment is ineligible", () => {
     const env = environment({
       sleep: {
         ...environment().sleep!,
-        eligible: false,
-        ineligibleReason: "Provider snapshots are unavailable.",
+        policyEligible: false,
+        policyIneligibleReason: "Provider snapshots are unavailable.",
+        manualSleepReady: false,
+        manualSleepIneligibleReason: "Provider snapshots are unavailable.",
         addressMode: "retained",
         retainedAddress: { ipv4: "203.0.113.20", state: "assigned", previousIpv4: "203.0.113.10" },
       },

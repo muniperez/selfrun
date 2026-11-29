@@ -12,11 +12,21 @@ internal static class SqliteHistoricalUpgrade
     private const string SourceFingerprint = "F9550969B6E4E82FF4819CE56F5DC0B5228B7585C29EE444469F7804D31DC76F";
     // Exact sqlite_schema emitted by the previous API binary at coordinator base 85f1932.
     private const string CoordinatorBaseRuntimeFingerprint = "EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1";
+    // Exact sqlite_schema emitted by the #432 API binary at coordinator base 14bee23.
+    private const string CoordinatorRetryScheduleRuntimeFingerprint = "D3F01D6AF16D25896AC7C854EEC48C454E747AFE28B6CA6B87351064E7A192F8";
+    // Exact sqlite_schema emitted by the #431 API binary at  f78e4bc, based on #432.
+    private const string CoordinatorRetainedAddressRecoveryRuntimeFingerprint = "1C05A4C56A3F0285B12EA8A7245733D28253CAA3FB9D5B2D06266AED15155DD1";
 
     internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) => Fingerprint(schema) == SourceFingerprint;
 
     internal static bool IsCoordinatorBaseRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
         Fingerprint(schema) == CoordinatorBaseRuntimeFingerprint;
+
+    internal static bool IsCoordinatorRetryScheduleRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorRetryScheduleRuntimeFingerprint;
+
+    internal static bool IsCoordinatorRetainedAddressRecoveryRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorRetainedAddressRecoveryRuntimeFingerprint;
 
     private static string Fingerprint(IReadOnlyList<SchemaObject> schema) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
@@ -110,6 +120,26 @@ internal static class SqliteHistoricalUpgrade
     {
         foreach (var index in target.Where(entry => entry.Type == "index" &&
                      entry.Sql!.Contains($"ON \"{table}\"", StringComparison.Ordinal)))
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+    }
+
+    internal static async Task AddRetainedAddressRecoveryAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target,
+        CancellationToken cancellationToken)
+    {
+        await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        const string table = "environment_retained_addresses";
+        await RebuildAsync(connection, transaction, reference, target, table,
+            new Dictionary<string, string>
+            {
+                ["allocation_intent_id"] = "NULL",
+                ["last_error_code"] = "NULL",
+                ["last_error_message"] = "NULL"
+            }, [], cancellationToken);
+        foreach (var index in target.Where(entry => entry.Type == "index" && entry.TableName == table))
             await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
     }
 

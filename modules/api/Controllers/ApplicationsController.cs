@@ -576,13 +576,56 @@ public sealed class ApplicationsController : ControllerBase
             return EndpointResults.Forbidden();
         }
 
+        if (env.DeletionStatus is not null || application.DeletionStatus is not null)
+            return EndpointResults.Conflict("app_deleting", "The environment or application is being deleted.");
+        if (request.SetAsDefault is true && env.EnvironmentKind != EnvironmentKinds.Persistent)
+            return Results.BadRequest(new ErrorResponse(new ErrorBody("default_environment_invalid", "Only persistent environments can be set as the default dashboard environment.", [])));
         if (request.Database is not null && !ControlPlaneValidation.TryParseEnum<DatabaseMode>(request.Database, out _))
         {
             return EndpointResults.Problem("database_invalid", "Select a supported database mode.", StatusCodes.Status400BadRequest);
         }
+        if (request.Database is not null && ControlPlaneValidation.TryParseEnum<DatabaseMode>(request.Database, out var requestedDatabase) &&
+            requestedDatabase != env.Database && await preparations.HasActiveAsync(env.Id, null, cancellationToken))
+            return EndpointResults.Conflict("deployment_active", "Finish or cancel active deployments before changing database mode.");
 
         try
         {
+            if (request.Name is not null)
+                await environments.ValidateRenameAsync(env, request.Name, cancellationToken, allowPreview: true);
+
+            ProviderPlan? requestedPlan = null;
+            if (request.Plan is not null)
+                requestedPlan = await catalog.ValidateBindingAsync(env, request.Plan, cancellationToken);
+            var previousPlanAccountId = env.SelectedPlan?.ProviderAccountId;
+            var destinationAccountId = requestedPlan?.ProviderAccountId ?? previousPlanAccountId;
+            if (request.SshAccess is null && env.SshAccessMode != "none" &&
+                !string.Equals(previousPlanAccountId, destinationAccountId, StringComparison.Ordinal))
+                return EndpointResults.Conflict("ssh_selection_account_mismatch",
+                    "Changing provider accounts requires an explicit SSH access selection for the destination account.");
+
+            if (request.SshAccess is not null)
+            {
+                if (await HasSshAllocationLockAsync(db, env.Id, cancellationToken))
+                    return EndpointResults.Conflict("ssh_selection_locked",
+                        "SSH access cannot be changed during or after server allocation.");
+                var previous = (
+                    env.SshAccessMode, env.SshProviderAccountId, env.SshKeyId, env.SshKeyName, env.SshPublicKey,
+                    env.SshFingerprint, env.SshKeyType, env.SshRegistrationState, env.SshRevision, env.SshSelectedBy,
+                    env.SshSelectedAt, env.UpdatedAt);
+                try
+                {
+                    await sshAccess.ApplySelectionAsync(env, destinationAccountId,
+                        request.SshAccess, principal.ToActorIdentity(), isPatch: true, cancellationToken);
+                }
+                finally
+                {
+                    (env.SshAccessMode, env.SshProviderAccountId, env.SshKeyId, env.SshKeyName, env.SshPublicKey,
+                        env.SshFingerprint, env.SshKeyType, env.SshRegistrationState, env.SshRevision, env.SshSelectedBy,
+                        env.SshSelectedAt, env.UpdatedAt) = previous;
+                }
+            }
+
+            await sleepPolicy.PreparePolicyPatchAsync(env, request.Sleep, cancellationToken, requestedPlan);
             var response = await preparations.LockedAsync(env.Id, async () =>
             {
                 await db.Entry(env).ReloadAsync(cancellationToken);
@@ -595,8 +638,6 @@ public sealed class ApplicationsController : ControllerBase
                 var now = timeProvider.GetUtcNow();
                 var previousSshRevision = env.SshRevision;
                 var previousPlanAccountId = env.SelectedPlan?.ProviderAccountId;
-                if (request.SetAsDefault is true && env.EnvironmentKind != EnvironmentKinds.Persistent)
-                    return Results.BadRequest(new ErrorResponse(new ErrorBody("default_environment_invalid", "Only persistent environments can be set as the default dashboard environment.", [])));
                 var database = env.Database;
                 if (request.Database is not null && ControlPlaneValidation.TryParseEnum<DatabaseMode>(request.Database, out var requestedDatabase))
                 {
@@ -604,8 +645,6 @@ public sealed class ApplicationsController : ControllerBase
                     if (database != env.Database && await preparations.HasActiveAsync(env.Id, null, cancellationToken))
                         return EndpointResults.Conflict("deployment_active", "Finish or cancel active deployments before changing database mode.");
                 }
-                if (request.Name is not null && !AppEnvironmentService.IsValidName(request.Name))
-                    return EndpointResults.Problem("environment_name_invalid", "Choose a valid environment name.", StatusCodes.Status400BadRequest);
                 if (request.Plan is not null)
                     await catalog.BindAsync(env, request.Plan, cancellationToken);
                 if (request.Sleep is not null)

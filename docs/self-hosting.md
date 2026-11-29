@@ -69,14 +69,17 @@ database. Repeating initialization, or opening a database created by
 `EnsureCreated` with the same current model, preserves existing rows and does
 not rerun seeds.
 
-The supported populated upgrade prerequisite is the **complete SQLite
-`EnsureCreated` schema from source revision
-`feb807325b371d813ffb2613135a16da2426f220`**, before T30 identity/session changes.
-That revision's `modules/tests/Selfrun.Tests/SqliteTestHarness.cs` uses the
-actual SQLite runtime model with EF Core 10.0.5. The regression fixture
-`modules/tests/Selfrun.Tests/Fixtures/Sqlite-feb8073.sql` freezes its full
-provider-generated schema. This is a verified source prerequisite, not a
-published SQLite server release or a hand-created subset of tables.
+Supported populated upgrade prerequisites are the exact SQLite runtime
+schemas emitted by the Selfrun API binaries at source revisions
+`85f1932619ff0812d342f203a22ceb17830de5e3`, `14bee235cdb6a87965a052e60859d7c1b50608d4`,
+and `f78e4bcf9b9300ca9570827d85429fe4e221343e`, plus the complete SQLite
+`EnsureCreated` schema from `feb807325b371d813ffb2613135a16da2426f220`
+before T30 identity/session changes. Each runtime schema is recognized by its
+full provider-generated `sqlite_schema` fingerprint; generated partial
+combinations of columns are not accepted as historical prerequisites. The
+`feb8073` regression fixture at
+`modules/tests/Selfrun.Tests/Fixtures/Sqlite-feb8073.sql` freezes its complete
+provider-generated schema.
 
 The upgrade recognizes that exact table/index schema and runs explicit
 conversions in a single writer transaction. It preserves internal user and
