@@ -32,7 +32,8 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
             }
             var server = servers[0];
             platform = server.BuildPlatform;
-            identity = PlacementIdentity(app, server.ProviderAccountId, server.Provider, server.Region, server.Sku ?? "unknown", platform);
+            identity = await RestoredPlacementIdentityAsync(app, server, runtimes, platform, ct)
+                ?? ActiveServerIdentity(app, server, platform);
         }
         else if (runtimes.Count > 0)
         {
@@ -48,25 +49,24 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
             {
                 throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
             }
-
-            var retiredServers = await db.ServerInstances.AsNoTracking().Where(x =>
-                x.AppId == app.Id &&
-                x.OrganizationId == app.OrganizationId &&
-                x.Status == ServerInstance.RetiredStatus &&
-                x.ProviderAccountId == snapshot.ProviderAccountId &&
-                x.Region == snapshot.Region &&
-                x.Sku == (snapshot.Sku == "unknown" ? null : snapshot.Sku) &&
-                x.BuildPlatformObservedAt != null &&
-                x.ProviderServerId != null &&
-                x.Provider.ToLower() == snapshot.Provider.ToLower()).ToListAsync(ct);
-            var platforms = retiredServers.Select(x => x.BuildPlatform).Distinct(StringComparer.Ordinal).ToArray();
-            if (platforms.Length != 1)
+            var lineage = ReadLineage(snapshot);
+            if (lineage is null || lineage.RestoredServerInstanceId is not null ||
+                lineage.RestoredProviderServerId is not null)
+                throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
+            var server = await db.ServerInstances.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.AppId == app.Id && x.OrganizationId == app.OrganizationId &&
+                x.Id == lineage.SnapshotSourceServerInstanceId &&
+                x.Status == ServerInstance.RetiredStatus, ct);
+            if (server is null ||
+                server.ProviderServerId != lineage.SnapshotSourceProviderServerId ||
+                !MatchesLineage(server, snapshot, lineage))
             {
                 throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
             }
-
-            platform = platforms[0];
-            identity = PlacementIdentity(app, snapshot.ProviderAccountId, snapshot.Provider, snapshot.Region, snapshot.Sku, platform);
+            if (!await IsCompletedSleepSnapshotAsync(snapshot, ct))
+                throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The current snapshot is not linked to a completed sleep operation.");
+            platform = lineage.Platform;
+            identity = SnapshotIdentity(app, lineage);
         }
         else
         {
@@ -102,19 +102,100 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
         return new ImageBuildTarget(RegistryImageValidator.Digest(JsonSerializer.SerializeToUtf8Bytes(identity))[7..], platform!);
     }
 
-    private static object PlacementIdentity(
-        SelfrunApp app, string? providerAccountId, string provider, string region, string? sku, string? platform) =>
+    private async Task<object?> RestoredPlacementIdentityAsync(
+        SelfrunApp app, ServerInstance server, IReadOnlyList<RuntimeServer> runtimes,
+        string? platform, CancellationToken ct)
+    {
+        var snapshot = await db.EnvironmentSnapshots.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.EnvironmentId == app.Id && x.OrganizationId == app.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct);
+        if (snapshot is null)
+            return null;
+
+        var lineage = ReadLineage(snapshot);
+        if (lineage is null || lineage.RestoredServerInstanceId != server.Id ||
+            lineage.RestoredProviderServerId != server.ProviderServerId ||
+            runtimes.Count != 1 || runtimes[0].ProviderServerId != server.ProviderServerId ||
+            runtimes[0].ProviderAccountId != server.ProviderAccountId ||
+            !string.Equals(runtimes[0].Provider, server.Provider, StringComparison.OrdinalIgnoreCase) ||
+            !MatchesLineage(server, snapshot, lineage) ||
+            !await IsCompletedSleepSnapshotAsync(snapshot, ct))
+            return null;
+
+        return SnapshotIdentity(app, lineage);
+    }
+
+    private async Task<bool> IsCompletedSleepSnapshotAsync(EnvironmentSnapshot snapshot, CancellationToken ct) =>
+        await db.EnvironmentPowerOperations.AsNoTracking().AnyAsync(x =>
+            x.Id == snapshot.Id &&
+            x.EnvironmentId == snapshot.EnvironmentId &&
+            x.OrganizationId == snapshot.OrganizationId &&
+            x.Kind == "sleep" &&
+            x.Status == EnvironmentPowerOperationStatuses.Completed, ct);
+
+    private static ImageBuildTargetSnapshotLineage? ReadLineage(EnvironmentSnapshot snapshot)
+    {
+        try
+        {
+            return ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool MatchesLineage(
+        ServerInstance server, EnvironmentSnapshot snapshot, ImageBuildTargetSnapshotLineage lineage) =>
+        lineage.Version == 1 &&
+        !string.IsNullOrWhiteSpace(lineage.ServerInstanceId) &&
+        !string.IsNullOrWhiteSpace(lineage.ProviderServerId) &&
+        !string.IsNullOrWhiteSpace(lineage.SnapshotSourceServerInstanceId) &&
+        !string.IsNullOrWhiteSpace(lineage.SnapshotSourceProviderServerId) &&
+        !string.IsNullOrWhiteSpace(lineage.ProviderAccountId) &&
+        !string.IsNullOrWhiteSpace(lineage.Provider) &&
+        !string.IsNullOrWhiteSpace(lineage.Region) &&
+        ImagePublicationValidation.IsPlatform(lineage.Platform) &&
+        server.ProviderAccountId == lineage.ProviderAccountId &&
+        string.Equals(server.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) &&
+        server.Region == lineage.Region &&
+        (server.Sku ?? "unknown") == lineage.Sku &&
+        server.BuildPlatformObservedAt == lineage.PlatformObservedAt &&
+        server.BuildPlatform == lineage.Platform &&
+        snapshot.ProviderAccountId == lineage.ProviderAccountId &&
+        string.Equals(snapshot.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) &&
+        snapshot.Region == lineage.Region &&
+        snapshot.Sku == lineage.Sku;
+
+    private static object ActiveServerIdentity(SelfrunApp app, ServerInstance server, string? platform) =>
         new
         {
-            version = 3,
+            version = 1,
             app.Id,
             app.OrganizationId,
             app.Plan,
             app.PlanId,
-            providerAccountId,
-            provider = provider.ToLowerInvariant(),
-            region,
-            sku,
+            serverId = server.Id,
+            server.ProviderAccountId,
+            server.Provider,
+            server.ProviderServerId,
+            server.Region,
             platform
+        };
+
+    private static object SnapshotIdentity(SelfrunApp app, ImageBuildTargetSnapshotLineage lineage) =>
+        new
+        {
+            version = 1,
+            app.Id,
+            app.OrganizationId,
+            app.Plan,
+            app.PlanId,
+            serverId = lineage.ServerInstanceId,
+            ProviderAccountId = lineage.ProviderAccountId,
+            Provider = lineage.Provider,
+            ProviderServerId = lineage.ProviderServerId,
+            Region = lineage.Region,
+            platform = lineage.Platform
         };
 }

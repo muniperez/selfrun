@@ -11,7 +11,9 @@ using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
+using Selfrun.Common.Validation;
 using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Power;
@@ -612,11 +614,82 @@ public sealed class EnvironmentPowerProcessor(
                 .OrderByDescending(x => x.CreatedAt)
                 .Select(x => x.SshProviderReferencesJson)
                 .FirstOrDefault();
+        var buildTarget = await BuildTargetLineageAsync(context, ct);
         return new
         {
             volumeIds = volumes.Where(x => x.ProviderVolumeId is not null).Select(x => x.ProviderVolumeId).ToArray(),
-            sshKeyReferences = ParseSshReferences(sshReferences)
+            sshKeyReferences = ParseSshReferences(sshReferences),
+            buildTarget
         };
+    }
+
+    private async Task<ImageBuildTargetSnapshotLineage?> BuildTargetLineageAsync(
+        EnvironmentContext context, CancellationToken ct)
+    {
+        var server = context.Server;
+        if (server.BuildPlatformObservedAt is not { } observedAt ||
+            server.BuildPlatform is not { } platform ||
+            !ImagePublicationValidation.IsPlatform(platform) ||
+            string.IsNullOrWhiteSpace(server.ProviderServerId) ||
+            string.IsNullOrWhiteSpace(server.ProviderAccountId))
+            return null;
+
+        var canonicalServerInstanceId = server.Id;
+        var canonicalProviderServerId = server.ProviderServerId;
+        var currentSnapshot = await db.EnvironmentSnapshots.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.EnvironmentId == context.App.Id &&
+            x.OrganizationId == context.App.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current &&
+            x.ProviderImageId != null, ct);
+        if (currentSnapshot is not null)
+        {
+            ImageBuildTargetSnapshotLineage? priorLineage;
+            try
+            {
+                priorLineage = ImageBuildTargetSnapshotLineageJson.Read(currentSnapshot.PlacementJson);
+            }
+            catch (JsonException)
+            {
+                priorLineage = null;
+            }
+            if (priorLineage is not null &&
+                priorLineage.Version == 1 &&
+                priorLineage.RestoredServerInstanceId == server.Id &&
+                priorLineage.RestoredProviderServerId == server.ProviderServerId &&
+                priorLineage.ProviderAccountId == server.ProviderAccountId &&
+                string.Equals(priorLineage.Provider, server.Provider, StringComparison.OrdinalIgnoreCase) &&
+                priorLineage.Region == server.Region &&
+                priorLineage.Sku == (server.Sku ?? "unknown") &&
+                priorLineage.Platform == platform &&
+                priorLineage.PlatformObservedAt == observedAt &&
+                string.Equals(currentSnapshot.Provider, server.Provider, StringComparison.OrdinalIgnoreCase) &&
+                currentSnapshot.ProviderAccountId == server.ProviderAccountId &&
+                currentSnapshot.Region == server.Region &&
+                currentSnapshot.Sku == (server.Sku ?? "unknown") &&
+                await db.EnvironmentPowerOperations.AsNoTracking().AnyAsync(x =>
+                    x.Id == currentSnapshot.Id &&
+                    x.EnvironmentId == context.App.Id &&
+                    x.OrganizationId == context.App.OrganizationId &&
+                    x.Kind == "sleep" &&
+                    x.Status == EnvironmentPowerOperationStatuses.Completed, ct))
+            {
+                canonicalServerInstanceId = priorLineage.ServerInstanceId;
+                canonicalProviderServerId = priorLineage.ProviderServerId;
+            }
+        }
+
+        return new ImageBuildTargetSnapshotLineage(
+            1,
+            canonicalServerInstanceId,
+            canonicalProviderServerId,
+            server.Id,
+            server.ProviderServerId,
+            server.ProviderAccountId,
+            server.Provider,
+            server.Region,
+            server.Sku ?? "unknown",
+            platform,
+            observedAt);
     }
 
     private static IReadOnlyList<string> ParseSshReferences(string? json)

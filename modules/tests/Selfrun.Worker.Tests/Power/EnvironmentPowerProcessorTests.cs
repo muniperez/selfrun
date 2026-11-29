@@ -7,6 +7,7 @@ using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Power;
 using Selfrun.Worker.Ssh;
@@ -149,6 +150,10 @@ public sealed class EnvironmentPowerProcessorTests
     public async Task WakeRestoresServerStartsServicesAndPublishesManagedDnsBeforeCompleting()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        var sourceServer = await fixture.Db.ServerInstances.SingleAsync();
+        sourceServer.BuildPlatform = "linux/amd64";
+        sourceServer.BuildPlatformObservedAt = DateTimeOffset.UtcNow;
+        await fixture.Db.SaveChangesAsync();
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
@@ -173,11 +178,20 @@ public sealed class EnvironmentPowerProcessorTests
         var wake = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
         var server = await fixture.Db.ServerInstances.SingleAsync();
         var runtime = await fixture.Db.RuntimeServers.SingleAsync();
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x =>
+            x.Status == EnvironmentSnapshotStatuses.Current);
+        var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
         Assert.Equal(EnvironmentPowerStates.Awake, settings.PowerState);
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed, wake.Status);
         Assert.Equal("restored-server", server.ProviderServerId);
         Assert.Equal("203.0.113.21", server.IpAddress);
         Assert.Equal(server.ProviderServerId, runtime.ProviderServerId);
+        Assert.Equal(server.Id, lineage?.ServerInstanceId);
+        Assert.Equal(server.Id, lineage?.SnapshotSourceServerInstanceId);
+        Assert.Equal(server.Id, lineage?.RestoredServerInstanceId);
+        Assert.Equal("provider-server", lineage?.ProviderServerId);
+        Assert.Equal("provider-server", lineage?.SnapshotSourceProviderServerId);
+        Assert.Equal(server.ProviderServerId, lineage?.RestoredProviderServerId);
         AssertBefore(fixture.Events, "restore_server", "start_services");
         AssertBefore(fixture.Events, "start_services", "dns_upsert:app.example.apps.example.com");
         AssertBefore(fixture.Events, "dns_upsert:app.example.apps.example.com", "dns_propagated:app.example.apps.example.com");

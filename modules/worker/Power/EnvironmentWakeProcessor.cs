@@ -11,6 +11,7 @@ using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Ssh;
 
@@ -422,6 +423,45 @@ public sealed class EnvironmentWakeProcessor(
         if (servers.Count != 1)
             throw new InvalidOperationException("Wake requires exactly one server registration.");
         var server = servers[0];
+        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
+            x.Id == context.Snapshot.Id &&
+            x.EnvironmentId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current, ct);
+        var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+        ServerInstance? snapshotSource = null;
+        if (lineage is not null)
+        {
+            snapshotSource = await db.ServerInstances.SingleOrDefaultAsync(x =>
+                x.Id == lineage.SnapshotSourceServerInstanceId &&
+                x.AppId == operation.EnvironmentId &&
+                x.OrganizationId == operation.OrganizationId, ct);
+            if (lineage.Version != 1 ||
+                lineage.RestoredServerInstanceId is not null && lineage.RestoredServerInstanceId != server.Id ||
+                lineage.RestoredProviderServerId is not null && lineage.RestoredProviderServerId != status.Id ||
+                snapshotSource is null ||
+                snapshotSource.ProviderAccountId != lineage.ProviderAccountId ||
+                !string.Equals(snapshotSource.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) ||
+                snapshotSource.Region != lineage.Region ||
+                (snapshotSource.Sku ?? "unknown") != lineage.Sku ||
+                snapshotSource.BuildPlatform != lineage.Platform ||
+                snapshotSource.BuildPlatformObservedAt != lineage.PlatformObservedAt ||
+                server.ProviderServerId is not null && server.ProviderServerId != status.Id &&
+                    !(server.Id == snapshotSource.Id &&
+                      server.ProviderServerId == lineage.SnapshotSourceProviderServerId &&
+                      lineage.RestoredProviderServerId is null) ||
+                snapshotSource.ProviderServerId != lineage.SnapshotSourceProviderServerId &&
+                    !(snapshotSource.Id == server.Id &&
+                      lineage.RestoredServerInstanceId == server.Id &&
+                      lineage.RestoredProviderServerId == status.Id &&
+                      server.ProviderServerId == status.Id) ||
+                snapshotSource.Id != server.Id && snapshotSource.Status != ServerInstance.RetiredStatus ||
+                snapshot.ProviderAccountId != lineage.ProviderAccountId ||
+                !string.Equals(snapshot.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) ||
+                snapshot.Region != lineage.Region ||
+                snapshot.Sku != lineage.Sku)
+                throw new InvalidOperationException("The restored server does not match the snapshot's verified build-target lineage.");
+        }
         var runtime = await db.RuntimeServers.SingleAsync(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
         if (server.ProviderAccountId != context.Account.Id ||
@@ -445,9 +485,17 @@ public sealed class EnvironmentWakeProcessor(
         server.IpAddress = status.Ipv4Address;
         server.Region = context.Snapshot.Region;
         server.Sku = context.Snapshot.Sku;
+        if (lineage is not null)
+        {
+            server.BuildPlatform = lineage.Platform;
+            server.BuildPlatformObservedAt = lineage.PlatformObservedAt;
+        }
         server.Status = "active";
         server.BootstrapStatus = "ready";
         server.UpdatedAt = now;
+        if (lineage is not null)
+            snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetRestoredServer(
+                snapshot.PlacementJson, server.Id, status.Id);
         runtime.ProviderServerId = status.Id;
         runtime.UpdatedAt = now;
         if (context.Address is not null)
