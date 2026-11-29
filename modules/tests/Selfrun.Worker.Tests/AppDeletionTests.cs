@@ -516,6 +516,181 @@ public sealed class AppDeletionTests
         Assert.Empty(await db.Apps.ToListAsync());
     }
 
+    [Fact]
+    public async Task VmDeleteFailurePreservesSnapshotAndAddress()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "vm-failure-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/vm-failure",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "vm-failure-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "vm-failure-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "vm-failure-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "vm-failure-image",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "vm-failure-server",
+            AddressMode = EnvironmentAddressModes.Retained,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "vm-failure-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "vm-failure-address-id",
+            Ipv4 = "192.0.2.13",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider { DeleteFailures = 3 };
+        provider.Snapshots["vm-failure-image"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "vm-failure-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Single(await db.ServerInstances.ToListAsync());
+        Assert.Single(await db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(provider.DeletedSnapshots);
+        Assert.Empty(provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task DnsCleanupFailurePreservesSnapshotAndAddress()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "dns-failure-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/dns-failure",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "dns-failure-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "dns-failure-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.Domains.Add(new Domain
+        {
+            Id = "dns-failure-domain",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ServiceName = "web",
+            Status = "active",
+            DnsStatus = "verified",
+            ApplyStatus = "applied",
+            Hostname = "dns-failure.app.muni.dev",
+            Kind = "selfrun_subdomain",
+            SslStatus = "ready"
+        });
+        db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "dns-failure-snapshot",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "dns-failure-image",
+            Region = "nbg1",
+            Sku = "cx23",
+            ServerName = "dns-failure-server",
+            AddressMode = EnvironmentAddressModes.Dynamic,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "dns-failure-address",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "dns-failure-address-id",
+            Ipv4 = "192.0.2.14",
+            Region = "nbg1",
+            State = EnvironmentRetainedAddressStates.Unassigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var provider = new FakeProvider();
+        provider.Snapshots["dns-failure-image"] = new Dictionary<string, string>
+        {
+            ["managed-by"] = "selfrun",
+            ["organization-id"] = org.Id,
+            ["environment-id"] = app.Id,
+            ["operation-id"] = "dns-failure-snapshot"
+        };
+        var processor = new AppDeletionProcessor(db, _ => provider, new Dns { Fail = true },
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Equal(["dns-failure-id"], provider.Deleted);
+        Assert.Empty(provider.DeletedSnapshots);
+        Assert.Empty(provider.ReleasedAddresses);
+        Assert.Single(await db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await db.EnvironmentRetainedAddresses.ToListAsync());
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
@@ -571,10 +746,21 @@ public sealed class AppDeletionTests
         public Dictionary<string, IReadOnlyDictionary<string, string>> Snapshots { get; } = new(StringComparer.Ordinal);
         public int SnapshotFailures { get; set; }
         public int AddressFailures { get; set; }
+        public int DeleteFailures { get; set; }
         public ProviderServerInfo? FoundServer { get; set; }
         public bool FailLookup { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
-        public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default) { Deleted.Add(id); return Task.CompletedTask; }
+        public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default)
+        {
+            if (DeleteFailures > 0)
+            {
+                DeleteFailures--;
+                throw new HttpRequestException("Synthetic transient VM deletion failure");
+            }
+            Deleted.Add(id);
+            FoundServer = null;
+            return Task.CompletedTask;
+        }
         public Task<ProviderServerInfo?> FindServerAsync(string name, CancellationToken cancellationToken = default)
         {
             Lookups.Add(name);

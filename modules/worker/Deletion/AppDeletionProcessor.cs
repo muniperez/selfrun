@@ -166,7 +166,6 @@ public sealed class AppDeletionProcessor(
 
     public async Task DeleteInfrastructureAsync(SelfrunApp app, CancellationToken ct)
     {
-        var outstanding = new List<string>();
         var servers = await db.ServerInstances.Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
         var runtimes = await db.RuntimeServers.Where(x => x.AppId == app.Id).ToListAsync(ct);
         var registrations = servers.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
@@ -214,25 +213,42 @@ public sealed class AppDeletionProcessor(
                 await (accountClients ?? throw new InvalidOperationException("Account client resolution is unavailable."))
                     .CreateAsync(app.OrganizationId, target.AccountId, ct);
             if (client.Provider != target.Provider) { throw new InvalidOperationException("Registered provider type does not match its account."); }
-            var cleaned = await RetryBillableCleanupAsync(
+            var organization = await db.Organizations.AsNoTracking().SingleAsync(x => x.Id == app.OrganizationId, ct);
+            var serverName = ManagedServerName.ForApp(organization.Slug, app.Slug);
+            await RetryBillableCleanupAsync(
                 $"provider server {target.Id}",
-                async () => await client.DeleteServerAsync(target.Id, ct),
-                ct,
-                throwOnFailure: false);
-            if (!cleaned) outstanding.Add($"provider server {target.Id}");
+                async () =>
+                {
+                    await client.DeleteServerAsync(target.Id, ct);
+                    var found = await client.FindServerAsync(serverName, ct);
+                    if (found is not null)
+                    {
+                        if (found.Id != target.Id)
+                            throw new InvalidOperationException("A different provider server now owns the environment name.");
+                        throw new InvalidOperationException("The provider server is still present after deletion.");
+                    }
+                },
+                ct);
         }
 
-        outstanding.AddRange(await DeleteOwnedSnapshotsAsync(app, ct));
-        outstanding.AddRange(await DeleteOwnedRetainedAddressesAsync(app, ct));
-        if (outstanding.Count > 0)
-            throw new OutstandingBillableResourcesException(outstanding);
         foreach (var domain in domains)
         {
             if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
             {
-                await dns.DeleteDnsRecordsAsync(domain.Hostname, ct);
+                await RetryBillableCleanupAsync(
+                    $"managed DNS record {domain.Hostname}",
+                    async () => await dns.DeleteDnsRecordsAsync(domain.Hostname, ct),
+                    ct);
             }
         }
+
+        var outstandingSnapshots = await DeleteOwnedSnapshotsAsync(app, ct);
+        if (outstandingSnapshots.Count > 0)
+            throw new OutstandingBillableResourcesException(outstandingSnapshots);
+
+        var outstandingAddresses = await DeleteOwnedRetainedAddressesAsync(app, ct);
+        if (outstandingAddresses.Count > 0)
+            throw new OutstandingBillableResourcesException(outstandingAddresses);
     }
 
     private async Task<IReadOnlyList<string>> DeleteOwnedSnapshotsAsync(SelfrunApp app, CancellationToken ct)
