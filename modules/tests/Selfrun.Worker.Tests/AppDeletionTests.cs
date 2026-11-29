@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Worker.Deletion;
 using Selfrun.Worker.Pipeline;
@@ -759,6 +761,113 @@ public sealed class AppDeletionTests
     }
 
     [Fact]
+    public async Task ConcurrentWorkersSkipLockedDeferredDeletionAndCompleteNextRunnableDeletion()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        var provider = new FakeProvider
+        {
+            DeleteAcceptedButStillPresent = true,
+            ServerStatusOverride = new ProviderServerStatus("first-vm-id", "deleting", RawStatus: "deleting")
+        };
+        var providerStatusEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProviderStatus = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.BeforeGetServerStatusAsync = async (id, cancellationToken) =>
+        {
+            if (id == "first-vm-id")
+            {
+                providerStatusEntered.TrySetResult();
+                await releaseProviderStatus.Task.WaitAsync(cancellationToken);
+            }
+        };
+
+        await WithPostgres(async options =>
+        {
+            await using (var seedDb = new SelfrunDbContext(options))
+            {
+                await seedDb.Database.MigrateAsync();
+                var now = clock.GetUtcNow();
+                seedDb.Organizations.Add(new Organization { Id = "org_deletion_fairness", Name = "Synthetic", Slug = "deletion-fairness" });
+                seedDb.ProviderAccounts.Add(new ProviderAccount
+                {
+                    Id = "deletion-fairness-account",
+                    OrganizationId = "org_deletion_fairness",
+                    Name = "Synthetic",
+                    ProviderType = CloudProvider.Hetzner,
+                    CredentialPath = "synthetic/deletion-fairness",
+                    CredentialGeneration = "test"
+                });
+                seedDb.Apps.AddRange(
+                    new SelfrunApp
+                    {
+                        Id = "a-deferred",
+                        OrganizationId = "org_deletion_fairness",
+                        Name = "Deferred deletion",
+                        Slug = "deferred-deletion",
+                        DeletionStatus = "queued",
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    },
+                    new SelfrunApp
+                    {
+                        Id = "z-runnable",
+                        OrganizationId = "org_deletion_fairness",
+                        Name = "Runnable deletion",
+                        Slug = "runnable-deletion",
+                        DeletionStatus = "queued",
+                        CreatedAt = now,
+                        UpdatedAt = now
+                    });
+                seedDb.ServerInstances.Add(new ServerInstance
+                {
+                    Id = "first-server-instance",
+                    AppId = "a-deferred",
+                    OrganizationId = "org_deletion_fairness",
+                    ProviderAccountId = "deletion-fairness-account",
+                    Provider = "hetzner",
+                    ProviderServerId = "first-vm-id",
+                    Region = "nbg1",
+                    Status = "ready",
+                    BootstrapStatus = "ready"
+                });
+                await seedDb.SaveChangesAsync();
+            }
+
+            await using var firstDb = new SelfrunDbContext(options);
+            await using var secondDb = new SelfrunDbContext(options);
+            var firstProcessor = new AppDeletionProcessor(firstDb, _ => provider, new Dns(),
+                NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider), timeProvider: clock);
+            var secondProcessor = new AppDeletionProcessor(secondDb, _ => provider, new Dns(),
+                NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider), timeProvider: clock);
+
+            var firstWorker = firstProcessor.ProcessNextAsync(default);
+            Exception? secondWorkerFailure = null;
+            var secondWorkerCompleted = false;
+            try
+            {
+                await providerStatusEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                secondWorkerCompleted = await secondProcessor.ProcessNextAsync(default).WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (Exception ex)
+            {
+                secondWorkerFailure = ex;
+            }
+            finally
+            {
+                releaseProviderStatus.TrySetResult();
+            }
+
+            Assert.True(await firstWorker);
+            Assert.Null(secondWorkerFailure);
+            Assert.True(secondWorkerCompleted);
+            await using var verifyDb = new SelfrunDbContext(options);
+            Assert.Null(await verifyDb.Apps.SingleOrDefaultAsync(x => x.Id == "z-runnable"));
+            var deferred = await verifyDb.Apps.SingleAsync(x => x.Id == "a-deferred");
+            Assert.Equal("queued", deferred.DeletionStatus);
+            Assert.Equal(clock.GetUtcNow().AddMinutes(1), deferred.DeletionNextAttemptAt);
+        });
+    }
+
+    [Fact]
     public async Task DnsCleanupFailurePreservesSnapshotAndAddress()
     {
         await using var harness = new WorkerSqliteTestHarness();
@@ -1043,6 +1152,55 @@ public sealed class AppDeletionTests
         new(db, _ => provider, new Dns(), NullLogger<AppDeletionProcessor>.Instance,
             accountClients: new AccountFactory(provider), timeProvider: timeProvider);
 
+    private static async Task WithPostgres(Func<DbContextOptions<SelfrunDbContext>, Task> test)
+    {
+        var name = "selfrun-app-deletion-" + Guid.NewGuid().ToString("N");
+        var containerStarted = false;
+        try
+        {
+            await Docker("run", "--rm", "-d", "--name", name, "-e", "POSTGRES_PASSWORD=" + name,
+                "-p", "127.0.0.1::5432", "postgres:16-alpine");
+            containerStarted = true;
+            var port = (await Docker("port", name, "5432/tcp")).Trim().Split(':')[^1];
+            var options = new DbContextOptionsBuilder<SelfrunDbContext>()
+                .UseNpgsql($"Host=127.0.0.1;Port={port};Database=postgres;Username=postgres;Password={name}").Options;
+            for (var attempt = 0; attempt < 60; attempt++)
+            {
+                await using var probe = new SelfrunDbContext(options);
+                if (await probe.Database.CanConnectAsync()) break;
+                await Task.Delay(250);
+            }
+            await test(options);
+        }
+        finally
+        {
+            if (containerStarted)
+                await Docker("rm", "-f", name);
+        }
+    }
+
+    private static async Task<string> Docker(params string[] args)
+    {
+        var start = new ProcessStartInfo("docker") { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in args) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch
+        {
+            process.Kill(entireProcessTree: true);
+            throw;
+        }
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException("Disposable PostgreSQL fixture command failed: " + await stderr);
+        return await stdout;
+    }
+
     private sealed class ManualClock(DateTimeOffset now) : TimeProvider
     {
         private DateTimeOffset _now = now;
@@ -1068,6 +1226,7 @@ public sealed class AppDeletionTests
         public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
         public bool FailLookup { get; set; }
+        public Func<string, CancellationToken, Task>? BeforeGetServerStatusAsync { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
         public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default)
         {
@@ -1088,8 +1247,10 @@ public sealed class AppDeletionTests
             return Task.FromResult(FoundServer);
         }
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
-        public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
+        public async Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
         {
+            if (BeforeGetServerStatusAsync is { } beforeGetServerStatus)
+                await beforeGetServerStatus(id, cancellationToken);
             if (ServerStatusFailures > 0)
             {
                 ServerStatusFailures--;
@@ -1099,24 +1260,24 @@ public sealed class AppDeletionTests
             {
                 var observed = queued with { Id = id };
                 ServerStatusChecks.Add(observed);
-                return Task.FromResult(observed);
+                return observed;
             }
             if (ServerStatusOverrides.TryGetValue(id, out var overriddenById))
             {
                 ServerStatusChecks.Add(overriddenById);
-                return Task.FromResult(overriddenById);
+                return overriddenById;
             }
             if (ServerStatusOverride is { } overridden)
             {
                 var observed = overridden with { Id = id };
                 ServerStatusChecks.Add(observed);
-                return Task.FromResult(observed);
+                return observed;
             }
             var status = Deleted.Contains(id) && !DeleteAcceptedButStillPresent
                 ? new ProviderServerStatus(id, "not_found", RawStatus: "404")
                 : new ProviderServerStatus(id, "running", IsRunning: true, RawStatus: "running");
             ServerStatusChecks.Add(status);
-            return Task.FromResult(status);
+            return status;
         }
         public Task PowerOffAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
         public Task PowerOnAsync(string serverId, CancellationToken ct) => throw new NotImplementedException();
