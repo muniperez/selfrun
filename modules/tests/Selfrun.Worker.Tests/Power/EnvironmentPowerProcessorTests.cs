@@ -337,6 +337,24 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
+    public async Task WakeDoesNotClaimUnlinkedOperationWhileLocalBuildIsWaiting()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var deploymentId = await AddWaitingForBuildDeploymentAsync(fixture);
+        await EnqueueWakeAsync(fixture);
+
+        Assert.False(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        var preparation = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Equal(DeploymentStatus.WaitingForBuild, preparation.Status);
+        Assert.DoesNotContain("restore_server", fixture.Events);
+    }
+
+    [Fact]
     public async Task WakeFailureFailsLinkedWaitingForBuildDeploymentBeforeCliSubmission()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
