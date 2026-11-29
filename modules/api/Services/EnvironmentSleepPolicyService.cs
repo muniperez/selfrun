@@ -26,6 +26,7 @@ public sealed class EnvironmentSleepPolicyService(
     TimeProvider timeProvider,
     ProviderAccountClientFactory providerClients,
     ICloudflareDnsClient dns,
+    ManagedDomainDnsOwnershipService dnsOwnership,
     ICustomDomainDnsResolver customDomainDns,
     IVpsProviderRegistry providers,
     IOptions<ManagedDomainOptions> managedDomains,
@@ -474,8 +475,12 @@ public sealed class EnvironmentSleepPolicyService(
                 {
                     foreach (var domain in managed)
                     {
-                        await dns.UpsertDnsRecordAsync(domain.Hostname, current.Ipv4, ct);
-                        await dns.WaitForPropagationAsync(domain.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
+                        var currentBinding = await dnsOwnership.FindCurrentOwnedBindingAsync(
+                            domain.Id, env.Id, env.OrganizationId, domain.Hostname, ct);
+                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                            throw ReservationFailed("Managed DNS ownership changed before the retained address could be published.");
+                        await dns.UpsertDnsRecordAsync(currentBinding.Hostname, current.Ipv4, ct);
+                        await dns.WaitForPropagationAsync(currentBinding.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
                     }
                 }
                 catch (HttpRequestException ex)

@@ -77,9 +77,9 @@ public sealed class AppDeletionTests
         var processor = new AppDeletionProcessor(db, _ => provider, dns, NullLogger<AppDeletionProcessor>.Instance,
             Options.Create(new Selfrun.Common.Services.ManagedDomainOptions { ManageDnsRecords = manageDnsRecords }));
         Assert.True(await processor.ProcessNextAsync(default));
-        Assert.Equal(["owned"], provider.Deleted);
         if (failDns && manageDnsRecords)
         {
+            Assert.Empty(provider.Deleted);
             Assert.Equal("failed", (await db.Apps.SingleAsync()).DeletionStatus);
             Assert.Single(await db.ServerInstances.ToListAsync());
             dns.Fail = false;
@@ -87,6 +87,7 @@ public sealed class AppDeletionTests
             await db.SaveChangesAsync();
             await processor.ProcessNextAsync(default);
         }
+        Assert.Equal(["owned"], provider.Deleted);
         Assert.Empty(await db.Apps.ToListAsync());
         Assert.Empty(await db.ServerInstances.ToListAsync());
         Assert.Empty(await db.Domains.ToListAsync());

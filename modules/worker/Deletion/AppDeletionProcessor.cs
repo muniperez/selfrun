@@ -13,9 +13,11 @@ namespace Selfrun.Worker.Deletion;
 public sealed class AppDeletionProcessor(
     SelfrunDbContext db, VpsProviderClientResolver providers,
     ICloudflareDnsClient dns, ILogger<AppDeletionProcessor> logger, IOptions<ManagedDomainOptions>? managedDomains = null,
-    ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null)
+    ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null,
+    ManagedDomainDnsOwnershipService? dnsOwnership = null)
 {
     private readonly ManagedDomainOptions _managedDomains = managedDomains?.Value ?? new();
+    private readonly ManagedDomainDnsOwnershipService _dnsOwnership = dnsOwnership ?? new(db);
     private readonly MaintenanceParticipant _maintenance = maintenance ?? MaintenanceParticipant.CreateLocal("worker", TimeProvider.System);
     public async Task<bool> ProcessNextAsync(CancellationToken ct)
     {
@@ -194,6 +196,17 @@ public sealed class AppDeletionProcessor(
                 throw new InvalidOperationException("Domain ownership does not match.");
             }
         }
+        foreach (var domain in domains)
+        {
+            if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
+            {
+                var currentBinding = await _dnsOwnership.FindCurrentOwnedBindingAsync(
+                    domain.Id, app.Id, app.OrganizationId, domain.Hostname, ct);
+                if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                    throw new InvalidOperationException("Domain ownership changed before managed DNS cleanup.");
+                await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, ct);
+            }
+        }
         foreach (var target in targets)
         {
             if (app.PlanId is not null && target.AccountId is null)
@@ -205,13 +218,6 @@ public sealed class AppDeletionProcessor(
             try { await client.DeleteServerAsync(target.Id, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             { throw new InvalidOperationException("Provider server deletion failed. Check the registered account and retry cleanup."); }
-        }
-        foreach (var domain in domains)
-        {
-            if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
-            {
-                await dns.DeleteDnsRecordsAsync(domain.Hostname, ct);
-            }
         }
     }
 }
