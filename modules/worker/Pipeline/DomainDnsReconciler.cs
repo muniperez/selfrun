@@ -69,7 +69,8 @@ public sealed class DomainDnsReconciler(
                 }
 
                 var servers = await db.ServerInstances.AsNoTracking()
-                    .Where(s => s.AppId == appId && s.OrganizationId == organizationId)
+                    .Where(s => s.AppId == appId && s.OrganizationId == organizationId &&
+                        s.Status != ServerInstance.RetiredStatus)
                     .ToListAsync(cancellationToken);
                 if (servers.Count != 1 || string.IsNullOrWhiteSpace(servers[0].ProviderServerId) ||
                     !IPAddress.TryParse(servers[0].IpAddress, out _))
