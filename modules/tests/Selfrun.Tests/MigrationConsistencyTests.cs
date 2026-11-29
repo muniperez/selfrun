@@ -74,7 +74,7 @@ public sealed class MigrationConsistencyTests
     {
         using var db = CreateContext();
         const string previous = "20261128144912_EnvironmentPowerWakeQueue";
-        const string migration = "20261129033844_AddRetainedAddressRecoveryIntent";
+        const string migration = "20261129032200_AddRetainedAddressRecoveryIntent";
 
         Assert.Contains(migration, db.Database.GetMigrations());
         var upgrade = db.GetService<IMigrator>().GenerateScript(previous, migration);
@@ -88,7 +88,7 @@ public sealed class MigrationConsistencyTests
     public async Task RetainedAddressRecoveryMigrationUpgradesAnExistingSqliteRow()
     {
         const string previous = "20261128144912_EnvironmentPowerWakeQueue";
-        const string migration = "20261129033844_AddRetainedAddressRecoveryIntent";
+        const string migration = "20261129032200_AddRetainedAddressRecoveryIntent";
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         await using (var setup = connection.CreateCommand())

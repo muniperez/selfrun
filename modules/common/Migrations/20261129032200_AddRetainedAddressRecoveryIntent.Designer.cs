@@ -12,7 +12,7 @@ using Selfrun.Common.Data;
 namespace Selfrun.Common.Migrations
 {
     [DbContext(typeof(SelfrunDbContext))]
-    [Migration("20261129033844_AddRetainedAddressRecoveryIntent")]
+    [Migration("20261129032200_AddRetainedAddressRecoveryIntent")]
     partial class AddRetainedAddressRecoveryIntent
     {
         /// <inheritdoc />

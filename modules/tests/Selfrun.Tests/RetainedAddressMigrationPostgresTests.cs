@@ -9,7 +9,7 @@ namespace Selfrun.Tests;
 public sealed class RetainedAddressMigrationPostgresTests
 {
     private const string PreviousMigration = "20261128144912_EnvironmentPowerWakeQueue";
-    private const string CurrentMigration = "20261129033844_AddRetainedAddressRecoveryIntent";
+    private const string CurrentMigration = "20261129032200_AddRetainedAddressRecoveryIntent";
 
     [Fact]
     public async Task MigrationPreservesExistingRetainedAddressOnPostgres()
