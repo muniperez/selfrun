@@ -189,62 +189,106 @@ public sealed partial class DatabaseOperationProcessor
 
     public async Task ScheduleBackupsAsync(CancellationToken ct)
     {
+        const int candidateBatchSize = 50;
         var now = clock.GetUtcNow();
-        List<DatabaseBackupPolicy> candidates;
+        DateTimeOffset? afterCreatedAt = null;
+        string? afterPolicyId = null;
+        var scheduledCount = 0;
+        List<DatabaseBackupPolicy>? sqliteCandidates = null;
         if (db.Database.IsSqlite())
         {
-            candidates = (await db.DatabaseBackupPolicies
+            sqliteCandidates = (await db.DatabaseBackupPolicies
                     .Where(x => x.Enabled || x.EncryptedKeyMaterialJson != null)
                     .AsNoTracking()
                     .ToListAsync(ct))
                 .Where(x => (x.Enabled && x.NextDueAt is { } dueAt && dueAt <= now) ||
                     (x.EncryptedKeyMaterialJson != null && x.UpdatedAt <= now.AddMinutes(-15)))
-                .OrderBy(x => x.UpdatedAt)
-                .Take(50)
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Id, StringComparer.Ordinal)
                 .ToList();
         }
-        else
+
+        while (scheduledCount < candidateBatchSize)
         {
-            candidates = await db.DatabaseBackupPolicies.Where(x => (x.Enabled && x.NextDueAt != null && x.NextDueAt <= now) ||
-                    (x.EncryptedKeyMaterialJson != null && x.UpdatedAt <= now.AddMinutes(-15)))
-                .OrderBy(x => x.UpdatedAt).Take(50).AsNoTracking().ToListAsync(ct);
-        }
-        foreach (var policy in candidates)
-        {
-            var database = await db.ManagedDatabases.AsNoTracking().SingleOrDefaultAsync(x => x.Id == policy.DatabaseId && x.OrganizationId == policy.OrganizationId, ct);
-            if (database is null || await db.DatabaseOperations.AnyAsync(x => x.DatabaseId == database.Id && (x.Status == "queued" || x.Status == "running" || x.Status == "cancelling"), ct)) { continue; }
-            var environmentIds = await BackupEnvironmentIdsAsync(policy, database, ct);
-            if (await IsBackupWorkDeferredAsync(environmentIds, ct)) { continue; }
-            var backup = policy.Enabled && database.Status == "ready" && policy.NextDueAt <= now;
-            var strategy = db.Database.CreateExecutionStrategy();
-            await strategy.ExecuteAsync(async () =>
+            List<DatabaseBackupPolicy> candidates;
+            if (sqliteCandidates is not null)
             {
-                await using var transaction = await db.Database.BeginTransactionAsync(ct);
-                // Scheduling originates new work, so it pauses while maintenance holds the fence.
-                if (!(await maintenanceAuthority.CheckAsync(db, requireOpen: true, ct)).IsAdmitted)
+                var eligibleCandidates = sqliteCandidates.AsEnumerable();
+                if (afterCreatedAt is { } cursorCreatedAt && afterPolicyId is { } cursorPolicyId)
                 {
-                    await transaction.RollbackAsync(ct);
-                    return;
+                    eligibleCandidates = eligibleCandidates.Where(x =>
+                        x.CreatedAt > cursorCreatedAt ||
+                        (x.CreatedAt == cursorCreatedAt && StringComparer.Ordinal.Compare(x.Id, cursorPolicyId) > 0));
                 }
-                await LockBackupEnvironmentsAsync(environmentIds, ct);
-                if (await IsBackupWorkDeferredAsync(environmentIds, ct))
+
+                candidates = eligibleCandidates.Take(candidateBatchSize).ToList();
+            }
+            else
+            {
+                var eligibleCandidates = db.DatabaseBackupPolicies.Where(x =>
+                    (x.Enabled && x.NextDueAt != null && x.NextDueAt <= now) ||
+                    (x.EncryptedKeyMaterialJson != null && x.UpdatedAt <= now.AddMinutes(-15)));
+                if (afterCreatedAt is { } cursorCreatedAt && afterPolicyId is { } cursorPolicyId)
                 {
-                    await transaction.RollbackAsync(ct);
-                    return;
+                    eligibleCandidates = eligibleCandidates.Where(x =>
+                        x.CreatedAt > cursorCreatedAt ||
+                        (x.CreatedAt == cursorCreatedAt && x.Id.CompareTo(cursorPolicyId) > 0));
                 }
-                var claim = db.DatabaseBackupPolicies.Where(x => x.Id == policy.Id && x.Revision == policy.Revision && x.UpdatedAt == policy.UpdatedAt);
-                var count = backup
-                    ? await claim.ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.NextDueAt, now.AddMinutes(15)), ct)
-                    : await claim.ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, now), ct);
-                if (count != 0)
+
+                candidates = await eligibleCandidates
+                    .OrderBy(x => x.CreatedAt)
+                    .ThenBy(x => x.Id)
+                    .Take(candidateBatchSize)
+                    .AsNoTracking()
+                    .ToListAsync(ct);
+            }
+
+            if (candidates.Count == 0) { break; }
+
+            foreach (var policy in candidates)
+            {
+                afterCreatedAt = policy.CreatedAt;
+                afterPolicyId = policy.Id;
+                var database = await db.ManagedDatabases.AsNoTracking().SingleOrDefaultAsync(x => x.Id == policy.DatabaseId && x.OrganizationId == policy.OrganizationId, ct);
+                if (database is null || await db.DatabaseOperations.AnyAsync(x => x.DatabaseId == database.Id && (x.Status == "queued" || x.Status == "running" || x.Status == "cancelling"), ct)) { continue; }
+                var environmentIds = await BackupEnvironmentIdsAsync(policy, database, ct);
+                if (await IsBackupWorkDeferredAsync(environmentIds, ct)) { continue; }
+                var backup = policy.Enabled && database.Status == "ready" && policy.NextDueAt <= now;
+                var strategy = db.Database.CreateExecutionStrategy();
+                var scheduled = false;
+                await strategy.ExecuteAsync(async () =>
                 {
-                    db.DatabaseOperations.Add(new DatabaseOperation { Id = ids.NewId("dbop"), OrganizationId = database.OrganizationId,
-                        DatabaseId = database.Id, ServerId = database.ServerId, Kind = backup ? "backup" : "reconcile-policy",
-                        BackupPolicyId = policy.Id, ScheduledPolicyRevision = policy.Revision, ActorJson = "{}", RequestJson = "{}", CreatedAt = now, UpdatedAt = now });
-                    await db.SaveChangesAsync(ct);
-                }
-                await transaction.CommitAsync(ct);
-            });
+                    scheduled = false;
+                    await using var transaction = await db.Database.BeginTransactionAsync(ct);
+                    // Scheduling originates new work, so it pauses while maintenance holds the fence.
+                    if (!(await maintenanceAuthority.CheckAsync(db, requireOpen: true, ct)).IsAdmitted)
+                    {
+                        await transaction.RollbackAsync(ct);
+                        return;
+                    }
+                    await LockBackupEnvironmentsAsync(environmentIds, ct);
+                    if (await IsBackupWorkDeferredAsync(environmentIds, ct))
+                    {
+                        await transaction.RollbackAsync(ct);
+                        return;
+                    }
+
+                    var claim = db.DatabaseBackupPolicies.Where(x => x.Id == policy.Id && x.Revision == policy.Revision && x.UpdatedAt == policy.UpdatedAt);
+                    var count = backup
+                        ? await claim.ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, now).SetProperty(x => x.NextDueAt, now.AddMinutes(15)), ct)
+                        : await claim.ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, now), ct);
+                    if (count != 0)
+                    {
+                        db.DatabaseOperations.Add(new DatabaseOperation { Id = ids.NewId("dbop"), OrganizationId = database.OrganizationId,
+                            DatabaseId = database.Id, ServerId = database.ServerId, Kind = backup ? "backup" : "reconcile-policy",
+                            BackupPolicyId = policy.Id, ScheduledPolicyRevision = policy.Revision, ActorJson = "{}", RequestJson = "{}", CreatedAt = now, UpdatedAt = now });
+                        await db.SaveChangesAsync(ct);
+                    }
+                    await transaction.CommitAsync(ct);
+                    scheduled = count != 0;
+                });
+                if (scheduled && ++scheduledCount >= candidateBatchSize) { break; }
+            }
         }
     }
 
