@@ -4,9 +4,13 @@ internal static class EnvironmentComposeCommands
 {
     private const string AppRoot = "/opt/selfrun/apps";
 
-    public static string Build(string appSlug, string command)
+    public static string Build(string appSlug, string command) =>
+        Build(appSlug, command, AppRoot);
+
+    internal static string Build(string appSlug, string command, string appRoot)
     {
-        var appDirectory = $"{AppRoot}/{appSlug}";
+        ArgumentException.ThrowIfNullOrWhiteSpace(appRoot);
+        var appDirectory = $"{appRoot.TrimEnd('/')}/{appSlug}";
         var infraFile = $"{appDirectory}/infra.compose.json";
         var appFile = $"{appDirectory}/app.compose.json";
         var databaseAccessFile = $"{appDirectory}/compose.database-access.json";

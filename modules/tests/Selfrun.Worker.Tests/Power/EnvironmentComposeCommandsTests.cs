@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Selfrun.Worker.Tests.Pipeline;
 using Selfrun.Worker.Power;
 
@@ -6,6 +7,64 @@ namespace Selfrun.Worker.Tests.Power;
 
 public sealed class EnvironmentComposeCommandsTests
 {
+    [Fact]
+    public async Task ComposeConfigMergesAppDatabaseDependencyFromInfrastructureFile()
+    {
+        var directory = ServerHostKeyEnrollmentTests.CreateFixtureDirectory("compose-topology-");
+        try
+        {
+            var appRoot = Path.Combine(directory.FullName, "apps");
+            var appDirectory = Path.Combine(appRoot, "demo");
+            Directory.CreateDirectory(appDirectory);
+            await File.WriteAllTextAsync(Path.Combine(appDirectory, "infra.compose.json"), """
+                {
+                  "services": {
+                    "db": { "image": "postgres:16" }
+                  }
+                }
+                """);
+            await File.WriteAllTextAsync(Path.Combine(appDirectory, "app.compose.json"), """
+                {
+                  "services": {
+                    "web": {
+                      "image": "nginx:alpine",
+                      "depends_on": ["db"]
+                    }
+                  }
+                }
+                """);
+            await File.WriteAllTextAsync(Path.Combine(appDirectory, "compose.database-access.json"), """
+                {
+                  "services": {
+                    "web": {
+                      "environment": {
+                        "DATABASE_URL": "postgres://db:5432/app"
+                      }
+                    }
+                  }
+                }
+                """);
+
+            var command = EnvironmentComposeCommands.Build("demo", "compose config --format json", appRoot);
+            var result = await ExecuteComposeAsync(command);
+
+            Assert.True(result.ExitCode == 0, result.StandardError);
+            using var config = JsonDocument.Parse(result.StandardOutput);
+            var root = config.RootElement;
+            Assert.Equal("selfrun-demo", root.GetProperty("name").GetString());
+            var services = root.GetProperty("services");
+            Assert.True(services.TryGetProperty("db", out _));
+            var web = services.GetProperty("web");
+            Assert.True(web.GetProperty("depends_on").TryGetProperty("db", out _));
+            Assert.Equal("postgres://db:5432/app",
+                web.GetProperty("environment").GetProperty("DATABASE_URL").GetString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public async Task MountFailureStopsComposeStartup()
     {
@@ -157,6 +216,23 @@ public sealed class EnvironmentComposeCommandsTests
         {
             directory.Delete(recursive: true);
         }
+    }
+
+    private static async Task<CommandResult> ExecuteComposeAsync(string command)
+    {
+        var start = new ProcessStartInfo("/bin/bash")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add(command);
+        using var process = Process.Start(start)
+            ?? throw new InvalidOperationException("Could not start Bash for the Compose topology regression.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        return new CommandResult(process.ExitCode, await stdout, await stderr);
     }
 
     private sealed record CommandResult(int ExitCode, string StandardOutput, string StandardError);
