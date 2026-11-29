@@ -21,6 +21,7 @@ using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Dns;
+using Selfrun.Common.Providers.DigitalOcean;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Api.Services;
@@ -773,10 +774,11 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         var app = await admissionDb.Apps.Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
         await admissionScope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
         var plan = await admissionDb.ProviderPlans.SingleAsync(x => x.Id == app.PlanId);
+        (await admissionDb.ProviderAccounts.SingleAsync(x => x.Id == plan.ProviderAccountId)).ProviderType = CloudProvider.DigitalOcean;
         admissionDb.ServerInstances.Add(new ServerInstance
         {
             Id = "deletion_admission_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
-            ProviderAccountId = plan.ProviderAccountId, Provider = "hetzner", ProviderServerId = "server-delete",
+            ProviderAccountId = plan.ProviderAccountId, Provider = "digitalocean", ProviderServerId = "600",
             IpAddress = "192.0.2.14", Region = "nbg1", Status = "active", BootstrapStatus = "ready",
             CreatedAt = now, UpdatedAt = now
         });
@@ -795,9 +797,10 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 StateChangedAt = now, AddressMode = EnvironmentAddressModes.Dynamic
             });
         await admissionDb.SaveChangesAsync();
-        var provider = admissionScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
-        provider.DeletionStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        provider.DeletionRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new BlockingDigitalOceanDeletionHandler();
+        var provider = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+            new DigitalOceanOptions { ApiToken = "fixture" });
+        ((FakeAddressProviderAccountFactory)admissionScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>()).ProviderOverride = provider;
         await using var workerScope = _factory.Services.CreateAsyncScope();
         var workerDb = workerScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         (await workerDb.Apps.SingleAsync(x => x.Id == seed.AppId)).DeletionStatus = "queued";
@@ -808,7 +811,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             workerScope.ServiceProvider.GetRequiredService<ICloudflareDnsClient>(), NullLogger<AppDeletionProcessor>.Instance,
             accountClients: workerScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>());
         var deletion = processor.ProcessNextAsync(default);
-        await provider.DeletionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await handler.DeletionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var service = admissionScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>();
         var request = customDomain
             ? service.PrepareRetainedAddressForCustomDomainAsync(app, default)
@@ -818,7 +821,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             await Task.Delay(150);
             Assert.False(request.IsCompleted);
         }
-        finally { provider.DeletionRelease.TrySetResult(true); }
+        finally { handler.DeletionRelease.TrySetResult(true); }
         Assert.True(await deletion.WaitAsync(TimeSpan.FromSeconds(10)));
         await Assert.ThrowsAsync<EnvironmentSleepException>(() => request);
         await using var verify = _factory.Services.CreateAsyncScope();
@@ -826,7 +829,32 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.False(await verifyDb.Apps.AnyAsync(x => x.Id == seed.AppId));
         if (parentDeletion) Assert.False(await verifyDb.Applications.AnyAsync(x => x.Id == seed.ApplicationId));
         Assert.Empty(await verifyDb.EnvironmentRetainedAddresses.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
-        Assert.Equal(0, provider.RetainCalls);
+        Assert.DoesNotContain(handler.Requests, path => path.Contains("reserved_ips", StringComparison.Ordinal));
+    }
+
+    private sealed class BlockingDigitalOceanDeletionHandler : HttpMessageHandler
+    {
+        private bool _deleted;
+        public TaskCompletionSource<bool> DeletionStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> DeletionRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<string> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            if (request.Method == HttpMethod.Delete)
+            {
+                DeletionStarted.TrySetResult(true);
+                await DeletionRelease.Task.WaitAsync(ct);
+                _deleted = true;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            if (_deleted) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"droplet":{"id":600,"status":"active"}}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        }
     }
 
     [Fact]
@@ -2987,6 +3015,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public Exception? FailureBeforeDispatch { get; set; }
         public TaskCompletionSource<bool>? CreateStarted { get; set; }
         public TaskCompletionSource<bool>? CreateRelease { get; set; }
+        public IVpsProviderClient? ProviderOverride { get; set; }
 
         public override async Task<IVpsProviderClient> CreateAsync(
             string organizationId,
@@ -3001,7 +3030,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 throw FailureBeforeDispatch;
             if (!CredentialsAvailable)
                 throw new SecretStoreUnavailableException("Synthetic credential outage.");
-            return provider;
+            return ProviderOverride ?? provider;
         }
     }
 
@@ -3020,9 +3049,6 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public int AllocationCount { get; private set; }
         public int AssignmentCalls { get; private set; }
         public string? AssignedServerId { get; private set; }
-        public TaskCompletionSource<bool>? DeletionStarted { get; set; }
-        public TaskCompletionSource<bool>? DeletionRelease { get; set; }
-        private bool _serverDeleted;
 
         public Task<ProviderServerInfo?> FindServerAsync(string serverName, CancellationToken cancellationToken = default) =>
             Task.FromResult<ProviderServerInfo?>(null);
@@ -3031,16 +3057,10 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             throw new NotSupportedException();
 
         public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default) =>
-            DeletionStarted is null ? throw new NotSupportedException() :
-            Task.FromResult(new ProviderServerStatus(serverId, _serverDeleted ? "not_found" : "running", RawStatus: _serverDeleted ? "404" : "running"));
+            throw new NotSupportedException();
 
-        public async Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default)
-        {
-            if (DeletionStarted is null || DeletionRelease is null) throw new NotSupportedException();
-            DeletionStarted.TrySetResult(true);
-            await DeletionRelease.Task.WaitAsync(cancellationToken);
-            _serverDeleted = true;
-        }
+        public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
 
         public async Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default)
         {
