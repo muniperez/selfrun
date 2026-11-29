@@ -100,6 +100,12 @@ awake. A wake request joining a queued/running wake returns that operation.
 When sleep is already running, wake is durably queued behind it and returns
 `202`; when sleep is queued but the environment is still awake, the keep-awake
 request prevents that sleep from reaching provider power-off.
+Creating or manually dispatching a deployment for an asleep environment queues
+or joins a deployment-triggered wake. The deployment remains queued until the
+restore, service-health check, and required managed-DNS propagation complete.
+Permanent restore failures fail the linked deployment with
+`environment_wake_failed`; transient provider and DNS failures remain queued for
+idempotent retry.
 Sleeping or waking environments reject server-dependent operations with
 `environment_asleep` or `environment_waking` and a wake hint.
 

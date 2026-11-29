@@ -359,6 +359,20 @@ public sealed class EnvironmentSleepPolicyService(
         return AddOperation(env, "wake", actor);
     }
 
+    public async Task EnsureWakeForDeploymentAsync(
+        SelfrunApp env, ActorIdentity actor, string deploymentId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deploymentId);
+        var operation = await RequestWakeAsync(env, actor, DefaultKeepAwakeMinutes, ct);
+        if (operation is null)
+            return;
+        if (operation.DeploymentId is not null && operation.DeploymentId != deploymentId)
+            throw new EnvironmentSleepException("environment_power_busy",
+                "Another deployment already owns the environment wake operation.");
+        operation.Trigger = "deployment";
+        operation.DeploymentId = deploymentId;
+    }
+
     public static EnvironmentPowerOperationResponse ToResponse(EnvironmentPowerOperation operation) =>
         new(operation.Id, operation.Kind, operation.Status, operation.Step, operation.Trigger);
 

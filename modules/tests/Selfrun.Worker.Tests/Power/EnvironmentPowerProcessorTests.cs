@@ -146,6 +146,171 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
+    public async Task WakeRestoresServerStartsServicesAndPublishesManagedDnsBeforeCompleting()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+        var wakeProcessor = CreateWakeProcessor(fixture);
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
+        var wake = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        var server = await fixture.Db.ServerInstances.SingleAsync();
+        var runtime = await fixture.Db.RuntimeServers.SingleAsync();
+        Assert.Equal(EnvironmentPowerStates.Awake, settings.PowerState);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, wake.Status);
+        Assert.Equal("restored-server", server.ProviderServerId);
+        Assert.Equal("203.0.113.21", server.IpAddress);
+        Assert.Equal(server.ProviderServerId, runtime.ProviderServerId);
+        AssertBefore(fixture.Events, "restore_server", "start_services");
+        AssertBefore(fixture.Events, "start_services", "dns_upsert:app.example.apps.example.com");
+        AssertBefore(fixture.Events, "dns_upsert:app.example.apps.example.com", "dns_propagated:app.example.apps.example.com");
+    }
+
+    [Fact]
+    public async Task WakeReattachesRetainedAddressBeforeStartingServices()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+        var wakeProcessor = CreateWakeProcessor(fixture);
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        AssertBefore(fixture.Events, "assign_address", "start_services");
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned,
+            (await fixture.Db.EnvironmentRetainedAddresses.SingleAsync()).State);
+        Assert.Equal(EnvironmentPowerStates.Awake,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+    }
+
+    [Fact]
+    public async Task WakeRetriesDnsWithoutCreatingADuplicateRestoredServer()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+        fixture.Dns.Fail = true;
+        var wakeProcessor = CreateWakeProcessor(fixture);
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+        Assert.Equal("publish_dns",
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Step);
+        fixture.Dns.Fail = false;
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        Assert.Equal(1, fixture.Events.Count(x => x == "restore_server"));
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+    }
+
+    [Fact]
+    public async Task WakeAdoptsServerAfterRestoreResponseIsLost()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+        fixture.Provider.FailAfterRestoreCreation = true;
+        var wakeProcessor = CreateWakeProcessor(fixture);
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal("restore_pending",
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Step);
+
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        Assert.Equal(1, fixture.Events.Count(x => x == "restore_server"));
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+    }
+
+    [Fact]
+    public async Task WakeWaitsForActiveSleepToCommitBeforeRestoring()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+        var wakeProcessor = CreateWakeProcessor(fixture);
+
+        Assert.False(await wakeProcessor.ProcessNextAsync(default));
+        Assert.DoesNotContain("restore_server", fixture.Events);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.True(await wakeProcessor.ProcessNextAsync(default));
+
+        AssertBefore(fixture.Events, "delete_server", "restore_server");
+        Assert.Equal(EnvironmentPowerStates.Awake,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+    }
+
+    [Fact]
     public async Task StaleOwnerCannotAdvanceAfterSnapshotCreation()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
@@ -337,6 +502,26 @@ public sealed class EnvironmentPowerProcessorTests
             $"Expected '{before}' before '{after}'. Actual order: {string.Join(", ", events)}");
     }
 
+    private static EnvironmentWakeProcessor CreateWakeProcessor(Fixture fixture) =>
+        new(
+            fixture.Db,
+            new FakeAccountClientFactory(fixture.Provider),
+            fixture.Dns,
+            new FakeSsh(fixture.Provider.Events),
+            Options.Create(new SshDeploymentOptions { PrivateKeyContent = "synthetic-private-key" }),
+            Options.Create(new ManagedDomainOptions { Suffix = "apps.example.com", ManageDnsRecords = true }),
+            Options.Create(new EnvironmentPowerOptions
+            {
+                HeartbeatInterval = TimeSpan.FromHours(1),
+                SnapshotTimeout = TimeSpan.FromSeconds(1),
+                PollInterval = TimeSpan.FromMilliseconds(1),
+                SnapshotDeleteAttempts = 1
+            }),
+            fixture.Harness.CreateScopeFactory(),
+            TimeProvider.System,
+            NullLogger<EnvironmentWakeProcessor>.Instance,
+            MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System));
+
     private sealed class Fixture(
         WorkerSqliteTestHarness harness,
         Selfrun.Common.Data.SelfrunDbContext db,
@@ -374,7 +559,10 @@ public sealed class EnvironmentPowerProcessorTests
         public List<string> Events { get; } = [];
         public bool ServerExists { get; set; } = true;
         public bool ServerRunning { get; set; } = true;
+        public string ServerId { get; set; } = "provider-server";
+        public string ServerIp { get; set; } = "203.0.113.20";
         public bool FailSnapshotCreation { get; set; }
+        public bool FailAfterRestoreCreation { get; set; }
         public ProviderRetainedAddress? RetainedAddress { get; set; }
         public Func<Task>? AfterSnapshotCreated { get; set; }
 
@@ -389,7 +577,7 @@ public sealed class EnvironmentPowerProcessorTests
             if (!ServerExists)
                 return Task.FromResult<ProviderServerInfo?>(null);
             return Task.FromResult<ProviderServerInfo?>(new ProviderServerInfo(
-                "provider-server", name, "203.0.113.20", ServerRunning ? "running" : "off",
+                ServerId, name, ServerIp, ServerRunning ? "running" : "off",
                 Labels: new Dictionary<string, string>
                 {
                     ["managed-by"] = "selfrun",
@@ -407,7 +595,7 @@ public sealed class EnvironmentPowerProcessorTests
             if (!ServerExists)
                 throw new ProviderApiException("missing", HttpStatusCode.NotFound, Provider);
             return Task.FromResult(new ProviderServerStatus(serverId, ServerRunning ? "running" : "off",
-                "203.0.113.20", IsRunning: ServerRunning));
+                ServerIp, IsRunning: ServerRunning));
         }
 
         public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default)
@@ -467,8 +655,22 @@ public sealed class EnvironmentPowerProcessorTests
         }
 
         public Task<ProviderServerInfo> CreateServerFromSnapshotAsync(
-            CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct) =>
-            throw new NotSupportedException();
+            CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
+        {
+            Events.Add("restore_server");
+            ServerExists = true;
+            ServerRunning = true;
+            ServerId = "restored-server";
+            ServerIp = retainedAddressId is null ? "203.0.113.21" : "203.0.113.20";
+            var restored = new ProviderServerInfo(ServerId, request.Name, ServerIp, "running",
+                Labels: request.Labels);
+            if (FailAfterRestoreCreation)
+            {
+                FailAfterRestoreCreation = false;
+                throw new HttpRequestException("Synthetic lost restore response.");
+            }
+            return Task.FromResult(restored);
+        }
 
         public Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default) =>
             Task.FromResult(RetainedAddress ?? throw new InvalidOperationException("No retained address was configured."));
@@ -482,8 +684,12 @@ public sealed class EnvironmentPowerProcessorTests
             return Task.CompletedTask;
         }
 
-        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default)
+        {
+            Events.Add("assign_address");
+            ServerIp = RetainedAddress?.Ipv4Address ?? ServerIp;
+            return Task.CompletedTask;
+        }
 
         public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
@@ -509,16 +715,30 @@ public sealed class EnvironmentPowerProcessorTests
             events.Add($"dns:{hostname}");
             Deleted.Add(hostname);
             if (Fail)
-                throw new InvalidOperationException("Synthetic DNS failure.");
+                throw new HttpRequestException("Synthetic DNS failure.");
             return Task.CompletedTask;
         }
 
-        public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default)
+        {
+            if (Fail)
+                throw new HttpRequestException("Synthetic DNS failure.");
+            return AddDnsEvent($"dns_upsert:{hostname}");
+        }
 
         public Task WaitForPropagationAsync(
-            string hostname, string expectedIp, TimeSpan timeout, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            string hostname, string expectedIp, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            if (Fail)
+                throw new InvalidOperationException("Synthetic DNS failure.");
+            return AddDnsEvent($"dns_propagated:{hostname}");
+        }
+
+        private Task AddDnsEvent(string value)
+        {
+            events.Add(value);
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class FakeSsh(List<string> events) : ISshDeploymentClient

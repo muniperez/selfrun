@@ -95,7 +95,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost]
-    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, CancellationToken cancellationToken)
+    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var ownershipError = await VerifyTargetOwnershipAsync(db, request.AppId, request.ApplicationId, request.EnvironmentId, cancellationToken);
@@ -243,7 +243,10 @@ public sealed class DeploymentsController : ControllerBase
                 deploymentLifecycle.TryTransition(preparation, DeploymentStatus.Queued, "Deployment queued.");
                 deployment = preparation;
             }
+
             deployment.Domain = defaultBindings.FirstOrDefault()?.Hostname;
+            await sleepPolicy.EnsureWakeForDeploymentAsync(
+                appRecord, principal.ToActorIdentity(), deployment.Id, cancellationToken);
             // T50: API is a fast queue gateway. The deployment stays Queued and
             // selfrun-worker claims it via PostgreSQL SKIP LOCKED. No GitHub dispatch.
             var enqueue = await deploymentOrchestrator.EnqueueAsync(appRecord.Organization, appRecord, deployment, request.PostgresPassword, desiredServices, defaultBindings, cancellationToken);
@@ -280,6 +283,8 @@ public sealed class DeploymentsController : ControllerBase
         catch (DeploymentNumberExhaustedException) { return EndpointResults.DeploymentNumberExhausted(); }
         catch (ProviderCatalogException ex)
         { return EndpointResults.Problem(ex.Code, ex.Message, StatusCodes.Status400BadRequest); }
+        catch (EnvironmentSleepException ex)
+        { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }
         catch (SecretStoreUnavailableException)
         { return EndpointResults.Problem("secret_store_unavailable", "Provider credentials are temporarily unavailable.", StatusCodes.Status503ServiceUnavailable); }
         catch (DbUpdateException)
@@ -368,7 +373,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost("{deploymentNumber}/dispatch")]
-    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] ProviderCatalogService catalog, CancellationToken cancellationToken)
+    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments
@@ -419,6 +424,8 @@ public sealed class DeploymentsController : ControllerBase
             await catalog.ReserveAsync(deployment.App, deployment, cancellationToken);
             deploymentLifecycle.ResetForManualDispatch(deployment);
             deployment.Domain = defaultBindings.FirstOrDefault()?.Hostname;
+            await sleepPolicy.EnsureWakeForDeploymentAsync(
+                deployment.App, principal.ToActorIdentity(), deployment.Id, cancellationToken);
             // T50: manual re-queue for selfrun-worker. No GitHub dispatch.
             await deploymentOrchestrator.EnqueueAsync(deployment.App.Organization, deployment.App, deployment, requestedPostgresPassword: null, desiredServices, defaultBindings, cancellationToken);
             try
@@ -433,6 +440,7 @@ public sealed class DeploymentsController : ControllerBase
             return Results.Ok(deployment.ToResponse(consoleUrls.GetConsoleBaseUrl()));
         }
         try { return await ImagePublicationsController.Handle(() => imagePublications.LockedAsync(DispatchCore, cancellationToken)); }
+        catch (EnvironmentSleepException ex) { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }
         catch (ProviderCatalogException ex) { return EndpointResults.Problem(ex.Code, ex.Message, StatusCodes.Status400BadRequest); }
         catch (SecretStoreUnavailableException) { return EndpointResults.Problem("secret_store_unavailable", "Provider credentials are temporarily unavailable.", StatusCodes.Status503ServiceUnavailable); }
     }

@@ -254,6 +254,62 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DeploymentOfAsleepEnvironmentQueuesWakeBeforeDeploymentClaim()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_deploy_asleep", "app_deploy_asleep", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId,
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                PowerState = EnvironmentPowerStates.Asleep,
+                StateChangedAt = now
+            });
+            db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+            {
+                Id = "snapshot-sleep-deploy",
+                EnvironmentId = seed.AppId,
+                OrganizationId = seed.OrganizationId,
+                Provider = "hetzner",
+                ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderImageId = "synthetic-image",
+                Region = "nbg1",
+                Sku = "cx22",
+                ServerName = "selfrun-test-server",
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                Status = EnvironmentSnapshotStatuses.Current,
+                CreatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var service = new DeploymentServiceRequest("web", "nginx:latest", 80, true, "/", "/");
+        var response = await client.PostAsJsonAsync("/api/deployments",
+            new CreateDeploymentRequest(seed.AppId, "sqlite", null, [service]));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var deploymentId = payload.RootElement.GetProperty("id").GetString();
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var deployment = await verifyDb.Deployments.SingleAsync(x => x.Id == deploymentId);
+        var wake = await verifyDb.EnvironmentPowerOperations.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(DeploymentStatus.Queued, deployment.Status);
+        Assert.Equal("wake", wake.Kind);
+        Assert.Equal("deployment", wake.Trigger);
+        Assert.Equal(deployment.Id, wake.DeploymentId);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, wake.Status);
+    }
+
+    [Fact]
     public async Task WakeDuringSleepQueuesWakeBehindTheActiveSleepOperation()
     {
         var seed = await SeedAsync("org_wake_during_sleep", "app_wake_during_sleep", DateTimeOffset.UtcNow);

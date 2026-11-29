@@ -245,6 +245,7 @@ builder.Services.AddHostedService<Selfrun.Worker.Databases.DatabaseOperationWork
 builder.Services.Configure<Selfrun.Worker.Power.EnvironmentPowerOptions>(
     builder.Configuration.GetSection(Selfrun.Worker.Power.EnvironmentPowerOptions.SectionName));
 builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentPowerProcessor>();
+builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentWakeProcessor>();
 
 // Maintenance authority: every claim loop validates this process's epoch/host before claiming work.
 builder.Services.AddSelfrunMaintenanceParticipant(builder.Configuration, "worker");
