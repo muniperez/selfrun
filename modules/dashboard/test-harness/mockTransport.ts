@@ -105,8 +105,10 @@ export function installMockTransport() {
       lastHttpRequestAt: null,
       keepAwakeUntil: null,
       sleepsAt: asleep ? null : new Date(Date.now() + 100 * 60_000).toISOString(),
-      eligible: true,
-      ineligibleReason: null,
+      policyEligible: true,
+      policyIneligibleReason: null,
+      manualSleepReady: true,
+      manualSleepIneligibleReason: null,
       addressMode: retained ? "retained" : "dynamic",
       retainedAddress: retained
         ? { ipv4: "203.0.113.20", state: "assigned", previousIpv4: "203.0.113.10" }

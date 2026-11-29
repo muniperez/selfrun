@@ -125,28 +125,20 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
-    public async Task DigitalOceanRetentionCreatesAssignsAndPollsReservedIpAction()
+    public async Task DigitalOceanRetentionCreatesReservedIpAlreadyAssignedToDroplet()
     {
         _handler.QueueJsonResponse("""{"reserved_ips":[],"meta":{"total":0}}""");
         _handler.QueueJsonResponse("""{"droplet":{"id":600,"region":{"slug":"nyc1"}}}""");
-        _handler.QueueJsonResponse("""{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":null}}""", HttpStatusCode.Created);
-        _handler.QueueJsonResponse("""{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":null}}""");
-        _handler.QueueJsonResponse("""{"action":{"id":8,"status":"in-progress","resource_id":600}}""", HttpStatusCode.Accepted);
-        _handler.QueueJsonResponse("""{"action":{"id":8,"status":"completed","resource_id":600}}""");
-        _handler.QueueJsonResponse("""{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":600}}}""");
+        _handler.QueueJsonResponse("""{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":600}}}""", HttpStatusCode.Created);
 
         var address = await CreateDigitalOceanClient().RetainServerAddressAsync("600");
 
         Assert.Equal(new ProviderRetainedAddress("203.0.113.60", "203.0.113.60", "nyc1"), address);
         Assert.Equal(
-            ["GET", "GET", "POST", "GET", "POST", "GET", "GET"],
+            ["GET", "GET", "POST"],
             _handler.RecordedRequests.Select(x => x.Method.Method));
         using var create = JsonDocument.Parse(_handler.RecordedRequests[2].Body!);
-        Assert.Equal("nyc1", create.RootElement.GetProperty("region").GetString());
-        using var action = JsonDocument.Parse(_handler.RecordedRequests[4].Body!);
-        Assert.Equal("assign", action.RootElement.GetProperty("type").GetString());
-        Assert.Equal(600, action.RootElement.GetProperty("droplet_id").GetInt64());
-        Assert.EndsWith("/reserved_ips/203.0.113.60/actions/8", _handler.RecordedRequests[5].Uri);
+        Assert.Equal(600, create.RootElement.GetProperty("droplet_id").GetInt64());
     }
 
     [Fact]
@@ -264,6 +256,41 @@ public class RetainedAddressProviderTests
 
         Assert.Equal(3, handler.RecordedRequests.Count);
         Assert.Equal(HttpMethod.Post, handler.RecordedRequests[2].Method);
+    }
+
+    [Fact]
+    public async Task VultrAmbiguousConversionResponseIsRecoverableWithoutSecondAllocation()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"instance":{"id":"instance-14","main_ip":"192.0.2.14","status":"active"}}""");
+        handler.QueueJsonResponse("""{"reserved_ips":[],"meta":{"links":{"next":""}}}""");
+        handler.QueueJsonResponse("""{"reserved_ip":null}""", HttpStatusCode.Created);
+        handler.QueueJsonResponse("""{"instance":{"id":"instance-14","main_ip":"192.0.2.14","status":"active"}}""");
+        handler.QueueJsonResponse("""{"reserved_ips":[{"id":"reserved-14","region":"ewr","ip_type":"v4","subnet":"192.0.2.14","instance_id":"instance-14"}],"meta":{"links":{"next":""}}}""");
+
+        var client = CreateRetryingVultrClient(handler);
+        await Assert.ThrowsAsync<ProviderApiException>(() => client.RetainServerAddressAsync("instance-14"));
+        var recovered = await client.RetainServerAddressAsync("instance-14");
+
+        Assert.Equal(new ProviderRetainedAddress("reserved-14", "192.0.2.14", "ewr"), recovered);
+        Assert.Equal(1, handler.RecordedRequests.Count(x => x.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task DigitalOceanAmbiguousCreationResponseIsRecoverableWithoutSecondAllocation()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"reserved_ips":[],"meta":{"total":0}}""");
+        handler.QueueJsonResponse("""{"droplet":{"id":600,"region":{"slug":"nyc1"}}}""");
+        handler.QueueJsonResponse("""{"reserved_ip":null}""", HttpStatusCode.Created);
+        handler.QueueJsonResponse("""{"reserved_ips":[{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":600}}],"meta":{"total":1}}""");
+
+        var client = CreateRetryingDigitalOceanClient(handler);
+        await Assert.ThrowsAsync<ProviderApiException>(() => client.RetainServerAddressAsync("600"));
+        var recovered = await client.RetainServerAddressAsync("600");
+
+        Assert.Equal(new ProviderRetainedAddress("203.0.113.60", "203.0.113.60", "nyc1"), recovered);
+        Assert.Equal(1, handler.RecordedRequests.Count(x => x.Method == HttpMethod.Post));
     }
 
     [Fact]

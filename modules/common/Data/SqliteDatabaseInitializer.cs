@@ -19,6 +19,7 @@ public static class SqliteDatabaseInitializer
         await reference.OpenAsync(cancellationToken);
         await ExecuteAsync(reference, null, script, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
+        var recoveryPrerequisite = await ReadRecoveryPrerequisiteAsync(script, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
         var beforeRetry = await ReadSchemaWithoutColumnsAsync(script,
             [("apps", "deletion_next_attempt_at")], cancellationToken);
@@ -56,20 +57,34 @@ public static class SqliteDatabaseInitializer
                     connection, transaction, db.Database.GetMigrations(), cancellationToken);
                 actual.Remove(history);
             }
+            var releasedRuntime = SqliteHistoricalUpgrade.IsReleasedRuntimeSchema(actual);
+            var workspace = actual.Where(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject).ToList();
+            if (workspace.Count > 0)
+            {
+                if (!SqliteHistoricalUpgrade.IsReleasedWorkspaceSchema(workspace))
+                    throw new InvalidOperationException("SQLite workspace schema is unrecognized; refusing to change existing data.");
+                await SqliteHistoricalUpgrade.EnsureWorkspacesRetiredAsync(connection, transaction, cancellationToken);
+                actual.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
+            }
             if (actual.Count == 0)
             {
-                if (hasAppliedMigrations)
-                    throw new InvalidOperationException("SQLite migration history has no matching schema; refusing to change existing data.");
+                if (hasAppliedMigrations || workspace.Count > 0)
+                    throw new InvalidOperationException("SQLite migration history or workspace tables have no matching schema; refusing to change existing data.");
                 await ExecuteAsync(connection, transaction, script, cancellationToken);
             }
             else if (!actual.SequenceEqual(expected))
             {
-                if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                if (releasedRuntime)
+                    await SqliteHistoricalUpgrade.UpgradeReleasedAsync(
+                        connection, transaction, reference, expected, cancellationToken);
+                else if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
                     actual.SequenceEqual(beforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
                         connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
-                         actual.SequenceEqual(beforeRetryAndRecovery) || actual.SequenceEqual(beforeRetry))
+                         SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual) ||
+                         actual.SequenceEqual(beforeRetryAndRecovery) || actual.SequenceEqual(beforeRetry) ||
+                         actual.SequenceEqual(recoveryPrerequisite))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
@@ -80,10 +95,12 @@ public static class SqliteDatabaseInitializer
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
                         "immediately before environment power persistence, the SQLite runtime schema immediately before " +
                         "AppDeletionRetryScheduling (including before retained-address recovery metadata), the exact SQLite " +
-                        "runtime schema from coordinator base 85f1932, and the Selfrun SQLite schema based on source feb8073.");
+                        "runtime schemas from the tagged workspace-bearing release, coordinator base 85f1932 and the " +
+                        "integrated deletion/recovery predecessors, and the Selfrun SQLite schema based on source feb8073.");
 
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
+                upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
                 if (!upgraded.SequenceEqual(expected))
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
@@ -189,6 +206,20 @@ public static class SqliteDatabaseInitializer
         while (await reader.ReadAsync(cancellationToken))
             schema.Add(new(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
         return schema;
+    }
+
+    private static async Task<List<SchemaObject>> ReadRecoveryPrerequisiteAsync(
+        string currentSchemaScript, CancellationToken cancellationToken)
+    {
+        await using var previous = new SqliteConnection("Data Source=:memory:");
+        await previous.OpenAsync(cancellationToken);
+        await ExecuteAsync(previous, null, currentSchemaScript, cancellationToken);
+        await ExecuteAsync(previous, null, """
+            ALTER TABLE environment_retained_addresses DROP COLUMN allocation_intent_id;
+            ALTER TABLE environment_retained_addresses DROP COLUMN last_error_code;
+            ALTER TABLE environment_retained_addresses DROP COLUMN last_error_message;
+            """, cancellationToken);
+        return await ReadSchemaAsync(previous, null, cancellationToken);
     }
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);

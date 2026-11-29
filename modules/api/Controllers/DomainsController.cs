@@ -200,11 +200,25 @@ public sealed class DomainsController : ControllerBase
         {
             try
             {
+                var bindingEntry = db.Entry(result.Binding);
+                var bindingState = bindingEntry.State;
+                // Retained-address saves must not flush the new domain before its locked transaction.
+                bindingEntry.State = EntityState.Detached;
+                try
+                {
+                    await sleepPolicy.PrepareRetainedAddressForCustomDomainAsync(app, cancellationToken);
+                }
+                finally
+                {
+                    bindingEntry.State = bindingState;
+                }
+
                 await preparations.LockedAsync(app.Id, async () =>
                 {
                     await db.Entry(app).ReloadAsync(cancellationToken);
                     await sleepPolicy.EnsureAwakeAsync(app.Id, cancellationToken);
-                    await sleepPolicy.EnsureRetainedAddressForCustomDomainAsync(app, cancellationToken);
+                    await domains.EnsureCustomBindingOwnershipAsync(app, result.Binding, cancellationToken);
+                    await sleepPolicy.ApplyRetainedAddressForCustomDomainAsync(app.Id, cancellationToken);
                     var retained = await db.EnvironmentRetainedAddresses.AsNoTracking()
                         .SingleOrDefaultAsync(x => x.EnvironmentId == app.Id &&
                             x.State != EnvironmentRetainedAddressStates.Released, cancellationToken);
@@ -217,6 +231,10 @@ public sealed class DomainsController : ControllerBase
             catch (EnvironmentSleepException ex)
             {
                 return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+            }
+            catch (DomainBindingConflictException ex)
+            {
+                return EndpointResults.Conflict(ex.Code, ex.Message);
             }
             catch (DbUpdateException)
             {

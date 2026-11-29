@@ -746,6 +746,8 @@ public sealed class EnvironmentWakeProcessor(
             (address is null || address.ProviderAccountId != account.Id ||
              !string.Equals(address.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("The retained address is not owned by the snapshot provider account.");
+        if (address?.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal) == true)
+            throw new InvalidOperationException("The retained-address allocation requires provider reconciliation.");
         if (settings.AddressMode is not (EnvironmentAddressModes.Dynamic or EnvironmentAddressModes.Retained) ||
             snapshot.AddressMode != settings.AddressMode ||
             snapshot.ServerName != ManagedServerName.ForApp(organization.Slug, app.Slug))

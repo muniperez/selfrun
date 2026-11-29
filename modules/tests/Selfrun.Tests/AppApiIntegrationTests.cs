@@ -1,3 +1,5 @@
+extern alias WorkerAssembly;
+
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -7,17 +9,24 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 using Selfrun.Api.Auth;
 using Selfrun.Common.Data;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
+using Selfrun.Common.Providers.Dns;
+using Selfrun.Common.Providers.DigitalOcean;
 using Selfrun.Common.Providers.Extensibility;
+using Selfrun.Common.Providers.Models;
 using Selfrun.Api.Services;
 using Selfrun.Common.Services;
+using AppDeletionProcessor = WorkerAssembly::Selfrun.Worker.Deletion.AppDeletionProcessor;
 
 namespace Selfrun.Tests;
 
@@ -168,6 +177,20 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow
             });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_address_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-address",
+                IpAddress = "192.0.2.10",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
             await db.SaveChangesAsync();
         }
 
@@ -180,25 +203,1605 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal("retained", retained.Sleep!.AddressMode);
         Assert.Null(retained.Sleep.RetainedAddress);
         Assert.Null(retained.Sleep.Policy.SleepAfterMinutes);
+        Assert.True(retained.Sleep.PolicyEligible);
+        Assert.Null(retained.Sleep.PolicyIneligibleReason);
+        Assert.False(retained.Sleep.ManualSleepReady);
+        Assert.Contains("retained address", retained.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        await using (var capabilityScope = _factory.Services.CreateAsyncScope())
+        {
+            Assert.IsType<SnapshotTestProviderRegistry>(
+                capabilityScope.ServiceProvider.GetRequiredService<IVpsProviderRegistry>()).SupportsSnapshots = false;
+        }
+        var unsupported = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(unsupported.Sleep!.PolicyEligible);
+        Assert.Contains("snapshots", unsupported.Sleep.PolicyIneligibleReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.False(unsupported.Sleep.ManualSleepReady);
+        var unsupportedEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.Conflict, unsupportedEnable.StatusCode);
+
+        await using (var capabilityScope = _factory.Services.CreateAsyncScope())
+        {
+            Assert.IsType<SnapshotTestProviderRegistry>(
+                capabilityScope.ServiceProvider.GetRequiredService<IVpsProviderRegistry>()).SupportsSnapshots = true;
+            var db = capabilityScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var key = await db.ApiKeys.SingleAsync(x => x.OrganizationId == seed.OrganizationId);
+            key.ScopesJson = JsonSerializer.Serialize(new[] { ApiKeyScopes.AppsRead, ApiKeyScopes.DeploymentsCreate });
+            await db.SaveChangesAsync();
+        }
+        var unauthorizedEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.Forbidden, unauthorizedEnable.StatusCode);
+        await using (var authorizationScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = authorizationScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var key = await db.ApiKeys.SingleAsync(x => x.OrganizationId == seed.OrganizationId);
+            key.ScopesJson = JsonSerializer.Serialize(new[]
+            {
+                ApiKeyScopes.AppsRead, ApiKeyScopes.AppsWrite, ApiKeyScopes.DeploymentsCreate, ApiKeyScopes.DeploymentsRead
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var customEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            name = "bad name",
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.BadRequest, customEnable.StatusCode);
+        foreach (var (invalid, errorCode) in new (object Request, string ErrorCode)[]
+        {
+            (new { database = "unsupported", sleep = new { policy = new { enabled = true, revision = 0 } } }, "database_invalid"),
+            (new { plan = "missing-plan", sleep = new { policy = new { enabled = true, revision = 0 } } }, "plan_not_found"),
+            (new { sshAccess = new { mode = "invalid", expectedRevision = 0 }, sleep = new { policy = new { enabled = true, revision = 0 } } }, "ssh_selection_locked")
+        })
+        {
+            using var invalidResponse = await client.PatchAsync(url, JsonContent.Create(invalid));
+            Assert.False(invalidResponse.IsSuccessStatusCode);
+            Assert.Equal(errorCode, (await invalidResponse.Content.ReadFromJsonAsync<ErrorResponse>())!.Error.Code);
+        }
+        await using (var rejectedEnableScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = rejectedEnableScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            Assert.Empty(await db.EnvironmentRetainedAddresses.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            Assert.Equal(0, rejectedEnableScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+        }
+        customEnable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.True(customEnable.StatusCode == HttpStatusCode.OK, await customEnable.Content.ReadAsStringAsync());
+        var enabledRetained = (await customEnable.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
+        Assert.Equal(120, enabledRetained.Sleep!.Policy.SleepAfterMinutes);
+        Assert.Equal("retained", enabledRetained.Sleep.AddressMode);
+        Assert.NotNull(enabledRetained.Sleep.RetainedAddress);
+        Assert.Equal("203.0.113.60", enabledRetained.Sleep.RetainedAddress!.Ipv4);
+        Assert.Equal("assigned", enabledRetained.Sleep.RetainedAddress.State);
+        Assert.True(enabledRetained.Sleep.ManualSleepReady);
+        Assert.Null(enabledRetained.Sleep.ManualSleepIneligibleReason);
+
+        await using (var reservationVerifyScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = reservationVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal(120, settings.SleepAfterMinutes);
+            Assert.Equal(1, settings.Revision);
+            Assert.Equal(EnvironmentAddressModes.Retained, settings.AddressMode);
+            var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal("203.0.113.60", address.Ipv4);
+            Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+            var server = await db.ServerInstances.SingleAsync(x => x.AppId == seed.AppId && x.Status == "active");
+            Assert.Equal("203.0.113.60", server.IpAddress);
+        }
+
+        string? allocationIntentBeforePolicyEdit;
+        await using (var sleepingScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = sleepingScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            settings.PowerState = EnvironmentPowerStates.Asleep;
+            var server = await db.ServerInstances.SingleAsync(x => x.AppId == seed.AppId && x.Status == "active");
+            server.Status = "retired";
+            var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            address.State = EnvironmentRetainedAddressStates.Unassigned;
+            allocationIntentBeforePolicyEdit = address.AllocationIntentId;
+            await db.SaveChangesAsync();
+        }
+        int retainCallsBeforePolicyEdit;
+        int assignmentCallsBeforePolicyEdit;
+        int allocationsBeforePolicyEdit;
+        await using (var providerScope = _factory.Services.CreateAsyncScope())
+        {
+            var provider = providerScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            retainCallsBeforePolicyEdit = provider.RetainCalls;
+            assignmentCallsBeforePolicyEdit = provider.AssignmentCalls;
+            allocationsBeforePolicyEdit = provider.AllocationCount;
+        }
+        using var policyOnlyEdit = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { httpTrafficIsActivity = false, revision = 1 } }
+        }));
+        Assert.True(policyOnlyEdit.StatusCode == HttpStatusCode.OK, await policyOnlyEdit.Content.ReadAsStringAsync());
+        var asleepAfterPolicyEdit = (await policyOnlyEdit.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
+        Assert.Equal(EnvironmentPowerStates.Asleep, asleepAfterPolicyEdit.Sleep!.State);
+        Assert.Equal(120, asleepAfterPolicyEdit.Sleep.Policy.SleepAfterMinutes);
+        Assert.False(asleepAfterPolicyEdit.Sleep.Policy.HttpTrafficIsActivity);
+        Assert.Equal(2, asleepAfterPolicyEdit.Sleep.Policy.Revision);
+        await using (var policyEditVerifyScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = policyEditVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, address.State);
+            Assert.Equal($"provider_{seed.OrganizationId}_Hetzner", address.ProviderAccountId);
+            Assert.Equal("provider-address-1", address.ProviderAddressId);
+            Assert.Equal("203.0.113.60", address.Ipv4);
+            Assert.Equal("nbg1", address.Region);
+            Assert.Equal("nbg1-dc3", address.Datacenter);
+            Assert.False(string.IsNullOrWhiteSpace(allocationIntentBeforePolicyEdit));
+            Assert.Equal(allocationIntentBeforePolicyEdit, address.AllocationIntentId);
+            var provider = policyEditVerifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            Assert.Equal(retainCallsBeforePolicyEdit, provider.RetainCalls);
+            Assert.Equal(assignmentCallsBeforePolicyEdit, provider.AssignmentCalls);
+            Assert.Equal(allocationsBeforePolicyEdit, provider.AllocationCount);
+            Assert.Equal("retired",
+                (await db.ServerInstances.SingleAsync(x => x.Id == "sleep_address_server")).Status);
+            Assert.DoesNotContain(await db.ServerInstances.Where(x => x.AppId == seed.AppId).ToListAsync(),
+                server => server.Status == "active");
+        }
+
+    }
+
+    [Fact]
+    public async Task SleepEnableWithNewPlanUsesProposedPlan()
+    {
+        var seed = await SeedAsync("org_sleep_new_plan", "app_sleep_new_plan", DateTimeOffset.UtcNow);
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        using var response = await client.PatchAsync(
+            $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}",
+            JsonContent.Create(new { plan = "p0", sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.NotNull((await db.Apps.SingleAsync(x => x.Id == seed.AppId)).PlanId);
+        Assert.Equal(120, (await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+    }
+
+    [Fact]
+    public async Task SleepEnableRepairsDnsAfterInterruptedAssignedCheckpoint()
+    {
+        await _factory!.DisposeAsync();
+        await using var sharedDatabase = new SqliteConnection(
+            $"Data Source=dns-fence-{Guid.NewGuid():N};Mode=Memory;Cache=Shared");
+        await sharedDatabase.OpenAsync();
+        _factory = new AppApiFactory(sharedDatabase, independentConnections: true);
+        _factory.CreateClient().Dispose();
+        await using (var setup = _factory.Services.CreateAsyncScope())
+            await setup.ServiceProvider.GetRequiredService<SelfrunDbContext>().Database.EnsureCreatedAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_interrupted", "app_sleep_interrupted", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_interrupted_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderServerId = "server-interrupted", IpAddress = "203.0.113.60",
+                Region = "nbg1", Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+            {
+                Id = "sleep_interrupted_address", EnvironmentId = seed.AppId, OrganizationId = seed.OrganizationId,
+                Provider = "hetzner", ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderAddressId = "provider-address-1", Ipv4 = "203.0.113.60",
+                PreviousIpv4 = "192.0.2.11", Region = "nbg1",
+                State = EnvironmentRetainedAddressStates.Assigned, AllocationIntentId = "interrupted-intent", CreatedAt = now
+            });
+            foreach (var (id, host) in new[] { ("custom", "interrupt.example.test"), ("managed", "interrupt.app.muni.dev") })
+                db.Domains.Add(new Domain
+                {
+                    Id = $"sleep_interrupted_{id}", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                    ServiceName = "web", Hostname = host,
+                    Kind = id == "managed" ? DomainBindingService.KindSelfrunSubdomain : DomainBindingService.KindCustomDomain,
+                    DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                    SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                    TargetIp = "192.0.2.11", CreatedAt = now, UpdatedAt = now
+                });
+            await db.SaveChangesAsync();
+            var dns = scope.ServiceProvider.GetRequiredService<FakeSleepDns>();
+            dns.Records["interrupt.app.muni.dev"] = "192.0.2.11";
+            dns.UpsertStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            dns.UpsertRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var patch = client.PatchAsync(
+            $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}",
+            JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        await using var pending = _factory.Services.CreateAsyncScope();
+        Task<bool>? disabling = null;
+        {
+            var dns = pending.ServiceProvider.GetRequiredService<FakeSleepDns>();
+            try
+            {
+                await dns.UpsertStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var db = pending.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+                Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, address.State);
+                Assert.Equal("provider-address-1", address.ProviderAddressId);
+                Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                disabling = Task.Run(() =>
+                {
+                    started.SetResult();
+                    return pending.ServiceProvider.GetRequiredService<DeploymentPreparationService>().LockedAsync(
+                        seed.AppId, async () =>
+                    {
+                        (await db.Domains.SingleAsync(x => x.Id == "sleep_interrupted_managed")).Status =
+                            DomainBindingService.StatusDisabled;
+                        return true;
+                    }, CancellationToken.None);
+                });
+                await started.Task;
+                await Task.WhenAny(disabling, Task.Delay(150));
+                Assert.False(disabling.IsCompleted);
+            }
+            finally
+            {
+                dns.UpsertRelease!.TrySetResult(true);
+            }
+        }
+        using var response = await patch;
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        Assert.True(await disabling!.WaitAsync(TimeSpan.FromSeconds(10)));
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.Equal("203.0.113.60", verify.ServiceProvider.GetRequiredService<FakeSleepDns>().Records["interrupt.app.muni.dev"]);
+        Assert.Equal("203.0.113.60", (await verifyDb.Domains.SingleAsync(x => x.Id == "sleep_interrupted_managed")).TargetIp);
+        Assert.Equal(DomainBindingService.StatusDisabled, (await verifyDb.Domains.SingleAsync(x => x.Id == "sleep_interrupted_managed")).Status);
+        Assert.Equal(120, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+        Assert.Equal(0, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+    }
+
+    [Fact]
+    public async Task SleepEnableDoesNotRepointManagedDnsDisabledDuringAllocation()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_dns_race", "app_sleep_dns_race", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "dns_race_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderServerId = "dns-race-server", IpAddress = "192.0.2.11",
+                Region = "nbg1", Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            foreach (var (id, host, kind) in new[]
+            {
+                ("dns_race_custom", "dns-race.example.test", DomainBindingService.KindCustomDomain),
+                ("dns_race_managed", "dns-race.app.muni.dev", DomainBindingService.KindSelfrunSubdomain)
+            })
+                db.Domains.Add(new Domain
+                {
+                    Id = id, OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                    ServiceName = "web", Hostname = host, Kind = kind,
+                    DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                    SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                    TargetIp = "192.0.2.11", CreatedAt = now, UpdatedAt = now
+                });
+            await db.SaveChangesAsync();
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            provider.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var patch = client.PatchAsync(
+            $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}",
+            JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            try
+            {
+                await provider.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                (await db.Domains.SingleAsync(x => x.Id == "dns_race_managed")).Status = DomainBindingService.StatusDisabled;
+                await db.SaveChangesAsync();
+            }
+            finally
+            {
+                provider.AllocationRelease!.TrySetResult(true);
+            }
+        }
+
+        using var response = await patch;
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.Equal(0, verify.ServiceProvider.GetRequiredService<FakeSleepDns>().UpsertCalls);
+        Assert.Equal(DomainBindingService.StatusDisabled, (await verifyDb.Domains.SingleAsync(x => x.Id == "dns_race_managed")).Status);
+        var retained = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal("provider-address-1", retained.ProviderAddressId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Failed, retained.State);
+        Assert.Empty(await verifyDb.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+    }
+
+    [Fact]
+    public async Task SleepEnableReusesAnUnassignedRetainedAddressWithARealProviderId()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_existing_address", "app_sleep_existing_address", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            var server = new ServerInstance
+            {
+                Id = "sleep_existing_address_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-existing-address",
+                IpAddress = "192.0.2.13",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+            db.ServerInstances.Add(server);
+            db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+            {
+                Id = "sleep_existing_address",
+                EnvironmentId = seed.AppId,
+                OrganizationId = seed.OrganizationId,
+                Provider = "hetzner",
+                ProviderAccountId = (await db.ProviderAccounts.SingleAsync(x =>
+                    x.OrganizationId == seed.OrganizationId && x.ProviderType == CloudProvider.Hetzner)).Id,
+                ProviderAddressId = "provider-address-existing",
+                Ipv4 = "203.0.113.62",
+                Region = "nbg1",
+                State = EnvironmentRetainedAddressStates.Unassigned,
+                CreatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_existing_address_domain",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "existing-address.example.test",
+                Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        using var response = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var address = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+        Assert.Equal("provider-address-existing", address.ProviderAddressId);
+        Assert.Equal("203.0.113.62", address.Ipv4);
+        var assignedServer = await verifyDb.ServerInstances.SingleAsync(x => x.AppId == seed.AppId);
+        Assert.Equal("203.0.113.62", assignedServer.IpAddress);
+        var provider = verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        Assert.Equal(0, provider.AllocationCount);
+        Assert.Equal(0, provider.RetainCalls);
+        Assert.Equal(1, provider.AssignmentCalls);
+    }
+
+    [Fact]
+    public async Task ConcurrentFirstSleepEnablesShareOneRetainedAddressAllocationIntent()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_concurrent_address", "app_sleep_concurrent_address", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_concurrent_address_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-concurrent-address",
+                IpAddress = "192.0.2.14",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_concurrent_address_domain",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "concurrent-address.example.test",
+                Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            provider.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        await using var firstScope = _factory!.Services.CreateAsyncScope();
+        await using var secondScope = _factory.Services.CreateAsyncScope();
+        var firstDb = firstScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var secondDb = secondScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var firstEnvironment = await firstDb.Apps.Include(x => x.SelectedPlan).ThenInclude(x => x!.ProviderAccount)
+            .Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        var secondEnvironment = await secondDb.Apps.Include(x => x.SelectedPlan).ThenInclude(x => x!.ProviderAccount)
+            .Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        var firstPolicy = new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0));
+        var secondPolicy = new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0));
+        var firstRequest = firstScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>()
+            .PreparePolicyPatchAsync(firstEnvironment, firstPolicy, CancellationToken.None);
+        var allocationProvider = firstScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        await allocationProvider.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var secondRequest = secondScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>()
+            .PreparePolicyPatchAsync(secondEnvironment, secondPolicy, CancellationToken.None);
+        await Task.Delay(150);
+        Assert.Equal(1, allocationProvider.RetainCalls);
+        allocationProvider.AllocationRelease!.TrySetResult(true);
+        await Task.WhenAll(firstRequest, secondRequest);
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var address = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+        Assert.Equal("provider-address-1", address.ProviderAddressId);
+        Assert.Equal(1, verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+        Assert.Equal(1, verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().RetainCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task StaleReservationAdmissionCannotAllocateAfterDeletion(bool parentDeletion, bool customDomain)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_stale_reservation", "app_stale_reservation", now);
+        await using var scope = _factory!.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var app = await db.Apps.Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "stale_reservation_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            Provider = "hetzner", ProviderServerId = "server-stale", IpAddress = "192.0.2.14", Region = "nbg1",
+            Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+        });
+        db.Domains.Add(new Domain
+        {
+            Id = "stale_reservation_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            ServiceName = "web", Hostname = "stale.example.test", Kind = DomainBindingService.KindCustomDomain,
+            DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+            SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+            CreatedAt = now, UpdatedAt = now
+        });
+        if (customDomain)
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, PowerState = EnvironmentPowerStates.Awake,
+                StateChangedAt = now, AddressMode = EnvironmentAddressModes.Dynamic
+            });
+        await db.SaveChangesAsync();
+        await using var otherScope = _factory.Services.CreateAsyncScope();
+        var otherDb = otherScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var held = await RetainedAddressAdmissionLock.AcquireAsync(otherDb, app.Id, default);
+        var service = scope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>();
+        var request = customDomain
+            ? service.PrepareRetainedAddressForCustomDomainAsync(app, default)
+            : service.PreparePolicyPatchAsync(app, new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0)), default);
+        if (parentDeletion)
+            (await otherDb.Applications.SingleAsync(x => x.Id == seed.ApplicationId)).DeletionStatus = "queued";
+        else
+            (await otherDb.Apps.SingleAsync(x => x.Id == seed.AppId)).DeletionStatus = "queued";
+        await otherDb.SaveChangesAsync();
+        await held.DisposeAsync();
+        await Assert.ThrowsAsync<EnvironmentSleepException>(() => request);
+        await using var fresh = _factory.Services.CreateAsyncScope();
+        Assert.Empty(await fresh.ServiceProvider.GetRequiredService<SelfrunDbContext>().EnvironmentRetainedAddresses
+            .Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+        Assert.Equal(0, fresh.ServiceProvider.GetRequiredService<FakeAddressProvider>().RetainCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task DeletionCompletesBeforeWaitingReservationCanDispatch(bool customDomain, bool parentDeletion)
+    {
+        await _factory!.DisposeAsync();
+        await using var sharedDatabase = new SqliteConnection($"Data Source=deletion-admission-{Guid.NewGuid():N};Mode=Memory;Cache=Shared");
+        await sharedDatabase.OpenAsync();
+        _factory = new AppApiFactory(sharedDatabase, independentConnections: true);
+        _factory.CreateClient().Dispose();
+        await using (var setup = _factory.Services.CreateAsyncScope())
+            await setup.ServiceProvider.GetRequiredService<SelfrunDbContext>().Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_deletion_admission", "app_deletion_admission", now);
+        await using var admissionScope = _factory.Services.CreateAsyncScope();
+        var admissionDb = admissionScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var app = await admissionDb.Apps.Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        await admissionScope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+        var plan = await admissionDb.ProviderPlans.SingleAsync(x => x.Id == app.PlanId);
+        (await admissionDb.ProviderAccounts.SingleAsync(x => x.Id == plan.ProviderAccountId)).ProviderType = CloudProvider.DigitalOcean;
+        admissionDb.ServerInstances.Add(new ServerInstance
+        {
+            Id = "deletion_admission_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            ProviderAccountId = plan.ProviderAccountId, Provider = "digitalocean", ProviderServerId = "600",
+            IpAddress = "192.0.2.14", Region = "nbg1", Status = "active", BootstrapStatus = "ready",
+            CreatedAt = now, UpdatedAt = now
+        });
+        admissionDb.Domains.Add(new Domain
+        {
+            Id = "deletion_admission_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+            ServiceName = "web", Hostname = "deletion-admission.example.test", Kind = DomainBindingService.KindCustomDomain,
+            DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+            SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+            CreatedAt = now, UpdatedAt = now
+        });
+        if (customDomain)
+            admissionDb.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, PowerState = EnvironmentPowerStates.Awake,
+                StateChangedAt = now, AddressMode = EnvironmentAddressModes.Dynamic
+            });
+        await admissionDb.SaveChangesAsync();
+        var handler = new BlockingDigitalOceanDeletionHandler();
+        var provider = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+            new DigitalOceanOptions { ApiToken = "fixture" });
+        ((FakeAddressProviderAccountFactory)admissionScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>()).ProviderOverride = provider;
+        await using var workerScope = _factory.Services.CreateAsyncScope();
+        var workerDb = workerScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        (await workerDb.Apps.SingleAsync(x => x.Id == seed.AppId)).DeletionStatus = "queued";
+        if (parentDeletion)
+            (await workerDb.Applications.SingleAsync(x => x.Id == seed.ApplicationId)).DeletionStatus = "queued";
+        await workerDb.SaveChangesAsync();
+        var processor = new AppDeletionProcessor(workerDb, _ => provider,
+            workerScope.ServiceProvider.GetRequiredService<ICloudflareDnsClient>(), NullLogger<AppDeletionProcessor>.Instance,
+            accountClients: workerScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>());
+        var deletion = processor.ProcessNextAsync(default);
+        await handler.DeletionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var service = admissionScope.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>();
+        var request = customDomain
+            ? service.PrepareRetainedAddressForCustomDomainAsync(app, default)
+            : service.PreparePolicyPatchAsync(app, new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0)), default);
+        try
+        {
+            await Task.Delay(150);
+            Assert.False(request.IsCompleted);
+        }
+        finally { handler.DeletionRelease.TrySetResult(true); }
+        Assert.True(await deletion.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<EnvironmentSleepException>(() => request);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.False(await verifyDb.Apps.AnyAsync(x => x.Id == seed.AppId));
+        if (parentDeletion) Assert.False(await verifyDb.Applications.AnyAsync(x => x.Id == seed.ApplicationId));
+        Assert.Empty(await verifyDb.EnvironmentRetainedAddresses.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+        Assert.DoesNotContain(handler.Requests, path => path.Contains("reserved_ips", StringComparison.Ordinal));
+    }
+
+    private sealed class BlockingDigitalOceanDeletionHandler : HttpMessageHandler
+    {
+        private bool _deleted;
+        public TaskCompletionSource<bool> DeletionStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> DeletionRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<string> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            if (request.Method == HttpMethod.Delete)
+            {
+                DeletionStarted.TrySetResult(true);
+                await DeletionRelease.Task.WaitAsync(ct);
+                _deleted = true;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            if (_deleted) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"droplet":{"id":600,"status":"active"}}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentCustomDomainAndPolicyAdmissionsShareRetainedAddressOwnership()
+    {
+        await _factory!.DisposeAsync();
+        await using var sharedDatabase = new SqliteConnection(
+            $"Data Source=cross-admission-{Guid.NewGuid():N};Mode=Memory;Cache=Shared");
+        await sharedDatabase.OpenAsync();
+        _factory = new AppApiFactory(sharedDatabase, independentConnections: true);
+        _factory.CreateClient().Dispose();
+        await using (var setup = _factory.Services.CreateAsyncScope())
+            await setup.ServiceProvider.GetRequiredService<SelfrunDbContext>().Database.EnsureCreatedAsync();
+
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_cross_admission", "app_cross_admission", now);
+        const string token = "mc-domain-verification=cross-admission";
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, AddressMode = EnvironmentAddressModes.Dynamic,
+                Revision = 0, PowerState = EnvironmentPowerStates.Awake, StateChangedAt = now
+            });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "cross_admission_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderServerId = "cross-admission-server", IpAddress = "192.0.2.21", Region = "nbg1",
+                Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+            {
+                Id = "cross_admission_registration", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Hostname = "cross-admission.example.test", VerificationToken = token,
+                Status = DomainBindingService.DnsVerified, LastCheckedAt = now, CreatedAt = now, UpdatedAt = now
+            });
+            db.Deployments.Add(new Deployment
+            {
+                Id = "cross_admission_deployment", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Database = DatabaseMode.Sqlite, Status = DeploymentStatus.Succeeded, CreatedAt = now, UpdatedAt = now,
+                Services = [new DeploymentService
+                {
+                    Id = "cross_admission_service", Name = "web", Image = "example/web:1", Port = 8080,
+                    Public = true, Path = "/", HealthPath = "/health"
+                }]
+            });
+            await db.SaveChangesAsync();
+            scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>().Token = token;
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            provider.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var domainUrl = $"/api/domains?appId={seed.AppId}";
+        var environmentUrl = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var domainRequest = new { serviceName = "web", hostname = "cross-admission.example.test" };
+        var domainTask = client.PostAsJsonAsync(domainUrl, domainRequest);
+        await using var waiting = _factory.Services.CreateAsyncScope();
+        var providerWhileWaiting = waiting.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        Task<HttpResponseMessage>? policyTask = null;
+        try
+        {
+            await providerWhileWaiting.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            policyTask = client.PatchAsync(environmentUrl, JsonContent.Create(new
+            {
+                sleep = new { policy = new { sleepAfterMinutes = 60, revision = 0 } }
+            }));
+            await Task.WhenAny(policyTask, Task.Delay(150));
+            Assert.False(policyTask.IsCompleted);
+            Assert.Equal(1, providerWhileWaiting.AllocationCount);
+        }
+        finally
+        {
+            providerWhileWaiting.AllocationRelease!.TrySetResult(true);
+        }
+
+        using var domainResponse = await domainTask;
+        using var policyResponse = await policyTask!;
+        Assert.True(domainResponse.StatusCode is HttpStatusCode.Created or HttpStatusCode.Conflict,
+            await domainResponse.Content.ReadAsStringAsync());
+        Assert.True(policyResponse.StatusCode is HttpStatusCode.OK or HttpStatusCode.Conflict,
+            await policyResponse.Content.ReadAsStringAsync());
+        if (domainResponse.StatusCode == HttpStatusCode.Conflict)
+        {
+            using var retry = await client.PostAsJsonAsync(domainUrl, domainRequest);
+            Assert.True(retry.StatusCode == HttpStatusCode.Created, await retry.Content.ReadAsStringAsync());
+        }
+        if (policyResponse.StatusCode == HttpStatusCode.Conflict)
+        {
+            var environment = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(environmentUrl))!;
+            using var retry = await client.PatchAsync(environmentUrl, JsonContent.Create(new
+            {
+                sleep = new { policy = new { sleepAfterMinutes = 60, revision = environment.Sleep!.Policy.Revision } }
+            }));
+            Assert.True(retry.StatusCode == HttpStatusCode.OK, await retry.Content.ReadAsStringAsync());
+        }
+
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var address = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal("provider-address-1", address.ProviderAddressId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+        Assert.Equal(1, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+        Assert.Equal(1, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().RetainCalls);
+        Assert.Equal(60, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+        Assert.True(await verifyDb.Domains.AnyAsync(x => x.AppId == seed.AppId && x.Hostname == "cross-admission.example.test"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RealProviderHttpDistinguishesUnsentCredentialsFromAmbiguousDispatch(bool lostResponse)
+    {
+        await _factory!.DisposeAsync();
+        _factory = new AppApiFactory(_connection, realCredentialFactory: true);
+        _factory.CreateClient().Dispose();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_http_dispatch", "app_http_dispatch", now);
+        var handler = new SyntheticDigitalOceanAllocationHandler { LoseCreateResponse = lostResponse };
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var openBao = scope.ServiceProvider.GetRequiredService<SyntheticOpenBaoHandler>();
+            openBao.Malformed = false;
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            var plan = await db.ProviderPlans.SingleAsync(x => x.Id == app.PlanId);
+            (await db.ProviderAccounts.SingleAsync(x => x.Id == plan.ProviderAccountId)).ProviderType = CloudProvider.DigitalOcean;
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "http_dispatch_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "digitalocean", ProviderAccountId = plan.ProviderAccountId, ProviderServerId = "600",
+                IpAddress = "192.0.2.11", Region = "nyc1", Status = "active", BootstrapStatus = "ready",
+                CreatedAt = now, UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "http_dispatch_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                ServiceName = "web", Hostname = "http-dispatch.example.test", Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            var registry = (SnapshotTestProviderRegistry)scope.ServiceProvider.GetRequiredService<IVpsProviderRegistry>();
+            registry.ProviderOverride = new DigitalOceanClient(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
+                new DigitalOceanOptions { ApiToken = "synthetic" });
+            openBao.Malformed = !lostResponse;
+        }
+
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        using var first = await client.PatchAsync(url, JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        Assert.Equal(lostResponse ? HttpStatusCode.Conflict : HttpStatusCode.ServiceUnavailable, first.StatusCode);
+        var firstProviderRequests = handler.Requests.Count;
+        string? firstErrorCode;
+        await using (var fresh = _factory.Services.CreateAsyncScope())
+        {
+            var db = fresh.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.StartsWith("pending:", address.ProviderAddressId);
+            firstErrorCode = address.LastErrorCode;
+            if (!lostResponse) Assert.Empty(handler.Requests);
+            fresh.ServiceProvider.GetRequiredService<SyntheticOpenBaoHandler>().Malformed = false;
+        }
+
+        using var retry = await client.PatchAsync(url, JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        Assert.Equal(lostResponse ? HttpStatusCode.Conflict : HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal(lostResponse ? "provider_http_error" : "allocation_not_dispatched", firstErrorCode);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var persisted = await verifyDb.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(1, handler.Requests.Count(x => x == "POST /v2/reserved_ips"));
+        if (lostResponse)
+        {
+            Assert.Equal(firstProviderRequests, handler.Requests.Count);
+            Assert.StartsWith("pending:", persisted.ProviderAddressId);
+            Assert.Equal("allocation_outcome_unknown", persisted.LastErrorCode);
+            Assert.Empty(await verifyDb.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+        }
+        else
+        {
+            Assert.Equal("203.0.113.60", persisted.ProviderAddressId);
+            Assert.Equal(EnvironmentRetainedAddressStates.Assigned, persisted.State);
+            Assert.Equal(120, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+        }
+    }
+
+    [Fact]
+    public async Task MalformedOpenBaoCredentialsBeforeDispatchRemainRetryable()
+    {
+        await _factory!.DisposeAsync();
+        _factory = new AppApiFactory(_connection, realCredentialFactory: true);
+        _factory.CreateClient().Dispose();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_openbao_retry", "app_openbao_retry", now);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var openBao = scope.ServiceProvider.GetRequiredService<SyntheticOpenBaoHandler>();
+            openBao.Malformed = false;
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "openbao_retry_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderServerId = "openbao-retry-server", IpAddress = "192.0.2.11",
+                Region = "nbg1", Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "openbao_retry_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                ServiceName = "web", Hostname = "openbao-retry.example.test",
+                Kind = DomainBindingService.KindCustomDomain, DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied, SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive, CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            openBao.Malformed = true;
+        }
+
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        using var failed = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal("allocation_not_dispatched", address.LastErrorCode);
+            Assert.Equal(0, scope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+            scope.ServiceProvider.GetRequiredService<SyntheticOpenBaoHandler>().Malformed = false;
+        }
+
+        using var retry = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.True(retry.StatusCode == HttpStatusCode.OK, await retry.Content.ReadAsStringAsync());
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var retained = await verifyDb.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal("provider-address-1", retained.ProviderAddressId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, retained.State);
+        Assert.Equal(1, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+        Assert.Equal(120, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+    }
+
+    [Fact]
+    public async Task UnexpectedProviderFactoryFailureBeforeDispatchLeavesRetryableIntent()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_factory_retry", "app_factory_retry", now);
+        await using (var setup = _factory!.Services.CreateAsyncScope())
+        {
+            var db = setup.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await setup.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "factory_retry_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderServerId = "factory-retry-server", IpAddress = "192.0.2.11",
+                Region = "nbg1", Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "factory_retry_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                ServiceName = "web", Hostname = "factory-retry.example.test",
+                Kind = DomainBindingService.KindCustomDomain, DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied, SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive, CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await using var first = _factory!.Services.CreateAsyncScope();
+        var factory = (FakeAddressProviderAccountFactory)first.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>();
+        factory.CreateStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        factory.CreateRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        factory.FailureBeforeDispatch = new FormatException("Synthetic credential format failure.");
+        var db1 = first.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var app1 = await db1.Apps.Include(x => x.SelectedPlan).ThenInclude(x => x!.ProviderAccount)
+            .Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        var policy = new EnvironmentSleepPatchRequest(new EnvironmentSleepPolicyPatch(Enabled: true, Revision: 0));
+        var attempt = first.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>()
+            .PreparePolicyPatchAsync(app1, policy, CancellationToken.None);
+        try
+        {
+            await factory.CreateStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await using var pending = _factory.Services.CreateAsyncScope();
+            var pendingDb = pending.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var pendingAddress = await pendingDb.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.Equal("allocation_not_dispatched", pendingAddress.LastErrorCode);
+            Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, pendingAddress.State);
+        }
+        finally
+        {
+            factory.CreateRelease.TrySetResult(true);
+        }
+        await Assert.ThrowsAsync<FormatException>(() => attempt);
+        factory.FailureBeforeDispatch = null;
+        factory.CreateRelease = null;
+
+        await using var retry = _factory.Services.CreateAsyncScope();
+        var retryDb = retry.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var app2 = await retryDb.Apps.Include(x => x.SelectedPlan).ThenInclude(x => x!.ProviderAccount)
+            .Include(x => x.Application).SingleAsync(x => x.Id == seed.AppId);
+        await retry.ServiceProvider.GetRequiredService<EnvironmentSleepPolicyService>()
+            .PreparePolicyPatchAsync(app2, policy, CancellationToken.None);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var persisted = await verify.ServiceProvider.GetRequiredService<SelfrunDbContext>()
+            .EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal("provider-address-1", persisted.ProviderAddressId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, persisted.State);
+        Assert.Equal(1, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+    }
+
+    [Theory]
+    [InlineData("allocation")]
+    [InlineData("assignment")]
+    [InlineData("dns")]
+    [InlineData("credentials")]
+    [InlineData("credentials_after_dispatch")]
+    public async Task RetainedAddressEnableRecoversProviderFailuresOnRetry(string failureStage)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_address_retry", "app_sleep_address_retry", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_retry_custom_domain",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "retry.example.test",
+                Kind = DomainBindingService.KindCustomDomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_retry_managed_domain",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "retry.app.muni.dev",
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_retry_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-retry",
+                IpAddress = "192.0.2.11",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            var fakeProvider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            fakeProvider.FailAfterFirstAllocation = failureStage == "allocation";
+            fakeProvider.FailCredentialsAfterFirstAllocation = failureStage == "credentials_after_dispatch";
+            fakeProvider.FailAfterFirstAssignment = failureStage == "assignment";
+            scope.ServiceProvider.GetRequiredService<FakeSleepDns>().FailAfterFirstUpsert = failureStage == "dns";
+            ((FakeAddressProviderAccountFactory)scope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>())
+                .CredentialsAvailable = failureStage != "credentials";
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var policy = JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        });
+
+        using var failed = await client.PatchAsync(url, policy);
+        Assert.Equal(failureStage is "credentials" or "credentials_after_dispatch"
+            ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Conflict, failed.StatusCode);
+        var failedBody = await failed.Content.ReadAsStringAsync();
+        await using (var failureScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = failureScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.SingleOrDefaultAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.True(address is not null, failedBody);
+            Assert.Equal(EnvironmentRetainedAddressStates.Failed, address.State);
+            Assert.False(string.IsNullOrWhiteSpace(address.AllocationIntentId));
+            Assert.Equal(failureStage switch
+            {
+                "credentials" => "allocation_not_dispatched",
+                "credentials_after_dispatch" => "provider_credentials_unavailable",
+                "dns" => "address_reservation_failed",
+                _ => "provider_http_error"
+            }, address.LastErrorCode);
+            Assert.Equal(failureStage is "allocation" or "credentials" or "credentials_after_dispatch",
+                address.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal));
+            Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            if (failureStage == "credentials")
+            {
+                var fake = failureScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+                Assert.Equal(0, fake.AllocationCount);
+                fake.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                fake.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                ((FakeAddressProviderAccountFactory)failureScope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>())
+                    .CredentialsAvailable = true;
+            }
+        }
+
+        if (failureStage is "allocation" or "credentials_after_dispatch")
+        {
+            using var ambiguousRetry = await client.PatchAsync(url, JsonContent.Create(new
+            {
+                sleep = new { policy = new { enabled = true, revision = 0 } }
+            }));
+            Assert.Equal(HttpStatusCode.Conflict, ambiguousRetry.StatusCode);
+            await ReconcileSyntheticAllocationAsync(seed);
+        }
+
+        var retryTask = client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        if (failureStage == "credentials")
+        {
+            await using var pendingScope = _factory.Services.CreateAsyncScope();
+            var fake = pendingScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            try
+            {
+                await fake.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var pendingDb = pendingScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                var pending = await pendingDb.EnvironmentRetainedAddresses.AsNoTracking()
+                    .SingleAsync(x => x.EnvironmentId == seed.AppId);
+                Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, pending.State);
+                Assert.Null(pending.LastErrorCode);
+                Assert.StartsWith("pending:", pending.ProviderAddressId);
+            }
+            finally
+            {
+                fake.AllocationRelease!.TrySetResult(true);
+            }
+        }
+        using var retried = await retryTask;
+        Assert.True(retried.StatusCode == HttpStatusCode.OK, await retried.Content.ReadAsStringAsync());
+        var enabled = (await retried.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
+        Assert.Equal(120, enabled.Sleep!.Policy.SleepAfterMinutes);
+        Assert.Equal(1, enabled.Sleep.Policy.Revision);
+        Assert.Equal("assigned", enabled.Sleep.RetainedAddress!.State);
+        Assert.Equal("203.0.113.60", enabled.Sleep.RetainedAddress.Ipv4);
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var provider = verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        Assert.Equal(1, provider.RetainCalls);
+        Assert.Equal(1, provider.AllocationCount);
+        Assert.Equal("server-retry", provider.AssignedServerId);
+        Assert.Equal(failureStage == "dns" ? 2 : 1,
+            verifyScope.ServiceProvider.GetRequiredService<FakeSleepDns>().UpsertCalls);
+        Assert.Equal("203.0.113.60",
+            verifyScope.ServiceProvider.GetRequiredService<FakeSleepDns>().Records["retry.app.muni.dev"]);
+        var addressAfterRetry = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, addressAfterRetry.State);
+        Assert.Equal("provider-address-1", addressAfterRetry.ProviderAddressId);
+        Assert.Null(addressAfterRetry.LastErrorCode);
+        Assert.Equal(120, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+        Assert.Equal("203.0.113.60", (await verifyDb.ServerInstances.SingleAsync(x => x.AppId == seed.AppId)).IpAddress);
+    }
+
+    [Theory]
+    [InlineData("verification_lost")]
+    [InlineData("more_specific_owner")]
+    public async Task CustomDomainReservationRejectsOwnershipLostDuringProviderAllocation(string change)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_custom_ownership_race", "app_custom_ownership_race", now);
+        var foreign = await SeedAsync("org_custom_ownership_foreign", "app_custom_ownership_foreign", now);
+        const string token = "mc-domain-verification=ownership-race";
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, AddressMode = EnvironmentAddressModes.Dynamic,
+                Revision = 0, PowerState = EnvironmentPowerStates.Awake, StateChangedAt = now
+            });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "ownership_race_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderServerId = "server-ownership-race", IpAddress = "192.0.2.21", Region = "nbg1",
+                Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+            {
+                Id = "ownership_race_registration", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Hostname = "example.test", VerificationToken = token,
+                Status = DomainBindingService.DnsVerified, LastCheckedAt = now, CreatedAt = now, UpdatedAt = now
+            });
+            db.Deployments.Add(new Deployment
+            {
+                Id = "ownership_race_deployment", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Database = DatabaseMode.Sqlite, Status = DeploymentStatus.Succeeded, CreatedAt = now, UpdatedAt = now,
+                Services = [new DeploymentService
+                {
+                    Id = "ownership_race_service", Name = "web", Image = "example/web:1", Port = 8080,
+                    Public = true, Path = "/", HealthPath = "/health"
+                }]
+            });
+            await db.SaveChangesAsync();
+            scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>().Token = token;
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            provider.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var pending = client.PostAsJsonAsync($"/api/domains?appId={seed.AppId}",
+            new { serviceName = "web", hostname = "ownership-race.example.test" });
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            try
+            {
+                await provider.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                if (change == "verification_lost")
+                {
+                    var registration = await db.CustomDomainRegistrations.SingleAsync(x => x.Id == "ownership_race_registration");
+                    registration.Status = "pending";
+                    registration.LastCheckedAt = null;
+                }
+                else
+                {
+                    db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+                    {
+                        Id = "ownership_race_foreign_registration", OrganizationId = foreign.OrganizationId,
+                        AppId = foreign.AppId, Hostname = "ownership-race.example.test",
+                        VerificationToken = "mc-domain-verification=foreign", Status = DomainBindingService.DnsVerified,
+                        LastCheckedAt = now, CreatedAt = now, UpdatedAt = now
+                    });
+                }
+                await db.SaveChangesAsync();
+            }
+            finally
+            {
+                provider.AllocationRelease!.TrySetResult(true);
+            }
+        }
+        using var response = await pending;
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.False(await verifyDb.Domains.AnyAsync(x => x.Hostname == "ownership-race.example.test"));
+        var settings = await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentAddressModes.Dynamic, settings.AddressMode);
+        Assert.Equal(0, settings.Revision);
+        var address = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+        Assert.Equal("provider-address-1", address.ProviderAddressId);
+        Assert.False(string.IsNullOrWhiteSpace(address.AllocationIntentId));
+        Assert.Equal(1, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+
+        if (change == "verification_lost")
+        {
+            var registration = await verifyDb.CustomDomainRegistrations.SingleAsync(x => x.Id == "ownership_race_registration");
+            registration.Status = DomainBindingService.DnsVerified;
+            registration.LastCheckedAt = now;
+        }
+        else
+        {
+            verifyDb.CustomDomainRegistrations.Remove(
+                await verifyDb.CustomDomainRegistrations.SingleAsync(x => x.Id == "ownership_race_foreign_registration"));
+        }
+        await verifyDb.SaveChangesAsync();
+        using var retry = await client.PostAsJsonAsync($"/api/domains?appId={seed.AppId}",
+            new { serviceName = "web", hostname = "ownership-race.example.test" });
+        Assert.True(retry.StatusCode == HttpStatusCode.Created, await retry.Content.ReadAsStringAsync());
+        await using var retryScope = _factory.Services.CreateAsyncScope();
+        var retryDb = retryScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.Equal("provider-address-1",
+            (await retryDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId)).ProviderAddressId);
+        Assert.Equal(1, retryScope.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+    }
+
+    [Theory]
+    [InlineData("lost_response")]
+    [InlineData("malformed_response")]
+    [InlineData("assignment")]
+    [InlineData("dns")]
+    public async Task CustomDomainReservationRecoverySurvivesPreparationFailureAndUsesFreshContext(string failureStage)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync($"org_custom_reservation_{failureStage}", $"app_custom_reservation_{failureStage}", now);
+        const string verificationToken = "mc-domain-verification=test-token";
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId,
+                SleepAfterMinutes = 120,
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                Revision = 0,
+                PowerState = EnvironmentPowerStates.Awake,
+                StateChangedAt = now
+            });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = $"custom_reservation_server_{failureStage}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderServerId = "server-custom-reservation",
+                IpAddress = "192.0.2.21",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = $"custom_reservation_managed_domain_{failureStage}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "web",
+                Hostname = "custom-reservation.app.muni.dev",
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+            {
+                Id = $"custom_reservation_registration_{failureStage}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Hostname = "recovery.example.test",
+                VerificationToken = verificationToken,
+                Status = DomainBindingService.DnsVerified,
+                LastCheckedAt = now,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Deployments.Add(new Deployment
+            {
+                Id = $"custom_reservation_deployment_{failureStage}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Database = DatabaseMode.Sqlite,
+                Status = DeploymentStatus.Succeeded,
+                CreatedAt = now,
+                UpdatedAt = now,
+                Services =
+                [
+                    new DeploymentService
+                    {
+                        Id = $"custom_reservation_service_{failureStage}",
+                        Name = "web",
+                        Image = "example/web:1",
+                        Port = 8080,
+                        Public = true,
+                        Path = "/",
+                        HealthPath = "/health"
+                    }
+                ]
+            });
+            await db.SaveChangesAsync();
+
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.FailAfterFirstAllocation = failureStage == "lost_response";
+            provider.FailAfterFirstAllocationWithMalformedResponse = failureStage == "malformed_response";
+            provider.FailAfterFirstAssignment = failureStage == "assignment";
+            scope.ServiceProvider.GetRequiredService<FakeSleepDns>().FailAfterFirstUpsert = failureStage == "dns";
+            scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>().Token = verificationToken;
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/domains?appId={seed.AppId}";
+        var request = new { serviceName = "web", hostname = "recovery.example.test" };
+
+        using var failed = await client.PostAsJsonAsync(url, request);
+        Assert.True(failed.StatusCode == HttpStatusCode.Conflict, await failed.Content.ReadAsStringAsync());
+
+        await using (var rollbackScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = rollbackScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var preparations = rollbackScope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => preparations.LockedAsync<bool>(
+                seed.AppId,
+                async () =>
+                {
+                    var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+                    settings.Revision = 99;
+                    await db.SaveChangesAsync();
+                    throw new InvalidOperationException("Force the outer preparation transaction to roll back.");
+                },
+                CancellationToken.None));
+        }
+
+        await using (var failureScope = _factory.Services.CreateAsyncScope())
+        {
+            var db = failureScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var address = await db.EnvironmentRetainedAddresses.SingleOrDefaultAsync(x => x.EnvironmentId == seed.AppId);
+            Assert.True(address is not null, await failed.Content.ReadAsStringAsync());
+            Assert.Equal(EnvironmentRetainedAddressStates.Failed, address.State);
+            Assert.False(string.IsNullOrWhiteSpace(address.AllocationIntentId));
+            Assert.Equal(failureStage is "lost_response" or "malformed_response",
+                address.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal));
+            Assert.Equal(
+                failureStage switch
+                {
+                    "lost_response" or "assignment" => "provider_http_error",
+                    "malformed_response" => "provider_invalid_response",
+                    _ => "address_reservation_failed"
+                },
+                address.LastErrorCode);
+            Assert.False(await db.Domains.AnyAsync(x => x.AppId == seed.AppId && x.Hostname == "recovery.example.test"));
+            Assert.Equal(0, (await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).Revision);
+        }
+
+        if (failureStage is "lost_response" or "malformed_response")
+        {
+            using var ambiguousRetry = await client.PostAsJsonAsync(url, request);
+            Assert.Equal(HttpStatusCode.Conflict, ambiguousRetry.StatusCode);
+            await ReconcileSyntheticAllocationAsync(seed);
+        }
+
+        using var retried = await client.PostAsJsonAsync(url, request);
+        Assert.Equal(HttpStatusCode.Created, retried.StatusCode);
+        var binding = (await retried.Content.ReadFromJsonAsync<DomainBindingResponse>())!;
+        Assert.Equal("203.0.113.60", binding.TargetIp);
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var finalAddress = await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned, finalAddress.State);
+        Assert.Equal("provider-address-1", finalAddress.ProviderAddressId);
+        Assert.Null(finalAddress.LastErrorCode);
+        Assert.Equal(1, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).Revision);
+        Assert.Equal("203.0.113.60",
+            (await verifyDb.ServerInstances.SingleAsync(x => x.AppId == seed.AppId)).IpAddress);
+        Assert.Equal("203.0.113.60",
+            (await verifyDb.Domains.SingleAsync(x => x.Hostname == "recovery.example.test")).TargetIp);
+
+        var providerAfterRetry = verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        Assert.Equal(1, providerAfterRetry.RetainCalls);
+        Assert.Equal(1, providerAfterRetry.AllocationCount);
+        Assert.Equal(failureStage is "assignment" or "dns" ? 2 : 1, providerAfterRetry.AssignmentCalls);
+        var dnsAfterRetry = verifyScope.ServiceProvider.GetRequiredService<FakeSleepDns>();
+        Assert.Equal(failureStage == "dns" ? 2 : 1, dnsAfterRetry.UpsertCalls);
+        Assert.Equal("203.0.113.60", dnsAfterRetry.Records["custom-reservation.app.muni.dev"]);
+    }
+
+    [Theory]
+    [InlineData("deployment", "environment_power_busy", "Finish or cancel active environment work")]
+    [InlineData("database", "environment_power_busy", "Finish or cancel active environment work")]
+    [InlineData("digitalocean_dns", "custom_domain_not_repointed", "Point do.example.test to the retained address")]
+    [InlineData("digitalocean_dns_ipv6", "custom_domain_not_repointed", "Point do.example.test to the retained address")]
+    public async Task ManualSleepReadinessMatchesAdmissionBlockers(
+        string blocker,
+        string expectedErrorCode,
+        string expectedReason)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var digitalOcean = blocker.StartsWith("digitalocean_dns", StringComparison.Ordinal);
+        var seed = await SeedAsync($"org_sleep_readiness_{blocker}", $"app_sleep_readiness_{blocker}", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, digitalOcean ? "p0-d-0" : "p0", default);
+            var doAccount = await db.ProviderAccounts.SingleAsync(x =>
+                x.OrganizationId == seed.OrganizationId && x.ProviderType == CloudProvider.DigitalOcean);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = $"sleep_readiness_server_{blocker}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ProviderAccountId = digitalOcean ? doAccount.Id : null,
+                Provider = digitalOcean ? "DigitalOcean" : "Hetzner",
+                ProviderServerId = "600",
+                IpAddress = "192.0.2.12",
+                Region = digitalOcean ? "nyc3" : "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+
+            if (blocker == "deployment")
+            {
+                db.Deployments.Add(new Deployment
+                {
+                    Id = "sleep_readiness_queued_deployment",
+                    OrganizationId = seed.OrganizationId,
+                    AppId = seed.AppId,
+                    Status = DeploymentStatus.Queued,
+                    CreatedAt = now,
+                    UpdatedAt = now
+                });
+            }
+            else if (blocker == "database")
+            {
+                db.ManagedDatabases.Add(new ManagedDatabase
+                {
+                    Id = "sleep_readiness_database",
+                    OrganizationId = seed.OrganizationId,
+                    Name = "sleep-readiness",
+                    AppId = seed.AppId,
+                    Status = "ready",
+                    CreatedAt = now,
+                    UpdatedAt = now
+                });
+                db.DatabaseOperations.Add(new DatabaseOperation
+                {
+                    Id = "sleep_readiness_database_operation",
+                    OrganizationId = seed.OrganizationId,
+                    DatabaseId = "sleep_readiness_database",
+                    Kind = "backup",
+                    Status = "queued",
+                    CreatedAt = now,
+                    UpdatedAt = now
+                });
+            }
+            else
+            {
+                db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+                {
+                    Id = "sleep_readiness_retained_address",
+                    EnvironmentId = seed.AppId,
+                    OrganizationId = seed.OrganizationId,
+                    Provider = "DigitalOcean",
+                    ProviderAccountId = doAccount.Id,
+                    ProviderAddressId = "do-reserved-ip",
+                    Ipv4 = "203.0.113.61",
+                    Region = "nyc3",
+                    State = EnvironmentRetainedAddressStates.Assigned,
+                    CreatedAt = now
+                });
+                db.Domains.Add(new Domain
+                {
+                    Id = "sleep_readiness_do_domain",
+                    OrganizationId = seed.OrganizationId,
+                    AppId = seed.AppId,
+                    ServiceName = "web",
+                    Hostname = "do.example.test",
+                    Kind = DomainBindingService.KindCustomDomain,
+                    DnsStatus = DomainBindingService.DnsVerified,
+                    ApplyStatus = DomainBindingService.ApplyApplied,
+                    SslStatus = DomainBindingService.SslReady,
+                    Status = DomainBindingService.StatusActive,
+                    CreatedAt = now,
+                    UpdatedAt = now
+                });
+                if (blocker == "digitalocean_dns_ipv6")
+                {
+                    var resolver = scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>();
+                    resolver.ARecords = ["203.0.113.61"];
+                    resolver.AaaaRecords = ["2001:db8::1"];
+                }
+            }
+
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var environment = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.True(environment.Sleep!.PolicyEligible);
+        Assert.Null(environment.Sleep.PolicyIneligibleReason);
+        Assert.False(environment.Sleep.ManualSleepReady);
+        Assert.Contains(expectedReason, environment.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        using var rejected = await client.PostAsync(url + "/sleep", content: null);
+        Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+        var error = (await rejected.Content.ReadFromJsonAsync<ErrorResponse>())!.Error;
+        Assert.Equal(expectedErrorCode, error.Code);
+        Assert.Equal(environment.Sleep.ManualSleepIneligibleReason, error.Message);
 
         await using (var scope = _factory.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-            db.Domains.Remove(await db.Domains.SingleAsync(x => x.Id == "sleep_custom_domain"));
+            if (blocker == "deployment")
+                (await db.Deployments.SingleAsync(x => x.AppId == seed.AppId)).Status = DeploymentStatus.Succeeded;
+            else if (blocker == "database")
+                (await db.DatabaseOperations.SingleAsync(x => x.Id == "sleep_readiness_database_operation")).Status = "completed";
+            else
+            {
+                var resolver = scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>();
+                resolver.ARecords = ["203.0.113.61"];
+                resolver.AaaaRecords = [];
+            }
             await db.SaveChangesAsync();
         }
-        var dynamicEnable = await client.PatchAsync(url, JsonContent.Create(new
-        {
-            sleep = new { policy = new { enabled = true, revision = 0 } }
-        }));
-        Assert.True(dynamicEnable.StatusCode == HttpStatusCode.OK, await dynamicEnable.Content.ReadAsStringAsync());
-        var dynamicEnvironment = (await dynamicEnable.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
-        Assert.Equal("dynamic", dynamicEnvironment.Sleep!.AddressMode);
-        Assert.Null(dynamicEnvironment.Sleep.RetainedAddress);
-        Assert.Equal(120, dynamicEnvironment.Sleep.Policy.SleepAfterMinutes);
-        await using var verifyScope = _factory.Services.CreateAsyncScope();
-        Assert.False(await verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>()
-            .EnvironmentRetainedAddresses.AnyAsync(x => x.EnvironmentId == seed.AppId));
+
+        var ready = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.True(ready.Sleep!.PolicyEligible);
+        Assert.True(ready.Sleep.ManualSleepReady);
+        Assert.Null(ready.Sleep.ManualSleepIneligibleReason);
+        using var accepted = await client.PostAsync(url + "/sleep", content: null);
+        Assert.True(accepted.StatusCode == HttpStatusCode.Accepted, await accepted.Content.ReadAsStringAsync());
+        var queued = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(queued.Sleep!.ManualSleepReady);
+        Assert.Contains("Finish or cancel active environment work", queued.Sleep.ManualSleepIneligibleReason);
     }
 
     [Fact]
@@ -1306,6 +2909,25 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         await _connection.DisposeAsync();
     }
 
+    private async Task ReconcileSyntheticAllocationAsync(SeedResult seed)
+    {
+        await using var scope = _factory!.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Failed, address.State);
+        Assert.Equal("allocation_outcome_unknown", address.LastErrorCode);
+        Assert.Contains("reconcile", address.LastErrorMessage);
+        Assert.StartsWith("pending:", address.ProviderAddressId);
+        Assert.Equal(1, provider.AllocationCount);
+        Assert.Equal(1, provider.RetainCalls);
+
+        // Simulates an operator verifying the provider-side identity before reconciliation.
+        address.ProviderAddressId = "provider-address-1";
+        address.Ipv4 = "203.0.113.60";
+        await db.SaveChangesAsync();
+    }
+
     private async Task<SeedResult> SeedAsync(string organizationId, string appId, DateTimeOffset now)
     {
         await using var scope = _factory!.Services.CreateAsyncScope();
@@ -1401,7 +3023,12 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
 
     private sealed record SeedResult(string OrganizationId, string AppId, string ApiKeyToken, string ApplicationId);
 
-    private sealed class AppApiFactory(SqliteConnection connection, string appDomain = "app.muni.dev", string? releaseMetadataPath = null) : WebApplicationFactory<Program>
+    private sealed class AppApiFactory(
+        SqliteConnection connection,
+        string appDomain = "app.muni.dev",
+        string? releaseMetadataPath = null,
+        bool independentConnections = false,
+        bool realCredentialFactory = false) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -1413,7 +3040,10 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     ["Database:Provider"] = "Sqlite",
                     ["Secrets:EncryptionKey"] = "synthetic-app-api-test-key",
                     ["Providers:AllowLegacyConfiguration"] = "true",
+                    ["ManagedDomains:ManageDnsRecords"] = "true",
                     ["ManagedDomains:Suffix"] = appDomain,
+                    ["Cloudflare:ApiToken"] = "synthetic-cloudflare-token",
+                    ["Cloudflare:ZoneId"] = "synthetic-cloudflare-zone",
                     ["ServerRelease:ManifestPath"] = releaseMetadataPath,
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
@@ -1424,17 +3054,209 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             builder.ConfigureTestServices(services =>
             {
                 services.UseSharedSqliteConnection(connection);
+                if (independentConnections)
+                {
+                    services.RemoveAll<DbContextOptions<SelfrunDbContext>>();
+                    services.RemoveAll<IDbContextOptionsConfiguration<SelfrunDbContext>>();
+                    services.AddDbContext<SelfrunDbContext>(options => options.UseSqlite(connection.ConnectionString));
+                }
                 services.RemoveAll<ISecretStore>();
-                services.AddSingleton<ISecretStore, FixtureSecretStore>();
+                if (realCredentialFactory)
+                {
+                    services.AddSingleton<SyntheticOpenBaoHandler>();
+                    services.AddSingleton<ISecretStore>(provider => new OpenBaoSecretStore(
+                        new HttpClient(provider.GetRequiredService<SyntheticOpenBaoHandler>()),
+                        Options.Create(new OpenBaoSecretStoreOptions { Address = "https://bao.fixture", Token = "synthetic" })));
+                }
+                else
+                    services.AddSingleton<ISecretStore, FixtureSecretStore>();
                 services.RemoveAll<IVpsProviderRegistry>();
-                services.AddSingleton<IVpsProviderRegistry, SnapshotTestProviderRegistry>();
+                services.AddSingleton<FakeAddressProvider>();
+                services.AddSingleton<IVpsProviderRegistry>(provider => new SnapshotTestProviderRegistry(
+                    realCredentialFactory ? provider.GetRequiredService<FakeAddressProvider>() : null));
+                if (!realCredentialFactory)
+                {
+                    services.RemoveAll<ProviderAccountClientFactory>();
+                    services.AddSingleton<ProviderAccountClientFactory, FakeAddressProviderAccountFactory>();
+                }
+                services.RemoveAll<ICloudflareDnsClient>();
+                services.AddSingleton<FakeSleepDns>();
+                services.AddSingleton<ICloudflareDnsClient>(provider => provider.GetRequiredService<FakeSleepDns>());
+                services.RemoveAll<ICustomDomainDnsResolver>();
+                services.AddSingleton<FakeCustomDomainDnsResolver>();
+                services.AddSingleton<ICustomDomainDnsResolver>(provider => provider.GetRequiredService<FakeCustomDomainDnsResolver>());
             });
         }
     }
 
-    private sealed class SnapshotTestProviderRegistry : IVpsProviderRegistry
+    private sealed class FakeAddressProviderAccountFactory(FakeAddressProvider provider)
+        : ProviderAccountClientFactory(null!, null!, null!, null!, null!, null!, null!)
+    {
+        public bool CredentialsAvailable { get; set; } = true;
+        public Exception? FailureBeforeDispatch { get; set; }
+        public TaskCompletionSource<bool>? CreateStarted { get; set; }
+        public TaskCompletionSource<bool>? CreateRelease { get; set; }
+        public IVpsProviderClient? ProviderOverride { get; set; }
+
+        public override async Task<IVpsProviderClient> CreateAsync(
+            string organizationId,
+            string providerAccountId,
+            CancellationToken ct,
+            bool allowDisabled = true)
+        {
+            CreateStarted?.TrySetResult(true);
+            if (CreateRelease is not null)
+                await CreateRelease.Task.WaitAsync(ct);
+            if (FailureBeforeDispatch is not null)
+                throw FailureBeforeDispatch;
+            if (!CredentialsAvailable)
+                throw new SecretStoreUnavailableException("Synthetic credential outage.");
+            return ProviderOverride ?? provider;
+        }
+    }
+
+    private sealed class FakeAddressProvider : IVpsProviderClient, IVpsProviderAddressClient
+    {
+        private ProviderRetainedAddress? _retainedAddress;
+        private bool _failedAfterAllocation;
+        private bool _failedAfterAssignment;
+
+        public CloudProvider Provider => CloudProvider.Hetzner;
+        public bool FailAfterFirstAllocation { get; set; }
+        public bool FailCredentialsAfterFirstAllocation { get; set; }
+        public bool FailAfterFirstAllocationWithMalformedResponse { get; set; }
+        public bool FailAfterFirstAssignment { get; set; }
+        public int RetainCalls { get; private set; }
+        public int AllocationCount { get; private set; }
+        public int AssignmentCalls { get; private set; }
+        public string? AssignedServerId { get; private set; }
+
+        public Task<ProviderServerInfo?> FindServerAsync(string serverName, CancellationToken cancellationToken = default) =>
+            Task.FromResult<ProviderServerInfo?>(null);
+
+        public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public async Task<ProviderRetainedAddress> RetainServerAddressAsync(string serverId, CancellationToken cancellationToken = default)
+        {
+            RetainCalls++;
+            AllocationCount++;
+            _retainedAddress = new ProviderRetainedAddress(
+                $"provider-address-{AllocationCount}", "203.0.113.60", "nbg1", "nbg1-dc3");
+
+            AllocationStarted?.TrySetResult(true);
+            if (AllocationRelease is not null)
+                await AllocationRelease.Task.WaitAsync(cancellationToken);
+
+            if (FailAfterFirstAllocation && !_failedAfterAllocation)
+            {
+                _failedAfterAllocation = true;
+                throw new HttpRequestException("Synthetic lost reservation response after allocation.");
+            }
+            if (FailCredentialsAfterFirstAllocation && !_failedAfterAllocation)
+            {
+                _failedAfterAllocation = true;
+                throw new SecretStoreUnavailableException("Synthetic credential failure after provider dispatch.");
+            }
+            if (FailAfterFirstAllocationWithMalformedResponse && !_failedAfterAllocation)
+            {
+                _failedAfterAllocation = true;
+                throw new InvalidOperationException("Synthetic malformed reservation response after allocation.");
+            }
+
+            return _retainedAddress;
+        }
+
+        public TaskCompletionSource<bool>? AllocationStarted { get; set; }
+        public TaskCompletionSource<bool>? AllocationRelease { get; set; }
+
+        public Task<ProviderRetainedAddress?> GetRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(_retainedAddress?.Id == addressId ? _retainedAddress : null);
+
+        public Task EnsureSurvivesServerDeletionAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default)
+        {
+            AssignmentCalls++;
+            AssignedServerId = serverId;
+            if (FailAfterFirstAssignment && !_failedAfterAssignment)
+            {
+                _failedAfterAssignment = true;
+                throw new HttpRequestException("Synthetic lost assignment response after assignment.");
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class FakeSleepDns : ICloudflareDnsClient
+    {
+        private bool _failedAfterUpsert;
+
+        public bool FailAfterFirstUpsert { get; set; }
+        public TaskCompletionSource<bool>? UpsertStarted { get; set; }
+        public TaskCompletionSource<bool>? UpsertRelease { get; set; }
+        public int UpsertCalls { get; private set; }
+        public Dictionary<string, string> Records { get; } = new(StringComparer.Ordinal);
+
+        public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public async Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default)
+        {
+            UpsertCalls++;
+            UpsertStarted?.TrySetResult(true);
+            if (UpsertRelease is not null)
+                await UpsertRelease.Task.WaitAsync(cancellationToken);
+            Records[hostname] = ipAddress;
+            if (FailAfterFirstUpsert && !_failedAfterUpsert)
+            {
+                _failedAfterUpsert = true;
+                throw new HttpRequestException("Synthetic lost DNS response after record update.");
+            }
+        }
+
+        public Task WaitForPropagationAsync(
+            string hostname,
+            string expectedIp,
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class FakeCustomDomainDnsResolver : ICustomDomainDnsResolver
+    {
+        public string? Token { get; set; }
+        public IReadOnlyList<string>? ARecords { get; set; }
+        public IReadOnlyList<string>? AaaaRecords { get; set; }
+
+        public Task<IReadOnlyList<string>> QueryAsync(
+            string hostname,
+            int type,
+            CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<string>>(type switch
+            {
+                1 when ARecords is not null => ARecords,
+                28 when AaaaRecords is not null => AaaaRecords,
+                _ => Token is null ? [] : [Token]
+            });
+    }
+
+    private sealed class SnapshotTestProviderRegistry(FakeAddressProvider? addressProvider = null) : IVpsProviderRegistry
     {
         private readonly IVpsProviderRegistry _inner = VpsProviderRegistry.CreateDefault();
+        public bool SupportsSnapshots { get; set; } = true;
+        public FakeAddressProvider? AddressProvider { get; } = addressProvider;
+        public IVpsProviderClient? ProviderOverride { get; set; }
 
         public IReadOnlyList<ProviderDescriptor> GetAll() => _inner.GetAll();
         public IReadOnlyList<ProviderDescriptor> GetSupported() => _inner.GetSupported();
@@ -1442,7 +3264,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         {
             if (_inner.TryGet(provider, out var inner))
             {
-                registration = new SnapshotTestProviderRegistration(inner);
+                registration = new SnapshotTestProviderRegistration(inner, this);
                 return true;
             }
             registration = null!;
@@ -1452,7 +3274,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         {
             if (_inner.TryGetByWireType(wireType, out var inner))
             {
-                registration = new SnapshotTestProviderRegistration(inner);
+                registration = new SnapshotTestProviderRegistration(inner, this);
                 return true;
             }
             registration = null!;
@@ -1461,23 +3283,60 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         public bool IsSupported(CloudProvider provider) => _inner.IsSupported(provider);
         public bool IsSupported(string wireType) => _inner.IsSupported(wireType);
         public IVpsProviderRegistration GetRequired(CloudProvider provider) =>
-            new SnapshotTestProviderRegistration(_inner.GetRequired(provider));
+            new SnapshotTestProviderRegistration(_inner.GetRequired(provider), this);
         public IVpsProviderRegistration GetRequiredByWireType(string wireType) =>
-            new SnapshotTestProviderRegistration(_inner.GetRequiredByWireType(wireType));
+            new SnapshotTestProviderRegistration(_inner.GetRequiredByWireType(wireType), this);
         public bool TryParseBuiltIn(string wireType, out CloudProvider provider) =>
             _inner.TryParseBuiltIn(wireType, out provider);
         public string GetWireType(CloudProvider provider) => _inner.GetWireType(provider);
     }
 
-    private sealed class SnapshotTestProviderRegistration(IVpsProviderRegistration inner) : IVpsProviderRegistration
+    private sealed class SnapshotTestProviderRegistration(
+        IVpsProviderRegistration inner,
+        SnapshotTestProviderRegistry owner) : IVpsProviderRegistration
     {
         public ProviderDescriptor Descriptor => inner.Descriptor with
         {
-            Capabilities = inner.Descriptor.Capabilities with { SupportsSnapshots = true }
+            Capabilities = inner.Descriptor.Capabilities with { SupportsSnapshots = owner.SupportsSnapshots }
         };
         public IProviderErrorClassifier ErrorClassifier => inner.ErrorClassifier;
         public bool IsEnabledByOptions => inner.IsEnabledByOptions;
-        public IVpsProviderClient CreateClient(ProviderClientCreationContext context) => inner.CreateClient(context);
+        public IVpsProviderClient CreateClient(ProviderClientCreationContext context) =>
+            owner.ProviderOverride ?? owner.AddressProvider ?? inner.CreateClient(context);
+    }
+
+    private sealed class SyntheticDigitalOceanAllocationHandler : HttpMessageHandler
+    {
+        public bool LoseCreateResponse { get; init; }
+        public List<string> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            Requests.Add($"{request.Method} {path}");
+            if (request.Method == HttpMethod.Post && LoseCreateResponse)
+                throw new HttpRequestException("Synthetic lost create response.");
+            var json = path.EndsWith("/droplets/600", StringComparison.Ordinal)
+                ? """{"droplet":{"id":600,"region":{"slug":"nyc1"}}}"""
+                : request.Method == HttpMethod.Get && path.EndsWith("/reserved_ips", StringComparison.Ordinal)
+                    ? """{"reserved_ips":[]}"""
+                    : """{"reserved_ip":{"ip":"203.0.113.60","region":{"slug":"nyc1"},"droplet":{"id":600}}}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class SyntheticOpenBaoHandler : HttpMessageHandler
+    {
+        public bool Malformed { get; set; } = true;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Malformed ? """{"data":{"data":""" : """{"data":{"data":{"value":"synthetic-provider-token"}}}""")
+            });
     }
 
     private sealed class FixtureSecretStore : ISecretStore

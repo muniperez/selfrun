@@ -85,6 +85,61 @@ public sealed class SelfHostingPostgresMigrationTests
     }
 
     [Fact]
+    public async Task Retained_address_recovery_migration_upgrades_previous_postgres_schema_and_preserves_address()
+    {
+        await using var postgres = await PostgresVolume.StartAsync();
+        await postgres.InitializeDatabasesAsync();
+        const string previous = "20261128144912_EnvironmentPowerWakeQueue";
+
+        await using (var db = postgres.Context("selfrun"))
+        {
+            await db.GetService<IMigrator>().MigrateAsync(previous);
+            var now = DateTimeOffset.UtcNow;
+            db.Organizations.Add(new Selfrun.Common.Models.Organization
+            {
+                Id = "org_retained_migration",
+                Name = "Retained migration",
+                Slug = "retained-migration",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.ProviderAccounts.Add(new Selfrun.Common.Models.ProviderAccount
+            {
+                Id = "provider_retained_migration",
+                OrganizationId = "org_retained_migration",
+                Name = "Synthetic Hetzner",
+                ProviderType = Selfrun.Common.Providers.CloudProvider.Hetzner,
+                CredentialPath = "/synthetic/provider",
+                CredentialGeneration = "synthetic-generation",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                INSERT INTO environment_retained_addresses
+                    (id, environment_id, organization_id, provider, provider_account_id, provider_address_id,
+                     ipv4, region, datacenter, previous_ipv4, state, created_at, released_at)
+                VALUES
+                    ('retained_migration_row', 'app_retained_migration', 'org_retained_migration', 'Hetzner',
+                     'provider_retained_migration', 'address_retained_migration', '192.0.2.20', 'nbg1',
+                     NULL, NULL, 'assigned', now(), NULL)
+                """);
+        }
+
+        await DatabaseMigrationCommand.RunAsync(postgres.Configuration("selfrun"), "Production");
+
+        await using var upgraded = postgres.Context("selfrun");
+        Assert.Equal(upgraded.Database.GetMigrations(), await upgraded.Database.GetAppliedMigrationsAsync());
+        var retained = await upgraded.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
+        Assert.Equal("retained_migration_row", retained.Id);
+        Assert.Equal("address_retained_migration", retained.ProviderAddressId);
+        Assert.Equal("192.0.2.20", retained.Ipv4);
+        Assert.Null(retained.AllocationIntentId);
+        Assert.Null(retained.LastErrorCode);
+        Assert.Null(retained.LastErrorMessage);
+    }
+
+    [Fact]
     public async Task Initializer_refuses_existing_database_with_unexpected_owner()
     {
         await using var postgres = await PostgresVolume.StartAsync();

@@ -24,22 +24,24 @@ public sealed partial class DigitalOceanClient : IVpsProviderAddressClient
             return MapRetainedAddress(existing);
 
         var droplet = await ReadDropletForAddressAsync(serverId, cancellationToken);
-        var region = droplet.Region?.Slug;
-        if (string.IsNullOrWhiteSpace(region))
-            throw new ProviderApiException($"DigitalOcean Droplet {serverId} did not report a region for Reserved IP creation.", provider: Provider);
+        if (droplet.Id <= 0)
+            throw new ProviderApiException($"DigitalOcean Droplet {serverId} did not report a valid ID for Reserved IP creation.", provider: Provider);
 
         using var request = CreateRequest(HttpMethod.Post, "reserved_ips");
         request.Options.Set(ProviderHttpOptions.NoRetry, true);
-        request.Content = JsonContent.Create(new DigitalOceanCreateReservedIpPayload { Region = region });
+        request.Content = JsonContent.Create(new DigitalOceanCreateReservedIpPayload { DropletId = droplet.Id });
         using var response = await SendAsync(request, cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
         var created = (await response.Content.ReadFromJsonAsync<DigitalOceanReservedIpResponse>(cancellationToken: cancellationToken))?.ReservedIp;
         if (created is null)
             throw new ProviderApiException("DigitalOcean API returned an empty Reserved IP in the create response.", response.StatusCode, Provider);
+        if (created.Droplet?.Id != droplet.Id)
+            throw new ProviderApiException(
+                $"DigitalOcean Reserved IP was created but not assigned to Droplet {serverId}.",
+                response.StatusCode,
+                Provider);
 
-        var address = MapRetainedAddress(created);
-        await AssignRetainedAddressAsync(address.Id, serverId, cancellationToken);
-        return address;
+        return MapRetainedAddress(created);
     }
 
     public async Task<ProviderRetainedAddress?> GetRetainedAddressAsync(
@@ -241,8 +243,8 @@ public sealed partial class DigitalOceanClient : IVpsProviderAddressClient
 
     private sealed class DigitalOceanCreateReservedIpPayload
     {
-        [JsonPropertyName("region")]
-        public string Region { get; set; } = string.Empty;
+        [JsonPropertyName("droplet_id")]
+        public long DropletId { get; set; }
     }
 
     private sealed class DigitalOceanAddressDropletResponse
