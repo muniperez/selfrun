@@ -213,7 +213,8 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.Equal("203.0.113.21", server.IpAddress);
         Assert.NotEqual(retired.Id, server.Id);
         Assert.Equal("server-instance", retired.Id);
-        Assert.Equal("SHA256:synthetic", retired.HostKeyFingerprint);
+        Assert.Equal(ServerHostKeyEnrollment.Fingerprint(fixture.Provider.Guest.PriorHostKeyBlob),
+            retired.HostKeyFingerprint);
         Assert.NotEqual(retired.HostKeyFingerprint, server.HostKeyFingerprint);
         Assert.Equal("ready", server.BootstrapStatus);
         Assert.Null(server.HostKeyEnrollmentSecret);
@@ -222,6 +223,9 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.Equal(ServerHostKeyEnrollment.Fingerprint(guestObservation.KeyBlob), server.HostKeyFingerprint);
         Assert.Equal(server.ProviderServerId, runtime.ProviderServerId);
         Assert.Contains("ssh_authorized_keys:", fixture.Provider.LastRestoreRequest!.UserDataCloudInit);
+        Assert.Contains($"SERVER_ID = \"{server.Id}\"", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
+        Assert.Contains("RESTORE_OPERATION_ID = \"wake-operation\"",
+            fixture.Provider.LastRestoreRequest.UserDataCloudInit);
         Assert.Contains("selfrun-server-host-v1", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
         Assert.DoesNotContain("apt-get", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
         Assert.DoesNotContain("package_upgrade: true", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
@@ -756,7 +760,7 @@ public sealed class EnvironmentPowerProcessorTests
             BootstrapStatus = "ready",
             BuildPlatform = "linux/amd64",
             BuildPlatformObservedAt = now,
-            HostKeyFingerprint = "SHA256:synthetic"
+            HostKeyFingerprint = ServerHostKeyEnrollment.Fingerprint(provider.Guest.PriorHostKeyBlob)
         });
         db.RuntimeServers.Add(new RuntimeServer
         {

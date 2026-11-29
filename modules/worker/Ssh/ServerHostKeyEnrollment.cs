@@ -10,8 +10,9 @@ namespace Selfrun.Worker.Ssh;
 /// <summary>
 /// First-boot SSH host-key enrollment for worker-provisioned servers. The worker supplies a one-time
 /// secret through the server's provider-private cloud-init. After the image generates its permanent
-/// Ed25519 host key, cloud-init publishes <c>HMAC-SHA256(secret, protocol \n serverId \n key)</c> in
-/// an SSH pre-authentication banner. The worker trusts the key only after that proof verifies.
+/// Ed25519 host key, cloud-init publishes an HMAC-bound proof in an SSH pre-authentication banner.
+/// The worker trusts the key only after that proof verifies against the expected registration and,
+/// for restores, wake operation.
 /// </summary>
 public static class ServerHostKeyEnrollment
 {
@@ -24,6 +25,26 @@ public static class ServerHostKeyEnrollment
     public static byte[] CreateSecret() => RandomNumberGenerator.GetBytes(SecretLength);
 
     public static bool IsValidServerId(string serverId) => Regex.IsMatch(serverId, "\\A[0-9a-f]{32}\\z");
+    public static bool IsValidRestoreOperationId(string operationId) =>
+        !string.IsNullOrWhiteSpace(operationId) && operationId.Length <= 128 &&
+        operationId.All(character => char.IsAsciiLetterOrDigit(character) ||
+            character is '-' or '_' or '.' or ':');
+    private static bool IsValidFingerprint(string? fingerprint)
+    {
+        if (fingerprint is null || !fingerprint.StartsWith("SHA256:", StringComparison.Ordinal))
+            return false;
+        var encoded = fingerprint["SHA256:".Length..];
+        if (encoded.Length != 43)
+            return false;
+        try
+        {
+            return Convert.FromBase64String(encoded + "=").Length == 32;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
 
     public static string Fingerprint(byte[] hostKeyBlob) =>
         "SHA256:" + Convert.ToBase64String(SHA256.HashData(hostKeyBlob)).TrimEnd('=');
@@ -36,8 +57,21 @@ public static class ServerHostKeyEnrollment
     /// bound to <paramref name="serverId"/> by exactly one valid proof in the banner.
     /// </summary>
     public static string? Verify(string serverId, byte[] secret, SshHostKeyObservation? observation)
+        => VerifyCore(serverId, null, secret, observation);
+
+    /// <summary>
+    /// Verifies restore enrollment against the exact wake operation and new server registration.
+    /// Restore proofs cannot be accepted by the ordinary first-boot verifier.
+    /// </summary>
+    public static string? VerifyRestore(
+        string serverId, string operationId, byte[] secret, SshHostKeyObservation? observation) =>
+        VerifyCore(serverId, operationId, secret, observation);
+
+    private static string? VerifyCore(
+        string serverId, string? restoreOperationId, byte[] secret, SshHostKeyObservation? observation)
     {
         if (observation is null || secret.Length != SecretLength || !IsValidServerId(serverId) ||
+            restoreOperationId is not null && !IsValidRestoreOperationId(restoreOperationId) ||
             observation.Algorithm != HostKeyAlgorithm || !IsEd25519Blob(observation.KeyBlob) ||
             string.IsNullOrEmpty(observation.Banner))
         {
@@ -59,7 +93,11 @@ public static class ServerHostKeyEnrollment
             return null;
         }
 
-        var expected = HMACSHA256.HashData(secret, Message(serverId, observation.KeyBlob));
+        var message = restoreOperationId is null
+            ? Message(serverId, observation.KeyBlob)
+            : Encoding.ASCII.GetBytes(
+                $"{Protocol}\n{serverId}\n{restoreOperationId}\n{HostKeyAlgorithm} {Convert.ToBase64String(observation.KeyBlob)}");
+        var expected = HMACSHA256.HashData(secret, message);
         return CryptographicOperations.FixedTimeEquals(expected, actual) ? Fingerprint(observation.KeyBlob) : null;
     }
 
@@ -75,34 +113,52 @@ public static class ServerHostKeyEnrollment
 
     /// <summary>
     /// Python first-boot script. It runs from cloud-init <c>runcmd</c>, after the stock SSH module has
-    /// generated the host keys, and changes nothing but an added sshd Banner drop-in.
+    /// generated the host keys, and changes nothing but an added sshd Banner drop-in. A restore script
+    /// first authenticates the snapshot's old key against its retired registration before rotating it.
     /// </summary>
     public static string CloudInitScript(string serverId, byte[] secret)
-        => BuildCloudInitScript(serverId, secret, replacePriorEnrollment: false, filesystemRoot: null);
+        => BuildCloudInitScript(
+            serverId, secret, restoreOperationId: null, expectedPriorFingerprint: null, filesystemRoot: null);
 
-    public static string RestoreCloudInitScript(string serverId, byte[] secret)
-        => BuildCloudInitScript(serverId, secret, replacePriorEnrollment: true, filesystemRoot: null);
+    public static string RestoreCloudInitScript(
+        string serverId, string operationId, string expectedPriorFingerprint, byte[] secret) =>
+        BuildCloudInitScript(serverId, secret, operationId, expectedPriorFingerprint, filesystemRoot: null);
 
-    internal static string RestoreCloudInitScriptForTest(string serverId, byte[] secret, string filesystemRoot)
-        => BuildCloudInitScript(serverId, secret, replacePriorEnrollment: true, filesystemRoot);
+    internal static string RestoreCloudInitScriptForTest(
+        string serverId, string operationId, string expectedPriorFingerprint,
+        byte[] secret, string filesystemRoot) =>
+        BuildCloudInitScript(serverId, secret, operationId, expectedPriorFingerprint, filesystemRoot);
 
     private static string BuildCloudInitScript(
-        string serverId, byte[] secret, bool replacePriorEnrollment, string? filesystemRoot)
+        string serverId,
+        byte[] secret,
+        string? restoreOperationId,
+        string? expectedPriorFingerprint,
+        string? filesystemRoot)
     {
-        if (!IsValidServerId(serverId) || secret.Length != SecretLength)
+        if (!IsValidServerId(serverId) || secret.Length != SecretLength ||
+            restoreOperationId is not null &&
+            (!IsValidRestoreOperationId(restoreOperationId) ||
+             !IsValidFingerprint(expectedPriorFingerprint)) ||
+            restoreOperationId is null && expectedPriorFingerprint is not null)
         {
             throw new ArgumentException("Invalid SSH host enrollment material.");
         }
 
         var root = JsonSerializer.Serialize(filesystemRoot ?? "/");
+        var operationId = JsonSerializer.Serialize(restoreOperationId ?? string.Empty);
+        var priorFingerprint = JsonSerializer.Serialize(expectedPriorFingerprint ?? string.Empty);
+        var restoreMode = restoreOperationId is null ? "False" : "True";
         return $$"""
 #!/usr/bin/python3
-import hashlib, hmac, pathlib, re, subprocess
+import base64, binascii, hashlib, hmac, pathlib, re, subprocess
 
 PROTOCOL = "{{Protocol}}"
 SERVER_ID = "{{serverId}}"
 SECRET = bytes.fromhex("{{Convert.ToHexString(secret).ToLowerInvariant()}}")
-RESTORE_MODE = {{(replacePriorEnrollment ? "True" : "False")}}
+RESTORE_MODE = {{restoreMode}}
+RESTORE_OPERATION_ID = {{operationId}}
+EXPECTED_PRIOR_FINGERPRINT = {{priorFingerprint}}
 ROOT = pathlib.Path({{root}})
 
 def root_path(path):
@@ -118,14 +174,33 @@ def proof(public_key_line):
     key_type, blob, *_ = public_key_line.split()
     if key_type != "{{HostKeyAlgorithm}}":
         raise RuntimeError("Expected the cloud-init Ed25519 host public key.")
-    message = f"{PROTOCOL}\n{SERVER_ID}\n{key_type} {blob}".encode("ascii")
+    binding = f"{PROTOCOL}\n{SERVER_ID}\n"
+    if RESTORE_MODE:
+        binding += f"{RESTORE_OPERATION_ID}\n"
+    message = f"{binding}{key_type} {blob}".encode("ascii")
     return hmac.new(SECRET, message, hashlib.sha256).hexdigest()
 
 def effective_banner():
     settings = subprocess.check_output([str(SSHD_PATH), "-T"], text=True)
     return next((line.split(maxsplit=1)[1] for line in settings.splitlines() if line.startswith("banner ")), "none")
 
+def verify_prior_host_key():
+    if HOST_PRIVATE_KEY.is_symlink() or HOST_PUBLIC_KEY.is_symlink() or \
+       not HOST_PRIVATE_KEY.is_file() or not HOST_PUBLIC_KEY.is_file():
+        raise RuntimeError("The snapshot host key pair cannot be authenticated.")
+    parts = HOST_PUBLIC_KEY.read_text().split()
+    if len(parts) < 2 or parts[0] != "{{HostKeyAlgorithm}}":
+        raise RuntimeError("The snapshot does not contain its expected Ed25519 host key.")
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise RuntimeError("The snapshot host key is malformed.") from error
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    if fingerprint != EXPECTED_PRIOR_FINGERPRINT:
+        raise RuntimeError("The snapshot host key does not match its retired registration.")
+
 def clear_prior_enrollment():
+    verify_prior_host_key()
     banner_exists = BANNER_PATH.exists() or BANNER_PATH.is_symlink()
     config_exists = CONFIG_PATH.exists() or CONFIG_PATH.is_symlink()
     if not banner_exists and not config_exists:

@@ -825,7 +825,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         lines.AddRange(hostEnrollmentScript.Split('\n')
             .Select(line => line.Length == 0 ? string.Empty : "      " + line));
         lines.Add("runcmd:");
-        lines.Add($"  - python3 {ServerHostKeyEnrollment.ScriptPath}; rm -f {ServerHostKeyEnrollment.ScriptPath}");
+        lines.Add(
+            $"  - python3 {ServerHostKeyEnrollment.ScriptPath}; status=$?; rm -f {ServerHostKeyEnrollment.ScriptPath}; cleanup=$?; [ \"$status\" -eq 0 ] || exit \"$status\"; exit \"$cleanup\"");
         return string.Join("\n", lines);
     }
 

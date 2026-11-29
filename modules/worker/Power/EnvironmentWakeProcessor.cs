@@ -356,9 +356,13 @@ public sealed class EnvironmentWakeProcessor(
             string cloudInit;
             try
             {
+                var priorHostKeyFingerprint = context.SnapshotSourceServer?.HostKeyFingerprint
+                    ?? throw new InvalidOperationException(
+                        "The current snapshot source has no verified host-key pin for restore authentication.");
                 cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
                     deployment.SshPublicKey,
-                    ServerHostKeyEnrollment.RestoreCloudInitScript(registration.Id, enrollmentSecret));
+                    ServerHostKeyEnrollment.RestoreCloudInitScript(
+                        registration.Id, operation.Id, priorHostKeyFingerprint, enrollmentSecret));
             }
             finally
             {
@@ -867,7 +871,8 @@ public sealed class EnvironmentWakeProcessor(
                 var remaining = deadline - clock.GetUtcNow();
                 var timeout = remaining < TimeSpan.FromSeconds(5) ? remaining : TimeSpan.FromSeconds(5);
                 var observation = await enrollmentProbe.ObserveAsync(ipAddress, 22, timeout, ct);
-                var fingerprint = ServerHostKeyEnrollment.Verify(serverInstanceId, secret, observation);
+                var fingerprint = ServerHostKeyEnrollment.VerifyRestore(
+                    serverInstanceId, operation.Id, secret, observation);
                 if (fingerprint is not null)
                 {
                     await PersistRestoredHostKeyAsync(operation, serverInstanceId, fingerprint, ct);
