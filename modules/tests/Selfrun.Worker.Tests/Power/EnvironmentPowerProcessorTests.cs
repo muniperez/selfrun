@@ -77,6 +77,47 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
+    public async Task SleepDoesNotRemoveDnsForDisabledBindingReassignedBeforeCleanup()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        var app = await fixture.Db.Apps.SingleAsync();
+        var (newOrganization, newApp) = await fixture.Harness.SeedOrgAndAppAsync("new-dns-owner");
+        fixture.Db.Domains.Add(new Domain
+        {
+            Id = "disabled-reassigned-domain",
+            OrganizationId = app.OrganizationId,
+            AppId = app.Id,
+            ServiceName = "legacy",
+            Hostname = "legacy.example.apps.example.com",
+            Kind = DomainBindingService.KindSelfrunSubdomain,
+            Status = DomainBindingService.StatusDisabled,
+            DnsStatus = DomainBindingService.DnsPending,
+            ApplyStatus = DomainBindingService.ApplyPending,
+            SslStatus = DomainBindingService.SslPending,
+            TargetIp = "203.0.113.20"
+        });
+        await fixture.Db.SaveChangesAsync();
+        fixture.Provider.AfterSnapshotCreated = async () =>
+        {
+            await using var reassignDb = fixture.Harness.CreateDbContext();
+            var binding = await reassignDb.Domains.SingleAsync(x => x.Id == "disabled-reassigned-domain");
+            binding.OrganizationId = newOrganization.Id;
+            binding.AppId = newApp.Id;
+            await reassignDb.SaveChangesAsync();
+        };
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var bindingAfterSleep = await fixture.Db.Domains.SingleAsync(x => x.Id == "disabled-reassigned-domain");
+        Assert.Equal(newOrganization.Id, bindingAfterSleep.OrganizationId);
+        Assert.Equal(newApp.Id, bindingAfterSleep.AppId);
+        Assert.DoesNotContain("legacy.example.apps.example.com", fixture.Dns.Deleted);
+        Assert.Contains("app.example.apps.example.com", fixture.Dns.Deleted);
+        AssertBefore(fixture.Events, "dns:app.example.apps.example.com", "delete_server");
+    }
+
+    [Fact]
     public async Task DnsFailureLeavesPoweredOffServerForIdempotentRetry()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
