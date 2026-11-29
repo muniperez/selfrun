@@ -15,10 +15,13 @@ namespace Selfrun.Worker.Deletion;
 public sealed class AppDeletionProcessor(
     SelfrunDbContext db, VpsProviderClientResolver providers,
     ICloudflareDnsClient dns, ILogger<AppDeletionProcessor> logger, IOptions<ManagedDomainOptions>? managedDomains = null,
-    ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null)
+    ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null,
+    TimeProvider? timeProvider = null)
 {
+    private static readonly TimeSpan DeferredRetryDelay = TimeSpan.FromMinutes(1);
     private readonly ManagedDomainOptions _managedDomains = managedDomains?.Value ?? new();
     private readonly MaintenanceParticipant _maintenance = maintenance ?? MaintenanceParticipant.CreateLocal("worker", TimeProvider.System);
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     public async Task<bool> ProcessNextAsync(CancellationToken ct)
     {
         return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
@@ -30,12 +33,33 @@ public sealed class AppDeletionProcessor(
             {
                 return false;
             }
-            var query = db.Apps.Where(x => x.DeletionStatus == "queued" && !db.Apps.Any(child => child.ParentAppId == x.Id && child.DeletionStatus == "queued"));
+            var now = _timeProvider.GetUtcNow();
+            var query = db.Apps.Where(x => x.DeletionStatus == "queued" &&
+                !db.Apps.Any(child => child.ParentAppId == x.Id && child.DeletionStatus == "queued"));
+            List<SelfrunApp> candidates;
             if (db.Database.IsNpgsql())
             {
-                query = db.Apps.FromSqlRaw("SELECT * FROM apps WHERE deletion_status = 'queued' AND NOT EXISTS (SELECT 1 FROM apps child WHERE child.parent_app_id = apps.id AND child.deletion_status = 'queued') ORDER BY parent_app_id NULLS LAST, id FOR UPDATE SKIP LOCKED LIMIT 1");
+                candidates = await db.Apps.FromSqlInterpolated($"""
+                    SELECT * FROM apps
+                    WHERE deletion_status = 'queued'
+                      AND (deletion_next_attempt_at IS NULL OR deletion_next_attempt_at <= {now})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM apps child
+                          WHERE child.parent_app_id = apps.id AND child.deletion_status = 'queued')
+                    ORDER BY parent_app_id NULLS LAST, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                    """).ToListAsync(ct);
             }
-            var app = (await query.ToListAsync(ct)).OrderBy(x => x.ParentAppId is null).FirstOrDefault();
+            else
+            {
+                candidates = await query.ToListAsync(ct);
+            }
+            var app = candidates
+                .Where(x => x.DeletionNextAttemptAt is null || x.DeletionNextAttemptAt <= now)
+                .OrderBy(x => x.ParentAppId is null)
+                .ThenBy(x => x.Id, StringComparer.Ordinal)
+                .FirstOrDefault();
             if (app is null)
             {
                 return false;
@@ -155,6 +179,7 @@ public sealed class AppDeletionProcessor(
                         $"Application cleanup failed with outstanding billable resources: {string.Join(", ", outstanding.Resources)}. Retry deletion.",
                     _ => "Application cleanup failed. Retry deletion; contact support if it continues."
                 };
+                failed.DeletionNextAttemptAt = null;
                 if (failed.ApplicationId is not null)
                 {
                     var failedApplication = await db.Applications.SingleOrDefaultAsync(x => x.Id == failed.ApplicationId, ct);
@@ -176,6 +201,7 @@ public sealed class AppDeletionProcessor(
                 var deferred = await db.Apps.SingleAsync(x => x.Id == app.Id, ct);
                 deferred.DeletionStatus = "queued";
                 deferred.DeletionError = ex.Message;
+                deferred.DeletionNextAttemptAt = _timeProvider.GetUtcNow().Add(DeferredRetryDelay);
                 if (deferred.ApplicationId is not null)
                 {
                     var parent = await db.Applications.SingleOrDefaultAsync(x => x.Id == deferred.ApplicationId, ct);

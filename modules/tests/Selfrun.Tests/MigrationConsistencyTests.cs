@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -61,6 +62,68 @@ public sealed class MigrationConsistencyTests
         Assert.Contains("CREATE UNIQUE INDEX ux_environment_power_operations_active_kind", upgrade);
         Assert.Contains("(environment_id, kind)", upgrade);
         Assert.Contains("WHERE status NOT IN ('completed', 'failed', 'cancelled')", upgrade);
+    }
+
+    [Fact]
+    public void AppDeletionRetryScheduleMigrationAddsOnlyTheDueTimeColumn()
+    {
+        using var db = CreateContext();
+        var upgrade = db.GetService<IMigrator>().GenerateScript(
+            "20261128144912_EnvironmentPowerWakeQueue",
+            "20261129035539_AppDeletionRetryScheduling");
+
+        Assert.Contains("deletion_next_attempt_at", upgrade);
+        Assert.DoesNotContain("DROP TABLE apps", upgrade);
+    }
+
+    [Fact]
+    public async Task AppDeletionRetryScheduleMigrationPreservesHistoricalSqliteRows()
+    {
+        const string previousMigration = "20261128144912_EnvironmentPowerWakeQueue";
+        const string currentMigration = "20261129035539_AppDeletionRetryScheduling";
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using (var setup = connection.CreateCommand())
+        {
+            setup.CommandText = """
+                CREATE TABLE "__EFMigrationsHistory" (
+                    "MigrationId" TEXT NOT NULL PRIMARY KEY,
+                    "ProductVersion" TEXT NOT NULL
+                );
+                CREATE TABLE apps (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    deletion_status TEXT NULL,
+                    deletion_error TEXT NULL
+                );
+                INSERT INTO apps (id, deletion_status, deletion_error)
+                    VALUES ('app_existing', 'queued', 'waiting for provider confirmation');
+                """;
+            await setup.ExecuteNonQueryAsync();
+        }
+
+        await using var db = new SelfrunDbContext(
+            new DbContextOptionsBuilder<SelfrunDbContext>().UseSqlite(connection).Options);
+        foreach (var migration in db.Database.GetMigrations().Where(migration =>
+                     string.CompareOrdinal(migration, previousMigration) <= 0))
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT INTO \"__EFMigrationsHistory\" (\"MigrationId\", \"ProductVersion\") VALUES ({migration}, '10.0.5')");
+        }
+        Assert.Contains(previousMigration, await db.Database.GetAppliedMigrationsAsync());
+
+        await db.Database.MigrateAsync(currentMigration);
+
+        await using var verify = connection.CreateCommand();
+        verify.CommandText = """
+            SELECT deletion_status, deletion_error, deletion_next_attempt_at
+            FROM apps WHERE id = 'app_existing'
+            """;
+        await using var reader = await verify.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("queued", reader.GetString(0));
+        Assert.Equal("waiting for provider confirmation", reader.GetString(1));
+        Assert.True(reader.IsDBNull(2));
+        Assert.Contains(currentMigration, await db.Database.GetAppliedMigrationsAsync());
     }
 
     [Fact]

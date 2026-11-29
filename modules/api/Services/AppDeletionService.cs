@@ -227,6 +227,7 @@ public sealed class AppDeletionService(
         {
             target.DeletionStatus = "preparing";
             target.DeletionError = null;
+            target.DeletionNextAttemptAt = null;
         }
         await db.SaveChangesAsync(ct);
         try

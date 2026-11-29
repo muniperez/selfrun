@@ -614,7 +614,8 @@ public sealed class AppDeletionTests
     [Fact]
     public async Task RenamedVmWithAcceptedDeleteRemainsRetryableUntilProviderIdConfirmsAbsence()
     {
-        await using var fixture = await CreateVmDeletionFixture();
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        await using var fixture = await CreateVmDeletionFixture(clock);
         fixture.Provider.FoundServer = null;
         fixture.Provider.DeleteAcceptedButStillPresent = true;
         fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "running", IsRunning: true, RawStatus: "running"));
@@ -636,6 +637,7 @@ public sealed class AppDeletionTests
         Assert.Empty(fixture.Provider.DeletedSnapshots);
         Assert.Empty(fixture.Provider.ReleasedAddresses);
 
+        clock.Advance(fixture.Db.Apps.Local.Single().DeletionNextAttemptAt!.Value - clock.GetUtcNow());
         fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
         fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "deleting", RawStatus: "deleting"));
         fixture.Provider.ServerStatuses.Enqueue(new ProviderServerStatus("ignored", "not_found", RawStatus: "404"));
@@ -656,7 +658,8 @@ public sealed class AppDeletionTests
     [Fact]
     public async Task ProviderStatusTransportFailureDefersWithoutReleasingRecoveryResources()
     {
-        await using var fixture = await CreateVmDeletionFixture();
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        await using var fixture = await CreateVmDeletionFixture(clock);
         fixture.Provider.ServerStatusFailures = 1;
 
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
@@ -668,12 +671,91 @@ public sealed class AppDeletionTests
         Assert.Empty(fixture.Provider.DeletedSnapshots);
         Assert.Empty(fixture.Provider.ReleasedAddresses);
 
+        clock.Advance(fixture.Db.Apps.Local.Single().DeletionNextAttemptAt!.Value - clock.GetUtcNow());
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         var remainingApps = await fixture.Db.Apps.ToListAsync();
         Assert.True(remainingApps.Count == 0,
             string.Join("; ", remainingApps.Select(x => $"{x.DeletionStatus}: {x.DeletionError}")));
         Assert.Equal(["vm-failure-image"], fixture.Provider.DeletedSnapshots);
         Assert.Equal(["vm-failure-address-id"], fixture.Provider.ReleasedAddresses);
+    }
+
+    [Fact]
+    public async Task DeferredDeletionBackoffIsFairAndSurvivesWorkerRestart()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 11, 29, 4, 0, 0, TimeSpan.Zero));
+        await using var fixture = await CreateVmDeletionFixture(clock);
+        fixture.Provider.DeleteAcceptedButStillPresent = true;
+        fixture.Provider.ServerStatusOverrides["vm-failure-id"] =
+            new ProviderServerStatus("vm-failure-id", "deleting", RawStatus: "deleting");
+        fixture.Provider.ServerStatusOverrides["second-vm-id"] =
+            new ProviderServerStatus("second-vm-id", "not_found", RawStatus: "404");
+
+        var first = await fixture.Db.Apps.SingleAsync(x => x.Id == fixture.AppId);
+        var second = new SelfrunApp
+        {
+            Id = "z-second-deletion",
+            OrganizationId = first.OrganizationId,
+            Name = "Second deletion",
+            Slug = "second-deletion",
+            Plan = AppPlan.P0V0,
+            Database = DatabaseMode.None,
+            DeletionStatus = "queued",
+            CreatedAt = clock.GetUtcNow(),
+            UpdatedAt = clock.GetUtcNow()
+        };
+        fixture.Db.Apps.Add(second);
+        fixture.Db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "second-server-instance",
+            AppId = second.Id,
+            OrganizationId = second.OrganizationId,
+            ProviderAccountId = "vm-failure-account",
+            Provider = "hetzner",
+            ProviderServerId = "second-vm-id",
+            Region = "nbg1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        var deferred = await fixture.Db.Apps.SingleAsync(x => x.Id == fixture.AppId);
+        Assert.Equal("queued", deferred.DeletionStatus);
+        Assert.Equal(clock.GetUtcNow().AddMinutes(1), deferred.DeletionNextAttemptAt);
+        Assert.Equal(6, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Single(await fixture.Db.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await fixture.Db.EnvironmentRetainedAddresses.ToListAsync());
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Null(await fixture.Db.Apps.SingleOrDefaultAsync(x => x.Id == "z-second-deletion"));
+        Assert.Single(await fixture.Db.Apps.ToListAsync());
+        Assert.Equal(7, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Equal("second-vm-id", fixture.Provider.ServerStatusChecks[^1].Id);
+
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+        Assert.Equal(7, fixture.Provider.ServerStatusChecks.Count);
+
+        var retryAt = deferred.DeletionNextAttemptAt!.Value;
+        await using (var restartedDb = fixture.Harness.CreateDbContext())
+        {
+            var restarted = CreateDeletionProcessor(restartedDb, fixture.Provider, clock);
+            Assert.False(await restarted.ProcessNextAsync(default));
+            Assert.Equal(retryAt,
+                (await restartedDb.Apps.AsNoTracking().SingleAsync(x => x.Id == fixture.AppId)).DeletionNextAttemptAt);
+        }
+
+        clock.Advance(retryAt - clock.GetUtcNow());
+        await using var retryDb = fixture.Harness.CreateDbContext();
+        var retryProcessor = CreateDeletionProcessor(retryDb, fixture.Provider, clock);
+        Assert.True(await retryProcessor.ProcessNextAsync(default));
+        var retried = await retryDb.Apps.SingleAsync(x => x.Id == fixture.AppId);
+        Assert.Equal("queued", retried.DeletionStatus);
+        Assert.Equal(clock.GetUtcNow().AddMinutes(1), retried.DeletionNextAttemptAt);
+        Assert.Equal(13, fixture.Provider.ServerStatusChecks.Count);
+        Assert.Single(await retryDb.EnvironmentSnapshots.ToListAsync());
+        Assert.Single(await retryDb.EnvironmentRetainedAddresses.ToListAsync());
     }
 
     [Fact]
@@ -863,7 +945,7 @@ public sealed class AppDeletionTests
         }
     }
 
-    private static async Task<VmDeletionFixture> CreateVmDeletionFixture()
+    private static async Task<VmDeletionFixture> CreateVmDeletionFixture(TimeProvider? timeProvider = null)
     {
         var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
@@ -931,25 +1013,41 @@ public sealed class AppDeletionTests
             ["operation-id"] = "vm-failure-snapshot"
         };
         var processor = new AppDeletionProcessor(db, _ => provider, new Dns(),
-            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider));
-        return new VmDeletionFixture(harness, db, provider, processor);
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider),
+            timeProvider: timeProvider);
+        return new VmDeletionFixture(harness, db, app.Id, provider, processor);
     }
 
     private sealed class VmDeletionFixture(
         WorkerSqliteTestHarness harness,
         Selfrun.Common.Data.SelfrunDbContext db,
+        string appId,
         FakeProvider provider,
         AppDeletionProcessor processor) : IAsyncDisposable
     {
+        public WorkerSqliteTestHarness Harness { get; } = harness;
         public Selfrun.Common.Data.SelfrunDbContext Db { get; } = db;
+        public string AppId { get; } = appId;
         public FakeProvider Provider { get; } = provider;
         public AppDeletionProcessor Processor { get; } = processor;
 
         public async ValueTask DisposeAsync()
         {
             await Db.DisposeAsync();
-            await harness.DisposeAsync();
+            await Harness.DisposeAsync();
         }
+    }
+
+    private static AppDeletionProcessor CreateDeletionProcessor(
+        Selfrun.Common.Data.SelfrunDbContext db, FakeProvider provider, TimeProvider timeProvider) =>
+        new(db, _ => provider, new Dns(), NullLogger<AppDeletionProcessor>.Instance,
+            accountClients: new AccountFactory(provider), timeProvider: timeProvider);
+
+    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan amount) => _now = _now.Add(amount);
     }
 
     private sealed class FakeProvider : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient
@@ -965,6 +1063,7 @@ public sealed class AppDeletionTests
         public int ServerStatusFailures { get; set; }
         public bool DeleteAcceptedButStillPresent { get; set; }
         public Queue<ProviderServerStatus> ServerStatuses { get; } = new();
+        public Dictionary<string, ProviderServerStatus> ServerStatusOverrides { get; } = new(StringComparer.Ordinal);
         public ProviderServerStatus? ServerStatusOverride { get; set; }
         public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
@@ -1001,6 +1100,11 @@ public sealed class AppDeletionTests
                 var observed = queued with { Id = id };
                 ServerStatusChecks.Add(observed);
                 return Task.FromResult(observed);
+            }
+            if (ServerStatusOverrides.TryGetValue(id, out var overriddenById))
+            {
+                ServerStatusChecks.Add(overriddenById);
+                return Task.FromResult(overriddenById);
             }
             if (ServerStatusOverride is { } overridden)
             {
