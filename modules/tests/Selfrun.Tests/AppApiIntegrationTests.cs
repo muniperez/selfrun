@@ -700,6 +700,102 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("verification_lost")]
+    [InlineData("more_specific_owner")]
+    public async Task CustomDomainReservationRejectsOwnershipLostDuringProviderAllocation(string change)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_custom_ownership_race", "app_custom_ownership_race", now);
+        var foreign = await SeedAsync("org_custom_ownership_foreign", "app_custom_ownership_foreign", now);
+        const string token = "mc-domain-verification=ownership-race";
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId, SleepAfterMinutes = 120, AddressMode = EnvironmentAddressModes.Dynamic,
+                Revision = 0, PowerState = EnvironmentPowerStates.Awake, StateChangedAt = now
+            });
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "ownership_race_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderServerId = "server-ownership-race", IpAddress = "192.0.2.21", Region = "nbg1",
+                Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+            {
+                Id = "ownership_race_registration", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Hostname = "example.test", VerificationToken = token,
+                Status = DomainBindingService.DnsVerified, LastCheckedAt = now, CreatedAt = now, UpdatedAt = now
+            });
+            db.Deployments.Add(new Deployment
+            {
+                Id = "ownership_race_deployment", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Database = DatabaseMode.Sqlite, Status = DeploymentStatus.Succeeded, CreatedAt = now, UpdatedAt = now,
+                Services = [new DeploymentService
+                {
+                    Id = "ownership_race_service", Name = "web", Image = "example/web:1", Port = 8080,
+                    Public = true, Path = "/", HealthPath = "/health"
+                }]
+            });
+            await db.SaveChangesAsync();
+            scope.ServiceProvider.GetRequiredService<FakeCustomDomainDnsResolver>().Token = token;
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            provider.AllocationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            provider.AllocationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var pending = client.PostAsJsonAsync($"/api/domains?appId={seed.AppId}",
+            new { serviceName = "web", hostname = "ownership-race.example.test" });
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+            try
+            {
+                await provider.AllocationStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                if (change == "verification_lost")
+                {
+                    var registration = await db.CustomDomainRegistrations.SingleAsync(x => x.Id == "ownership_race_registration");
+                    registration.Status = "pending";
+                    registration.LastCheckedAt = null;
+                }
+                else
+                {
+                    db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+                    {
+                        Id = "ownership_race_foreign_registration", OrganizationId = foreign.OrganizationId,
+                        AppId = foreign.AppId, Hostname = "ownership-race.example.test",
+                        VerificationToken = "mc-domain-verification=foreign", Status = DomainBindingService.DnsVerified,
+                        LastCheckedAt = now, CreatedAt = now, UpdatedAt = now
+                    });
+                }
+                await db.SaveChangesAsync();
+            }
+            finally
+            {
+                provider.AllocationRelease!.TrySetResult(true);
+            }
+        }
+        using var response = await pending;
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.False(await verifyDb.Domains.AnyAsync(x => x.Hostname == "ownership-race.example.test"));
+        var settings = await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentAddressModes.Dynamic, settings.AddressMode);
+        Assert.Equal(0, settings.Revision);
+        Assert.Equal(EnvironmentRetainedAddressStates.Assigned,
+            (await verifyDb.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId)).State);
+        Assert.Equal(1, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
+    }
+
+    [Theory]
     [InlineData("lost_response")]
     [InlineData("malformed_response")]
     [InlineData("assignment")]

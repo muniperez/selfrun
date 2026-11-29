@@ -217,6 +217,7 @@ public sealed class DomainsController : ControllerBase
                 {
                     await db.Entry(app).ReloadAsync(cancellationToken);
                     await sleepPolicy.EnsureAwakeAsync(app.Id, cancellationToken);
+                    await domains.EnsureCustomBindingOwnershipAsync(app, result.Binding, cancellationToken);
                     await sleepPolicy.ApplyRetainedAddressForCustomDomainAsync(app.Id, cancellationToken);
                     var retained = await db.EnvironmentRetainedAddresses.AsNoTracking()
                         .SingleOrDefaultAsync(x => x.EnvironmentId == app.Id &&
@@ -230,6 +231,10 @@ public sealed class DomainsController : ControllerBase
             catch (EnvironmentSleepException ex)
             {
                 return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+            }
+            catch (DomainBindingConflictException ex)
+            {
+                return EndpointResults.Conflict(ex.Code, ex.Message);
             }
             catch (DbUpdateException)
             {
