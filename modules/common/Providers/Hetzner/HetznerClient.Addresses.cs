@@ -204,7 +204,7 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         return new ProviderRetainedAddress(
             primaryIp.Id.ToString(CultureInfo.InvariantCulture),
             primaryIp.Ip,
-            primaryIp.Location?.Name);
+            primaryIp.Location?.Name ?? primaryIp.Datacenter);
     }
 
     private sealed class HetznerPrimaryIpResponse
@@ -224,8 +224,8 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         [JsonPropertyName("location")]
         public HetznerPrimaryIpLocation? Location { get; set; }
 
-        [JsonPropertyName("location")]
-        public HetznerPrimaryIpLocationDto? Location { get; set; }
+        [JsonPropertyName("datacenter")]
+        public string? Datacenter { get; set; }
 
         [JsonPropertyName("auto_delete")]
         public bool? AutoDelete { get; set; }

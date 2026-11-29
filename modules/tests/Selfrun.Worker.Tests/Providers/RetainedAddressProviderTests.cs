@@ -36,6 +36,18 @@ public class RetainedAddressProviderTests
     }
 
     [Fact]
+    public async Task HetznerRetainedAddressReadsLegacyDatacenterField()
+    {
+        _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","datacenter":"fsn1"}}""");
+
+        var address = await CreateHetznerClient().GetRetainedAddressAsync("21");
+
+        Assert.Equal(new ProviderRetainedAddress("21", "192.0.2.21", "fsn1"), address);
+        Assert.Single(_handler.RecordedRequests);
+        Assert.Equal("/v1/primary_ips/21", new Uri(_handler.RecordedRequests[0].Uri).PathAndQuery);
+    }
+
+    [Fact]
     public async Task HetznerEnsureAndReleaseAreIdempotentWhenAlreadySafeOrMissing()
     {
         _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","location":{"name":"fsn1"},"auto_delete":false}}""");

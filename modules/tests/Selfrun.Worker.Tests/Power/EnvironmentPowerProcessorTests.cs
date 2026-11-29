@@ -1027,9 +1027,7 @@ public sealed class EnvironmentPowerProcessorTests
 
     private static async Task<Fixture> CreateFixture(
         bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false,
-        CloudProvider providerType = CloudProvider.Hetzner,
-        string? retainedAddressProviderIdOverride = null,
-        string? snapshotIdOverride = null)
+        CloudProvider providerType = CloudProvider.Hetzner)
     {
         var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
@@ -1046,7 +1044,6 @@ public sealed class EnvironmentPowerProcessorTests
             _ => "nbg1"
         };
         var provider = new FakeProvider(organization.Slug, app.Slug, providerType);
-        provider.SnapshotIdOverride = snapshotIdOverride;
         if (durableStorage)
             provider.AddVolume("123456", app.Id, "uploads", "provider-server");
         db.ProviderAccounts.Add(new ProviderAccount
@@ -1120,7 +1117,6 @@ public sealed class EnvironmentPowerProcessorTests
                 CloudProvider.Vultr => "reserved-14",
                 _ => "primary-ip"
             };
-            addressId = retainedAddressProviderIdOverride ?? addressId;
             db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
             {
                 Id = "retained-address-row",
@@ -1396,9 +1392,7 @@ public sealed class EnvironmentPowerProcessorTests
         public IVpsProviderSnapshotClient? SnapshotAdapter { get; set; }
         public IVpsProviderAddressClient? AddressAdapter { get; set; }
         public string ServerName => ManagedServerName.ForApp(organizationSlug, appSlug);
-        public string? SnapshotIdOverride { get; set; }
-        public string NewSnapshotId => SnapshotIdOverride ??
-            (providerType == CloudProvider.DigitalOcean ? "21" : "new-image");
+        public string NewSnapshotId => providerType == CloudProvider.DigitalOcean ? "21" : "new-image";
         public List<string> Events { get; } = [];
         public bool ServerExists { get; set; } = true;
         public bool ServerRunning { get; set; } = true;
