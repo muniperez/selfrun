@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\..\api\Selfrun.Api.csproj" />
     <ProjectReference Include="..\..\worker\Selfrun.Worker.csproj" />
     <ProjectReference Include="..\..\common\Selfrun.Common.csproj" />
   </ItemGroup>
