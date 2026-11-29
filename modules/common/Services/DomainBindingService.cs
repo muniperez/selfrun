@@ -50,25 +50,40 @@ public sealed class DomainBindingService(
         var now = timeProvider.GetUtcNow();
         var disabledBindings = existing.Where(x =>
             !serviceNames.Contains(x.ServiceName) || x.Status == StatusDisabled).ToArray();
-        var attemptedCleanup = new List<ManagedDomainDnsBindingIdentity>();
-        foreach (var binding in disabledBindings.Where(x =>
+        var managedBindings = disabledBindings.Where(x =>
             _managedDomains.ManageDnsRecords &&
             x.Kind == KindSelfrunSubdomain &&
-            _managedDomains.Contains(x.Hostname)))
+            _managedDomains.Contains(x.Hostname)).ToArray();
+        var cleanupIdentities = managedBindings
+            .Select(binding => new ManagedDomainDnsBindingIdentity(
+                binding.Id, binding.AppId, binding.OrganizationId, binding.Hostname))
+            .ToArray();
+        if (managedBindings.Length > 0)
         {
             if (_dnsCleanup is null)
-                throw new ManagedDomainDnsCleanupException(binding.Id,
+                throw new ManagedDomainDnsCleanupException(managedBindings[0].Id,
                     new InvalidOperationException("Managed DNS client is unavailable."));
-            attemptedCleanup.Add(new ManagedDomainDnsBindingIdentity(
-                binding.Id, binding.AppId, binding.OrganizationId, binding.Hostname));
             try
             {
-                if (!await _dnsCleanup.RemoveIfOwnedAsync(binding, cancellationToken))
-                    throw new InvalidOperationException("Managed DNS binding ownership changed before cleanup.");
+                // This commits independently while the caller holds the app-row mutation fence.
+                await _dnsCleanup.MarkPendingForReconciliationAsync(cleanupIdentities, cancellationToken);
             }
             catch (Exception ex)
             {
-                throw new ManagedDomainDnsCleanupException(binding.Id, ex, attemptedCleanup.ToArray());
+                throw new ManagedDomainDnsCleanupException(managedBindings[0].Id, ex);
+            }
+
+            foreach (var binding in managedBindings)
+            {
+                try
+                {
+                    if (!await _dnsCleanup.RemoveIfOwnedAsync(binding, cancellationToken))
+                        throw new InvalidOperationException("Managed DNS binding ownership changed before cleanup.");
+                }
+                catch (Exception ex)
+                {
+                    throw new ManagedDomainDnsCleanupException(binding.Id, ex);
+                }
             }
         }
 
@@ -317,15 +332,10 @@ public sealed record ManagedDomainDnsBindingIdentity(
     string OrganizationId,
     string Hostname);
 
-public sealed class ManagedDomainDnsCleanupException(
-    string bindingId,
-    Exception innerException,
-    IReadOnlyList<ManagedDomainDnsBindingIdentity>? recoveryBindings = null)
+public sealed class ManagedDomainDnsCleanupException(string bindingId, Exception innerException)
     : Exception($"Managed DNS cleanup failed for binding {bindingId}.", innerException)
 {
     public string BindingId { get; } = bindingId;
-    public IReadOnlyList<ManagedDomainDnsBindingIdentity> RecoveryBindings { get; } =
-        recoveryBindings ?? Array.Empty<ManagedDomainDnsBindingIdentity>();
 }
 
 public sealed record DomainBindingCreateResult(

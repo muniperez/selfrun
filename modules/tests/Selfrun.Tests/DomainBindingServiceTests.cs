@@ -3,6 +3,7 @@ using Selfrun.Common.Models;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Api.Services;
 using Selfrun.Common.Services;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace Selfrun.Tests;
@@ -50,10 +51,14 @@ public sealed class DomainBindingServiceTests : IAsyncLifetime
         await db.SaveChangesAsync();
         var managedDomains = new ManagedDomainOptions();
         var dns = new FakeManagedDns();
+        using var recoveryProvider = new ServiceCollection()
+            .AddScoped<Selfrun.Common.Data.SelfrunDbContext>(_ => _harness.CreateDbContext())
+            .AddScoped<ManagedDomainDnsOwnershipService>()
+            .BuildServiceProvider();
         var service = new DomainBindingService(db, new TestIdGenerator(), new TestTimeProvider(now),
             Options.Create(managedDomains),
             new ManagedDomainDnsCleanupService(db, dns, new ManagedDomainDnsOwnershipService(db),
-                Options.Create(managedDomains)));
+                Options.Create(managedDomains), recoveryProvider.GetRequiredService<IServiceScopeFactory>()));
         var worker = new DeploymentServiceRequest("worker", "ghcr.io/example/worker", 8080, true, "/", "/health");
         var api = new DeploymentServiceRequest("api", "ghcr.io/example/api", 8080, true, "/", "/health");
         var original = await service.EnsureDefaultBindingsAsync(organization, app, [worker, api], CancellationToken.None);

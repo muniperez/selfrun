@@ -95,7 +95,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost]
-    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] ManagedDomainDnsCleanupService dnsCleanup, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
+    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var ownershipError = await VerifyTargetOwnershipAsync(db, request.AppId, request.ApplicationId, request.EnvironmentId, cancellationToken);
@@ -282,15 +282,12 @@ public sealed class DeploymentsController : ControllerBase
                 appRecord.Id));
         }
         catch (PlanAdmissionRejectedException ex) { return ex.Result; }
-        catch (ManagedDomainDnsCleanupException ex)
+        catch (ManagedDomainDnsCleanupException)
         {
-            await dnsCleanup.MarkPendingForReconciliationAsync(
-                ex.RecoveryBindings,
-                cancellationToken.IsCancellationRequested ? CancellationToken.None : cancellationToken);
             if (cancellationToken.IsCancellationRequested)
                 throw new OperationCanceledException(cancellationToken);
             return EndpointResults.Problem("managed_dns_cleanup_failed",
-                "Managed DNS cleanup was incomplete. A durable recovery state was recorded; retry after DNS is available.",
+                "Managed DNS cleanup could not be completed safely. Retry after DNS is available.",
                 StatusCodes.Status503ServiceUnavailable);
         }
         catch (DeploymentNumberExhaustedException) { return EndpointResults.DeploymentNumberExhausted(); }
@@ -386,7 +383,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost("{deploymentNumber}/dispatch")]
-    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] ManagedDomainDnsCleanupService dnsCleanup, [FromServices] DeploymentPreparationService preparations, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
+    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentPreparationService preparations, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments
@@ -462,15 +459,12 @@ public sealed class DeploymentsController : ControllerBase
                     return await DispatchCore();
                 }, cancellationToken));
         }
-        catch (ManagedDomainDnsCleanupException ex)
+        catch (ManagedDomainDnsCleanupException)
         {
-            await dnsCleanup.MarkPendingForReconciliationAsync(
-                ex.RecoveryBindings,
-                cancellationToken.IsCancellationRequested ? CancellationToken.None : cancellationToken);
             if (cancellationToken.IsCancellationRequested)
                 throw new OperationCanceledException(cancellationToken);
             return EndpointResults.Problem("managed_dns_cleanup_failed",
-                "Managed DNS cleanup was incomplete. A durable recovery state was recorded; retry after DNS is available.",
+                "Managed DNS cleanup could not be completed safely. Retry after DNS is available.",
                 StatusCodes.Status503ServiceUnavailable);
         }
         catch (EnvironmentSleepException ex) { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }

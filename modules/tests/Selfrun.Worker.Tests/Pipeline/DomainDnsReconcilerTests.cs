@@ -203,7 +203,7 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
     }
 
     [Fact]
-    public async Task PartialPublicToPrivateDeleteRollsBackToDurableReconciliationAndRetries()
+    public async Task PartialPublicToPrivateDeletePersistsRecoveryBeforeMutationAndRetries()
     {
         var (org, app) = await _harness.SeedOrgAndAppAsync("dns-partial-cleanup");
         var now = DateTimeOffset.UtcNow;
@@ -259,25 +259,19 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         dns.Records.Add(hostnameTwo, "192.0.2.44");
         var managedDomains = Options.Create(new ManagedDomainOptions { ManageDnsRecords = true });
         var recoveryScopes = _harness.CreateScopeFactory();
-        ManagedDomainDnsCleanupException failure;
         await using (var cleanupDb = _harness.CreateDbContext())
         {
             var cleanup = new ManagedDomainDnsCleanupService(cleanupDb, dns,
                 Ownership(cleanupDb), managedDomains, recoveryScopes);
             var bindingService = new DomainBindingService(cleanupDb, new IdGenerator(),
                 TimeProvider.System, managedDomains, cleanup);
-            await using var transaction = await cleanupDb.Database.BeginTransactionAsync();
             var organization = await cleanupDb.Organizations.SingleAsync(x => x.Id == org.Id);
             var currentApp = await cleanupDb.Apps.SingleAsync(x => x.Id == app.Id);
-            failure = await Assert.ThrowsAsync<ManagedDomainDnsCleanupException>(() =>
+            await Assert.ThrowsAsync<ManagedDomainDnsCleanupException>(() =>
                 bindingService.EnsureDefaultBindingsAsync(organization, currentApp,
                     [new DeploymentServiceRequest("web", "fixture", 8080, false, "/", "/health")],
                     CancellationToken.None));
-            Assert.Equal(2, failure.RecoveryBindings.Count);
             Assert.Single(dns.Records);
-            await transaction.RollbackAsync();
-
-            await cleanup.MarkPendingForReconciliationAsync(failure.RecoveryBindings, default);
         }
 
         await using (var fresh = _harness.CreateDbContext())
@@ -287,7 +281,7 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
             Assert.All(pending, binding =>
             {
                 Assert.Equal(DomainBindingService.DnsPending, binding.DnsStatus);
-                Assert.Null(binding.TargetIp);
+                Assert.Equal("192.0.2.44", binding.TargetIp);
             });
         }
 

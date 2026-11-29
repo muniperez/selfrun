@@ -24,7 +24,8 @@ public sealed class ManagedDomainDnsCleanupService(
 
         var currentBinding = await db.Domains.AsNoTracking()
             .Where(x => x.Id == binding.Id && x.AppId == binding.AppId &&
-                x.OrganizationId == binding.OrganizationId)
+                x.OrganizationId == binding.OrganizationId &&
+                x.Hostname == binding.Hostname && x.Kind == binding.Kind)
             .Select(x => new { x.Id, x.AppId, x.OrganizationId, x.Kind, x.Hostname })
             .SingleOrDefaultAsync(cancellationToken);
         if (currentBinding is null)
@@ -53,39 +54,34 @@ public sealed class ManagedDomainDnsCleanupService(
         if (bindings.Count == 0)
             return;
         if (_scopeFactory is null)
-            throw new InvalidOperationException("A fresh database scope is required to persist DNS recovery after rollback.");
+            throw new InvalidOperationException("A fresh database scope is required to persist DNS recovery before cleanup.");
 
         foreach (var group in bindings.Distinct().GroupBy(binding => binding.AppId))
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var recoveryDb = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-            var preparations = scope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
             var recoveryOwnership = scope.ServiceProvider.GetRequiredService<ManagedDomainDnsOwnershipService>();
-            await preparations.LockedAsync(group.Key, async () =>
+            foreach (var identity in group)
             {
-                foreach (var identity in group)
+                var binding = await recoveryDb.Domains.SingleOrDefaultAsync(x =>
+                    x.Id == identity.Id &&
+                    x.AppId == identity.AppId &&
+                    x.OrganizationId == identity.OrganizationId &&
+                    x.Hostname == identity.Hostname,
+                    cancellationToken);
+                if (binding is null ||
+                    await recoveryOwnership.FindCurrentOwnedBindingAsync(
+                        identity.Id, identity.AppId, identity.OrganizationId,
+                        identity.Hostname, cancellationToken) is null)
                 {
-                    var binding = await recoveryDb.Domains.SingleOrDefaultAsync(x =>
-                        x.Id == identity.Id &&
-                        x.AppId == identity.AppId &&
-                        x.OrganizationId == identity.OrganizationId &&
-                        x.Hostname == identity.Hostname,
-                        cancellationToken);
-                    if (binding is null ||
-                        await recoveryOwnership.FindCurrentOwnedBindingAsync(
-                            identity.Id, identity.AppId, identity.OrganizationId,
-                            identity.Hostname, cancellationToken) is null)
-                    {
-                        continue;
-                    }
-
-                    binding.DnsStatus = DomainBindingService.DnsPending;
-                    binding.TargetIp = null;
-                    binding.UpdatedAt = DateTimeOffset.UtcNow;
+                    continue;
                 }
 
-                return true;
-            }, cancellationToken);
+                binding.DnsStatus = DomainBindingService.DnsPending;
+                binding.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+
+            await recoveryDb.SaveChangesAsync(cancellationToken);
         }
     }
 }
