@@ -87,6 +87,11 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                           AND active.id <> d.id
                           AND (active.ownership_token IS NOT NULL
                                OR lower(active.status) IN ('waitingforbuild', 'waiting_for_build', 'dispatching', 'provisioning', 'deploying', 'verifying')))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM environment_power_operations wake
+                        WHERE wake.environment_id = d.app_id
+                          AND wake.kind = 'wake'
+                          AND wake.status IN ('queued', 'running', 'cancelling'))
                     ORDER BY d.created_at ASC, d.id ASC
                     FOR UPDATE OF d, a SKIP LOCKED
                     LIMIT 1")
@@ -108,6 +113,11 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     .ToListAsync(cancellationToken);
 
                 deployment = queuedDeployments
+                    .Where(candidate => !dbContext.EnvironmentPowerOperations.Any(wake =>
+                        wake.EnvironmentId == candidate.AppId && wake.Kind == "wake" &&
+                        (wake.Status == EnvironmentPowerOperationStatuses.Queued ||
+                         wake.Status == EnvironmentPowerOperationStatuses.Running ||
+                         wake.Status == EnvironmentPowerOperationStatuses.Cancelling)))
                     .Where(candidate => !dbContext.Deployments.Any(active =>
                         active.AppId == candidate.AppId && active.Id != candidate.Id &&
                         (active.OwnershipToken != null ||

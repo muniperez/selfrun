@@ -14,6 +14,7 @@ public sealed class EnvironmentPowerWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         DateTimeOffset? lastSnapshotReconciliation = null;
+        var preferWake = false;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -21,12 +22,22 @@ public sealed class EnvironmentPowerWorker(
                 await maintenance.RunActivityAsync("environment_power_worker", requireOpen: false, async ct =>
                 {
                     await using var scope = scopes.CreateAsyncScope();
-                    var processor = scope.ServiceProvider.GetRequiredService<EnvironmentPowerProcessor>();
-                    await processor.ProcessNextAsync(ct);
+                    var sleepProcessor = scope.ServiceProvider.GetRequiredService<EnvironmentPowerProcessor>();
+                    var wakeProcessor = scope.ServiceProvider.GetRequiredService<EnvironmentWakeProcessor>();
+                    if (preferWake)
+                    {
+                        if (!await wakeProcessor.ProcessNextAsync(ct))
+                            await sleepProcessor.ProcessNextAsync(ct);
+                    }
+                    else if (!await sleepProcessor.ProcessNextAsync(ct))
+                    {
+                        await wakeProcessor.ProcessNextAsync(ct);
+                    }
+                    preferWake = !preferWake;
                     if (lastSnapshotReconciliation is null ||
                         clock.GetUtcNow() - lastSnapshotReconciliation >= TimeSpan.FromHours(1))
                     {
-                        await processor.ReconcileSnapshotsAsync(ct);
+                        await sleepProcessor.ReconcileSnapshotsAsync(ct);
                         lastSnapshotReconciliation = clock.GetUtcNow();
                     }
                 }, stoppingToken);
