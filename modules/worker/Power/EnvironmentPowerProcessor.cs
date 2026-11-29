@@ -661,7 +661,7 @@ public sealed class EnvironmentPowerProcessor(
                 priorLineage.Region == server.Region &&
                 priorLineage.Sku == (server.Sku ?? "unknown") &&
                 priorLineage.Platform == platform &&
-                priorLineage.PlatformObservedAt == observedAt &&
+                observedAt >= priorLineage.PlatformObservedAt &&
                 string.Equals(currentSnapshot.Provider, server.Provider, StringComparison.OrdinalIgnoreCase) &&
                 currentSnapshot.ProviderAccountId == server.ProviderAccountId &&
                 currentSnapshot.Region == server.Region &&

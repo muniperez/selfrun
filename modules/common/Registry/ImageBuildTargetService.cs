@@ -128,7 +128,7 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
             runtimes.Count != 1 || runtimes[0].ProviderServerId != server.ProviderServerId ||
             runtimes[0].ProviderAccountId != server.ProviderAccountId ||
             !string.Equals(runtimes[0].Provider, server.Provider, StringComparison.OrdinalIgnoreCase) ||
-            !MatchesLineage(server, snapshot, lineage) ||
+            !MatchesLineage(server, snapshot, lineage, allowLaterObservation: true) ||
             !await IsCompletedSleepSnapshotAsync(snapshot, ct))
             return null;
 
@@ -214,7 +214,8 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
     }
 
     private static bool MatchesLineage(
-        ServerInstance server, EnvironmentSnapshot snapshot, ImageBuildTargetSnapshotLineage lineage) =>
+        ServerInstance server, EnvironmentSnapshot snapshot, ImageBuildTargetSnapshotLineage lineage,
+        bool allowLaterObservation = false) =>
         lineage.Version == 1 &&
         !string.IsNullOrWhiteSpace(lineage.ServerInstanceId) &&
         !string.IsNullOrWhiteSpace(lineage.ProviderServerId) &&
@@ -228,7 +229,10 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
         string.Equals(server.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) &&
         server.Region == lineage.Region &&
         (server.Sku ?? "unknown") == lineage.Sku &&
-        server.BuildPlatformObservedAt == lineage.PlatformObservedAt &&
+        server.BuildPlatformObservedAt is { } observedAt &&
+        (allowLaterObservation
+            ? observedAt >= lineage.PlatformObservedAt
+            : observedAt == lineage.PlatformObservedAt) &&
         server.BuildPlatform == lineage.Platform &&
         snapshot.ProviderAccountId == lineage.ProviderAccountId &&
         string.Equals(snapshot.Provider, lineage.Provider, StringComparison.OrdinalIgnoreCase) &&
