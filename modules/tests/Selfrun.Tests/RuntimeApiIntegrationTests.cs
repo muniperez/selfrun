@@ -583,9 +583,75 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
         }
         else
         {
-            Assert.Equal(DomainBindingService.StatusDisabled,
-                (await verifyDb.Domains.SingleAsync(x => x.Id == bindingId)).Status);
+            var disabled = await verifyDb.Domains.SingleAsync(x => x.Id == bindingId);
+            Assert.Equal(DomainBindingService.StatusDisabled, disabled.Status);
+            Assert.Equal(DomainBindingService.DnsPending, disabled.DnsStatus);
+            Assert.Null(disabled.TargetIp);
+
+            using var reenabled = await client.PatchAsJsonAsync(path, new { disabled = false });
+            Assert.Equal(HttpStatusCode.OK, reenabled.StatusCode);
+            await verifyDb.Entry(disabled).ReloadAsync();
+            Assert.Equal(DomainBindingService.StatusPendingApply, disabled.Status);
+            Assert.Equal(DomainBindingService.DnsPending, disabled.DnsStatus);
+            Assert.Null(disabled.TargetIp);
         }
+    }
+
+    [Fact]
+    public async Task StaleManagedDnsCleanupDoesNotDeleteReassignedHostname()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_managed_dns_reassigned", "app_managed_dns_reassigned", now);
+        const string hostname = "reassigned.app.muni.dev";
+        Domain stale;
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            stale = new Domain
+            {
+                Id = "dom_managed_dns_old",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "api",
+                Hostname = hostname,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                PathPrefix = "/",
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyPending,
+                SslStatus = DomainBindingService.SslPending,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+            db.Domains.Add(stale);
+            await db.SaveChangesAsync();
+            db.Domains.Remove(stale);
+            db.Domains.Add(new Domain
+            {
+                Id = "dom_managed_dns_new",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                ServiceName = "api",
+                Hostname = hostname,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                PathPrefix = "/",
+                DnsStatus = DomainBindingService.DnsVerified,
+                ApplyStatus = DomainBindingService.ApplyPending,
+                SslStatus = DomainBindingService.SslPending,
+                Status = DomainBindingService.StatusActive,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        _factory.ManagedDns.Records.Add(hostname);
+        var attemptsBefore = _factory.ManagedDns.DeleteAttempts;
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var cleanup = verifyScope.ServiceProvider.GetRequiredService<ManagedDomainDnsCleanupService>();
+        Assert.False(await cleanup.RemoveIfOwnedAsync(stale, default));
+        Assert.Equal(attemptsBefore, _factory.ManagedDns.DeleteAttempts);
+        Assert.Contains(hostname, _factory.ManagedDns.Records);
     }
 
     [Fact]

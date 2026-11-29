@@ -83,10 +83,12 @@ public sealed class DnsSetupStep : IPipelineStep
             return;
         }
 
+        var readyHostnames = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var managedHostnames = hostnames.Where(host => _managedDomains.Contains(host)).ToArray();
         try
         {
             await Parallel.ForEachAsync(
-                hostnames.Where(host => _managedDomains.Contains(host)),
+                managedHostnames,
                 new ParallelOptions
                 {
                     CancellationToken = cancellationToken,
@@ -94,26 +96,15 @@ public sealed class DnsSetupStep : IPipelineStep
                 },
                 async (hostname, ct) =>
                 {
-                    var managed = _managedDomains.ManageDnsRecords;
-                    if (managed)
+                    var ready = await PublishIfCurrentAsync(context, hostname, managedHostnames, ct);
+                    if (ready)
                     {
-                        _logger?.LogInformation("Upserting DNS record {Hostname} -> {Ip}", hostname, context.ServerIp);
-                        await _dnsClient.UpsertDnsRecordAsync(hostname, context.ServerIp, ct);
-                    }
-                    else
-                    {
-                        await RecordEventAsync(context.DeploymentId, context.OwnershipToken, EventLevel.Info,
-                            $"Manual DNS: {ManualDnsInstructions(context, [hostname])} Waiting for propagation.", ct);
-                    }
-                    try
-                    {
-                        await _dnsClient.WaitForPropagationAsync(hostname, context.ServerIp, _options.DnsPropagationTimeout, ct);
-                    }
-                    catch (TimeoutException ex) when (!managed)
-                    {
-                        throw new PipelineStepException(PendingFailureCode,
-                            $"DNS pending for {hostname}. {ManualDnsInstructions(context, hostnames.Where(host => _managedDomains.Contains(host)))} " +
-                            "Wait for DNS propagation, then retry the deployment on the existing server; do not provision a replacement.", ex);
+                        readyHostnames.Add(hostname);
+                        if (!_managedDomains.ManageDnsRecords)
+                        {
+                            await RecordEventAsync(context.DeploymentId, context.OwnershipToken, EventLevel.Info,
+                                $"Manual DNS: {ManualDnsInstructions(context, [hostname])} Waiting for propagation.", ct);
+                        }
                     }
                 });
         }
@@ -127,10 +118,77 @@ public sealed class DnsSetupStep : IPipelineStep
                 ResolveProvisionServerStep.FailureCode,
                 $"DNS setup failed: {ex.Message}", ex);
         }
-
-        await PersistDnsStateAsync(context, hostnames, cancellationToken);
         await RecordEventAsync(context.DeploymentId, context.OwnershipToken, EventLevel.Info,
-            $"DNS ready: {string.Join(", ", hostnames)} -> {context.ServerIp}.", cancellationToken);
+            $"DNS ready: {string.Join(", ", readyHostnames.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))} -> {context.ServerIp}.",
+            cancellationToken);
+    }
+
+    private async Task<bool> PublishIfCurrentAsync(
+        PipelineStepContext context,
+        string hostname,
+        IReadOnlyList<string> managedHostnames,
+        CancellationToken cancellationToken)
+    {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var preparations = scope.ServiceProvider.GetRequiredService<DeploymentPreparationService>();
+        return await preparations.LockedAsync(context.AppId, async () =>
+        {
+            var deployment = await db.Deployments
+                .Include(x => x.Services)
+                .SingleOrDefaultAsync(x => x.Id == context.DeploymentId &&
+                    x.OwnershipToken == context.OwnershipToken &&
+                    x.OrganizationId == context.OrganizationId &&
+                    x.AppId == context.AppId, cancellationToken);
+            if (deployment is null)
+                return false;
+
+            var currentHostnames = await ResolveHostnamesAsync(context, cancellationToken);
+            if (!currentHostnames.Values.SelectMany(x => x).Contains(hostname, StringComparer.OrdinalIgnoreCase))
+                return false;
+
+            if (!string.IsNullOrWhiteSpace(context.ServerInstanceId) &&
+                !await db.ServerInstances.AnyAsync(x => x.Id == context.ServerInstanceId &&
+                    x.AppId == context.AppId && x.OrganizationId == context.OrganizationId &&
+                    x.IpAddress == context.ServerIp && x.Status != ServerInstance.RetiredStatus,
+                    cancellationToken))
+            {
+                return false;
+            }
+
+            var managed = _managedDomains.ManageDnsRecords;
+            if (managed)
+            {
+                _logger?.LogInformation("Upserting DNS record {Hostname} -> {Ip}", hostname, context.ServerIp);
+                await _dnsClient.UpsertDnsRecordAsync(hostname, context.ServerIp, cancellationToken);
+            }
+            try
+            {
+                await _dnsClient.WaitForPropagationAsync(hostname, context.ServerIp, _options.DnsPropagationTimeout, cancellationToken);
+            }
+            catch (TimeoutException ex) when (!managed)
+            {
+                throw new PipelineStepException(PendingFailureCode,
+                    $"DNS pending for {hostname}. {ManualDnsInstructions(context, managedHostnames)} " +
+                    "Wait for DNS propagation, then retry the deployment on the existing server; do not provision a replacement.", ex);
+            }
+
+            var binding = await db.Domains.SingleOrDefaultAsync(x =>
+                x.AppId == context.AppId && x.Hostname == hostname &&
+                x.Kind == DomainBindingService.KindSelfrunSubdomain, cancellationToken);
+            if (binding is not null)
+            {
+                if (binding.Status == DomainBindingService.StatusDisabled)
+                    return false;
+                binding.TargetIp = context.ServerIp;
+                binding.DnsStatus = DomainBindingService.DnsVerified;
+                binding.UpdatedAt = _timeProvider.GetUtcNow();
+            }
+            if (string.IsNullOrWhiteSpace(deployment.Domain))
+                deployment.Domain = hostname;
+            PipelineDb.Touch(deployment, _timeProvider.GetUtcNow());
+            return true;
+        }, cancellationToken);
     }
 
     private static string ManualDnsInstructions(PipelineStepContext context, IEnumerable<string> hostnames)
@@ -230,40 +288,6 @@ public sealed class DnsSetupStep : IPipelineStep
         }
 
         return hostnames;
-    }
-
-    private Task PersistDnsStateAsync(
-        PipelineStepContext context, List<string> hostnames, CancellationToken cancellationToken)
-    {
-        var now = _timeProvider.GetUtcNow();
-        return PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, ct) =>
-        {
-            var deployment = await db.Deployments
-                .FirstOrDefaultAsync(d => d.Id == context.DeploymentId &&
-                    d.OwnershipToken == context.OwnershipToken, ct);
-            if (deployment is null)
-            {
-                return;
-            }
-
-            var domains = await db.Domains
-                .Where(x => x.AppId == context.AppId && x.Kind == DomainBindingService.KindSelfrunSubdomain && hostnames.Contains(x.Hostname))
-                .ToListAsync(ct);
-            foreach (var domain in domains)
-            {
-                domain.TargetIp = context.ServerIp;
-                domain.DnsStatus = DomainBindingService.DnsVerified;
-                domain.UpdatedAt = now;
-            }
-
-            if (string.IsNullOrWhiteSpace(deployment.Domain))
-            {
-                deployment.Domain = hostnames[0];
-            }
-            PipelineDb.Touch(deployment, now);
-
-            await Task.CompletedTask;
-        }, cancellationToken);
     }
 
     private Task RecordEventAsync(

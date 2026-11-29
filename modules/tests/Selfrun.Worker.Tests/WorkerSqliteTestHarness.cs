@@ -47,6 +47,8 @@ public sealed class WorkerSqliteTestHarness : IAsyncLifetime
         services.AddScoped<ControlPlaneAuthorization>();
         services.AddSingleton<IIdGenerator, IdGenerator>();
         services.AddSingleton(TimeProvider.System);
+        services.AddScoped<DeploymentLifecycleService>();
+        services.AddScoped<DeploymentPreparationService>();
         services.AddScoped<ProviderAccountClientFactory>(_ =>
             new ProviderAccountClientFactory(null!, null!, null!, null!, null!, null!, null!));
         services.AddScoped<ProviderSshKeyService>();

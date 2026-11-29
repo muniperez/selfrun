@@ -200,7 +200,7 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
                 OrganizationId = org.Id,
                 AppId = app.Id,
                 ServiceName = "web",
-                Hostname = "disabled.example.test",
+                Hostname = "disabled.app.muni.dev",
                 Kind = DomainBindingService.KindSelfrunSubdomain,
                 PathPrefix = "/",
                 DnsStatus = DomainBindingService.DnsVerified,
@@ -213,9 +213,11 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
             await db.SaveChangesAsync();
         }
 
-        var called = false;
+        var dnsCalls = 0;
         var step = new DnsSetupStep(_harness.CreateScopeFactory(),
-            new MockCloudflareDnsClient(upsert: (_, _) => { called = true; return Task.CompletedTask; }),
+            new MockCloudflareDnsClient(
+                upsert: (_, _) => { dnsCalls++; return Task.CompletedTask; },
+                waitForProp: (_, _, _) => { dnsCalls++; return Task.CompletedTask; }),
             Options.Create(new DeploymentPipelineOptions()), TimeProvider.System,
             NullLogger<DnsSetupStep>.Instance);
         var context = new PipelineStepContext
@@ -226,14 +228,16 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
             AppId = app.Id,
             OrganizationSlug = org.Slug,
             AppSlug = app.Slug,
-            ServerIp = "192.0.2.100"
+            ServerIp = "192.0.2.100",
+            DnsHostnamesResolved = true,
+            Hostnames = ["disabled.app.muni.dev"]
         };
 
         await step.ExecuteAsync(context, CancellationToken.None);
 
-        Assert.False(called);
+        Assert.Equal(0, dnsCalls);
         Assert.Empty(context.ServiceHostnames);
-        Assert.Empty(context.Hostnames);
+        Assert.Equal(["disabled.app.muni.dev"], context.Hostnames);
     }
 
     [Fact]
@@ -343,7 +347,14 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
     [InlineData("2001:db8::42")]
     public async Task ManualDnsTimeout_NamesAllRequiredRecordsAndAllowsRetry(string? ipv6)
     {
-        const string hostname = "web.apps.example.test";
+        var suffix = Guid.NewGuid().ToString("N");
+        var hostname = $"web.{suffix}.apps.example.test";
+        var organizationId = "org-manual-" + suffix;
+        var appId = "app-manual-" + suffix;
+        var deploymentId = "dep-manual-" + suffix;
+        var ownershipToken = "owner-manual-" + suffix;
+        var hostnames = new[] { hostname, "second." + hostname };
+        await SeedDeploymentAsync(deploymentId, ownershipToken, organizationId, appId, hostnames);
         var pending = true;
         var upserts = 0;
         var step = new DnsSetupStep(_harness.CreateScopeFactory(),
@@ -359,7 +370,8 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
             managedDomains: Options.Create(new ManagedDomainOptions { Suffix = "apps.example.test", ManageDnsRecords = false }));
         var context = new PipelineStepContext
         {
-            DeploymentId = "dep-manual-records", OrganizationId = "org-manual", AppId = "app-manual",
+            DeploymentId = deploymentId, OwnershipToken = ownershipToken,
+            OrganizationId = organizationId, AppId = appId,
             ServerIp = "192.0.2.42", ServerIpv6 = ipv6, DnsHostnamesResolved = true,
             Hostnames = [hostname, "second." + hostname, "custom.example.test"]
         };
@@ -406,6 +418,12 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
     [Fact]
     public async Task ManagedDnsTimeout_RetainsProvisioningFailureCode()
     {
+        var suffix = Guid.NewGuid().ToString("N");
+        var organizationId = "org-managed-" + suffix;
+        var appId = "app-managed-" + suffix;
+        var deploymentId = "dep-managed-" + suffix;
+        var ownershipToken = "owner-managed-" + suffix;
+        await SeedDeploymentAsync(deploymentId, ownershipToken, organizationId, appId, ["web.app.muni.dev"]);
         var upserted = false;
         var step = new DnsSetupStep(_harness.CreateScopeFactory(),
             new MockCloudflareDnsClient(
@@ -414,7 +432,8 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
             Options.Create(new DeploymentPipelineOptions()), TimeProvider.System);
         var context = new PipelineStepContext
         {
-            DeploymentId = "dep-managed-timeout", OrganizationId = "org-managed", AppId = "app-managed",
+            DeploymentId = deploymentId, OwnershipToken = ownershipToken,
+            OrganizationId = organizationId, AppId = appId,
             ServerIp = "192.0.2.43", DnsHostnamesResolved = true, Hostnames = ["web.app.muni.dev"]
         };
 
@@ -422,6 +441,78 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
 
         Assert.Equal("provider_provision_failed", failure.FailureCode);
         Assert.True(upserted);
+    }
+
+    private async Task SeedDeploymentAsync(
+        string deploymentId,
+        string ownershipToken,
+        string organizationId,
+        string appId,
+        IReadOnlyList<string> hostnames)
+    {
+        var now = DateTimeOffset.UtcNow;
+        await using var db = _harness.CreateDbContext();
+        var organization = new Organization
+        {
+            Id = organizationId,
+            Name = organizationId,
+            Slug = organizationId,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        var app = new SelfrunApp
+        {
+            Id = appId,
+            OrganizationId = organizationId,
+            Name = appId,
+            Slug = appId,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        var deployment = new Deployment
+        {
+            Id = deploymentId,
+            OrganizationId = organizationId,
+            AppId = appId,
+            OwnershipToken = ownershipToken,
+            Status = DeploymentStatus.Provisioning,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        deployment.Services.Add(new DeploymentService
+        {
+            Id = "svc-" + deploymentId,
+            DeploymentId = deploymentId,
+            Name = "web",
+            Image = "test/web:latest",
+            Port = 8080,
+            Public = true,
+            Path = "/",
+            HealthPath = "/health"
+        });
+        db.Organizations.Add(organization);
+        db.Apps.Add(app);
+        db.Deployments.Add(deployment);
+        foreach (var hostname in hostnames)
+        {
+            db.Domains.Add(new Domain
+            {
+                Id = "dom-" + Guid.NewGuid().ToString("N"),
+                OrganizationId = organizationId,
+                AppId = appId,
+                ServiceName = "web",
+                Hostname = hostname,
+                Kind = DomainBindingService.KindSelfrunSubdomain,
+                PathPrefix = "/",
+                DnsStatus = DomainBindingService.DnsPending,
+                ApplyStatus = DomainBindingService.ApplyPending,
+                SslStatus = DomainBindingService.SslPending,
+                Status = DomainBindingService.StatusPendingApply,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+        }
+        await db.SaveChangesAsync();
     }
 
     private sealed class MockCloudflareDnsClient(

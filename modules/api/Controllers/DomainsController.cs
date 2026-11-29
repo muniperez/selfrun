@@ -2,14 +2,12 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Options;
 using Selfrun.Common.Data;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Api.Auth;
 using Selfrun.Api.Services;
 using Selfrun.Common.Services;
-using Selfrun.Common.Providers.Dns;
 using static Selfrun.Api.Controllers.EndpointResults;
 
 namespace Selfrun.Api.Controllers;
@@ -290,8 +288,7 @@ public sealed class DomainsController : ControllerBase
         [FromServices] TimeProvider timeProvider,
         [FromServices] EnvironmentSleepPolicyService sleepPolicy,
         [FromServices] DeploymentPreparationService preparations,
-        [FromServices] ICloudflareDnsClient dns,
-        [FromServices] IOptions<ManagedDomainOptions> managedDomains,
+        [FromServices] ManagedDomainDnsCleanupService dnsCleanup,
         [FromServices] ILogger<DomainsController> logger,
         CancellationToken cancellationToken,
         [FromQuery] string? applicationId = null,
@@ -330,7 +327,7 @@ public sealed class DomainsController : ControllerBase
         {
             return await preparations.LockedAsync<IResult>(binding.AppId, async () =>
             {
-                if (!await TryRemoveManagedDnsRecordsAsync(binding, dns, managedDomains.Value, logger, cancellationToken))
+                if (!await TryRemoveManagedDnsRecordsAsync(binding, dnsCleanup, logger, cancellationToken))
                 {
                     return EndpointResults.Problem("managed_dns_cleanup_failed",
                         "Managed DNS records could not be removed. The binding is unchanged; retry before sleeping the environment.",
@@ -339,6 +336,9 @@ public sealed class DomainsController : ControllerBase
 
                 binding.Status = DomainBindingService.StatusDisabled;
                 binding.ApplyStatus = DomainBindingService.ApplyPending;
+                binding.DnsStatus = DomainBindingService.DnsPending;
+                binding.TargetIp = null;
+                binding.LastCheckedAt = null;
                 binding.UpdatedAt = timeProvider.GetUtcNow();
 
                 if (request.IsPrimary is true)
@@ -354,11 +354,9 @@ public sealed class DomainsController : ControllerBase
         {
             binding.Status = binding.Kind == DomainBindingService.KindCustomDomain
                 ? DomainBindingService.StatusPendingDns : DomainBindingService.StatusPendingApply;
-            if (binding.Kind == DomainBindingService.KindCustomDomain)
-            {
-                binding.DnsStatus = DomainBindingService.DnsPending;
-                binding.LastCheckedAt = null;
-            }
+            binding.DnsStatus = DomainBindingService.DnsPending;
+            binding.TargetIp = null;
+            binding.LastCheckedAt = null;
             binding.ApplyStatus = DomainBindingService.ApplyPending;
             binding.UpdatedAt = timeProvider.GetUtcNow();
         }
@@ -380,8 +378,7 @@ public sealed class DomainsController : ControllerBase
         [FromServices] AuditEventService audit,
         [FromServices] ControlPlaneAuthorization authorization,
         [FromServices] DeploymentPreparationService preparations,
-        [FromServices] ICloudflareDnsClient dns,
-        [FromServices] IOptions<ManagedDomainOptions> managedDomains,
+        [FromServices] ManagedDomainDnsCleanupService dnsCleanup,
         [FromServices] ILogger<DomainsController> logger,
         CancellationToken cancellationToken,
         [FromQuery] string? applicationId = null,
@@ -407,7 +404,7 @@ public sealed class DomainsController : ControllerBase
 
         return await preparations.LockedAsync<IResult>(binding.AppId, async () =>
         {
-            if (!await TryRemoveManagedDnsRecordsAsync(binding, dns, managedDomains.Value, logger, cancellationToken))
+            if (!await TryRemoveManagedDnsRecordsAsync(binding, dnsCleanup, logger, cancellationToken))
             {
                 return EndpointResults.Problem("managed_dns_cleanup_failed",
                     "Managed DNS records could not be removed. The binding is unchanged; retry before sleeping the environment.",
@@ -423,22 +420,13 @@ public sealed class DomainsController : ControllerBase
 
     private static async Task<bool> TryRemoveManagedDnsRecordsAsync(
         Domain binding,
-        ICloudflareDnsClient dns,
-        ManagedDomainOptions managedDomains,
+        ManagedDomainDnsCleanupService dnsCleanup,
         ILogger logger,
         CancellationToken cancellationToken)
     {
-        if (!managedDomains.ManageDnsRecords ||
-            binding.Kind != DomainBindingService.KindSelfrunSubdomain ||
-            !managedDomains.Contains(binding.Hostname))
-        {
-            return true;
-        }
-
         try
         {
-            await dns.DeleteDnsRecordsAsync(binding.Hostname, cancellationToken);
-            return true;
+            return await dnsCleanup.RemoveIfOwnedAsync(binding, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {

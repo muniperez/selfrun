@@ -230,6 +230,12 @@ public sealed class DeploymentsController : ControllerBase
             {
                 defaultBindings = await domainBindings.EnsureDefaultBindingsAsync(appRecord.Organization, appRecord, desiredServices, cancellationToken);
             }
+            catch (ManagedDomainDnsCleanupException)
+            {
+                return EndpointResults.Problem("managed_dns_cleanup_failed",
+                    "Managed DNS records could not be removed. The deployment was not admitted; retry after DNS is available.",
+                    StatusCodes.Status503ServiceUnavailable);
+            }
             catch (DomainBindingConflictException ex)
             {
                 return EndpointResults.Conflict(ex.Code, ex.Message);
@@ -415,6 +421,12 @@ public sealed class DeploymentsController : ControllerBase
             try
             {
                 defaultBindings = await domainBindings.EnsureDefaultBindingsAsync(deployment.App.Organization, deployment.App, desiredServices, cancellationToken);
+            }
+            catch (ManagedDomainDnsCleanupException)
+            {
+                return EndpointResults.Problem("managed_dns_cleanup_failed",
+                    "Managed DNS records could not be removed. The deployment was not admitted; retry after DNS is available.",
+                    StatusCodes.Status503ServiceUnavailable);
             }
             catch (DomainBindingConflictException ex)
             {

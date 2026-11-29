@@ -22,7 +22,7 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         var dns = new DnsClient();
         await using var db = _harness.CreateDbContext();
         var service = new DomainDnsReconciler(db, dns, TimeProvider.System, NullLogger<DomainDnsReconciler>.Instance,
-            Options.Create(new ManagedDomainOptions { ManageDnsRecords = manageDnsRecords }));
+            Preparations(db), Options.Create(new ManagedDomainOptions { ManageDnsRecords = manageDnsRecords }));
         await service.ReconcileAsync(default);
         if (manageDnsRecords) Assert.Contains((domain.Hostname, "192.0.2.10"), dns.Upserts);
         else Assert.Empty(dns.Upserts);
@@ -44,7 +44,8 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         deployment.OwnershipToken = "owned";
         await db.SaveChangesAsync();
         var dns = new DnsClient();
-        var service = new DomainDnsReconciler(db, dns, TimeProvider.System, NullLogger<DomainDnsReconciler>.Instance);
+        var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db));
         await service.ReconcileAsync(default);
         Assert.Empty(dns.Upserts);
         deployment.OwnershipToken = null;
@@ -60,7 +61,8 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         var (_, domain) = await SeedAsync("dns-retry");
         await using var db = _harness.CreateDbContext();
         var dns = new DnsClient { Fail = true };
-        var service = new DomainDnsReconciler(db, dns, TimeProvider.System, NullLogger<DomainDnsReconciler>.Instance);
+        var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db));
         await service.ReconcileAsync(default);
         var unchanged = await db.Domains.FindAsync(domain.Id);
         Assert.Equal(DomainBindingService.DnsPending, unchanged!.DnsStatus);
@@ -68,6 +70,37 @@ public sealed class DomainDnsReconcilerTests : IClassFixture<WorkerSqliteTestHar
         dns.Fail = false;
         await service.ReconcileAsync(default);
         Assert.Equal(DomainBindingService.DnsVerified, unchanged.DnsStatus);
+    }
+
+    [Fact]
+    public async Task DisabledBindingIsRevalidatedBeforeReconcilerPublishes()
+    {
+        var (_, domain) = await SeedAsync("dns-disabled-before-pass");
+        await using var db = _harness.CreateDbContext();
+        var staleCandidate = await db.Domains.SingleAsync(x => x.Id == domain.Id);
+        await using (var concurrentDb = _harness.CreateDbContext())
+        {
+            var current = await concurrentDb.Domains.SingleAsync(x => x.Id == domain.Id);
+            current.Status = DomainBindingService.StatusDisabled;
+            current.DnsStatus = DomainBindingService.DnsPending;
+            current.TargetIp = null;
+            await concurrentDb.SaveChangesAsync();
+        }
+        var dns = new DnsClient();
+        var service = new DomainDnsReconciler(db, dns, TimeProvider.System,
+            NullLogger<DomainDnsReconciler>.Instance, Preparations(db));
+
+        await service.ReconcileCandidateAsync(staleCandidate, default);
+
+        Assert.Empty(dns.Upserts);
+        Assert.Equal(DomainBindingService.StatusDisabled, staleCandidate.Status);
+    }
+
+    private static DeploymentPreparationService Preparations(Selfrun.Common.Data.SelfrunDbContext db)
+    {
+        var clock = TimeProvider.System;
+        return new DeploymentPreparationService(db,
+            new DeploymentLifecycleService(new IdGenerator(), clock), clock);
     }
 
     private async Task<(SelfrunApp App, Domain Domain)> SeedAsync(string name)
