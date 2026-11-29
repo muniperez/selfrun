@@ -387,6 +387,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             entity.Property(x => x.SourceBranch).HasColumnName("source_branch").HasMaxLength(63);
             entity.Property(x => x.SourceEnvironmentId).HasColumnName("source_environment_id");
             entity.Property(x => x.EnvironmentKey).HasColumnName("environment_key");
+            entity.Property(x => x.DeletionNextAttemptAt).HasColumnName("deletion_next_attempt_at");
             entity.HasIndex(x => x.EnvironmentKey).IsUnique();
             entity.Property(x => x.Plan).HasConversion<string>().HasColumnName("plan");
             entity.Property(x => x.Database).HasConversion<string>().HasColumnName("database");

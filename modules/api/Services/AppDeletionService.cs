@@ -191,6 +191,14 @@ public sealed class AppDeletionService(
         var ids = apps.Select(x => x.Id).ToArray();
         foreach (var target in apps)
         {
+            if (await db.EnvironmentPowerOperations.AnyAsync(x => x.EnvironmentId == target.Id &&
+                (x.Status == EnvironmentPowerOperationStatuses.Queued ||
+                 x.Status == EnvironmentPowerOperationStatuses.Running ||
+                 x.Status == EnvironmentPowerOperationStatuses.Cancelling), ct))
+            {
+                return (409, "environment_power_busy",
+                    "Finish or cancel active environment power operations before deletion.");
+            }
             if ((!providerOptions.Value.AllowLegacyConfiguration || target.PlanId is not null) &&
                 (await db.ServerInstances.AnyAsync(x => x.AppId == target.Id && x.ProviderAccountId == null, ct) ||
                  await db.RuntimeServers.AnyAsync(x => x.AppId == target.Id && x.ProviderAccountId == null, ct)))
@@ -220,6 +228,7 @@ public sealed class AppDeletionService(
         {
             target.DeletionStatus = "preparing";
             target.DeletionError = null;
+            target.DeletionNextAttemptAt = null;
         }
         await db.SaveChangesAsync(ct);
         try
