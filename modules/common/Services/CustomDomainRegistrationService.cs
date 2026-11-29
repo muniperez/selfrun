@@ -93,13 +93,13 @@ public sealed class CustomDomainRegistrationService(
         return true;
     }
 
-    public async Task VerifyAsync(CustomDomainRegistration row, CancellationToken ct, string actor = "system")
+    public async Task VerifyAsync(CustomDomainRegistration row, CancellationToken ct, string actor = "system", bool periodic = false)
     {
         if (row.AppId is null)
         {
             return;
         }
-        if (await PeriodicWorkBlockedAsync(row.AppId, ct))
+        if (periodic && await PeriodicWorkBlockedAsync(row.AppId, ct))
         {
             return;
         }
@@ -120,7 +120,7 @@ public sealed class CustomDomainRegistrationService(
         {
             return;
         }
-        if (await PeriodicWorkBlockedAsync(row.AppId, ct))
+        if (periodic && await PeriodicWorkBlockedAsync(row.AppId, ct))
         {
             return;
         }

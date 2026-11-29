@@ -435,6 +435,17 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow
             });
+            db.CustomDomainRegistrations.Add(new CustomDomainRegistration
+            {
+                Id = "sleep_guard_registration",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Hostname = "custom.example.test",
+                VerificationToken = "synthetic-registration-token",
+                Status = "pending",
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
             await db.SaveChangesAsync();
         }
 
@@ -443,6 +454,9 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         var response = await client.PostAsync($"/api/domains/sleep_guard_domain/verify?appId={seed.AppId}", content: null);
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         Assert.Contains("environment_asleep", await response.Content.ReadAsStringAsync());
+        var registrationResponse = await client.PostAsync($"/api/custom-domains/sleep_guard_registration/verify?appId={seed.AppId}", content: null);
+        Assert.Equal(HttpStatusCode.Conflict, registrationResponse.StatusCode);
+        Assert.Contains("environment_asleep", await registrationResponse.Content.ReadAsStringAsync());
     }
 
     [Fact]

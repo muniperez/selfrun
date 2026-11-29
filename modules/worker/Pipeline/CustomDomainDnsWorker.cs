@@ -61,7 +61,7 @@ public sealed class CustomDomainDnsWorker(IServiceScopeFactory scopes, ILogger<C
             var row = await db.CustomDomainRegistrations.SingleOrDefaultAsync(x => x.Id == id, ct);
             if (row is not null)
             {
-                await scope.ServiceProvider.GetRequiredService<CustomDomainRegistrationService>().VerifyAsync(row, ct);
+                await scope.ServiceProvider.GetRequiredService<CustomDomainRegistrationService>().VerifyAsync(row, ct, periodic: true);
             }
         });
         string[] ids;
