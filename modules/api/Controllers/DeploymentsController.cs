@@ -150,6 +150,7 @@ public sealed class DeploymentsController : ControllerBase
                 if (preparations.IsExpired(preparation))
                 {
                     preparations.Finish(preparation, "expired");
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, preparation.AppId, preparation.CompletedAt ?? DateTimeOffset.UtcNow, cancellationToken);
                     return EndpointResults.Conflict("preparation_expired", "The local build heartbeat expired; run deploy again.");
                 }
             }
@@ -247,6 +248,7 @@ public sealed class DeploymentsController : ControllerBase
             deployment.Domain = defaultBindings.FirstOrDefault()?.Hostname;
             await sleepPolicy.EnsureWakeForDeploymentAsync(
                 appRecord, principal.ToActorIdentity(), deployment.Id, cancellationToken);
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, appRecord.Id, deployment.CreatedAt, cancellationToken);
             // T50: API is a fast queue gateway. The deployment stays Queued and
             // selfrun-worker claims it via PostgreSQL SKIP LOCKED. No GitHub dispatch.
             var enqueue = await deploymentOrchestrator.EnqueueAsync(appRecord.Organization, appRecord, deployment, request.PostgresPassword, desiredServices, defaultBindings, cancellationToken);
@@ -437,6 +439,7 @@ public sealed class DeploymentsController : ControllerBase
             deployment.Domain = defaultBindings.FirstOrDefault()?.Hostname;
             await sleepPolicy.EnsureWakeForDeploymentAsync(
                 deployment.App, principal.ToActorIdentity(), deployment.Id, cancellationToken);
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CreatedAt, cancellationToken);
             // T50: manual re-queue for selfrun-worker. No GitHub dispatch.
             await deploymentOrchestrator.EnqueueAsync(deployment.App.Organization, deployment.App, deployment, requestedPostgresPassword: null, desiredServices, defaultBindings, cancellationToken);
             try
