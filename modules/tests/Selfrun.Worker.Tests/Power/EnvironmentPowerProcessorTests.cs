@@ -311,29 +311,42 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
-    public async Task WakeClaimsLinkedWaitingForBuildDeployment()
+    public async Task WakeClaimsLinkedWaitingForBuildDeploymentBeforeCliSubmission()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         var deploymentId = await AddWaitingForBuildDeploymentAsync(fixture);
         await EnqueueWakeAsync(fixture, deploymentId: deploymentId);
+
+        var preparation = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
+        Assert.Equal(DeploymentStatus.WaitingForBuild, preparation.Status);
+        Assert.Null(preparation.OwnershipToken);
+        Assert.Null(preparation.StartedAt);
+        Assert.Null(preparation.CompletedAt);
 
         Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
+        preparation = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
             (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
-        Assert.Equal(DeploymentStatus.WaitingForBuild,
-            (await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId)).Status);
+        Assert.Equal(DeploymentStatus.WaitingForBuild, preparation.Status);
+        Assert.Null(preparation.OwnershipToken);
+        Assert.Null(preparation.StartedAt);
+        Assert.Null(preparation.CompletedAt);
     }
 
     [Fact]
-    public async Task WakeFailureFailsLinkedWaitingForBuildDeployment()
+    public async Task WakeFailureFailsLinkedWaitingForBuildDeploymentBeforeCliSubmission()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         var deploymentId = await AddWaitingForBuildDeploymentAsync(fixture);
         await EnqueueWakeAsync(fixture, deploymentId: deploymentId);
+        var preparation = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
+        Assert.Equal(DeploymentStatus.WaitingForBuild, preparation.Status);
+        Assert.Null(preparation.OwnershipToken);
+        Assert.Null(preparation.StartedAt);
         fixture.Provider.RestoreFailure = new ProviderApiException(
             "Synthetic definitive restore rejection.", HttpStatusCode.BadRequest, fixture.Provider.Provider,
             isAmbiguousOutcome: false);
@@ -342,11 +355,18 @@ public sealed class EnvironmentPowerProcessorTests
 
         fixture.Db.ChangeTracker.Clear();
         var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
-        var deployment = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
+        preparation = await fixture.Db.Deployments.SingleAsync(x => x.Id == deploymentId);
         Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
-        Assert.Equal(DeploymentStatus.Failed, deployment.Status);
-        Assert.Equal("environment_wake_failed", deployment.FailureCode);
-        Assert.NotNull(deployment.CompletedAt);
+        Assert.Equal(DeploymentStatus.Failed, preparation.Status);
+        Assert.Equal("environment_wake_failed", preparation.FailureCode);
+        Assert.NotNull(preparation.CompletedAt);
+        Assert.Null(preparation.OwnershipToken);
+        var failureEvents = await fixture.Db.DeploymentEvents
+            .Where(x => x.DeploymentId == deploymentId && x.Level == EventLevel.Error)
+            .Select(x => x.Message)
+            .ToListAsync();
+        Assert.Contains(failureEvents, x =>
+            x.StartsWith("Deployment failed because its environment", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1119,15 +1139,9 @@ public sealed class EnvironmentPowerProcessorTests
     private static async Task<string> AddWaitingForBuildDeploymentAsync(Fixture fixture)
     {
         var app = await fixture.Db.Apps.SingleAsync();
-        var deployment = new Deployment
-        {
-            Id = "waiting-build-deployment",
-            AppId = app.Id,
-            OrganizationId = app.OrganizationId,
-            Status = DeploymentStatus.WaitingForBuild,
-            CreatedAt = DateTimeOffset.UtcNow,
-            UpdatedAt = DateTimeOffset.UtcNow
-        };
+        var lifecycle = new DeploymentLifecycleService(new IdGenerator(), TimeProvider.System);
+        var preparation = new DeploymentPreparationService(fixture.Db, lifecycle, TimeProvider.System);
+        var deployment = preparation.Start(app, "waiting-build-deployment", ["web"]);
         fixture.Db.Deployments.Add(deployment);
         await fixture.Db.SaveChangesAsync();
         return deployment.Id;
