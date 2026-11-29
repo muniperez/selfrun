@@ -1,6 +1,8 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Selfrun.Common.Auth;
+using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Common.Registry;
@@ -50,7 +52,106 @@ public sealed class ImageBuildTargetTests : IAsyncLifetime
         Assert.Equal("linux/arm64", first.Platform);
         server.ProviderServerId = "replacement";
         await _db.SaveChangesAsync();
-        Assert.NotEqual(first.Version, (await Targets().ResolveAsync(_app, default)).Version);
+        Assert.Equal(first.Version, (await Targets().ResolveAsync(_app, default)).Version);
+        server.BuildPlatform = "linux/amd64";
+        await _db.SaveChangesAsync();
+        var changed = await Targets().ResolveAsync(_app, default);
+        Assert.NotEqual(first.Version, changed.Version);
+        var request = new CreateImagePublicationRequest(
+            "web", new string('b', 64), first, Guid.NewGuid().ToString("D"));
+        var error = Assert.Throws<RegistryImageValidationException>(() =>
+            new ImagePublicationLifecycleService(new IdGenerator(), TimeProvider.System).Create(_app, request, changed));
+        Assert.Equal(ImagePublicationErrors.PlatformChanged, error.Code);
+    }
+
+    [Fact]
+    public async Task Retired_server_supplies_stable_verified_target_from_current_snapshot_placement()
+    {
+        var account = new ProviderAccount
+        {
+            Id = "target-account",
+            OrganizationId = _app.OrganizationId,
+            Name = "Target",
+            ProviderType = Selfrun.Common.Providers.CloudProvider.Hetzner,
+            CredentialPath = "synthetic/path",
+            CredentialGeneration = "test"
+        };
+        var server = Server();
+        server.ProviderAccountId = account.Id;
+        server.Sku = "cx23";
+        server.BuildPlatform = "linux/amd64";
+        server.BuildPlatformObservedAt = DateTimeOffset.UtcNow;
+        var runtime = new RuntimeServer
+        {
+            Id = "runtime_target",
+            OrganizationId = _app.OrganizationId,
+            AppId = _app.Id,
+            Provider = server.Provider,
+            ProviderAccountId = account.Id,
+            ProviderServerId = server.ProviderServerId
+        };
+        _db.ProviderAccounts.Add(account);
+        _db.ServerInstances.Add(server);
+        _db.RuntimeServers.Add(runtime);
+        await _db.SaveChangesAsync();
+
+        var awakeTarget = await Targets().ResolveAsync(_app, default);
+        server.Status = ServerInstance.RetiredStatus;
+        runtime.ProviderServerId = null;
+        _db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = _app.Id,
+            PowerState = EnvironmentPowerStates.Asleep,
+            StateChangedAt = DateTimeOffset.UtcNow
+        });
+        _db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+        {
+            Id = "snapshot_target",
+            EnvironmentId = _app.Id,
+            OrganizationId = _app.OrganizationId,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderImageId = "snapshot-image",
+            Region = server.Region,
+            Sku = server.Sku,
+            ServerName = "target",
+            AddressMode = EnvironmentAddressModes.Dynamic,
+            Status = EnvironmentSnapshotStatuses.Current,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await _db.SaveChangesAsync();
+
+        var asleepTarget = await Targets().ResolveAsync(_app, default);
+        Assert.Equal(awakeTarget, asleepTarget);
+        Assert.Equal("linux/amd64", asleepTarget.Platform);
+
+        var registryOptions = Options.Create(new RegistryOptions
+        {
+            Enabled = true,
+            PublicUrl = "https://registry.example.invalid"
+        });
+        var ids = new IdGenerator();
+        var clock = TimeProvider.System;
+        var registry = new RegistryClient(new HttpClient(), registryOptions, new RegistryTokens(registryOptions, clock), clock);
+        var publications = new ImagePublicationService(_db, registryOptions, Targets(registryOptions.Value),
+            new ImagePublicationLifecycleService(ids, clock), registry, new ControlPlaneAuthorization(_db),
+            ids, clock, new AuditEventService(_db, ids, clock));
+        var publication = await publications.CreateAsync(_app,
+            new CreateImagePublicationRequest("web", new string('b', 64), asleepTarget, Guid.NewGuid().ToString("D")),
+            new ActorIdentity("api_key", null, "key", _app.OrganizationId, new HashSet<string>()), default);
+        Assert.Equal(asleepTarget, new ImageBuildTarget(publication.TargetVersion, publication.Platform));
+
+        var replacement = Server();
+        replacement.Id = "server-replacement";
+        replacement.ProviderAccountId = account.Id;
+        replacement.Sku = server.Sku;
+        replacement.ProviderServerId = "replacement";
+        replacement.BuildPlatform = server.BuildPlatform;
+        replacement.BuildPlatformObservedAt = DateTimeOffset.UtcNow;
+        runtime.ProviderServerId = replacement.ProviderServerId;
+        _db.ServerInstances.Add(replacement);
+        await _db.SaveChangesAsync();
+        Assert.Equal(asleepTarget, await Targets(registryOptions.Value).ResolveAsync(_app, default));
     }
 
     [Fact]

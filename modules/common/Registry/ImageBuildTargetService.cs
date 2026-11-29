@@ -22,7 +22,7 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
         }
         string? platform;
         object identity;
-        if (servers.Count > 0 || runtimes.Count > 0)
+        if (servers.Count > 0)
         {
             if (servers.Count != 1 || string.IsNullOrWhiteSpace(servers[0].ProviderServerId) ||
                 runtimes.Any(x => x.ProviderAccountId != servers[0].ProviderAccountId || !string.Equals(x.Provider, servers[0].Provider, StringComparison.OrdinalIgnoreCase) || x.ProviderServerId != servers[0].ProviderServerId) ||
@@ -32,7 +32,41 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
             }
             var server = servers[0];
             platform = server.BuildPlatform;
-            identity = new { version = 1, app.Id, app.OrganizationId, app.Plan, app.PlanId, serverId = server.Id, server.ProviderAccountId, server.Provider, server.ProviderServerId, server.Region, platform };
+            identity = PlacementIdentity(app, server.ProviderAccountId, server.Provider, server.Region, server.Sku ?? "unknown", platform);
+        }
+        else if (runtimes.Count > 0)
+        {
+            var snapshot = await db.EnvironmentSnapshots.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.EnvironmentId == app.Id &&
+                x.OrganizationId == app.OrganizationId &&
+                x.Status == EnvironmentSnapshotStatuses.Current &&
+                x.ProviderImageId != null, ct);
+            if (snapshot is null || runtimes.Count != 1 ||
+                runtimes[0].ProviderAccountId != snapshot.ProviderAccountId ||
+                !string.Equals(runtimes[0].Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+                runtimes[0].ProviderServerId is not null)
+            {
+                throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
+            }
+
+            var retiredServers = await db.ServerInstances.AsNoTracking().Where(x =>
+                x.AppId == app.Id &&
+                x.OrganizationId == app.OrganizationId &&
+                x.Status == ServerInstance.RetiredStatus &&
+                x.ProviderAccountId == snapshot.ProviderAccountId &&
+                x.Region == snapshot.Region &&
+                x.Sku == (snapshot.Sku == "unknown" ? null : snapshot.Sku) &&
+                x.BuildPlatformObservedAt != null &&
+                x.ProviderServerId != null &&
+                x.Provider.ToLower() == snapshot.Provider.ToLower()).ToListAsync(ct);
+            var platforms = retiredServers.Select(x => x.BuildPlatform).Distinct(StringComparer.Ordinal).ToArray();
+            if (platforms.Length != 1)
+            {
+                throw new RegistryImageValidationException(ImagePublicationErrors.PlatformUnknown, "The environment has no verified build platform for its current snapshot placement.");
+            }
+
+            platform = platforms[0];
+            identity = PlacementIdentity(app, snapshot.ProviderAccountId, snapshot.Provider, snapshot.Region, snapshot.Sku, platform);
         }
         else
         {
@@ -67,4 +101,20 @@ public sealed class ImageBuildTargetService(SelfrunDbContext db, IOptions<Regist
         }
         return new ImageBuildTarget(RegistryImageValidator.Digest(JsonSerializer.SerializeToUtf8Bytes(identity))[7..], platform!);
     }
+
+    private static object PlacementIdentity(
+        SelfrunApp app, string? providerAccountId, string provider, string region, string? sku, string? platform) =>
+        new
+        {
+            version = 3,
+            app.Id,
+            app.OrganizationId,
+            app.Plan,
+            app.PlanId,
+            providerAccountId,
+            provider = provider.ToLowerInvariant(),
+            region,
+            sku,
+            platform
+        };
 }
