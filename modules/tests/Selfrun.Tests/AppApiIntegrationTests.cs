@@ -289,6 +289,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             settings.PowerState = EnvironmentPowerStates.Asleep;
             var server = await db.ServerInstances.SingleAsync(x => x.AppId == seed.AppId && x.Status == "active");
             server.Status = "retired";
+            var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+            address.State = EnvironmentRetainedAddressStates.Unassigned;
             await db.SaveChangesAsync();
         }
         int retainCallsBeforePolicyEdit;
@@ -313,7 +315,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         {
             var db = policyEditVerifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
             var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
-            Assert.Equal(EnvironmentRetainedAddressStates.Assigned, address.State);
+            Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, address.State);
             Assert.Equal("provider-address-1", address.ProviderAddressId);
             var provider = policyEditVerifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
             Assert.Equal(retainCallsBeforePolicyEdit, provider.RetainCalls);
@@ -322,6 +324,94 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                 server => server.Status == "active");
         }
 
+    }
+
+    [Fact]
+    public async Task SleepEnableWithNewPlanUsesProposedPlan()
+    {
+        var seed = await SeedAsync("org_sleep_new_plan", "app_sleep_new_plan", DateTimeOffset.UtcNow);
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        using var response = await client.PatchAsync(
+            $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}",
+            JsonContent.Create(new { plan = "p0", sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.NotNull((await db.Apps.SingleAsync(x => x.Id == seed.AppId)).PlanId);
+        Assert.Equal(120, (await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+    }
+
+    [Fact]
+    public async Task SleepEnableRepairsDnsAfterInterruptedAssignedCheckpoint()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_interrupted", "app_sleep_interrupted", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_interrupted_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "hetzner", ProviderServerId = "server-interrupted", IpAddress = "203.0.113.60",
+                Region = "nbg1", Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+            {
+                Id = "sleep_interrupted_address", EnvironmentId = seed.AppId, OrganizationId = seed.OrganizationId,
+                Provider = "hetzner", ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderAddressId = "provider-address-1", Ipv4 = "203.0.113.60",
+                PreviousIpv4 = "192.0.2.11", Region = "nbg1",
+                State = EnvironmentRetainedAddressStates.Assigned, AllocationIntentId = "interrupted-intent", CreatedAt = now
+            });
+            foreach (var (id, host) in new[] { ("custom", "interrupt.example.test"), ("managed", "interrupt.app.muni.dev") })
+                db.Domains.Add(new Domain
+                {
+                    Id = $"sleep_interrupted_{id}", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                    ServiceName = "web", Hostname = host, Kind = DomainBindingService.KindCustomDomain,
+                    DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                    SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                    TargetIp = "192.0.2.11", CreatedAt = now, UpdatedAt = now
+                });
+            await db.SaveChangesAsync();
+            var dns = scope.ServiceProvider.GetRequiredService<FakeSleepDns>();
+            dns.Records["interrupt.app.muni.dev"] = "192.0.2.11";
+            dns.UpsertStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            dns.UpsertRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var patch = client.PatchAsync(
+            $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}",
+            JsonContent.Create(new { sleep = new { policy = new { enabled = true, revision = 0 } } }));
+        await using (var pending = _factory.Services.CreateAsyncScope())
+        {
+            var dns = pending.ServiceProvider.GetRequiredService<FakeSleepDns>();
+            try
+            {
+                await dns.UpsertStarted!.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var db = pending.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+                var address = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync(x => x.EnvironmentId == seed.AppId);
+                Assert.Equal(EnvironmentRetainedAddressStates.Unassigned, address.State);
+                Assert.Equal("provider-address-1", address.ProviderAddressId);
+                Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
+            }
+            finally
+            {
+                dns.UpsertRelease!.TrySetResult(true);
+            }
+        }
+        using var response = await patch;
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var verifyDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.Equal("203.0.113.60", verify.ServiceProvider.GetRequiredService<FakeSleepDns>().Records["interrupt.app.muni.dev"]);
+        Assert.Equal("203.0.113.60", (await verifyDb.Domains.SingleAsync(x => x.Id == "sleep_interrupted_managed")).TargetIp);
+        Assert.Equal(120, (await verifyDb.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).SleepAfterMinutes);
+        Assert.Equal(0, verify.ServiceProvider.GetRequiredService<FakeAddressProvider>().AllocationCount);
     }
 
     [Fact]
@@ -570,6 +660,16 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             Assert.Empty(await db.EnvironmentSleepSettings.Where(x => x.EnvironmentId == seed.AppId).ToListAsync());
         }
 
+        if (failureStage == "allocation")
+        {
+            using var ambiguousRetry = await client.PatchAsync(url, JsonContent.Create(new
+            {
+                sleep = new { policy = new { enabled = true, revision = 0 } }
+            }));
+            Assert.Equal(HttpStatusCode.Conflict, ambiguousRetry.StatusCode);
+            await ReconcileSyntheticAllocationAsync(seed);
+        }
+
         using var retried = await client.PatchAsync(url, JsonContent.Create(new
         {
             sleep = new { policy = new { enabled = true, revision = 0 } }
@@ -584,7 +684,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         await using var verifyScope = _factory.Services.CreateAsyncScope();
         var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         var provider = verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
-        Assert.Equal(failureStage == "allocation" ? 2 : 1, provider.RetainCalls);
+        Assert.Equal(1, provider.RetainCalls);
         Assert.Equal(1, provider.AllocationCount);
         Assert.Equal("server-retry", provider.AssignedServerId);
         Assert.Equal(failureStage == "dns" ? 2 : 1,
@@ -744,6 +844,13 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             Assert.Equal(0, (await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == seed.AppId)).Revision);
         }
 
+        if (failureStage is "lost_response" or "malformed_response")
+        {
+            using var ambiguousRetry = await client.PostAsJsonAsync(url, request);
+            Assert.Equal(HttpStatusCode.Conflict, ambiguousRetry.StatusCode);
+            await ReconcileSyntheticAllocationAsync(seed);
+        }
+
         using var retried = await client.PostAsJsonAsync(url, request);
         Assert.Equal(HttpStatusCode.Created, retried.StatusCode);
         var binding = (await retried.Content.ReadFromJsonAsync<DomainBindingResponse>())!;
@@ -762,7 +869,7 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
             (await verifyDb.Domains.SingleAsync(x => x.Hostname == "recovery.example.test")).TargetIp);
 
         var providerAfterRetry = verifyScope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
-        Assert.Equal(failureStage is "lost_response" or "malformed_response" ? 2 : 1, providerAfterRetry.RetainCalls);
+        Assert.Equal(1, providerAfterRetry.RetainCalls);
         Assert.Equal(1, providerAfterRetry.AllocationCount);
         Assert.Equal(failureStage is "assignment" or "dns" ? 2 : 1, providerAfterRetry.AssignmentCalls);
         var dnsAfterRetry = verifyScope.ServiceProvider.GetRequiredService<FakeSleepDns>();
@@ -1977,6 +2084,25 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         await _connection.DisposeAsync();
     }
 
+    private async Task ReconcileSyntheticAllocationAsync(SeedResult seed)
+    {
+        await using var scope = _factory!.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var provider = scope.ServiceProvider.GetRequiredService<FakeAddressProvider>();
+        var address = await db.EnvironmentRetainedAddresses.SingleAsync(x => x.EnvironmentId == seed.AppId);
+        Assert.Equal(EnvironmentRetainedAddressStates.Failed, address.State);
+        Assert.Equal("allocation_outcome_unknown", address.LastErrorCode);
+        Assert.Contains("reconcile", address.LastErrorMessage);
+        Assert.StartsWith("pending:", address.ProviderAddressId);
+        Assert.Equal(1, provider.AllocationCount);
+        Assert.Equal(1, provider.RetainCalls);
+
+        // Simulates an operator verifying the provider-side identity before reconciliation.
+        address.ProviderAddressId = "provider-address-1";
+        address.Ipv4 = "203.0.113.60";
+        await db.SaveChangesAsync();
+    }
+
     private async Task<SeedResult> SeedAsync(string organizationId, string appId, DateTimeOffset now)
     {
         await using var scope = _factory!.Services.CreateAsyncScope();
@@ -2212,23 +2338,26 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         private bool _failedAfterUpsert;
 
         public bool FailAfterFirstUpsert { get; set; }
+        public TaskCompletionSource<bool>? UpsertStarted { get; set; }
+        public TaskCompletionSource<bool>? UpsertRelease { get; set; }
         public int UpsertCalls { get; private set; }
         public Dictionary<string, string> Records { get; } = new(StringComparer.Ordinal);
 
         public Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default)
+        public async Task UpsertDnsRecordAsync(string hostname, string ipAddress, CancellationToken cancellationToken = default)
         {
             UpsertCalls++;
+            UpsertStarted?.TrySetResult(true);
+            if (UpsertRelease is not null)
+                await UpsertRelease.Task.WaitAsync(cancellationToken);
             Records[hostname] = ipAddress;
             if (FailAfterFirstUpsert && !_failedAfterUpsert)
             {
                 _failedAfterUpsert = true;
                 throw new HttpRequestException("Synthetic lost DNS response after record update.");
             }
-
-            return Task.CompletedTask;
         }
 
         public Task WaitForPropagationAsync(

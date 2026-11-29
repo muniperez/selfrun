@@ -91,6 +91,7 @@ Enabling a policy on an ineligible environment fails with a specific error code 
 - `httpTrafficIsActivity`: boolean, default `true`. When `true`, HTTP requests to the environment's hostnames reset the idle timer. When `false`, only control-plane activity does, so a server can sleep on schedule even if monitors or crawlers keep hitting it.
 - Stored per environment with a revision. Updates use the existing revision-checked environment PATCH.
 - In `retained` mode, enabling the policy also reserves the environment's address (see [Addresses](#addresses)). The policy is saved only after the reservation succeeds, or the request fails with the provider error. In `dynamic` mode, enabling reserves nothing.
+- If an allocation response is ambiguous and the provider address ID is unknown, the persisted intent remains unresolved and automatic retries do not create another address. An operator must verify the provider account and reconcile the intent before retrying.
 - Changing the policy takes effect immediately for scheduling. Lowering it may make an environment due at once; the sweep still applies the claim-time rechecks below. Disabling it cancels a not-yet-committed sleep.
 - Policy changes never wake or sleep an environment by themselves.
 

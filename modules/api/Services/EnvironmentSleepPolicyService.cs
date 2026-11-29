@@ -120,7 +120,8 @@ public sealed class EnvironmentSleepPolicyService(
             var retainedAddress = await db.EnvironmentRetainedAddresses
                 .SingleOrDefaultAsync(x => x.EnvironmentId == env.Id &&
                     x.State != EnvironmentRetainedAddressStates.Released, ct);
-            if (retainedAddress?.State != EnvironmentRetainedAddressStates.Assigned)
+            if (retainedAddress?.State != EnvironmentRetainedAddressStates.Assigned &&
+                !plan.ExistingSleepingAddress)
                 throw ReservationFailed("The retained address is not assigned; retry enabling sleep after reservation recovery.");
         }
 
@@ -152,27 +153,26 @@ public sealed class EnvironmentSleepPolicyService(
     public async Task PreparePolicyPatchAsync(
         SelfrunApp env,
         EnvironmentSleepPatchRequest? request,
-        CancellationToken ct)
+        CancellationToken ct,
+        ProviderPlan? proposedPlan = null)
     {
         if (request is null)
             return;
 
-        var plan = await CreatePolicyPatchPlanAsync(env, request, ct);
+        var plan = await CreatePolicyPatchPlanAsync(env, request, ct, proposedPlan);
         if (plan.Changed && plan.SleepAfterMinutes is not null &&
             plan.AddressMode == EnvironmentAddressModes.Retained)
         {
-            var retainedAddressIsAssigned = await db.EnvironmentRetainedAddresses.AnyAsync(x =>
-                x.EnvironmentId == env.Id &&
-                x.State == EnvironmentRetainedAddressStates.Assigned, ct);
-            if (!retainedAddressIsAssigned)
-                await EnsureRetainedAddressAsync(env, plan.Domains, ct);
+            if (!plan.ExistingReservation || (!plan.ExistingSleepingAddress && !plan.ExistingAssignedAddress))
+                await EnsureRetainedAddressAsync(env, plan.Domains, ct, proposedPlan);
         }
     }
 
     private async Task<PolicyPatchPlan> CreatePolicyPatchPlanAsync(
         SelfrunApp env,
         EnvironmentSleepPatchRequest request,
-        CancellationToken ct)
+        CancellationToken ct,
+        ProviderPlan? proposedPlan = null)
     {
         if (request.Policy is not { } patch)
             throw InvalidPolicy("Sleep policy must be provided.");
@@ -214,7 +214,7 @@ public sealed class EnvironmentSleepPolicyService(
             : settings.SleepAfterMinutes != requestedMinutes ||
                 settings.HttpTrafficIsActivity != httpTrafficIsActivity;
         if (!changed)
-            return new(requestedMinutes, httpTrafficIsActivity, false, EnvironmentAddressModes.Dynamic, []);
+            return new(requestedMinutes, httpTrafficIsActivity, false, EnvironmentAddressModes.Dynamic, [], false, false, false);
 
         var domains = await ActiveDomainsAsync(env.Id, ct);
         var retainedAddress = await db.EnvironmentRetainedAddresses.AsNoTracking()
@@ -224,12 +224,19 @@ public sealed class EnvironmentSleepPolicyService(
 
         if (requestedMinutes is not null)
         {
-            var eligibility = await GetEligibilityAsync(env, addressMode, checkSleepReadiness: false, ct);
+            var eligibility = await GetEligibilityAsync(env, addressMode, checkSleepReadiness: false, ct, proposedPlan);
             if (!eligibility.IsEligible)
                 throw new EnvironmentSleepException(eligibility.Reason!, EligibilityMessage(eligibility.Reason!));
         }
 
-        return new(requestedMinutes, httpTrafficIsActivity, true, addressMode, domains);
+        var existingReservation = settings?.SleepAfterMinutes is not null;
+        var existingAssignedAddress = retainedAddress?.State == EnvironmentRetainedAddressStates.Assigned;
+        var existingSleepingAddress = existingReservation && settings!.PowerState == EnvironmentPowerStates.Asleep &&
+            retainedAddress?.State == EnvironmentRetainedAddressStates.Unassigned &&
+            !string.IsNullOrWhiteSpace(retainedAddress.ProviderAddressId) &&
+            !retainedAddress.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal);
+        return new(requestedMinutes, httpTrafficIsActivity, true, addressMode, domains,
+            existingReservation, existingAssignedAddress, existingSleepingAddress);
     }
 
     public async Task PrepareRetainedAddressForCustomDomainAsync(SelfrunApp env, CancellationToken ct)
@@ -388,7 +395,8 @@ public sealed class EnvironmentSleepPolicyService(
     public static EnvironmentPowerOperationResponse ToResponse(EnvironmentPowerOperation operation) =>
         new(operation.Id, operation.Kind, operation.Status, operation.Step, operation.Trigger);
 
-    private async Task EnsureRetainedAddressAsync(SelfrunApp env, IReadOnlyList<Domain> domains, CancellationToken ct)
+    private async Task EnsureRetainedAddressAsync(
+        SelfrunApp env, IReadOnlyList<Domain> domains, CancellationToken ct, ProviderPlan? proposedPlan = null)
     {
         await using var reservationLock = await AcquireRetainedAddressLockAsync(env.Id, ct);
         var current = await db.EnvironmentRetainedAddresses
@@ -402,7 +410,7 @@ public sealed class EnvironmentSleepPolicyService(
         if (string.IsNullOrWhiteSpace(server.ProviderServerId))
             throw ReservationFailed("The environment's provider server ID is unavailable.");
 
-        var providerAccountId = server.ProviderAccountId ?? env.SelectedPlan?.ProviderAccountId;
+        var providerAccountId = server.ProviderAccountId ?? (proposedPlan ?? env.SelectedPlan)?.ProviderAccountId;
         if (providerAccountId is null)
             throw ReservationFailed("The environment has no provider account for address reservation.");
 
@@ -412,6 +420,7 @@ public sealed class EnvironmentSleepPolicyService(
         var needsAllocation = current is null ||
             (current.State is EnvironmentRetainedAddressStates.Unassigned or EnvironmentRetainedAddressStates.Failed &&
                 !hasProviderAddress);
+        var newAllocationIntent = current is null;
 
         if (current is null)
         {
@@ -443,6 +452,21 @@ public sealed class EnvironmentSleepPolicyService(
             await db.SaveChangesAsync(ct);
         }
 
+        if (current.State == EnvironmentRetainedAddressStates.Assigned)
+        {
+            current.State = EnvironmentRetainedAddressStates.Unassigned;
+            await db.SaveChangesAsync(ct);
+        }
+
+        if (needsAllocation && !newAllocationIntent)
+        {
+            const string message = "A previous allocation may have succeeded without returning its address ID. " +
+                "Inspect the provider account and reconcile the retained-address intent before retrying; " +
+                "Selfrun will not create another address while ownership is uncertain.";
+            await MarkRetainedAddressFailedAsync(current, "allocation_outcome_unknown", message, ct);
+            throw ReservationFailed(message);
+        }
+
         if (needsAllocation)
         {
             try
@@ -458,7 +482,7 @@ public sealed class EnvironmentSleepPolicyService(
                 current.Datacenter = address.Datacenter;
                 current.PreviousIpv4 = !string.Equals(server.IpAddress, address.Ipv4Address, StringComparison.Ordinal)
                     ? server.IpAddress : null;
-                current.State = EnvironmentRetainedAddressStates.Assigned;
+                current.State = EnvironmentRetainedAddressStates.Unassigned;
                 current.LastErrorCode = null;
                 current.LastErrorMessage = null;
                 server.IpAddress = address.Ipv4Address;
@@ -680,7 +704,8 @@ public sealed class EnvironmentSleepPolicyService(
         SelfrunApp env,
         string addressMode,
         bool checkSleepReadiness,
-        CancellationToken ct)
+        CancellationToken ct,
+        ProviderPlan? proposedPlan = null)
     {
         if (checkSleepReadiness)
         {
@@ -698,10 +723,11 @@ public sealed class EnvironmentSleepPolicyService(
             return Eligibility.No("environment_internal");
         if (env.DeletionStatus is not null || env.Application?.DeletionStatus is not null)
             return Eligibility.No("app_deleting");
-        if (env.SelectedPlan is null)
+        var selectedPlan = proposedPlan ?? env.SelectedPlan;
+        if (selectedPlan is null)
             return Eligibility.No("provider_plan_missing");
         var providerAccount = await db.ProviderAccounts.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == env.SelectedPlan.ProviderAccountId &&
+            .SingleOrDefaultAsync(x => x.Id == selectedPlan.ProviderAccountId &&
                 x.OrganizationId == env.OrganizationId, ct);
         if (providerAccount is null)
             return Eligibility.No("provider_plan_missing");
@@ -912,5 +938,8 @@ public sealed class EnvironmentSleepPolicyService(
         bool HttpTrafficIsActivity,
         bool Changed,
         string AddressMode,
-        IReadOnlyList<Domain> Domains);
+        IReadOnlyList<Domain> Domains,
+        bool ExistingReservation,
+        bool ExistingAssignedAddress,
+        bool ExistingSleepingAddress);
 }

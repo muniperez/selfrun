@@ -625,7 +625,7 @@ public sealed class ApplicationsController : ControllerBase
                 }
             }
 
-            await sleepPolicy.PreparePolicyPatchAsync(env, request.Sleep, cancellationToken);
+            await sleepPolicy.PreparePolicyPatchAsync(env, request.Sleep, cancellationToken, requestedPlan);
             var response = await preparations.LockedAsync(env.Id, async () =>
             {
                 await db.Entry(env).ReloadAsync(cancellationToken);
