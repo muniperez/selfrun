@@ -796,4 +796,37 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         return string.Join("\n", lines);
     }
 
+    internal static string BuildWakeCloudInit(string sshPublicKey, string hostEnrollmentScript)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sshPublicKey);
+        ArgumentException.ThrowIfNullOrWhiteSpace(hostEnrollmentScript);
+        if (sshPublicKey.Any(char.IsControl))
+            throw new ArgumentException("The SSH public key must be a single line.", nameof(sshPublicKey));
+
+        var lines = new List<string>
+        {
+            "#cloud-config",
+            "package_update: false",
+            "users:",
+            "  - default",
+            "  - name: selfrun",
+            "    groups: sudo",
+            "    shell: /bin/bash",
+            "    sudo: ALL=(ALL) NOPASSWD:ALL",
+            "    lock_passwd: true",
+            "    ssh_authorized_keys:",
+            $"      - '{sshPublicKey.Trim().Replace("'", "''", StringComparison.Ordinal)}'",
+            "write_files:",
+            $"  - path: {ServerHostKeyEnrollment.ScriptPath}",
+            "    owner: root:root",
+            "    permissions: '0700'",
+            "    content: |"
+        };
+        lines.AddRange(hostEnrollmentScript.Split('\n')
+            .Select(line => line.Length == 0 ? string.Empty : "      " + line));
+        lines.Add("runcmd:");
+        lines.Add($"  - python3 {ServerHostKeyEnrollment.ScriptPath}; rm -f {ServerHostKeyEnrollment.ScriptPath}");
+        return string.Join("\n", lines);
+    }
+
 }

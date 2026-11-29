@@ -1,4 +1,7 @@
 using System.Net;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -9,6 +12,7 @@ using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Power;
+using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Tests.Power;
@@ -171,16 +175,118 @@ public sealed class EnvironmentPowerProcessorTests
         fixture.Db.ChangeTracker.Clear();
         var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
         var wake = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
-        var server = await fixture.Db.ServerInstances.SingleAsync();
+        var servers = await fixture.Db.ServerInstances.ToListAsync();
+        var server = servers.Single(x => x.Status != ServerInstance.RetiredStatus);
+        var retired = servers.Single(x => x.Status == ServerInstance.RetiredStatus);
         var runtime = await fixture.Db.RuntimeServers.SingleAsync();
         Assert.Equal(EnvironmentPowerStates.Awake, settings.PowerState);
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed, wake.Status);
         Assert.Equal("restored-server", server.ProviderServerId);
         Assert.Equal("203.0.113.21", server.IpAddress);
+        Assert.NotEqual(retired.Id, server.Id);
+        Assert.Equal("server-instance", retired.Id);
+        Assert.Equal("SHA256:synthetic", retired.HostKeyFingerprint);
+        Assert.NotEqual(retired.HostKeyFingerprint, server.HostKeyFingerprint);
+        Assert.Equal("ready", server.BootstrapStatus);
+        Assert.Null(server.HostKeyEnrollmentSecret);
         Assert.Equal(server.ProviderServerId, runtime.ProviderServerId);
+        Assert.Contains("ssh_authorized_keys:", fixture.Provider.LastRestoreRequest!.UserDataCloudInit);
+        Assert.Contains("selfrun-server-host-v1", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
+        Assert.DoesNotContain("apt-get", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
+        Assert.DoesNotContain("package_upgrade: true", fixture.Provider.LastRestoreRequest.UserDataCloudInit);
         AssertBefore(fixture.Events, "restore_server", "start_services");
         AssertBefore(fixture.Events, "start_services", "dns_upsert:app.example.apps.example.com");
         AssertBefore(fixture.Events, "dns_upsert:app.example.apps.example.com", "dns_propagated:app.example.apps.example.com");
+    }
+
+    [Fact]
+    public async Task WakeRecoversRestorePendingCrashBeforeProviderCreate()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            Step = "restore_pending",
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        Assert.Equal(1, fixture.Events.Count(x => x == "restore_server"));
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+    }
+
+    [Fact]
+    public async Task WakeMountsDurableStorageAndUsesPostgresComposeTopologyBeforeHealthChecks()
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: false, priorSnapshot: false, durableStorage: true);
+        await AddSuccessfulPostgresDeploymentAsync(fixture);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        var command = Assert.Single(fixture.Ssh.Commands, x => x.Contains("compose up", StringComparison.Ordinal));
+        var infra = command.IndexOf("/infra.compose.json", StringComparison.Ordinal);
+        var app = command.IndexOf("/app.compose.json", StringComparison.Ordinal);
+        var overlay = command.IndexOf("/compose.database-access.json", StringComparison.Ordinal);
+        Assert.True(infra >= 0 && infra < app && app < overlay, command);
+        Assert.Contains($"-p 'selfrun-{(await fixture.Db.Apps.SingleAsync()).Slug}'", command);
+        Assert.Contains("sudo mount -a", command);
+        Assert.Contains("/var/lib/selfrun/customer-storage/123456", command);
+        Assert.Contains("curl -fsS --max-time 5 'http://127.0.0.1:18080/ready'", command);
+        AssertBefore(fixture.Events, "attach_volume", "start_services");
+    }
+
+    [Fact]
+    public async Task WakeDoesNotPublishDnsWhenCurrentServiceHealthCheckFails()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        await AddSuccessfulPostgresDeploymentAsync(fixture);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        fixture.Ssh.FailServiceStart = true;
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("environment_health_check_failed", operation.ErrorCode);
+        Assert.DoesNotContain(fixture.Events, x => x.StartsWith("dns_upsert:", StringComparison.Ordinal));
+        Assert.Contains(fixture.Ssh.Commands, x => x.Contains("curl -fsS", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SleepRollbackUsesDeployedComposeTopology()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        await AddSuccessfulPostgresDeploymentAsync(fixture);
+        fixture.Provider.FailSnapshotCreation = true;
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        var quiesce = Assert.Single(fixture.Ssh.Commands, x => x.Contains("compose stop", StringComparison.Ordinal));
+        var rollback = Assert.Single(fixture.Ssh.Commands, x => x.Contains("compose up", StringComparison.Ordinal));
+        var appSlug = (await fixture.Db.Apps.SingleAsync()).Slug;
+        foreach (var command in new[] { quiesce, rollback })
+        {
+            Assert.Contains("/infra.compose.json", command);
+            Assert.Contains("/app.compose.json", command);
+            Assert.Contains("/compose.database-access.json", command);
+            Assert.Contains($"-p 'selfrun-{appSlug}'", command);
+        }
+        Assert.Contains("curl -fsS --max-time 5 'http://127.0.0.1:18080/ready'", rollback);
     }
 
     [Fact]
@@ -335,7 +441,7 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     private static async Task<Fixture> CreateFixture(
-        bool retainedAddress, bool priorSnapshot, string? sshReferences = null)
+        bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false)
     {
         var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
@@ -345,6 +451,8 @@ public sealed class EnvironmentPowerProcessorTests
         var accountId = "provider-account";
         var serverName = ManagedServerName.ForApp(organization.Slug, app.Slug);
         var provider = new FakeProvider(organization.Slug, app.Slug);
+        if (durableStorage)
+            provider.AddVolume("123456", app.Id, "uploads", "provider-server");
         db.ProviderAccounts.Add(new ProviderAccount
         {
             Id = accountId,
@@ -389,6 +497,23 @@ public sealed class EnvironmentPowerProcessorTests
             StateChangedAt = now,
             LastActivityAt = now
         });
+        if (durableStorage)
+        {
+            db.AppStorageVolumes.Add(new AppStorageVolume
+            {
+                Id = AppStorageService.VolumeName(app.Id, "uploads"),
+                AppId = app.Id,
+                OrganizationId = organization.Id,
+                ProviderAccountId = accountId,
+                Provider = "hetzner",
+                Name = "uploads",
+                Region = "nbg1",
+                ProviderVolumeId = "123456",
+                SizeGb = 10,
+                Uid = 1000,
+                Gid = 1000
+            });
+        }
         if (retainedAddress)
         {
             db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
@@ -492,7 +617,66 @@ public sealed class EnvironmentPowerProcessorTests
             TimeProvider.System,
             NullLogger<EnvironmentPowerProcessor>.Instance,
             MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System));
-        return new Fixture(harness, db, provider, dns, processor);
+        return new Fixture(harness, db, provider, dns, ssh, processor);
+    }
+
+    private static async Task EnqueueWakeAsync(Fixture fixture)
+    {
+        fixture.Db.ChangeTracker.Clear();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "wake-operation",
+            OrganizationId = (await fixture.Db.Organizations.SingleAsync()).Id,
+            EnvironmentId = (await fixture.Db.Apps.SingleAsync()).Id,
+            Kind = "wake",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+    }
+
+    private static async Task AddSuccessfulPostgresDeploymentAsync(Fixture fixture)
+    {
+        var app = await fixture.Db.Apps.SingleAsync();
+        var organization = await fixture.Db.Organizations.SingleAsync();
+        var now = DateTimeOffset.UtcNow;
+        fixture.Db.Deployments.Add(new Deployment
+        {
+            Id = "postgres-deployment",
+            OrganizationId = organization.Id,
+            AppId = app.Id,
+            Database = DatabaseMode.Postgres,
+            Status = DeploymentStatus.Succeeded,
+            CreatedAt = now,
+            UpdatedAt = now,
+            CompletedAt = now,
+            Services =
+            [
+                new DeploymentService
+                {
+                    Id = "postgres-api",
+                    Name = "api",
+                    Image = "example/api:1",
+                    Port = 8080,
+                    Public = true,
+                    Path = "/",
+                    HealthPath = "/ready"
+                },
+                new DeploymentService
+                {
+                    Id = "postgres-worker",
+                    Name = "worker",
+                    Image = "example/worker:1",
+                    Port = 9000,
+                    Public = false,
+                    Path = "/",
+                    HealthPath = "/health"
+                }
+            ]
+        });
+        await fixture.Db.SaveChangesAsync();
     }
 
     private static void AssertBefore(IReadOnlyList<string> events, string before, string after)
@@ -507,7 +691,7 @@ public sealed class EnvironmentPowerProcessorTests
             fixture.Db,
             new FakeAccountClientFactory(fixture.Provider),
             fixture.Dns,
-            new FakeSsh(fixture.Provider.Events),
+            fixture.Ssh,
             Options.Create(new SshDeploymentOptions { PrivateKeyContent = "synthetic-private-key" }),
             Options.Create(new ManagedDomainOptions { Suffix = "apps.example.com", ManageDnsRecords = true }),
             Options.Create(new EnvironmentPowerOptions
@@ -515,24 +699,33 @@ public sealed class EnvironmentPowerProcessorTests
                 HeartbeatInterval = TimeSpan.FromHours(1),
                 SnapshotTimeout = TimeSpan.FromSeconds(1),
                 PollInterval = TimeSpan.FromMilliseconds(1),
+                RestoreDiscoveryTimeout = TimeSpan.FromMilliseconds(2),
+                SshReadyTimeout = TimeSpan.FromSeconds(1),
                 SnapshotDeleteAttempts = 1
             }),
             fixture.Harness.CreateScopeFactory(),
             TimeProvider.System,
             NullLogger<EnvironmentWakeProcessor>.Instance,
-            MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System));
+            MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System),
+            deploymentOptions: Options.Create(new DeploymentPipelineOptions
+            {
+                SshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHsynthetic selfrun@test"
+            }),
+            hostKeyProbe: new FakeHostKeyProbe(fixture.Provider));
 
     private sealed class Fixture(
         WorkerSqliteTestHarness harness,
         Selfrun.Common.Data.SelfrunDbContext db,
         FakeProvider provider,
         FakeDns dns,
+        FakeSsh ssh,
         EnvironmentPowerProcessor processor) : IAsyncDisposable
     {
         public WorkerSqliteTestHarness Harness { get; } = harness;
         public Selfrun.Common.Data.SelfrunDbContext Db { get; } = db;
         public FakeProvider Provider { get; } = provider;
         public FakeDns Dns { get; } = dns;
+        public FakeSsh Ssh { get; } = ssh;
         public EnvironmentPowerProcessor Processor { get; } = processor;
         public IReadOnlyList<string> Events => Provider.Events;
 
@@ -552,9 +745,10 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     private sealed class FakeProvider(string organizationSlug, string appSlug)
-        : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient
+        : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient, IStorageVolumeProvider
     {
         private readonly Dictionary<string, ProviderSnapshot> snapshots = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, ProviderStorageVolume> volumes = new(StringComparer.Ordinal);
         public CloudProvider Provider => CloudProvider.Hetzner;
         public List<string> Events { get; } = [];
         public bool ServerExists { get; set; } = true;
@@ -565,6 +759,19 @@ public sealed class EnvironmentPowerProcessorTests
         public bool FailAfterRestoreCreation { get; set; }
         public ProviderRetainedAddress? RetainedAddress { get; set; }
         public Func<Task>? AfterSnapshotCreated { get; set; }
+        public CreateServerRequest? LastRestoreRequest { get; private set; }
+
+        public void AddVolume(string id, string appId, string name, string serverId)
+        {
+            volumes[id] = new ProviderStorageVolume(id, AppStorageService.VolumeName(appId, name), 10,
+                "nbg1", serverId, new Dictionary<string, string>
+                {
+                    ["managed-by"] = "selfrun",
+                    ["app-id"] = appId,
+                    ["storage-name"] = name,
+                    ["purpose"] = "customer-storage"
+                });
+        }
 
         public void AddSnapshot(string id, string operationId, string organizationId, string environmentId, DateTimeOffset createdAt)
         {
@@ -603,6 +810,8 @@ public sealed class EnvironmentPowerProcessorTests
             Events.Add("delete_server");
             ServerExists = false;
             ServerRunning = false;
+            foreach (var volume in volumes.Where(x => x.Value.ServerId == serverId).ToArray())
+                volumes[volume.Key] = volume.Value with { ServerId = null };
             return Task.CompletedTask;
         }
 
@@ -658,6 +867,7 @@ public sealed class EnvironmentPowerProcessorTests
             CreateServerRequest request, string snapshotId, string? retainedAddressId, CancellationToken ct)
         {
             Events.Add("restore_server");
+            LastRestoreRequest = request;
             ServerExists = true;
             ServerRunning = true;
             ServerId = "restored-server";
@@ -693,6 +903,29 @@ public sealed class EnvironmentPowerProcessorTests
 
         public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task<ProviderStorageVolume?> FindVolumeAsync(string name, CancellationToken ct) =>
+            Task.FromResult(volumes.Values.FirstOrDefault(x => x.Name == name));
+
+        public Task<ProviderStorageVolume?> GetVolumeAsync(string id, CancellationToken ct)
+        {
+            volumes.TryGetValue(id, out var volume);
+            return Task.FromResult(volume);
+        }
+
+        public Task<ProviderStorageVolume> CreateVolumeAsync(
+            string name, int sizeGb, string region, IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task AttachVolumeAsync(string id, string serverId, CancellationToken ct)
+        {
+            Events.Add("attach_volume");
+            volumes[id] = volumes[id] with { ServerId = serverId };
+            return Task.CompletedTask;
+        }
+
+        public Task ResizeVolumeAsync(string id, int sizeGb, CancellationToken ct) =>
+            throw new NotSupportedException();
 
         private static IReadOnlyDictionary<string, string> SnapshotLabels(
             string operationId, string organizationId, string environmentId) =>
@@ -743,6 +976,9 @@ public sealed class EnvironmentPowerProcessorTests
 
     private sealed class FakeSsh(List<string> events) : ISshDeploymentClient
     {
+        public List<string> Commands { get; } = [];
+        public bool FailServiceStart { get; set; }
+
         public Task<SshDeploymentResult> ExecuteDeploymentAsync(
             SshDeploymentRequest request, Func<string, string, Task> onLogLine, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
@@ -751,10 +987,44 @@ public sealed class EnvironmentPowerProcessorTests
             SshTarget target, string username, string privateKeyContent, string command,
             Func<string, string, Task> onLogLine, CancellationToken cancellationToken)
         {
+            Commands.Add(command);
             events.Add(command.Contains(" compose ") && command.Contains(" stop", StringComparison.Ordinal)
                 ? "quiesce"
                 : "start_services");
-            return Task.FromResult(0);
+            return Task.FromResult(FailServiceStart && command.Contains("compose up", StringComparison.Ordinal)
+                ? 1
+                : 0);
+        }
+    }
+
+    private sealed class FakeHostKeyProbe(FakeProvider provider) : IServerHostKeyProbe
+    {
+        public Task<SshHostKeyObservation?> ObserveAsync(
+            string host, int port, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            var userData = provider.LastRestoreRequest?.UserDataCloudInit
+                ?? throw new InvalidOperationException("The fake restore request has no cloud-init.");
+            var scriptStart = userData.IndexOf("SERVER_ID = \"", StringComparison.Ordinal);
+            var serverIdStart = scriptStart + "SERVER_ID = \"".Length;
+            var serverIdEnd = userData.IndexOf('"', serverIdStart);
+            var serverId = userData[serverIdStart..serverIdEnd];
+            var secretStart = userData.IndexOf("SECRET = bytes.fromhex(\"", StringComparison.Ordinal) +
+                "SECRET = bytes.fromhex(\"".Length;
+            var secretEnd = userData.IndexOf('"', secretStart);
+            var secret = Convert.FromHexString(userData[secretStart..secretEnd]);
+            var keyType = Encoding.ASCII.GetBytes(ServerHostKeyEnrollment.HostKeyAlgorithm);
+            var keyBlob = new byte[4 + keyType.Length + 4 + 32];
+            BinaryPrimitives.WriteInt32BigEndian(keyBlob.AsSpan(0, 4), keyType.Length);
+            keyType.CopyTo(keyBlob.AsSpan(4));
+            BinaryPrimitives.WriteInt32BigEndian(keyBlob.AsSpan(4 + keyType.Length, 4), 32);
+            RandomNumberGenerator.Fill(keyBlob.AsSpan(8 + keyType.Length));
+            var message = Encoding.ASCII.GetBytes(
+                $"{ServerHostKeyEnrollment.Protocol}\n{serverId}\n{ServerHostKeyEnrollment.HostKeyAlgorithm} {Convert.ToBase64String(keyBlob)}");
+            var proof = Convert.ToHexString(HMACSHA256.HashData(secret, message)).ToLowerInvariant();
+            CryptographicOperations.ZeroMemory(secret);
+            return Task.FromResult<SshHostKeyObservation?>(new SshHostKeyObservation(
+                ServerHostKeyEnrollment.HostKeyAlgorithm, keyBlob,
+                $"{ServerHostKeyEnrollment.Protocol} {proof}\n"));
         }
     }
 }

@@ -1,5 +1,6 @@
 using System.Data;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -12,6 +13,8 @@ using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Common.Services;
+using Selfrun.Worker.Pipeline;
+using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Power;
@@ -29,7 +32,9 @@ public sealed class EnvironmentWakeProcessor(
     ILogger<EnvironmentWakeProcessor>? logger = null,
     MaintenanceParticipant? maintenance = null,
     ILoggerFactory? loggerFactory = null,
-    CustomDomainVerificationService? customDomainVerification = null)
+    CustomDomainVerificationService? customDomainVerification = null,
+    IOptions<DeploymentPipelineOptions>? deploymentOptions = null,
+    IServerHostKeyProbe? hostKeyProbe = null)
 {
     private const string Restore = "restore_server";
     private const string RestorePending = "restore_pending";
@@ -38,6 +43,8 @@ public sealed class EnvironmentWakeProcessor(
     private const string Finish = "finish";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly EnvironmentPowerOptions options = powerOptions.Value;
+    private readonly DeploymentPipelineOptions deployment = deploymentOptions?.Value ?? new();
+    private readonly IServerHostKeyProbe? enrollmentProbe = hostKeyProbe;
     private readonly MaintenanceParticipant authority = maintenance ?? MaintenanceParticipant.CreateLocal("worker", clock);
 
     public async Task<bool> ProcessNextAsync(CancellationToken cancellationToken)
@@ -265,29 +272,27 @@ public sealed class EnvironmentWakeProcessor(
         var context = await LoadContextAsync(operation, ct);
         _ = await LoadVerifiedSnapshotAsync(context, ct);
         var existing = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
+        if (existing is null && !allowCreate)
+        {
+            var deadline = clock.GetUtcNow() + options.RestoreDiscoveryTimeout;
+            while (existing is null && clock.GetUtcNow() < deadline)
+            {
+                await Task.Delay(options.PollInterval, clock, ct);
+                existing = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
+            }
+        }
+
+        if (existing is not null)
+            VerifyServerOwnership(context, existing);
+
+        var registration = await PrepareRestoredRegistrationAsync(operation, context, existing?.Id, ct);
         ProviderServerInfo server;
         if (existing is not null)
         {
-            VerifyServerOwnership(context, existing);
             server = existing;
         }
         else
         {
-            if (!allowCreate)
-            {
-                var deadline = clock.GetUtcNow() + TimeSpan.FromMinutes(10);
-                while (existing is null && clock.GetUtcNow() < deadline)
-                {
-                    await Task.Delay(options.PollInterval, clock, ct);
-                    existing = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
-                }
-                if (existing is null)
-                    throw new TimeoutException("The provider has not exposed the server from the unresolved restore request.");
-                VerifyServerOwnership(context, existing);
-                server = existing;
-                goto ServerDiscovered;
-            }
-
             var placement = ParsePlacement(context.Snapshot.PlacementJson);
             var sshReferences = placement.SshKeyReferences
                 ?? throw new InvalidDataException("Snapshot SSH key placement metadata is missing.");
@@ -295,12 +300,24 @@ public sealed class EnvironmentWakeProcessor(
                 ? context.Address?.ProviderAddressId
                     ?? throw new InvalidOperationException("The retained address is missing.")
                 : null;
+            var enrollmentSecret = await ReadEnrollmentSecretAsync(registration.Id, ct);
+            string cloudInit;
+            try
+            {
+                cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+                    deployment.SshPublicKey,
+                    ServerHostKeyEnrollment.CloudInitScript(registration.Id, enrollmentSecret));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(enrollmentSecret);
+            }
             var request = new CreateServerRequest(
                 context.Snapshot.ServerName,
                 context.Snapshot.Sku,
                 context.Snapshot.Region,
                 sshReferences,
-                string.Empty,
+                cloudInit,
                 new Dictionary<string, string>
                 {
                     ["managed-by"] = "selfrun",
@@ -319,7 +336,6 @@ public sealed class EnvironmentWakeProcessor(
             VerifyServerOwnership(context, server);
         }
 
-    ServerDiscovered:
         var status = await WaitForServerReadyAsync(context, server, ct);
         if (context.Settings.AddressMode == EnvironmentAddressModes.Retained)
         {
@@ -335,8 +351,98 @@ public sealed class EnvironmentWakeProcessor(
                 throw new InvalidOperationException("The retained address could not be verified after server restore.");
         }
 
-        await AttachVolumesAsync(operation, context, status.Id, ct);
         await SaveRestoredServerAsync(operation, context, status, ct);
+        await EnrollRestoredHostKeyAsync(operation, registration.Id,
+            Required(status.Ipv4Address, "Restored server address is missing."), ct);
+        await AttachVolumesAsync(operation, context, status.Id, ct);
+    }
+
+    private async Task<ServerInstance> PrepareRestoredRegistrationAsync(
+        ClaimedOperation operation, WakeContext context, string? discoveredProviderServerId, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var active = await db.ServerInstances.Where(x =>
+            x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
+        if (active.Count > 1)
+            throw new InvalidOperationException("Wake found multiple active server registrations.");
+
+        if (active.Count == 1)
+        {
+            var registration = active[0];
+            if (registration.ProviderAccountId != context.Account.Id ||
+                !string.Equals(registration.Provider, context.Snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+                (registration.ProviderServerId is not null &&
+                 registration.ProviderServerId != discoveredProviderServerId) ||
+                (registration.ProviderServerId is not null && discoveredProviderServerId is null))
+                throw new InvalidOperationException("The pending restore registration points at a different provider server.");
+            if (registration.HostKeyFingerprint is null &&
+                string.IsNullOrWhiteSpace(registration.HostKeyEnrollmentSecret))
+                throw new InvalidOperationException("The pending restore registration has no host-key enrollment secret.");
+            await transaction.CommitAsync(ct);
+            return registration;
+        }
+
+        if (discoveredProviderServerId is not null)
+            throw new InvalidOperationException("A restored provider server exists without its pending server identity.");
+
+        byte[] secret = ServerHostKeyEnrollment.CreateSecret();
+        string protectedSecret;
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            protectedSecret = scope.ServiceProvider.GetRequiredService<SecretEncryptionService>()
+                .Encrypt(Convert.ToHexString(secret));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
+        }
+
+        var now = clock.GetUtcNow();
+        var created = new ServerInstance
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            OrganizationId = operation.OrganizationId,
+            AppId = operation.EnvironmentId,
+            ProviderAccountId = context.Account.Id,
+            PlanId = context.Server.PlanId,
+            Sku = context.Snapshot.Sku,
+            Image = context.Snapshot.ProviderImageId,
+            Provider = context.Snapshot.Provider.ToLowerInvariant(),
+            Region = context.Snapshot.Region,
+            Status = "provisioning",
+            BootstrapStatus = "pending",
+            HostKeyEnrollmentSecret = protectedSecret,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        db.ServerInstances.Add(created);
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return created;
+    }
+
+    private async Task<byte[]> ReadEnrollmentSecretAsync(string serverInstanceId, CancellationToken ct)
+    {
+        var encrypted = await db.ServerInstances.AsNoTracking()
+            .Where(x => x.Id == serverInstanceId)
+            .Select(x => x.HostKeyEnrollmentSecret)
+            .SingleOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("The pending restore host-key enrollment secret is missing.");
+        await using var scope = scopes.CreateAsyncScope();
+        var secret = Convert.FromHexString(scope.ServiceProvider.GetRequiredService<SecretEncryptionService>()
+            .Decrypt(encrypted));
+        if (secret.Length != ServerHostKeyEnrollment.SecretLength)
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            throw new InvalidOperationException("The pending restore host-key enrollment secret is invalid.");
+        }
+        return secret;
     }
 
     private async Task AttachVolumesAsync(
@@ -413,22 +519,17 @@ public sealed class EnvironmentWakeProcessor(
         var servers = await db.ServerInstances.Where(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
             x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
-        if (servers.Count == 0)
-        {
-            servers = await db.ServerInstances.Where(x =>
-                x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
-                x.Status == ServerInstance.RetiredStatus).ToListAsync(ct);
-        }
         if (servers.Count != 1)
-            throw new InvalidOperationException("Wake requires exactly one server registration.");
+            throw new InvalidOperationException("Wake requires exactly one current server registration.");
         var server = servers[0];
         var runtime = await db.RuntimeServers.SingleAsync(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
         if (server.ProviderAccountId != context.Account.Id ||
             !string.Equals(server.Provider, context.Snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+            (server.ProviderServerId is not null && server.ProviderServerId != status.Id) ||
             runtime.ProviderAccountId != context.Account.Id ||
             !string.Equals(runtime.Provider, context.Snapshot.Provider, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("The retired server and runtime ownership do not match the snapshot.");
+            throw new InvalidOperationException("The pending server registration and runtime ownership do not match the snapshot.");
         if (await db.ServerInstances.AsNoTracking().AnyAsync(x =>
                 x.Id != server.Id && x.ProviderAccountId == context.Account.Id &&
                 x.Provider.ToLower() == context.Snapshot.Provider.ToLower() &&
@@ -446,7 +547,7 @@ public sealed class EnvironmentWakeProcessor(
         server.Region = context.Snapshot.Region;
         server.Sku = context.Snapshot.Sku;
         server.Status = "active";
-        server.BootstrapStatus = "ready";
+        server.BootstrapStatus = "pending";
         server.UpdatedAt = now;
         runtime.ProviderServerId = status.Id;
         runtime.UpdatedAt = now;
@@ -461,23 +562,123 @@ public sealed class EnvironmentWakeProcessor(
         await transaction.CommitAsync(ct);
     }
 
+    private async Task EnrollRestoredHostKeyAsync(
+        ClaimedOperation operation, string serverInstanceId, string ipAddress, CancellationToken ct)
+    {
+        var server = await db.ServerInstances.AsNoTracking().SingleAsync(x =>
+            x.Id == serverInstanceId && x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus, ct);
+        if (server.HostKeyFingerprint is not null)
+        {
+            if (server.HostKeyEnrollmentSecret is not null || server.BootstrapStatus != "ready")
+                await PersistRestoredHostKeyAsync(operation, serverInstanceId, server.HostKeyFingerprint, ct);
+            return;
+        }
+
+        if (enrollmentProbe is null)
+            throw new InvalidOperationException("SSH host-key enrollment is unavailable during wake.");
+        var secret = await ReadEnrollmentSecretAsync(serverInstanceId, ct);
+        try
+        {
+            var deadline = clock.GetUtcNow() + options.SshReadyTimeout;
+            while (clock.GetUtcNow() < deadline)
+            {
+                ct.ThrowIfCancellationRequested();
+                var remaining = deadline - clock.GetUtcNow();
+                var timeout = remaining < TimeSpan.FromSeconds(5) ? remaining : TimeSpan.FromSeconds(5);
+                var observation = await enrollmentProbe.ObserveAsync(ipAddress, 22, timeout, ct);
+                var fingerprint = ServerHostKeyEnrollment.Verify(serverInstanceId, secret, observation);
+                if (fingerprint is not null)
+                {
+                    await PersistRestoredHostKeyAsync(operation, serverInstanceId, fingerprint, ct);
+                    return;
+                }
+                var wait = deadline - clock.GetUtcNow();
+                if (wait <= TimeSpan.Zero)
+                    break;
+                await Task.Delay(wait < options.PollInterval ? wait : options.PollInterval, clock, ct);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
+        }
+
+        throw new TimeoutException("The restored server did not publish a verifiable SSH host-key enrollment proof.");
+    }
+
+    private async Task PersistRestoredHostKeyAsync(
+        ClaimedOperation operation, string serverInstanceId, string fingerprint, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var server = await db.ServerInstances.SingleAsync(x =>
+            x.Id == serverInstanceId && x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus, ct);
+        if (server.HostKeyFingerprint is not null && server.HostKeyFingerprint != fingerprint)
+            throw new InvalidOperationException("The restored server registration already has a different host-key pin.");
+        server.HostKeyFingerprint = fingerprint;
+        server.HostKeyVerifiedAt ??= clock.GetUtcNow();
+        server.HostKeyEnrollmentSecret = null;
+        server.BootstrapStatus = "ready";
+        server.UpdatedAt = clock.GetUtcNow();
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
     private async Task StartServicesAsync(ClaimedOperation operation, CancellationToken ct)
     {
         var context = await LoadContextAsync(operation, ct);
         var server = await LoadActiveServerAsync(operation, ct);
-        if (string.IsNullOrWhiteSpace(server.HostKeyFingerprint))
-            throw new InvalidOperationException("The restored server has no previously verified SSH host key.");
+        if (string.IsNullOrWhiteSpace(server.HostKeyFingerprint) || server.BootstrapStatus != "ready")
+            throw new InvalidOperationException("The restored server has no newly verified SSH host key.");
+        var command = await BuildStartServicesCommandAsync(operation.EnvironmentId, context.App.Slug, ct);
         await EnsureOwnedAsync(operation, ct);
         var result = await ssh.ExecuteCommandAsync(
             new SshTarget(server.Id, Required(server.IpAddress, "Restored server address is missing."),
                 server.HostKeyFingerprint),
             sshOptions.Value.Username,
             GetPrivateKey(),
-            StartServicesCommand(context.App.Slug),
+            command,
             (_, _) => Task.CompletedTask,
             ct);
         if (result != 0)
             throw new InvalidOperationException("The restored environment services did not become healthy.");
+    }
+
+    private async Task<string> BuildStartServicesCommandAsync(
+        string environmentId, string appSlug, CancellationToken ct)
+    {
+        var successfulDeployments = await db.Deployments.AsNoTracking()
+            .Where(x => x.AppId == environmentId && x.Status == DeploymentStatus.Succeeded &&
+                x.AssetReleaseId == null && x.Services.Any())
+            .Select(x => new { x.Id, x.CompletedAt, x.CreatedAt })
+            .ToListAsync(ct);
+        var deploymentId = successfulDeployments
+            .OrderByDescending(x => x.CompletedAt)
+            .ThenByDescending(x => x.CreatedAt)
+            .Select(x => x.Id)
+            .FirstOrDefault();
+        var services = deploymentId is null
+            ? new List<DeploymentService>()
+            : await db.DeploymentServices.AsNoTracking()
+                .Where(x => x.DeploymentId == deploymentId)
+                .OrderBy(x => x.Name)
+                .ToListAsync(ct);
+        var healthChecks = services.Select((service, index) => (service, index))
+            .Where(x => x.service.Public)
+            .Select(x => (Port: 18080 + x.index, x.service.HealthPath))
+            .ToArray();
+        var volumeIds = await db.AppStorageVolumes.AsNoTracking()
+            .Where(x => x.AppId == environmentId && x.ProviderVolumeId != null)
+            .Select(x => x.ProviderVolumeId!)
+            .ToListAsync(ct);
+        return EnvironmentComposeCommands.StartServices(appSlug, healthChecks, volumeIds);
     }
 
     private async Task PublishDnsAsync(ClaimedOperation operation, CancellationToken ct)
@@ -906,16 +1107,6 @@ public sealed class EnvironmentWakeProcessor(
         if (!string.IsNullOrWhiteSpace(sshOptions.Value.PrivateKeyPath))
             return File.ReadAllText(sshOptions.Value.PrivateKeyPath);
         throw new InvalidOperationException("Worker SSH credentials are unavailable.");
-    }
-
-    private static string StartServicesCommand(string appSlug)
-    {
-        var project = $"selfrun-{appSlug}";
-        var compose = $"/opt/selfrun/apps/{appSlug}/app.compose.json";
-        return $"docker compose -p '{project}' -f '{compose}' up -d && " +
-            $"docker compose -p '{project}' -f '{compose}' ps --format json | " +
-            "jq -e 'all(.[]; .State == \"running\")' >/dev/null && " +
-            "sudo systemctl start selfrun-agent.service";
     }
 
     private static string Required(string? value, string message) =>

@@ -23,6 +23,8 @@ public sealed class EnvironmentPowerOptions
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(20);
     public TimeSpan SnapshotTimeout { get; set; } = TimeSpan.FromHours(1);
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(2);
+    public TimeSpan RestoreDiscoveryTimeout { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan SshReadyTimeout { get; set; } = TimeSpan.FromMinutes(10);
     public int SnapshotDeleteAttempts { get; set; } = 3;
 }
 
@@ -937,7 +939,7 @@ public sealed class EnvironmentPowerProcessor(
                 context.Server.HostKeyFingerprint),
             sshOptions.Value.Username,
             GetPrivateKey(),
-            StartServicesCommand(context.App.Slug),
+            await BuildStartServicesCommandAsync(context.App.Id, context.App.Slug, ct),
             (_, _) => Task.CompletedTask,
             ct);
         if (result != 0)
@@ -1358,23 +1360,38 @@ public sealed class EnvironmentPowerProcessor(
         throw new InvalidOperationException("Worker SSH credentials are unavailable.");
     }
 
-    private static string QuiesceCommand(string appSlug)
-    {
-        var project = $"selfrun-{appSlug}";
-        var compose = $"/opt/selfrun/apps/{appSlug}/app.compose.json";
-        return $"docker compose -p {Quote(project)} -f {Quote(compose)} stop && " +
-            "sudo systemctl stop selfrun-agent.service && sync";
-    }
+    private static string QuiesceCommand(string appSlug) =>
+        EnvironmentComposeCommands.StopServices(appSlug);
 
-    private static string StartServicesCommand(string appSlug)
+    private async Task<string> BuildStartServicesCommandAsync(
+        string appId, string appSlug, CancellationToken ct)
     {
-        var project = $"selfrun-{appSlug}";
-        var compose = $"/opt/selfrun/apps/{appSlug}/app.compose.json";
-        return $"docker compose -p {Quote(project)} -f {Quote(compose)} up -d && " +
-            "sudo systemctl start selfrun-agent.service";
+        var successfulDeployments = await db.Deployments.AsNoTracking()
+            .Where(x => x.AppId == appId && x.Status == DeploymentStatus.Succeeded &&
+                x.AssetReleaseId == null && x.Services.Any())
+            .Select(x => new { x.Id, x.CompletedAt, x.CreatedAt })
+            .ToListAsync(ct);
+        var deploymentId = successfulDeployments
+            .OrderByDescending(x => x.CompletedAt)
+            .ThenByDescending(x => x.CreatedAt)
+            .Select(x => x.Id)
+            .FirstOrDefault();
+        var services = deploymentId is null
+            ? new List<DeploymentService>()
+            : await db.DeploymentServices.AsNoTracking()
+                .Where(x => x.DeploymentId == deploymentId)
+                .OrderBy(x => x.Name)
+                .ToListAsync(ct);
+        var healthChecks = services.Select((service, index) => (service, index))
+            .Where(x => x.service.Public)
+            .Select(x => (Port: 18080 + x.index, x.service.HealthPath))
+            .ToArray();
+        var storageVolumeIds = await db.AppStorageVolumes.AsNoTracking()
+            .Where(x => x.AppId == appId && x.ProviderVolumeId != null)
+            .Select(x => x.ProviderVolumeId!)
+            .ToListAsync(ct);
+        return EnvironmentComposeCommands.StartServices(appSlug, healthChecks, storageVolumeIds);
     }
-
-    private static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     private static string Required(string? value, string message) =>
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidOperationException(message);
