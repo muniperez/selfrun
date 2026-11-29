@@ -68,7 +68,8 @@ public static class SqliteDatabaseInitializer
                     actual.SequenceEqual(beforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
                         connection, transaction, reference, expected, cancellationToken);
-                else if (actual.SequenceEqual(beforeRetryAndRecovery) || actual.SequenceEqual(beforeRetry))
+                else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
+                         actual.SequenceEqual(beforeRetryAndRecovery) || actual.SequenceEqual(beforeRetry))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, expected, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
@@ -78,8 +79,8 @@ public static class SqliteDatabaseInitializer
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
                         "immediately before environment power persistence, the SQLite runtime schema immediately before " +
-                        "AppDeletionRetryScheduling (including before retained-address recovery metadata), and the Selfrun " +
-                        "SQLite schema based on source feb8073.");
+                        "AppDeletionRetryScheduling (including before retained-address recovery metadata), the exact SQLite " +
+                        "runtime schema from coordinator base 85f1932, and the Selfrun SQLite schema based on source feb8073.");
 
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");

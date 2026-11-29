@@ -10,8 +10,13 @@ internal static class SqliteHistoricalUpgrade
 {
     // Based on the SQLite runtime model at feb8073 with Selfrun identifiers.
     private const string SourceFingerprint = "F9550969B6E4E82FF4819CE56F5DC0B5228B7585C29EE444469F7804D31DC76F";
+    // Exact sqlite_schema emitted by the previous API binary at coordinator base 85f1932.
+    private const string CoordinatorBaseRuntimeFingerprint = "EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1";
 
     internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) => Fingerprint(schema) == SourceFingerprint;
+
+    internal static bool IsCoordinatorBaseRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorBaseRuntimeFingerprint;
 
     private static string Fingerprint(IReadOnlyList<SchemaObject> schema) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
@@ -71,6 +76,32 @@ internal static class SqliteHistoricalUpgrade
             await RebuildAsync(connection, transaction, reference, target, "apps",
                 new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
             await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+        }
+
+        var sourceOperationColumns = await ColumnsAsync(connection, transaction, "environment_power_operations", cancellationToken);
+        var targetOperationColumns = await ColumnsAsync(reference, null, "environment_power_operations", cancellationToken);
+        var operationAdditions = new Dictionary<string, string>();
+        foreach (var column in new[]
+                 {
+                     "restore_dispatch_state",
+                     "restore_dispatched_at",
+                     "restore_provider_server_id",
+                     "restore_reconcile_after"
+                 })
+        {
+            var sourceHasColumn = sourceOperationColumns.Contains(column, StringComparer.Ordinal);
+            var targetHasColumn = targetOperationColumns.Contains(column, StringComparer.Ordinal);
+            if (sourceHasColumn && !targetHasColumn)
+                throw new InvalidOperationException(
+                    $"SQLite schema includes restore-operation column {column} newer than this API; refusing to downgrade existing data.");
+            if (targetHasColumn && !sourceHasColumn)
+                operationAdditions[column] = "NULL";
+        }
+        if (operationAdditions.Count > 0)
+        {
+            await RebuildAsync(connection, transaction, reference, target, "environment_power_operations",
+                operationAdditions, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "environment_power_operations", cancellationToken);
         }
     }
 
