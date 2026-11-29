@@ -234,6 +234,10 @@ public sealed partial class DigitalOceanClient : IVpsProviderClient, IVpsProvide
         {
             return new ProviderServerStatus(serverId, "not_found", null, null, false, RawStatus: "empty");
         }
+        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var expectedId) ||
+            expectedId <= 0 || droplet.Id != expectedId)
+            throw new ProviderApiException(
+                $"DigitalOcean API returned Droplet {droplet.Id} for requested Droplet {serverId}.", provider: Provider);
 
         var status = droplet.Status ?? "unknown";
         var isRunning = string.Equals(status, "active", StringComparison.OrdinalIgnoreCase);

@@ -806,8 +806,11 @@ public sealed class EnvironmentPowerProcessorTests
                 (request.Method.Method, new Uri(request.Uri).PathAndQuery)));
     }
 
-    [Fact]
-    public async Task WakeAssignsHetznerPrimaryIpThroughCurrentActionApi()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task WakeRestoresHetznerPrimaryIpThroughRealAdapter(bool detached, bool initiallyOff)
     {
         await using var fixture = await CreateFixture(
             retainedAddress: true, priorSnapshot: false);
@@ -820,46 +823,15 @@ public sealed class EnvironmentPowerProcessorTests
         retainedAddress.Datacenter = null;
         await fixture.Db.SaveChangesAsync();
 
-        var handler = new Selfrun.Worker.Tests.Providers.TestHttpMessageHandler();
+        var handler = new HetznerWakeHttpHandler(detached) { StartOff = initiallyOff };
         var hetzner = new Selfrun.Common.Providers.Hetzner.HetznerClient(
             new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
             new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic" });
         fixture.Provider.SnapshotAdapter = hetzner;
         fixture.Provider.AddressAdapter = hetzner;
-        handler.QueueJsonResponse(
-            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}""");
-        handler.QueueResponse(request =>
-        {
-            using var requestBody = System.Text.Json.JsonDocument.Parse(
-                request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var body = requestBody.RootElement;
-            var responseBody = new
-            {
-                server = new
-                {
-                    id = 601,
-                    name = body.GetProperty("name").GetString(),
-                    status = "initializing",
-                    location = new { name = "nbg1" },
-                    labels = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
-                        body.GetProperty("labels").GetRawText())
-                }
-            };
-            return new HttpResponseMessage(HttpStatusCode.Created)
-            {
-                Content = System.Net.Http.Json.JsonContent.Create(responseBody)
-            };
-        });
-        handler.QueueJsonResponse(
-            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}""");
-        handler.QueueJsonResponse(
-            """{"action":{"id":12,"status":"success"}}""",
-            HttpStatusCode.Accepted);
-        for (var index = 0; index < 2; index++)
-        {
-            handler.QueueJsonResponse(
-                """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"assignee_type":"server","assignee_id":601,"auto_delete":false}}""");
-        }
+        fixture.Provider.OfflineAddressAdapter = hetzner;
+        fixture.Provider.StatusAdapter = hetzner;
+        fixture.Provider.UseSnapshotAdapterForWakePowerAndDiscovery = true;
 
         Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
 
@@ -874,23 +846,123 @@ public sealed class EnvironmentPowerProcessorTests
         Assert.Equal("203.0.113.20", restored.IpAddress);
         Assert.Equal("21", fixture.Provider.LastRestoreRequest!.RetainedAddressId);
         AssertBefore(fixture.Events, "assign_address", "start_services");
-        Assert.Equal(
-            [
-                ("GET", "/v1/primary_ips/21"),
-                ("POST", "/v1/servers"),
-                ("GET", "/v1/primary_ips/21"),
-                ("POST", "/v1/primary_ips/21/actions/assign"),
-                ("GET", "/v1/primary_ips/21"),
-                ("GET", "/v1/primary_ips/21")
-            ],
-            handler.RecordedRequests.Select(request =>
-                (request.Method.Method, new Uri(request.Uri).PathAndQuery)));
-        using var create = System.Text.Json.JsonDocument.Parse(handler.RecordedRequests[1].Body!);
+        Assert.Equal(1, handler.Requests.Count(x => x == "POST /v1/servers"));
+        Assert.Equal("running", handler.ServerStatus);
+        Assert.True(handler.Assigned);
+        Assert.Equal(0, handler.RunningAssignmentRefusals);
+        using var create = System.Text.Json.JsonDocument.Parse(handler.CreateBody!);
         Assert.Equal("nbg1", create.RootElement.GetProperty("location").GetString());
         Assert.False(create.RootElement.TryGetProperty("datacenter", out _));
-        using var assignment = System.Text.Json.JsonDocument.Parse(handler.RecordedRequests[3].Body!);
-        Assert.Equal(601, assignment.RootElement.GetProperty("assignee_id").GetInt64());
-        Assert.Equal("server", assignment.RootElement.GetProperty("assignee_type").GetString());
+        Assert.Equal(21, create.RootElement.GetProperty("public_net").GetProperty("ipv4").GetInt64());
+        if (detached)
+        {
+            if (initiallyOff)
+                Assert.DoesNotContain("POST /v1/servers/601/actions/shutdown", handler.Requests);
+            else
+                AssertBefore(handler.Requests, "POST /v1/servers/601/actions/shutdown", "POST /v1/primary_ips/21/actions/assign");
+            AssertBefore(handler.Requests, "POST /v1/primary_ips/21/actions/assign", "POST /v1/servers/601/actions/poweron");
+            using var assignment = System.Text.Json.JsonDocument.Parse(handler.AssignmentBody!);
+            Assert.Equal(601, assignment.RootElement.GetProperty("assignee_id").GetInt64());
+            Assert.Equal("server", assignment.RootElement.GetProperty("assignee_type").GetString());
+        }
+        else
+        {
+            Assert.DoesNotContain("POST /v1/primary_ips/21/actions/assign", handler.Requests);
+            Assert.DoesNotContain("POST /v1/servers/601/actions/shutdown", handler.Requests);
+            Assert.DoesNotContain("POST /v1/servers/601/actions/poweron", handler.Requests);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task WakeDoesNotMutateUnverifiedHetznerRestore(
+        bool wrongStatusId, bool wrongOperationLabel, bool wrongAddress)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var address = await fixture.Db.EnvironmentRetainedAddresses.SingleAsync();
+        address.ProviderAddressId = "21";
+        await fixture.Db.SaveChangesAsync();
+
+        var handler = new HetznerWakeHttpHandler(detached: true)
+        {
+            WrongStatusId = wrongStatusId,
+            WrongOperationLabel = wrongOperationLabel,
+            WrongAddressAfterCreate = wrongAddress
+        };
+        var hetzner = new Selfrun.Common.Providers.Hetzner.HetznerClient(
+            new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic" });
+        fixture.Provider.SnapshotAdapter = hetzner;
+        fixture.Provider.AddressAdapter = hetzner;
+        fixture.Provider.OfflineAddressAdapter = hetzner;
+        fixture.Provider.StatusAdapter = hetzner;
+        fixture.Provider.UseSnapshotAdapterForWakePowerAndDiscovery = true;
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        Assert.DoesNotContain("POST /v1/servers/601/actions/shutdown", handler.Requests);
+        Assert.DoesNotContain("POST /v1/primary_ips/21/actions/assign", handler.Requests);
+        Assert.DoesNotContain("POST /v1/servers/601/actions/poweron", handler.Requests);
+        Assert.DoesNotContain("start_services", fixture.Events);
+    }
+
+    [Fact]
+    public async Task WakeRetriesPowerOnAfterDetachedHetznerAssignmentWithoutCreatingAnotherServer()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var address = await fixture.Db.EnvironmentRetainedAddresses.SingleAsync();
+        address.ProviderAddressId = "21";
+        await fixture.Db.SaveChangesAsync();
+
+        var handler = new HetznerWakeHttpHandler(detached: true) { FailPowerOnOnce = true };
+        var hetzner = new Selfrun.Common.Providers.Hetzner.HetznerClient(
+            new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic" });
+        fixture.Provider.SnapshotAdapter = hetzner;
+        fixture.Provider.AddressAdapter = hetzner;
+        fixture.Provider.OfflineAddressAdapter = hetzner;
+        fixture.Provider.StatusAdapter = hetzner;
+        fixture.Provider.UseSnapshotAdapterForWakePowerAndDiscovery = true;
+        var processor = CreateWakeProcessor(fixture);
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.True(handler.Assigned);
+        Assert.Equal("off", handler.ServerStatus);
+        Assert.DoesNotContain("start_services", fixture.Events);
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+        Assert.Equal("running", handler.ServerStatus);
+        Assert.Equal(1, handler.Requests.Count(x => x == "POST /v1/servers"));
+        Assert.Equal(1, handler.Requests.Count(x => x == "POST /v1/primary_ips/21/actions/assign"));
+        Assert.Equal(2, handler.Requests.Count(x => x == "POST /v1/servers/601/actions/poweron"));
+    }
+
+    [Fact]
+    public async Task HetznerFixtureRefusesAssigningAnIpToARunningServer()
+    {
+        var handler = new HetznerWakeHttpHandler(detached: true);
+        using var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") };
+        using var response = await client.PostAsync("primary_ips/21/actions/assign",
+            System.Net.Http.Json.JsonContent.Create(new { assignee_type = "server", assignee_id = 601 }));
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal(1, handler.RunningAssignmentRefusals);
+        Assert.False(handler.Assigned);
     }
 
     [Fact]
@@ -1820,8 +1892,105 @@ public sealed class EnvironmentPowerProcessorTests
             Task.FromResult<IVpsProviderClient>(provider);
     }
 
+    private sealed class HetznerWakeHttpHandler(bool detached) : HttpMessageHandler
+    {
+        private string serverName = string.Empty;
+        private Dictionary<string, string> labels = [];
+        public List<string> Requests { get; } = [];
+        public string? CreateBody { get; private set; }
+        public string? AssignmentBody { get; private set; }
+        public string ServerStatus { get; private set; } = "running";
+        public bool Assigned { get; private set; }
+        public bool WrongStatusId { get; init; }
+        public bool WrongOperationLabel { get; init; }
+        public bool WrongAddressAfterCreate { get; init; }
+        public bool StartOff { get; init; }
+        public bool FailPowerOnOnce { get; set; }
+        public int RunningAssignmentRefusals { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            Requests.Add($"{request.Method.Method} {path}");
+            if (request.Method == HttpMethod.Get && path == "/v1/primary_ips/21")
+                return Json(new
+                {
+                    primary_ip = new
+                    {
+                        id = 21, ip = WrongAddressAfterCreate && CreateBody is not null
+                            ? "203.0.113.99" : "203.0.113.20", location = new { name = "nbg1" },
+                        assignee_type = Assigned ? "server" : "unassigned",
+                        assignee_id = Assigned ? (long?)601 : null,
+                        auto_delete = false
+                    }
+                });
+            if (request.Method == HttpMethod.Post && path == "/v1/servers")
+            {
+                CreateBody = await request.Content!.ReadAsStringAsync(ct);
+                using var body = System.Text.Json.JsonDocument.Parse(CreateBody);
+                serverName = body.RootElement.GetProperty("name").GetString()!;
+                labels = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
+                    body.RootElement.GetProperty("labels").GetRawText())!;
+                Assigned = !detached;
+                if (StartOff)
+                    ServerStatus = "off";
+                return Json(new { server = Server() }, HttpStatusCode.Created);
+            }
+            if (request.Method == HttpMethod.Get && path == "/v1/servers")
+            {
+                var server = Server();
+                return Json(new { servers = new[] { server } });
+            }
+            if (request.Method == HttpMethod.Get && path == "/v1/servers/601")
+                return Json(new { server = Server(WrongStatusId ? 99 : 601) });
+            if (request.Method == HttpMethod.Post && path == "/v1/servers/601/actions/shutdown")
+            {
+                ServerStatus = "off";
+                return Json(new { action = new { id = 10, status = "success" } });
+            }
+            if (request.Method == HttpMethod.Post && path == "/v1/servers/601/actions/poweron")
+            {
+                if (FailPowerOnOnce)
+                {
+                    FailPowerOnOnce = false;
+                    return Json(new { error = new { code = "temporary_error" } }, HttpStatusCode.ServiceUnavailable);
+                }
+                ServerStatus = "running";
+                return Json(new { action = new { id = 11, status = "success" } });
+            }
+            if (request.Method == HttpMethod.Post && path == "/v1/primary_ips/21/actions/assign")
+            {
+                AssignmentBody = await request.Content!.ReadAsStringAsync(ct);
+                if (ServerStatus != "off")
+                {
+                    RunningAssignmentRefusals++;
+                    return Json(new { error = new { code = "server_not_stopped" } }, HttpStatusCode.Conflict);
+                }
+                Assigned = true;
+                return Json(new { action = new { id = 12, status = "success" } }, HttpStatusCode.Accepted);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private object Server(int id = 601)
+        {
+            var observedLabels = new Dictionary<string, string>(labels);
+            if (WrongOperationLabel)
+                observedLabels["selfrun-restore-operation"] = "other-operation";
+            return new
+            {
+                id, name = serverName, status = ServerStatus, labels = observedLabels,
+                public_net = new { ipv4 = Assigned ? new { ip = "203.0.113.20" } : null }
+            };
+        }
+
+        private static HttpResponseMessage Json(object body, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status) { Content = System.Net.Http.Json.JsonContent.Create(body) };
+    }
+
     private sealed class FakeProvider(string organizationSlug, string appSlug, CloudProvider providerType)
-        : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient, IStorageVolumeProvider
+        : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient,
+            IVpsProviderOfflineAddressClient, IStorageVolumeProvider
     {
         private readonly Dictionary<string, ProviderSnapshot> snapshots = new(StringComparer.Ordinal);
         private readonly Dictionary<string, ProviderStorageVolume> volumes = new(StringComparer.Ordinal);
@@ -1829,6 +1998,9 @@ public sealed class EnvironmentPowerProcessorTests
         public SyntheticRestoreGuest Guest { get; } = new();
         public IVpsProviderSnapshotClient? SnapshotAdapter { get; set; }
         public IVpsProviderAddressClient? AddressAdapter { get; set; }
+        public IVpsProviderOfflineAddressClient? OfflineAddressAdapter { get; set; }
+        public IVpsProviderClient? StatusAdapter { get; set; }
+        public bool UseSnapshotAdapterForWakePowerAndDiscovery { get; set; }
         public string ServerName => ManagedServerName.ForApp(organizationSlug, appSlug);
         public string NewSnapshotId => providerType == CloudProvider.DigitalOcean ? "21" : "new-image";
         public List<string> Events { get; } = [];
@@ -1887,6 +2059,8 @@ public sealed class EnvironmentPowerProcessorTests
         public Task<ProviderServerInfo?> FindRestoredServerAsync(
             string serverName, string restoreOperationId, CancellationToken cancellationToken)
         {
+            if (UseSnapshotAdapterForWakePowerAndDiscovery && SnapshotAdapter is not null)
+                return SnapshotAdapter.FindRestoredServerAsync(serverName, restoreOperationId, cancellationToken);
             if (!ServerExists || !RestoreVisible || RestoreOperationId != restoreOperationId)
                 return Task.FromResult<ProviderServerInfo?>(null);
             return Task.FromResult<ProviderServerInfo?>(new ProviderServerInfo(
@@ -1899,6 +2073,8 @@ public sealed class EnvironmentPowerProcessorTests
 
         public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default)
         {
+            if (StatusAdapter is not null)
+                return StatusAdapter.GetServerStatusAsync(serverId, cancellationToken);
             if (!ServerExists)
                 throw new ProviderApiException("missing", HttpStatusCode.NotFound, Provider);
             return Task.FromResult(new ProviderServerStatus(serverId, ServerRunning ? "running" : "off",
@@ -1918,6 +2094,8 @@ public sealed class EnvironmentPowerProcessorTests
         public Task PowerOffAsync(string serverId, CancellationToken ct)
         {
             Events.Add("power_off");
+            if (UseSnapshotAdapterForWakePowerAndDiscovery && SnapshotAdapter is not null)
+                return SnapshotAdapter.PowerOffAsync(serverId, ct);
             ServerRunning = false;
             return Task.CompletedTask;
         }
@@ -1925,6 +2103,8 @@ public sealed class EnvironmentPowerProcessorTests
         public Task PowerOnAsync(string serverId, CancellationToken ct)
         {
             Events.Add("power_on");
+            if (UseSnapshotAdapterForWakePowerAndDiscovery && SnapshotAdapter is not null)
+                return SnapshotAdapter.PowerOnAsync(serverId, ct);
             ServerRunning = true;
             return Task.CompletedTask;
         }
@@ -2033,6 +2213,11 @@ public sealed class EnvironmentPowerProcessorTests
             }
             ServerIp = RetainedAddress?.Ipv4Address ?? ServerIp;
         }
+
+        public Task<bool> RequiresOfflineAssignmentAsync(
+            string addressId, string expectedIpv4, string serverId, CancellationToken cancellationToken = default) =>
+            OfflineAddressAdapter?.RequiresOfflineAssignmentAsync(addressId, expectedIpv4, serverId, cancellationToken)
+                ?? Task.FromResult(false);
 
         public Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default) =>
             AddressAdapter?.ReleaseRetainedAddressAsync(addressId, cancellationToken) ?? Task.CompletedTask;

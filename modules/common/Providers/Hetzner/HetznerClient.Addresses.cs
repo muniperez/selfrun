@@ -8,7 +8,7 @@ using Selfrun.Common.Providers.Models;
 
 namespace Selfrun.Common.Providers.Hetzner;
 
-public sealed partial class HetznerClient : IVpsProviderAddressClient
+public sealed partial class HetznerClient : IVpsProviderAddressClient, IVpsProviderOfflineAddressClient
 {
     public async Task<ProviderRetainedAddress> RetainServerAddressAsync(
         string serverId,
@@ -23,6 +23,8 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
 
         await EnsureSuccessAsync(response, cancellationToken);
         var server = (await response.Content.ReadFromJsonAsync<HetznerServerResponse>(cancellationToken: cancellationToken))?.Server;
+        if (server is not null)
+            EnsureServerMatchesRequestedId(serverId, server);
         if (server?.PublicNet?.Ipv4 is not { Id: > 0, Ip: { Length: > 0 } } ipv4)
             throw new ProviderApiException($"Hetzner server {serverId} has no Primary IPv4 address to retain.", provider: Provider);
 
@@ -47,7 +49,7 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         await EnsureSuccessAsync(response, cancellationToken);
         var primaryIp = (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpResponse>(cancellationToken: cancellationToken))?.PrimaryIp
             ?? throw new ProviderApiException($"Hetzner API returned an empty Primary IP response for {addressId}.", response.StatusCode, Provider);
-        return MapRetainedAddress(primaryIp);
+        return MapRetainedAddress(EnsurePrimaryIpMatchesRequestedId(addressId, primaryIp));
     }
 
     public async Task EnsureSurvivesServerDeletionAsync(
@@ -117,6 +119,27 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
             throw new ProviderApiException($"Hetzner Primary IP {addressId} did not become assigned to server {serverId}.", provider: Provider);
     }
 
+    public async Task<bool> RequiresOfflineAssignmentAsync(
+        string addressId, string expectedIpv4, string serverId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedIpv4);
+        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var serverNumericId) ||
+            serverNumericId <= 0)
+            throw new ArgumentException("Hetzner server references must be numeric IDs.", nameof(serverId));
+
+        var primaryIp = await ReadPrimaryIpAsync(addressId, cancellationToken)
+            ?? throw new ProviderApiException($"Hetzner Primary IP {addressId} was not found.", HttpStatusCode.NotFound, Provider);
+        if (!string.Equals(primaryIp.Ip, expectedIpv4, StringComparison.Ordinal))
+            throw new ProviderApiException($"Hetzner Primary IP {addressId} has a different address.", provider: Provider);
+        if (string.Equals(primaryIp.AssigneeType, "server", StringComparison.OrdinalIgnoreCase) &&
+            primaryIp.AssigneeId == serverNumericId)
+            return false;
+        if (string.Equals(primaryIp.AssigneeType, "unassigned", StringComparison.OrdinalIgnoreCase) &&
+            primaryIp.AssigneeId is null)
+            return true;
+        throw new ProviderApiException($"Hetzner Primary IP {addressId} is already assigned to another resource.", provider: Provider);
+    }
+
     public async Task ReleaseRetainedAddressAsync(
         string addressId,
         CancellationToken cancellationToken = default)
@@ -139,8 +162,9 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
             return null;
 
         await EnsureSuccessAsync(response, cancellationToken);
-        return (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpResponse>(cancellationToken: cancellationToken))?.PrimaryIp
+        var primaryIp = (await response.Content.ReadFromJsonAsync<HetznerPrimaryIpResponse>(cancellationToken: cancellationToken))?.PrimaryIp
             ?? throw new ProviderApiException($"Hetzner API returned an empty Primary IP response for {addressId}.", response.StatusCode, Provider);
+        return EnsurePrimaryIpMatchesRequestedId(addressId, primaryIp);
     }
 
     private async Task WaitForPrimaryIpActionAsync(
@@ -204,7 +228,21 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
         return new ProviderRetainedAddress(
             primaryIp.Id.ToString(CultureInfo.InvariantCulture),
             primaryIp.Ip,
-            primaryIp.Location?.Name);
+            primaryIp.Location?.Name ?? primaryIp.Datacenter);
+    }
+
+    private HetznerPrimaryIpDto EnsurePrimaryIpMatchesRequestedId(
+        string addressId,
+        HetznerPrimaryIpDto primaryIp)
+    {
+        if (!long.TryParse(addressId, NumberStyles.None, CultureInfo.InvariantCulture, out var expectedId) ||
+            expectedId <= 0 ||
+            primaryIp.Id != expectedId)
+            throw new ProviderApiException(
+                $"Hetzner API returned Primary IP {primaryIp.Id} for requested Primary IP {addressId}.",
+                provider: Provider);
+
+        return primaryIp;
     }
 
     private sealed class HetznerPrimaryIpResponse
@@ -223,6 +261,9 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient
 
         [JsonPropertyName("location")]
         public HetznerPrimaryIpLocation? Location { get; set; }
+
+        [JsonPropertyName("datacenter")]
+        public string? Datacenter { get; set; }
 
         [JsonPropertyName("auto_delete")]
         public bool? AutoDelete { get; set; }

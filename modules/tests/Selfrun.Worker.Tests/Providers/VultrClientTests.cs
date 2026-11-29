@@ -241,6 +241,32 @@ public class VultrClientTests
         Assert.Null(status.Ipv4Address);
     }
 
+    [Theory]
+    [InlineData("""{"instance":{"id":"999","status":"active","power_status":"running","main_ip":"192.0.2.99"}}""")]
+    [InlineData("""{"instance":{"status":"active","power_status":"running"}}""")]
+    [InlineData("""{"instance":{"id":"","status":"active","power_status":"running"}}""")]
+    public async Task GetServerStatusAsync_RejectsWrongOrMissingInstanceId(string json)
+    {
+        _handler.QueueJsonResponse(json);
+
+        var error = await Assert.ThrowsAsync<ProviderApiException>(() => CreateClient().GetServerStatusAsync("600"));
+
+        Assert.Equal(Selfrun.Common.Providers.CloudProvider.Vultr, error.Provider);
+        Assert.EndsWith("/instances/600", Assert.Single(_handler.RecordedRequests).Uri);
+    }
+
+    [Fact]
+    public async Task GetServerStatusAsync_EmptyInstanceRemainsNotFound()
+    {
+        _handler.QueueJsonResponse("""{"instance":null}""");
+
+        var status = await CreateClient().GetServerStatusAsync("600");
+
+        Assert.Equal("not_found", status.Status);
+        Assert.False(status.IsRunning);
+        Assert.Equal("empty", status.RawStatus);
+    }
+
     [Fact]
     public async Task GetServerStatusAsync_When404_ReturnsNotFoundCleanly()
     {

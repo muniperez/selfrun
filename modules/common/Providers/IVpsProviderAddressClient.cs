@@ -10,3 +10,9 @@ public interface IVpsProviderAddressClient
     Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default);
     Task ReleaseRetainedAddressAsync(string addressId, CancellationToken cancellationToken = default);
 }
+
+public interface IVpsProviderOfflineAddressClient
+{
+    Task<bool> RequiresOfflineAssignmentAsync(
+        string addressId, string expectedIpv4, string serverId, CancellationToken cancellationToken = default);
+}

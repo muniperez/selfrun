@@ -78,14 +78,19 @@ public sealed class EnvironmentComposeCommandsTests
         Assert.DoesNotContain("agent-start", trace);
     }
 
-    [Fact]
-    public async Task SuccessfulStorageMountPrecedesComposeHealthAndAgentStartup()
+    [Theory]
+    [InlineData("stream")]
+    [InlineData("array")]
+    [InlineData("orphan")]
+    public async Task SuccessfulStorageMountPrecedesComposeHealthAndAgentStartup(string composePsOutput)
     {
         var (result, trace) = await ExecuteAsync(
             EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], ["123456"]),
-            new Dictionary<string, string>());
+            new Dictionary<string, string> { ["DOCKER_PS_OUTPUT"] = composePsOutput });
 
         Assert.True(result.ExitCode == 0, result.StandardError);
+        Assert.Contains(" config --services", trace);
+        Assert.Contains(" ps --all --format json", trace);
         Assert.True(trace.IndexOf("sudo:mount -a", StringComparison.Ordinal) <
             trace.IndexOf("docker:compose -p selfrun-demo", StringComparison.Ordinal), trace);
         Assert.True(trace.IndexOf("docker:compose -p selfrun-demo", StringComparison.Ordinal) <
@@ -103,6 +108,45 @@ public sealed class EnvironmentComposeCommandsTests
 
         Assert.True(result.ExitCode == 9, result.StandardError);
         Assert.Contains("docker:compose -p selfrun-demo", trace);
+        Assert.DoesNotContain("curl:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("unhealthy")]
+    [InlineData("exited")]
+    [InlineData("invalid")]
+    public async Task InvalidOrUnhealthyComposeStatusStopsStartup(string composePsOutput)
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
+            new Dictionary<string, string>
+            {
+                ["COMPOSE_SERVICES"] = "web",
+                ["DOCKER_PS_OUTPUT"] = composePsOutput
+            });
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.DoesNotContain("curl:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("stopped-service")]
+    public async Task MissingOrStoppedCurrentComposeServiceStopsStartup(string composePsOutput)
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [(18080, "/ready")], []),
+            new Dictionary<string, string>
+            {
+                ["COMPOSE_SERVICES"] = "web\ndb\nworker",
+                ["DOCKER_PS_OUTPUT"] = composePsOutput
+            });
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(" ps --all --format json", trace);
         Assert.DoesNotContain("curl:", trace);
         Assert.DoesNotContain("agent-start", trace);
     }
@@ -157,12 +201,46 @@ public sealed class EnvironmentComposeCommandsTests
                 docker() {
                   printf 'docker:%s\n' "$*" >> "$TRACE_PATH"
                   case " $* " in
+                    *" config --services "*)
+                      if [ -n "${COMPOSE_SERVICES:-}" ]; then
+                        printf '%s\n' "$COMPOSE_SERVICES"
+                      else
+                        printf 'web\ndb\n'
+                      fi
+                      return "${DOCKER_CONFIG_EXIT:-0}"
+                      ;;
                     *" up "*) return "${DOCKER_UP_EXIT:-0}" ;;
-                    *" ps "*) printf '[{"State":"running","Health":"healthy"}]\n'; return "${DOCKER_PS_EXIT:-0}" ;;
+                    *" ps "*)
+                      case "${DOCKER_PS_OUTPUT:-stream}" in
+                        stream)
+                          # Captured from Docker Compose 2.40.3 against a synthetic Engine API response.
+                          cat <<'COMPOSE_PS'
+                {"Command":"\"docker-entrypoint.s…\"","CreatedAt":"2025-11-28 22:46:40 +0000 UTC","ExitCode":0,"Health":"healthy","ID":"bbbbbbbbbbbb","Image":"postgres:16","Labels":"com.docker.compose.project=selfrun-demo,com.docker.compose.service=db,com.docker.compose.container-number=1,com.docker.compose.oneoff=False","LocalVolumes":"0","Mounts":"","Name":"selfrun-demo-db-1","Names":"selfrun-demo-db-1","Networks":"","Ports":"","Project":"selfrun-demo","Publishers":[],"RunningFor":"12 months ago","Service":"db","Size":"0B","State":"running","Status":"Up 4 minutes (healthy)"}
+                {"Command":"\"nginx -g 'daemon of…\"","CreatedAt":"2025-11-28 22:46:40 +0000 UTC","ExitCode":0,"Health":"healthy","ID":"aaaaaaaaaaaa","Image":"nginx:alpine","Labels":"com.docker.compose.project=selfrun-demo,com.docker.compose.service=web,com.docker.compose.container-number=1,com.docker.compose.oneoff=False","LocalVolumes":"0","Mounts":"","Name":"selfrun-demo-web-1","Names":"selfrun-demo-web-1","Networks":"","Ports":"","Project":"selfrun-demo","Publishers":[],"RunningFor":"12 months ago","Service":"web","Size":"0B","State":"running","Status":"Up 4 minutes (healthy)"}
+                COMPOSE_PS
+                          ;;
+                        array)
+                          printf '%s\n' '[{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"healthy"},{"ID":"b2","Name":"selfrun-demo-db-1","Service":"db","State":"running","Health":"healthy"}]'
+                          ;;
+                        orphan)
+                          printf '%s\n' '[{"Service":"web","State":"running","Health":"healthy"},{"Service":"db","State":"running","Health":""},{"Service":"old-api","State":"exited","Health":""}]'
+                          ;;
+                        missing)
+                          printf '%s\n' '[{"Service":"web","State":"running","Health":"healthy"},{"Service":"db","State":"running","Health":""}]'
+                          ;;
+                        stopped-service)
+                          printf '%s\n' '[{"Service":"web","State":"running","Health":"healthy"},{"Service":"db","State":"running","Health":""},{"Service":"worker","State":"exited","Health":""}]'
+                          ;;
+                        empty) printf '%s\n' '[]' ;;
+                        unhealthy) printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"unhealthy"}' ;;
+                        exited) printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"exited","Health":""}' ;;
+                        invalid) printf '%s\n' '{"ID":' ;;
+                      esac
+                      return "${DOCKER_PS_EXIT:-0}"
+                      ;;
                     *) return 0 ;;
                   esac
                 }
-                jq() { cat >/dev/null; return "${JQ_EXIT:-0}"; }
                 sudo() {
                   printf 'sudo:%s\n' "$*" >> "$TRACE_PATH"
                   case "$*" in
