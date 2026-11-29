@@ -51,7 +51,7 @@ public sealed class EnvironmentIdleSweepTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Sweep_UsesHttpActivityOnlyWhenPolicyEnablesIt()
+    public async Task Sweep_RecentHttpActivityDelaysIdleSleepOnlyWhenPolicyEnablesIt()
     {
         var app = await SeedEnvironmentAsync(lastActivity: _clock.GetUtcNow().AddMinutes(-31));
         await using var db = _harness.CreateDbContext();
@@ -60,6 +60,7 @@ public sealed class EnvironmentIdleSweepTests : IAsyncLifetime
         await db.SaveChangesAsync();
 
         Assert.Equal(0, await CreateProcessor(db).SweepDueAsync(default));
+        Assert.Empty(await db.EnvironmentPowerOperations.ToListAsync());
 
         settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id);
         settings.HttpTrafficIsActivity = false;
