@@ -62,20 +62,6 @@ public sealed class RetainedAddressMigrationPostgresTests
                 CreatedAt = now,
                 UpdatedAt = now
             });
-            db.Apps.Add(new SelfrunApp
-            {
-                Id = "migration_environment",
-                ApplicationId = "migration_application",
-                EnvironmentName = "production",
-                NormalizedEnvironmentName = "production",
-                OrganizationId = "migration_org",
-                Name = "Migration test",
-                Slug = "migration-test",
-                Plan = AppPlan.P0,
-                Database = DatabaseMode.Sqlite,
-                CreatedAt = now,
-                UpdatedAt = now
-            });
             db.ProviderAccounts.Add(new ProviderAccount
             {
                 Id = "migration_provider",
@@ -90,6 +76,13 @@ public sealed class RetainedAddressMigrationPostgresTests
             await db.SaveChangesAsync();
 
             await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO apps
+                    (id, organization_id, application_id, name, slug, environment_name,
+                     normalized_environment_name, plan, database, created_at, updated_at)
+                VALUES
+                    ('migration_environment', 'migration_org', 'migration_application', 'Migration test',
+                     'migration-test', 'production', 'production', 'P0', 'Sqlite', {now}, {now});
+
                 INSERT INTO environment_retained_addresses
                     (id, environment_id, organization_id, provider, provider_account_id,
                      provider_address_id, ipv4, region, datacenter, previous_ipv4, state,
@@ -110,6 +103,19 @@ public sealed class RetainedAddressMigrationPostgresTests
             Assert.Null(retained.LastErrorCode);
             Assert.Null(retained.LastErrorMessage);
             Assert.Contains(CurrentMigration, await db.Database.GetAppliedMigrationsAsync());
+
+            await db.Database.MigrateAsync();
+            var upgraded = await db.EnvironmentRetainedAddresses.AsNoTracking().SingleAsync();
+            Assert.Equal(retained.Id, upgraded.Id);
+            Assert.Equal(retained.ProviderAddressId, upgraded.ProviderAddressId);
+            Assert.Equal(retained.Ipv4, upgraded.Ipv4);
+            Assert.Null(upgraded.AllocationIntentId);
+            Assert.Null(upgraded.LastErrorCode);
+            Assert.Null(upgraded.LastErrorMessage);
+            var environment = await db.Apps.AsNoTracking().SingleAsync();
+            Assert.Equal("migration_environment", environment.Id);
+            Assert.Equal("migration_application", environment.ApplicationId);
+            Assert.Equal(db.Database.GetMigrations(), await db.Database.GetAppliedMigrationsAsync());
         }
         finally
         {
