@@ -660,6 +660,78 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
+    public async Task WakeRestoresHetznerRetainedAddressThroughCurrentPrimaryIpApi()
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: true, priorSnapshot: false,
+            retainedAddressProviderIdOverride: "21", snapshotIdOverride: "30");
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+
+        var app = await fixture.Db.Apps.SingleAsync();
+        var organization = await fixture.Db.Organizations.SingleAsync();
+        var handler = new Selfrun.Worker.Tests.Providers.TestHttpMessageHandler();
+        var hetzner = new Selfrun.Common.Providers.Hetzner.HetznerClient(
+            new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic" });
+        fixture.Provider.SnapshotAdapter = hetzner;
+        fixture.Provider.AddressAdapter = hetzner;
+        handler.QueueJsonResponse(
+            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"auto_delete":false,"assignee_type":null,"assignee_id":null}}""");
+        handler.QueueJsonResponse(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            server = new
+            {
+            id = 22,
+            name = fixture.Provider.ServerName,
+            status = "running",
+            public_net = new { ipv4 = new { id = 21, ip = "203.0.113.20" } },
+            labels = new Dictionary<string, string>
+            {
+                ["managed-by"] = "selfrun",
+                ["customer"] = organization.Slug,
+                ["app"] = app.Slug,
+                ["env"] = "production",
+                ["selfrun-restore-operation"] = "wake-operation"
+            }
+            }
+        }), HttpStatusCode.Created);
+        handler.QueueJsonResponse(
+            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"auto_delete":false,"assignee_type":null,"assignee_id":null}}""");
+        handler.QueueJsonResponse("""{"action":{"id":17,"status":"success"}}""", HttpStatusCode.Accepted);
+        handler.QueueJsonResponse(
+            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"auto_delete":false,"assignee_type":"server","assignee_id":22}}""");
+        handler.QueueJsonResponse(
+            """{"primary_ip":{"id":21,"ip":"203.0.113.20","location":{"name":"nbg1"},"auto_delete":false,"assignee_type":"server","assignee_id":22}}""");
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var restored = await fixture.Db.ServerInstances.SingleAsync(x =>
+            x.Status != ServerInstance.RetiredStatus);
+        Assert.Equal("22", restored.ProviderServerId);
+        Assert.Equal("203.0.113.20", restored.IpAddress);
+        AssertBefore(fixture.Events, "assign_address", "start_services");
+        Assert.Equal(
+            [
+            ("GET", "/v1/primary_ips/21"),
+            ("POST", "/v1/servers"),
+            ("GET", "/v1/primary_ips/21"),
+            ("POST", "/v1/primary_ips/21/actions/assign"),
+            ("GET", "/v1/primary_ips/21"),
+            ("GET", "/v1/primary_ips/21")
+            ],
+            handler.RecordedRequests.Select(request =>
+            (request.Method.Method, new Uri(request.Uri).PathAndQuery)));
+        using var create = System.Text.Json.JsonDocument.Parse(handler.RecordedRequests[1].Body!);
+        Assert.Equal("nbg1", create.RootElement.GetProperty("location").GetString());
+        Assert.False(create.RootElement.TryGetProperty("datacenter", out _));
+        using var assignment = System.Text.Json.JsonDocument.Parse(handler.RecordedRequests[3].Body!);
+        Assert.Equal("server", assignment.RootElement.GetProperty("assignee_type").GetString());
+        Assert.Equal(22, assignment.RootElement.GetProperty("assignee_id").GetInt64());
+    }
+
+    [Fact]
     public async Task WakeRetriesDnsWithoutCreatingADuplicateRestoredServer()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
@@ -940,7 +1012,9 @@ public sealed class EnvironmentPowerProcessorTests
 
     private static async Task<Fixture> CreateFixture(
         bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false,
-        CloudProvider providerType = CloudProvider.Hetzner)
+        CloudProvider providerType = CloudProvider.Hetzner,
+        string? retainedAddressProviderIdOverride = null,
+        string? snapshotIdOverride = null)
     {
         var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
@@ -957,6 +1031,7 @@ public sealed class EnvironmentPowerProcessorTests
             _ => "nbg1"
         };
         var provider = new FakeProvider(organization.Slug, app.Slug, providerType);
+        provider.SnapshotIdOverride = snapshotIdOverride;
         if (durableStorage)
             provider.AddVolume("123456", app.Id, "uploads", "provider-server");
         db.ProviderAccounts.Add(new ProviderAccount
@@ -1030,6 +1105,7 @@ public sealed class EnvironmentPowerProcessorTests
                 CloudProvider.Vultr => "reserved-14",
                 _ => "primary-ip"
             };
+            addressId = retainedAddressProviderIdOverride ?? addressId;
             db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
             {
                 Id = "retained-address-row",
@@ -1306,7 +1382,9 @@ public sealed class EnvironmentPowerProcessorTests
         public IVpsProviderSnapshotClient? SnapshotAdapter { get; set; }
         public IVpsProviderAddressClient? AddressAdapter { get; set; }
         public string ServerName => ManagedServerName.ForApp(organizationSlug, appSlug);
-        public string NewSnapshotId => providerType == CloudProvider.DigitalOcean ? "21" : "new-image";
+        public string? SnapshotIdOverride { get; set; }
+        public string NewSnapshotId => SnapshotIdOverride ??
+            (providerType == CloudProvider.DigitalOcean ? "21" : "new-image");
         public List<string> Events { get; } = [];
         public bool ServerExists { get; set; } = true;
         public bool ServerRunning { get; set; } = true;

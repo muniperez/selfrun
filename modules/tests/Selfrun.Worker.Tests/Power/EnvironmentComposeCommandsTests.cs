@@ -179,7 +179,11 @@ public sealed class EnvironmentComposeCommandsTests
                     *" ps "*)
                       case "${DOCKER_PS_OUTPUT:-stream}" in
                         stream)
-                          printf '%s\n' '{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"healthy"}' '{"ID":"b2","Name":"selfrun-demo-db-1","Service":"db","State":"running","Health":"healthy"}'
+                          # Captured from Docker Compose 2.40.3 against a synthetic Engine API response.
+                          cat <<'COMPOSE_PS'
+                {"Command":"\"docker-entrypoint.s…\"","CreatedAt":"2025-11-28 22:46:40 +0000 UTC","ExitCode":0,"Health":"healthy","ID":"bbbbbbbbbbbb","Image":"postgres:16","Labels":"com.docker.compose.project=selfrun-demo,com.docker.compose.service=db,com.docker.compose.container-number=1,com.docker.compose.oneoff=False","LocalVolumes":"0","Mounts":"","Name":"selfrun-demo-db-1","Names":"selfrun-demo-db-1","Networks":"","Ports":"","Project":"selfrun-demo","Publishers":[],"RunningFor":"12 months ago","Service":"db","Size":"0B","State":"running","Status":"Up 4 minutes (healthy)"}
+                {"Command":"\"nginx -g 'daemon of…\"","CreatedAt":"2025-11-28 22:46:40 +0000 UTC","ExitCode":0,"Health":"healthy","ID":"aaaaaaaaaaaa","Image":"nginx:alpine","Labels":"com.docker.compose.project=selfrun-demo,com.docker.compose.service=web,com.docker.compose.container-number=1,com.docker.compose.oneoff=False","LocalVolumes":"0","Mounts":"","Name":"selfrun-demo-web-1","Names":"selfrun-demo-web-1","Networks":"","Ports":"","Project":"selfrun-demo","Publishers":[],"RunningFor":"12 months ago","Service":"web","Size":"0B","State":"running","Status":"Up 4 minutes (healthy)"}
+                COMPOSE_PS
                           ;;
                         array)
                           printf '%s\n' '[{"ID":"a1","Name":"selfrun-demo-web-1","Service":"web","State":"running","Health":"healthy"},{"ID":"b2","Name":"selfrun-demo-db-1","Service":"db","State":"running","Health":"healthy"}]'
