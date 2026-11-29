@@ -238,7 +238,13 @@ public sealed class RuntimeAgentTests
         var observedAt = DateTimeOffset.UtcNow;
         var older = observedAt.AddSeconds(-5);
         var newest = observedAt.AddSeconds(-1);
-        static string AccessLog(DateTimeOffset time, string host, string path, string address, bool probe = false)
+        static string AccessLog(
+            DateTimeOffset time,
+            string host,
+            string path,
+            string address,
+            bool probe = false,
+            string logger = "http.log.access")
         {
             var headers = probe
                 ? new Dictionary<string, string[]> { ["X-Selfrun-Health-Probe"] = ["true"] }
@@ -247,7 +253,7 @@ public sealed class RuntimeAgentTests
             {
                 level = "info",
                 ts = time.ToUnixTimeMilliseconds() / 1000d,
-                logger = "http.log.access",
+                logger,
                 request = new { host, uri = path, remote_ip = address, headers }
             });
             return $"2026-11-28T14:00:00Z caddy[1]: {json}";
@@ -256,10 +262,13 @@ public sealed class RuntimeAgentTests
         var caddyAccessLogs = string.Join('\n', new[]
         {
             AccessLog(older, "allowed.example.com:443", "/private?token=secret", "192.0.2.44"),
-            AccessLog(newest, "allowed.example.com", "/health", "192.0.2.45"),
-            AccessLog(observedAt, "unknown.example.com", "/unknown", "192.0.2.46"),
-            AccessLog(observedAt, "203.0.113.4", "/ip", "192.0.2.47"),
-            AccessLog(observedAt, "allowed.example.com", "/health", "192.0.2.48", probe: true),
+            AccessLog(older.AddSeconds(1), "allowed.example.com", "/health", "192.0.2.43", logger: "http.log.access.log0"),
+            AccessLog(newest, "allowed.example.com", "/health", "192.0.2.45", logger: "http.log.access.log1"),
+            AccessLog(observedAt, "unknown.example.com", "/unknown", "192.0.2.46", logger: "http.log.access.log0"),
+            AccessLog(observedAt, "203.0.113.4", "/ip", "192.0.2.47", logger: "http.log.access.log0"),
+            AccessLog(observedAt, "allowed.example.com", "/health", "192.0.2.48", probe: true, logger: "http.log.access.log0"),
+            AccessLog(observedAt, "allowed.example.com", "/unrelated", "192.0.2.50", logger: "http.log.accessory.log0"),
+            AccessLog(observedAt, "allowed.example.com", "/unrelated", "192.0.2.51", logger: "http.log.access2.log0"),
             "2026-11-28T14:00:00Z caddy[1]: {\"logger\":\"http.log.access\",\"request\":{\"uri\":\"/malformed?token=secret\",\"remote_ip\":\"192.0.2.49\""
         });
         var config = new AgentConfig("srv", "org", "app_1", "https://api.example", "selfrun-demo", "/missing", "/tmp/token", "/tmp/state");
