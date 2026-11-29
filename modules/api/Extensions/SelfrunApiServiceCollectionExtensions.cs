@@ -167,6 +167,7 @@ public static class SelfrunApiServiceCollectionExtensions
         services.Configure<ManagedDomainOptions>(configuration.GetSection(ManagedDomainOptions.SectionName));
         services.AddScoped<DomainBindingService>();
         services.AddScoped<ManagedDomainDnsOwnershipService>();
+        services.AddScoped<ManagedDomainDnsCleanupService>();
         services.AddHttpClient<Selfrun.Common.Providers.Dns.ICustomDomainDnsResolver, Selfrun.Common.Providers.Dns.CustomDomainDnsResolver>(http => http.Timeout = TimeSpan.FromSeconds(10));
         services.AddScoped<CustomDomainVerificationService>();
         services.AddScoped<CustomDomainRegistrationService>();

@@ -18,4 +18,26 @@ public static class DeploymentMutation
 
     public static bool IsTerminal(DeploymentStatus status) =>
         status is DeploymentStatus.Succeeded or DeploymentStatus.Failed or DeploymentStatus.Canceled;
+
+    public static async Task RecordEnvironmentActivityAsync(
+        SelfrunDbContext db,
+        string appId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var settings = await db.EnvironmentSleepSettings
+            .SingleOrDefaultAsync(x => x.EnvironmentId == appId, ct);
+        if (settings is null)
+            return;
+        if (settings.LastActivityAt is not { } previous)
+        {
+            settings.LastActivityAt = now;
+            settings.LastActivityKind = "deployment";
+        }
+        else if (now >= previous)
+        {
+            settings.LastActivityAt = now;
+            settings.LastActivityKind = "deployment";
+        }
+    }
 }

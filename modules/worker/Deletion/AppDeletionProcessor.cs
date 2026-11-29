@@ -5,7 +5,9 @@ using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Common.Services;
 using Selfrun.Common.Providers;
+using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
+using Selfrun.Common.Providers.Models;
 using static Selfrun.Common.Providers.ProviderServiceCollectionExtensions;
 
 namespace Selfrun.Worker.Deletion;
@@ -13,10 +15,14 @@ namespace Selfrun.Worker.Deletion;
 public sealed class AppDeletionProcessor(
     SelfrunDbContext db, VpsProviderClientResolver providers,
     ICloudflareDnsClient dns, ILogger<AppDeletionProcessor> logger, IOptions<ManagedDomainOptions>? managedDomains = null,
-    ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null)
+    ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null,
+    TimeProvider? timeProvider = null, ManagedDomainDnsOwnershipService? dnsOwnership = null)
 {
+    private static readonly TimeSpan DeferredRetryDelay = TimeSpan.FromMinutes(1);
     private readonly ManagedDomainOptions _managedDomains = managedDomains?.Value ?? new();
+    private readonly ManagedDomainDnsOwnershipService _dnsOwnership = dnsOwnership ?? new(db);
     private readonly MaintenanceParticipant _maintenance = maintenance ?? MaintenanceParticipant.CreateLocal("worker", TimeProvider.System);
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     public async Task<bool> ProcessNextAsync(CancellationToken ct)
     {
         return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
@@ -28,12 +34,33 @@ public sealed class AppDeletionProcessor(
             {
                 return false;
             }
-            var query = db.Apps.Where(x => x.DeletionStatus == "queued" && !db.Apps.Any(child => child.ParentAppId == x.Id && child.DeletionStatus == "queued"));
+            var now = _timeProvider.GetUtcNow();
+            var query = db.Apps.Where(x => x.DeletionStatus == "queued" &&
+                !db.Apps.Any(child => child.ParentAppId == x.Id && child.DeletionStatus == "queued"));
+            List<SelfrunApp> candidates;
             if (db.Database.IsNpgsql())
             {
-                query = db.Apps.FromSqlRaw("SELECT * FROM apps WHERE deletion_status = 'queued' AND NOT EXISTS (SELECT 1 FROM apps child WHERE child.parent_app_id = apps.id AND child.deletion_status = 'queued') ORDER BY parent_app_id NULLS LAST, id FOR UPDATE SKIP LOCKED LIMIT 1");
+                candidates = await db.Apps.FromSqlInterpolated($"""
+                    SELECT * FROM apps
+                    WHERE deletion_status = 'queued'
+                      AND (deletion_next_attempt_at IS NULL OR deletion_next_attempt_at <= {now})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM apps child
+                          WHERE child.parent_app_id = apps.id AND child.deletion_status = 'queued')
+                    ORDER BY parent_app_id NULLS LAST, id
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                    """).ToListAsync(ct);
             }
-            var app = (await query.ToListAsync(ct)).OrderBy(x => x.ParentAppId is null).FirstOrDefault();
+            else
+            {
+                candidates = await query.ToListAsync(ct);
+            }
+            var app = candidates
+                .Where(x => x.DeletionNextAttemptAt is null || x.DeletionNextAttemptAt <= now)
+                .OrderBy(x => x.ParentAppId is null)
+                .ThenBy(x => x.Id, StringComparer.Ordinal)
+                .FirstOrDefault();
             if (app is null)
             {
                 return false;
@@ -49,6 +76,14 @@ public sealed class AppDeletionProcessor(
                     x.Status != DeploymentStatus.Succeeded && x.Status != DeploymentStatus.Failed, ct))
                 {
                     throw new InvalidOperationException("An active deployment must finish before deletion.");
+                }
+                if (await db.EnvironmentPowerOperations.AnyAsync(x => x.EnvironmentId == app.Id &&
+                    (x.Status == EnvironmentPowerOperationStatuses.Queued ||
+                     x.Status == EnvironmentPowerOperationStatuses.Running ||
+                     x.Status == EnvironmentPowerOperationStatuses.Cancelling), ct))
+                {
+                    throw new DeletionDeferredException(
+                        "Deletion is waiting for active environment power work to finish; retrying.");
                 }
                 var databaseBlocker = await DatabaseLifecycleGuards.AppDeletionBlockerAsync(db, app.Id, ct, allowManagedServerDeletion: true);
                 if (databaseBlocker is not null) { throw new InvalidOperationException(databaseBlocker); }
@@ -128,7 +163,7 @@ public sealed class AppDeletionProcessor(
                 db.Apps.Remove(app);
                 await db.SaveChangesAsync(ct);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not DeletionDeferredException)
             {
                 logger.LogError(ex, "Deletion failed for application {AppId}", app.Id);
                 // Roll back local deletes while retaining all resource identities for retry.
@@ -137,9 +172,15 @@ public sealed class AppDeletionProcessor(
                 db.ChangeTracker.Clear();
                 var failed = await db.Apps.SingleAsync(x => x.Id == app.Id, ct);
                 failed.DeletionStatus = "failed";
-                failed.DeletionError = ex is ProviderCatalogException { Code: AppDeletionErrors.ImportRequired }
-                    ? $"{AppDeletionErrors.ImportRequired}: {AppDeletionErrors.ImportRequiredMessage(failed)}"
-                    : "Application cleanup failed. Retry deletion; contact support if it continues.";
+                failed.DeletionError = ex switch
+                {
+                    ProviderCatalogException { Code: AppDeletionErrors.ImportRequired } =>
+                        $"{AppDeletionErrors.ImportRequired}: {AppDeletionErrors.ImportRequiredMessage(failed)}",
+                    OutstandingBillableResourcesException outstanding =>
+                        $"Application cleanup failed with outstanding billable resources: {string.Join(", ", outstanding.Resources)}. Retry deletion.",
+                    _ => "Application cleanup failed. Retry deletion; contact support if it continues."
+                };
+                failed.DeletionNextAttemptAt = null;
                 if (failed.ApplicationId is not null)
                 {
                     var failedApplication = await db.Applications.SingleOrDefaultAsync(x => x.Id == failed.ApplicationId, ct);
@@ -152,6 +193,31 @@ public sealed class AppDeletionProcessor(
                 await db.SaveChangesAsync(ct);
                 return true;
             }
+            catch (DeletionDeferredException ex)
+            {
+                logger.LogInformation("Application deletion for {AppId} is deferred: {Reason}", app.Id, ex.Message);
+                db.ChangeTracker.Clear();
+                var deferred = await db.Apps.SingleAsync(x => x.Id == app.Id, ct);
+                deferred.DeletionStatus = "queued";
+                deferred.DeletionError = ex.Message;
+                deferred.DeletionNextAttemptAt = _timeProvider.GetUtcNow().Add(DeferredRetryDelay);
+                if (deferred.ApplicationId is not null)
+                {
+                    var parent = await db.Applications.SingleOrDefaultAsync(x => x.Id == deferred.ApplicationId, ct);
+                    if (parent?.DeletionStatus is not null)
+                    {
+                        parent.DeletionStatus = "queued";
+                        parent.DeletionError = ex.Message;
+                    }
+                }
+                logger.LogInformation(
+                    "Application deletion retry schedule for {AppId} is ready to persist at {NextAttemptAt}.",
+                    deferred.Id, deferred.DeletionNextAttemptAt);
+                await db.SaveChangesAsync(ct);
+                // Keep the claim transaction open through retry persistence so another worker cannot reclaim this row.
+                await transaction.CommitAsync(ct);
+                return true;
+            }
             await transaction.CommitAsync(ct);
             return true;
         });
@@ -159,13 +225,17 @@ public sealed class AppDeletionProcessor(
 
     public async Task DeleteInfrastructureAsync(SelfrunApp app, CancellationToken ct)
     {
-        var servers = await db.ServerInstances.Where(x => x.AppId == app.Id).ToListAsync(ct);
+        var servers = await db.ServerInstances.Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
         var runtimes = await db.RuntimeServers.Where(x => x.AppId == app.Id).ToListAsync(ct);
         var registrations = servers.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
             .Concat(runtimes.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))).ToList();
         var targets = new HashSet<(string? AccountId, CloudProvider Provider, string Id)>();
         foreach (var registration in registrations)
         {
+            if (string.IsNullOrWhiteSpace(registration.ProviderServerId))
+            {
+                continue;
+            }
             if (registration.OrganizationId != app.OrganizationId || string.IsNullOrWhiteSpace(registration.ProviderServerId) ||
                 !Enum.TryParse<CloudProvider>(registration.Provider, true, out var provider) || !Enum.IsDefined(provider))
             {
@@ -194,6 +264,27 @@ public sealed class AppDeletionProcessor(
                 throw new InvalidOperationException("Domain ownership does not match.");
             }
         }
+        foreach (var domain in domains)
+        {
+            if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
+            {
+                var resource = $"managed DNS record {domain.Hostname}";
+                var cleaned = await RetryBillableCleanupAsync(
+                    resource,
+                    async () =>
+                    {
+                        var currentBinding = await _dnsOwnership.FindCurrentOwnedBindingAsync(
+                            domain.Id, app.Id, app.OrganizationId, domain.Hostname, ct);
+                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                            throw new OutstandingBillableResourcesException([resource]);
+                        await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, ct);
+                    },
+                    ct,
+                    throwOnFailure: false);
+                if (!cleaned)
+                    throw new OutstandingBillableResourcesException([resource]);
+            }
+        }
         foreach (var target in targets)
         {
             if (app.PlanId is not null && target.AccountId is null)
@@ -202,16 +293,272 @@ public sealed class AppDeletionProcessor(
                 await (accountClients ?? throw new InvalidOperationException("Account client resolution is unavailable."))
                     .CreateAsync(app.OrganizationId, target.AccountId, ct);
             if (client.Provider != target.Provider) { throw new InvalidOperationException("Registered provider type does not match its account."); }
-            try { await client.DeleteServerAsync(target.Id, ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            { throw new InvalidOperationException("Provider server deletion failed. Check the registered account and retry cleanup."); }
+            await DeleteServerAndConfirmAbsentAsync(client, target.Id, ct);
         }
-        foreach (var domain in domains)
+
+        var outstandingSnapshots = await DeleteOwnedSnapshotsAsync(app, ct);
+        if (outstandingSnapshots.Count > 0)
+            throw new OutstandingBillableResourcesException(outstandingSnapshots);
+
+        var outstandingAddresses = await DeleteOwnedRetainedAddressesAsync(app, ct);
+        if (outstandingAddresses.Count > 0)
+            throw new OutstandingBillableResourcesException(outstandingAddresses);
+    }
+
+    private async Task<IReadOnlyList<string>> DeleteOwnedSnapshotsAsync(SelfrunApp app, CancellationToken ct)
+    {
+        var outstanding = new List<string>();
+        var snapshots = await db.EnvironmentSnapshots
+            .Where(x => x.EnvironmentId == app.Id && x.OrganizationId == app.OrganizationId)
+            .ToListAsync(ct);
+        foreach (var snapshot in snapshots)
         {
-            if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
+            if (!Enum.TryParse<CloudProvider>(snapshot.Provider, true, out var provider) || !Enum.IsDefined(provider))
             {
-                await dns.DeleteDnsRecordsAsync(domain.Hostname, ct);
+                outstanding.Add($"provider snapshot {snapshot.ProviderImageId ?? snapshot.Id}");
+                continue;
+            }
+            IVpsProviderClient client;
+            try
+            {
+                client = await ResolveProviderClientAsync(app.OrganizationId, snapshot.ProviderAccountId, provider, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Outstanding billable resource remains: {Resource}", $"provider snapshot {snapshot.ProviderImageId ?? snapshot.Id}");
+                outstanding.Add($"provider snapshot {snapshot.ProviderImageId ?? snapshot.Id}");
+                continue;
+            }
+            if (client is not IVpsProviderSnapshotClient snapshotClient)
+            {
+                outstanding.Add($"provider snapshot {snapshot.ProviderImageId ?? snapshot.Id}");
+                continue;
+            }
+
+            var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["managed-by"] = "selfrun",
+                ["organization-id"] = snapshot.OrganizationId,
+                ["environment-id"] = snapshot.EnvironmentId,
+                ["operation-id"] = snapshot.Id
+            };
+            var cleaned = await RetryBillableCleanupAsync(
+                $"provider snapshot {snapshot.ProviderImageId ?? snapshot.Id}",
+                async () =>
+                {
+                    if (!string.IsNullOrWhiteSpace(snapshot.ProviderImageId))
+                    {
+                        var image = await snapshotClient.GetSnapshotAsync(snapshot.ProviderImageId, ct);
+                        if (image is not null)
+                        {
+                            VerifySnapshotOwnership(image, labels, provider);
+                            await snapshotClient.DeleteSnapshotAsync(image.Id, ct);
+                        }
+                        return;
+                    }
+                    var matches = await snapshotClient.ListSnapshotsAsync(labels, ct);
+                    foreach (var image in matches)
+                    {
+                        VerifySnapshotOwnership(image, labels, provider);
+                        await snapshotClient.DeleteSnapshotAsync(image.Id, ct);
+                    }
+                },
+                ct,
+                throwOnFailure: false);
+            if (cleaned)
+            {
+                db.EnvironmentSnapshots.Remove(snapshot);
+            }
+            else
+            {
+                outstanding.Add($"provider snapshot {snapshot.ProviderImageId ?? snapshot.Id}");
             }
         }
+        await db.SaveChangesAsync(ct);
+        return outstanding;
     }
+
+    private async Task<IReadOnlyList<string>> DeleteOwnedRetainedAddressesAsync(SelfrunApp app, CancellationToken ct)
+    {
+        var outstanding = new List<string>();
+        var addresses = await db.EnvironmentRetainedAddresses
+            .Where(x => x.EnvironmentId == app.Id && x.OrganizationId == app.OrganizationId &&
+                x.State != EnvironmentRetainedAddressStates.Released)
+            .ToListAsync(ct);
+        foreach (var address in addresses)
+        {
+            if (!Enum.TryParse<CloudProvider>(address.Provider, true, out var provider) || !Enum.IsDefined(provider))
+            {
+                outstanding.Add($"retained address {address.Ipv4}");
+                continue;
+            }
+            IVpsProviderClient client;
+            try
+            {
+                client = await ResolveProviderClientAsync(app.OrganizationId, address.ProviderAccountId, provider, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Outstanding billable resource remains: {Resource}", $"retained address {address.Ipv4}");
+                outstanding.Add($"retained address {address.Ipv4}");
+                continue;
+            }
+            if (client is not IVpsProviderAddressClient addressClient)
+            {
+                outstanding.Add($"retained address {address.Ipv4}");
+                continue;
+            }
+
+            var cleaned = await RetryBillableCleanupAsync(
+                $"retained address {address.Ipv4}",
+                async () =>
+                {
+                    var current = await addressClient.GetRetainedAddressAsync(address.ProviderAddressId, ct);
+                    if (current is not null)
+                    {
+                        if (current.Id != address.ProviderAddressId || current.Ipv4Address != address.Ipv4)
+                            throw new InvalidOperationException("Retained-address identity or IP does not match the ownership record.");
+                        await addressClient.ReleaseRetainedAddressAsync(address.ProviderAddressId, ct);
+                    }
+                },
+                ct,
+                throwOnFailure: false);
+            if (cleaned)
+            {
+                db.EnvironmentRetainedAddresses.Remove(address);
+            }
+            else
+            {
+                outstanding.Add($"retained address {address.Ipv4}");
+            }
+        }
+        await db.SaveChangesAsync(ct);
+        return outstanding;
+    }
+
+    private async Task<IVpsProviderClient> ResolveProviderClientAsync(
+        string organizationId, string providerAccountId, CloudProvider provider, CancellationToken ct)
+    {
+        var client = await (accountClients ?? throw new InvalidOperationException("Account client resolution is unavailable."))
+            .CreateAsync(organizationId, providerAccountId, ct);
+        if (client.Provider != provider)
+            throw new InvalidOperationException("Registered provider type does not match its account.");
+        return client;
+    }
+
+    private async Task DeleteServerAndConfirmAbsentAsync(
+        IVpsProviderClient client, string serverId, CancellationToken ct)
+    {
+        ProviderServerStatus status;
+        try
+        {
+            status = await client.GetServerStatusAsync(serverId, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Provider status for server {ServerId} could not be verified.", serverId);
+            throw new DeletionDeferredException(
+                $"Deletion is waiting for provider server {serverId} status verification; recovery resources are retained.");
+        }
+
+        if (IsConfirmedServerAbsence(status, serverId))
+            return;
+        if (status.Id != serverId || string.IsNullOrWhiteSpace(status.Status))
+        {
+            throw new DeletionDeferredException(
+                $"Deletion is waiting for provider server {serverId} status verification; recovery resources are retained.");
+        }
+
+        try
+        {
+            await client.DeleteServerAsync(serverId, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Provider server {ServerId} deletion is pending confirmation.", serverId);
+        }
+
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            try
+            {
+                status = await client.GetServerStatusAsync(serverId, ct);
+                if (IsConfirmedServerAbsence(status, serverId))
+                    return;
+                if (status.Id != serverId || string.IsNullOrWhiteSpace(status.Status))
+                {
+                    throw new DeletionDeferredException(
+                        $"Deletion is waiting for provider server {serverId} absence confirmation; recovery resources are retained.");
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (DeletionDeferredException) { throw; }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "Provider status for server {ServerId} remains unconfirmed.", serverId);
+            }
+
+            if (attempt < 5)
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
+        }
+
+        throw new DeletionDeferredException(
+            $"Deletion is waiting for provider server {serverId} absence confirmation; recovery resources are retained.");
+    }
+
+    private static bool IsConfirmedServerAbsence(ProviderServerStatus status, string serverId) =>
+        status.Id == serverId &&
+        string.Equals(status.Status, "not_found", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(status.RawStatus, "404", StringComparison.Ordinal);
+
+    private static void VerifySnapshotOwnership(
+        ProviderSnapshot snapshot, IReadOnlyDictionary<string, string> labels, CloudProvider provider)
+    {
+        foreach (var (key, value) in labels)
+        {
+            if (!snapshot.Labels.TryGetValue(key, out var actual) ||
+                !string.Equals(actual, value, StringComparison.Ordinal))
+                throw new ProviderApiException(
+                    $"Snapshot {snapshot.Id} did not preserve the environment ownership labels.",
+                    provider: provider);
+        }
+    }
+
+    private async Task<bool> RetryBillableCleanupAsync(
+        string resource, Func<Task> cleanup, CancellationToken ct, bool throwOnFailure = true)
+    {
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                await cleanup();
+                return true;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (UnauthorizedAccessException) { throw; }
+            catch (OutstandingBillableResourcesException) { throw; }
+            catch (Exception ex)
+            {
+                if (attempt < 3)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
+                    continue;
+                }
+                logger.LogWarning(ex, "Outstanding billable resource remains: {Resource}", resource);
+                if (throwOnFailure)
+                    throw new OutstandingBillableResourcesException([resource]);
+            }
+        }
+        return false;
+    }
+
+    private sealed class OutstandingBillableResourcesException(IReadOnlyList<string> resources)
+        : Exception("Outstanding billable resources remain.")
+    {
+        public IReadOnlyList<string> Resources { get; } = resources;
+    }
+
+    private sealed class DeletionDeferredException(string message) : Exception(message) { }
 }

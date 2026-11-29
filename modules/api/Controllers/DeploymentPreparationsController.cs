@@ -46,6 +46,7 @@ public sealed class DeploymentPreparationsController : ControllerBase
                     { return EndpointResults.Conflict("preparation_conflict", "Preparation key is already bound to another plan."); }
                     if (existing.Status != DeploymentStatus.WaitingForBuild || preparations.IsExpired(existing))
                     { return EndpointResults.Conflict("preparation_closed", "Preparation has ended; use a new key."); }
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, app.Id, existing.CreatedAt, ct);
                     return new PreparationResult(existing, app.ApplicationId, Replayed: true);
                 }
                 if (await preparations.HasActiveAsync(app.Id, null, ct))
@@ -54,6 +55,7 @@ public sealed class DeploymentPreparationsController : ControllerBase
                 var deployment = preparations.Start(app, id, request.ServiceNames);
                 await catalog.ReserveAsync(app, deployment, ct);
                 db.Deployments.Add(deployment);
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, app.Id, deployment.CreatedAt, ct);
                 return new PreparationResult(deployment, app.ApplicationId, Replayed: false);
             }, ct);
             // Numbers are allocated with the insert; replays return the persisted number and CreatedAt.
@@ -90,10 +92,18 @@ public sealed class DeploymentPreparationsController : ControllerBase
             if (preparations.IsExpired(deployment))
             {
                 preparations.Finish(deployment, "expired");
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt ?? DateTimeOffset.UtcNow, ct);
                 return EndpointResults.Conflict("preparation_expired", "The local build heartbeat expired; run deploy again.");
             }
             if (request.Status == "heartbeat") { preparations.Heartbeat(deployment); }
-            else { preparations.Finish(deployment, request.Status, request.Stage); }
+            else
+            {
+                preparations.Finish(deployment, request.Status, request.Stage);
+                if (DeploymentMutation.IsTerminal(deployment.Status))
+                {
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt ?? DateTimeOffset.UtcNow, ct);
+                }
+            }
             return Results.NoContent();
         }, ct);
     }

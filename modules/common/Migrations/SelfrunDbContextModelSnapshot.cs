@@ -3,8 +3,8 @@ using System;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
-using Selfrun.Common.Data;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
+using Selfrun.Common.Data;
 
 #nullable disable
 
@@ -2182,15 +2182,15 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("expires_at");
 
-                    b.Property<string>("SelfrunUserId")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("selfrun_user_id");
-
                     b.Property<string>("OrganizationId")
                         .IsRequired()
                         .HasColumnType("text")
                         .HasColumnName("organization_id");
+
+                    b.Property<string>("SelfrunUserId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("selfrun_user_id");
 
                     b.HasKey("Id");
 
@@ -2264,11 +2264,6 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("last_seen_at");
 
-                    b.Property<string>("SelfrunUserId")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("selfrun_user_id");
-
                     b.Property<string>("OrganizationId")
                         .IsRequired()
                         .HasColumnType("text")
@@ -2277,6 +2272,11 @@ namespace Selfrun.Common.Migrations
                     b.Property<DateTimeOffset?>("RevokedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("revoked_at");
+
+                    b.Property<string>("SelfrunUserId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("selfrun_user_id");
 
                     b.Property<string>("SessionHash")
                         .IsRequired()
@@ -2312,11 +2312,6 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("bigint")
                         .HasColumnName("grafana_user_id");
 
-                    b.Property<string>("SelfrunUserId")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("selfrun_user_id");
-
                     b.Property<string>("OrganizationId")
                         .IsRequired()
                         .HasColumnType("text")
@@ -2326,6 +2321,11 @@ namespace Selfrun.Common.Migrations
                         .IsRequired()
                         .HasColumnType("text")
                         .HasColumnName("reconciliation_status");
+
+                    b.Property<string>("SelfrunUserId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("selfrun_user_id");
 
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
@@ -2927,245 +2927,6 @@ namespace Selfrun.Common.Migrations
                     b.HasIndex("OrganizationId", "PlanId");
 
                     b.ToTable("managed_database_servers", (string)null);
-                });
-
-            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApp", b =>
-                {
-                    b.Property<string>("Id")
-                        .HasColumnType("text")
-                        .HasColumnName("id");
-
-                    b.Property<string>("ApplicationId")
-                        .HasColumnType("text")
-                        .HasColumnName("application_id");
-
-                    b.Property<string>("BranchName")
-                        .HasColumnType("text")
-                        .HasColumnName("branch_name");
-
-                    b.Property<DateTimeOffset>("CreatedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("created_at");
-
-                    b.Property<string>("Database")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("database");
-
-                    b.Property<string>("DeletionError")
-                        .HasColumnType("text")
-                        .HasColumnName("deletion_error");
-
-                    b.Property<string>("DeletionStatus")
-                        .HasColumnType("text")
-                        .HasColumnName("deletion_status");
-
-                    b.Property<string>("EnvironmentKey")
-                        .HasColumnType("text")
-                        .HasColumnName("environment_key");
-
-                    b.Property<string>("EnvironmentKind")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasMaxLength(32)
-                        .HasColumnType("character varying(32)")
-                        .HasDefaultValue("persistent")
-                        .HasColumnName("environment_kind");
-
-                    b.Property<string>("EnvironmentName")
-                        .HasMaxLength(63)
-                        .HasColumnType("character varying(63)")
-                        .HasColumnName("environment_name");
-
-                    b.Property<string>("Name")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("name");
-
-                    b.Property<string>("NormalizedEnvironmentName")
-                        .HasMaxLength(63)
-                        .HasColumnType("character varying(63)")
-                        .HasColumnName("normalized_environment_name");
-
-                    b.Property<string>("OrganizationId")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("organization_id");
-
-                    b.Property<string>("ParentAppId")
-                        .HasColumnType("text")
-                        .HasColumnName("parent_app_id");
-
-                    b.Property<string>("Plan")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("plan");
-
-                    b.Property<string>("PlanId")
-                        .HasColumnType("text")
-                        .HasColumnName("plan_id");
-
-                    b.Property<string>("RuntimeParentSlug")
-                        .HasMaxLength(63)
-                        .HasColumnType("character varying(63)")
-                        .HasColumnName("runtime_parent_slug");
-
-                    b.Property<string>("Slug")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("slug");
-
-                    b.Property<string>("SourceBranch")
-                        .HasMaxLength(63)
-                        .HasColumnType("character varying(63)")
-                        .HasColumnName("source_branch");
-
-                    b.Property<string>("SourceEnvironmentId")
-                        .HasColumnType("text")
-                        .HasColumnName("source_environment_id");
-
-                    b.Property<string>("SshAccessMode")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("text")
-                        .HasDefaultValue("none")
-                        .HasColumnName("ssh_access_mode");
-
-                    b.Property<string>("SshFingerprint")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_fingerprint");
-
-                    b.Property<string>("SshKeyId")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_key_id");
-
-                    b.Property<string>("SshKeyName")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_key_name");
-
-                    b.Property<string>("SshKeyType")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_key_type");
-
-                    b.Property<string>("SshProviderAccountId")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_provider_account_id");
-
-                    b.Property<string>("SshPublicKey")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_public_key");
-
-                    b.Property<string>("SshRegistrationState")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("text")
-                        .HasDefaultValue("not_registered")
-                        .HasColumnName("ssh_registration_state");
-
-                    b.Property<long>("SshRevision")
-                        .HasColumnType("bigint")
-                        .HasColumnName("ssh_revision");
-
-                    b.Property<DateTimeOffset?>("SshSelectedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("ssh_selected_at");
-
-                    b.Property<string>("SshSelectedBy")
-                        .HasColumnType("text")
-                        .HasColumnName("ssh_selected_by");
-
-                    b.Property<DateTimeOffset>("UpdatedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("updated_at");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("EnvironmentKey")
-                        .IsUnique();
-
-                    b.HasIndex("ApplicationId", "NormalizedEnvironmentName")
-                        .IsUnique();
-
-                    b.HasIndex("OrganizationId", "ApplicationId");
-
-                    b.HasIndex("OrganizationId", "PlanId");
-
-                    b.HasIndex("OrganizationId", "Slug")
-                        .IsUnique();
-
-                    b.HasIndex("ParentAppId", "BranchName")
-                        .IsUnique();
-
-                    b.HasIndex("OrganizationId", "SshProviderAccountId", "SshKeyId");
-
-                    b.ToTable("apps", (string)null);
-                });
-
-            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApplication", b =>
-                {
-                    b.Property<string>("Id")
-                        .HasColumnType("text")
-                        .HasColumnName("id");
-
-                    b.Property<DateTimeOffset>("CreatedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("created_at");
-
-                    b.Property<string>("DefaultEnvironmentId")
-                        .HasColumnType("text")
-                        .HasColumnName("default_environment_id");
-
-                    b.Property<string>("DeletionError")
-                        .HasColumnType("text")
-                        .HasColumnName("deletion_error");
-
-                    b.Property<string>("DeletionStatus")
-                        .HasColumnType("text")
-                        .HasColumnName("deletion_status");
-
-                    b.Property<string>("LegacyRootAppId")
-                        .HasColumnType("text")
-                        .HasColumnName("legacy_root_app_id");
-
-                    b.Property<string>("Name")
-                        .IsRequired()
-                        .HasMaxLength(120)
-                        .HasColumnType("character varying(120)")
-                        .HasColumnName("name");
-
-                    b.Property<string>("NormalizedSlug")
-                        .IsRequired()
-                        .HasMaxLength(63)
-                        .HasColumnType("character varying(63)")
-                        .HasColumnName("normalized_slug");
-
-                    b.Property<string>("OrganizationId")
-                        .IsRequired()
-                        .HasColumnType("text")
-                        .HasColumnName("organization_id");
-
-                    b.Property<string>("Slug")
-                        .IsRequired()
-                        .HasMaxLength(63)
-                        .HasColumnType("character varying(63)")
-                        .HasColumnName("slug");
-
-                    b.Property<DateTimeOffset>("UpdatedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("updated_at");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("LegacyRootAppId")
-                        .IsUnique();
-
-                    b.HasIndex("OrganizationId", "NormalizedSlug")
-                        .IsUnique();
-
-                    b.HasIndex("OrganizationId", "Slug")
-                        .IsUnique();
-
-                    b.ToTable("applications", (string)null);
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.Organization", b =>
@@ -3923,6 +3684,249 @@ namespace Selfrun.Common.Migrations
                     b.HasIndex("RuntimeServerId", "RevokedAt");
 
                     b.ToTable("runtime_tokens", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApp", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("text")
+                        .HasColumnName("id");
+
+                    b.Property<string>("ApplicationId")
+                        .HasColumnType("text")
+                        .HasColumnName("application_id");
+
+                    b.Property<string>("BranchName")
+                        .HasColumnType("text")
+                        .HasColumnName("branch_name");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("Database")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("database");
+
+                    b.Property<string>("DeletionError")
+                        .HasColumnType("text")
+                        .HasColumnName("deletion_error");
+
+                    b.Property<DateTimeOffset?>("DeletionNextAttemptAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("deletion_next_attempt_at");
+
+                    b.Property<string>("DeletionStatus")
+                        .HasColumnType("text")
+                        .HasColumnName("deletion_status");
+
+                    b.Property<string>("EnvironmentKey")
+                        .HasColumnType("text")
+                        .HasColumnName("environment_key");
+
+                    b.Property<string>("EnvironmentKind")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("persistent")
+                        .HasColumnName("environment_kind");
+
+                    b.Property<string>("EnvironmentName")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("environment_name");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("name");
+
+                    b.Property<string>("NormalizedEnvironmentName")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("normalized_environment_name");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<string>("ParentAppId")
+                        .HasColumnType("text")
+                        .HasColumnName("parent_app_id");
+
+                    b.Property<string>("Plan")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("plan");
+
+                    b.Property<string>("PlanId")
+                        .HasColumnType("text")
+                        .HasColumnName("plan_id");
+
+                    b.Property<string>("RuntimeParentSlug")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("runtime_parent_slug");
+
+                    b.Property<string>("Slug")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("slug");
+
+                    b.Property<string>("SourceBranch")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("source_branch");
+
+                    b.Property<string>("SourceEnvironmentId")
+                        .HasColumnType("text")
+                        .HasColumnName("source_environment_id");
+
+                    b.Property<string>("SshAccessMode")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("none")
+                        .HasColumnName("ssh_access_mode");
+
+                    b.Property<string>("SshFingerprint")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_fingerprint");
+
+                    b.Property<string>("SshKeyId")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_key_id");
+
+                    b.Property<string>("SshKeyName")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_key_name");
+
+                    b.Property<string>("SshKeyType")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_key_type");
+
+                    b.Property<string>("SshProviderAccountId")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_provider_account_id");
+
+                    b.Property<string>("SshPublicKey")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_public_key");
+
+                    b.Property<string>("SshRegistrationState")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("not_registered")
+                        .HasColumnName("ssh_registration_state");
+
+                    b.Property<long>("SshRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("ssh_revision");
+
+                    b.Property<DateTimeOffset?>("SshSelectedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("ssh_selected_at");
+
+                    b.Property<string>("SshSelectedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("ssh_selected_by");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("EnvironmentKey")
+                        .IsUnique();
+
+                    b.HasIndex("ApplicationId", "NormalizedEnvironmentName")
+                        .IsUnique();
+
+                    b.HasIndex("OrganizationId", "ApplicationId");
+
+                    b.HasIndex("OrganizationId", "PlanId");
+
+                    b.HasIndex("OrganizationId", "Slug")
+                        .IsUnique();
+
+                    b.HasIndex("ParentAppId", "BranchName")
+                        .IsUnique();
+
+                    b.HasIndex("OrganizationId", "SshProviderAccountId", "SshKeyId");
+
+                    b.ToTable("apps", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApplication", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("text")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("DefaultEnvironmentId")
+                        .HasColumnType("text")
+                        .HasColumnName("default_environment_id");
+
+                    b.Property<string>("DeletionError")
+                        .HasColumnType("text")
+                        .HasColumnName("deletion_error");
+
+                    b.Property<string>("DeletionStatus")
+                        .HasColumnType("text")
+                        .HasColumnName("deletion_status");
+
+                    b.Property<string>("LegacyRootAppId")
+                        .HasColumnType("text")
+                        .HasColumnName("legacy_root_app_id");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)")
+                        .HasColumnName("name");
+
+                    b.Property<string>("NormalizedSlug")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("normalized_slug");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<string>("Slug")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("slug");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LegacyRootAppId")
+                        .IsUnique();
+
+                    b.HasIndex("OrganizationId", "NormalizedSlug")
+                        .IsUnique();
+
+                    b.HasIndex("OrganizationId", "Slug")
+                        .IsUnique();
+
+                    b.ToTable("applications", (string)null);
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.ServerInstance", b =>
@@ -4790,63 +4794,6 @@ namespace Selfrun.Common.Migrations
                         .IsRequired();
                 });
 
-            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApp", b =>
-                {
-                    b.HasOne("Selfrun.Common.Models.Organization", "Organization")
-                        .WithMany("Apps")
-                        .HasForeignKey("OrganizationId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-
-                    b.HasOne("Selfrun.Common.Models.SelfrunApp", "ParentApp")
-                        .WithMany("Branches")
-                        .HasForeignKey("ParentAppId")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.HasOne("Selfrun.Common.Models.SelfrunApplication", "Application")
-                        .WithMany("Environments")
-                        .HasForeignKey("OrganizationId", "ApplicationId")
-                        .HasPrincipalKey("OrganizationId", "Id")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.HasOne("Selfrun.Common.Models.ProviderPlan", "SelectedPlan")
-                        .WithMany()
-                        .HasForeignKey("OrganizationId", "PlanId")
-                        .HasPrincipalKey("OrganizationId", "Id")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.HasOne("Selfrun.Common.Models.ProviderAccount", null)
-                        .WithMany()
-                        .HasForeignKey("OrganizationId", "SshProviderAccountId")
-                        .HasPrincipalKey("OrganizationId", "Id")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.HasOne("Selfrun.Common.Models.ProviderSshKey", null)
-                        .WithMany()
-                        .HasForeignKey("OrganizationId", "SshProviderAccountId", "SshKeyId")
-                        .HasPrincipalKey("OrganizationId", "ProviderAccountId", "Id")
-                        .OnDelete(DeleteBehavior.Restrict);
-
-                    b.Navigation("Application");
-
-                    b.Navigation("Organization");
-
-                    b.Navigation("ParentApp");
-
-                    b.Navigation("SelectedPlan");
-                });
-
-            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApplication", b =>
-                {
-                    b.HasOne("Selfrun.Common.Models.Organization", "Organization")
-                        .WithMany("Applications")
-                        .HasForeignKey("OrganizationId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.Navigation("Organization");
-                });
-
             modelBuilder.Entity("Selfrun.Common.Models.OrganizationMember", b =>
                 {
                     b.HasOne("Selfrun.Common.Models.Organization", "Organization")
@@ -4971,6 +4918,63 @@ namespace Selfrun.Common.Migrations
                     b.Navigation("RuntimeServer");
                 });
 
+            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApp", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.Organization", "Organization")
+                        .WithMany("Apps")
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Selfrun.Common.Models.SelfrunApp", "ParentApp")
+                        .WithMany("Branches")
+                        .HasForeignKey("ParentAppId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Selfrun.Common.Models.SelfrunApplication", "Application")
+                        .WithMany("Environments")
+                        .HasForeignKey("OrganizationId", "ApplicationId")
+                        .HasPrincipalKey("OrganizationId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Selfrun.Common.Models.ProviderPlan", "SelectedPlan")
+                        .WithMany()
+                        .HasForeignKey("OrganizationId", "PlanId")
+                        .HasPrincipalKey("OrganizationId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Selfrun.Common.Models.ProviderAccount", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId", "SshProviderAccountId")
+                        .HasPrincipalKey("OrganizationId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Selfrun.Common.Models.ProviderSshKey", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId", "SshProviderAccountId", "SshKeyId")
+                        .HasPrincipalKey("OrganizationId", "ProviderAccountId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("Application");
+
+                    b.Navigation("Organization");
+
+                    b.Navigation("ParentApp");
+
+                    b.Navigation("SelectedPlan");
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.SelfrunApplication", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.Organization", "Organization")
+                        .WithMany("Applications")
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Organization");
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.ServerInstance", b =>
                 {
                     b.HasOne("Selfrun.Common.Models.SelfrunApp", "App")
@@ -5024,6 +5028,27 @@ namespace Selfrun.Common.Migrations
                     b.Navigation("Services");
                 });
 
+            modelBuilder.Entity("Selfrun.Common.Models.Organization", b =>
+                {
+                    b.Navigation("ApiKeys");
+
+                    b.Navigation("Applications");
+
+                    b.Navigation("Apps");
+
+                    b.Navigation("Members");
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.ProviderAccount", b =>
+                {
+                    b.Navigation("Plans");
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.RuntimeServer", b =>
+                {
+                    b.Navigation("Tokens");
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.SelfrunApp", b =>
                 {
                     b.Navigation("Branches");
@@ -5044,27 +5069,6 @@ namespace Selfrun.Common.Migrations
             modelBuilder.Entity("Selfrun.Common.Models.SelfrunApplication", b =>
                 {
                     b.Navigation("Environments");
-                });
-
-            modelBuilder.Entity("Selfrun.Common.Models.Organization", b =>
-                {
-                    b.Navigation("ApiKeys");
-
-                    b.Navigation("Applications");
-
-                    b.Navigation("Apps");
-
-                    b.Navigation("Members");
-                });
-
-            modelBuilder.Entity("Selfrun.Common.Models.ProviderAccount", b =>
-                {
-                    b.Navigation("Plans");
-                });
-
-            modelBuilder.Entity("Selfrun.Common.Models.RuntimeServer", b =>
-                {
-                    b.Navigation("Tokens");
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.User", b =>

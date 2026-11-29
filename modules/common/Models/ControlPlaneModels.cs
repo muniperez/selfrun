@@ -139,6 +139,7 @@ public sealed class SelfrunApp
     public string? EnvironmentKey { get; set; }
     public string? DeletionStatus { get; set; }
     public string? DeletionError { get; set; }
+    public DateTimeOffset? DeletionNextAttemptAt { get; set; }
     public AppPlan Plan { get; set; }
     public string? PlanId { get; set; }
     public ProviderPlan? SelectedPlan { get; set; }
