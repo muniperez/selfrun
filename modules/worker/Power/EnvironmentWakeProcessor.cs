@@ -613,7 +613,7 @@ public sealed class EnvironmentWakeProcessor(
         await EnsureOwnedAsync(operation, ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         db.ChangeTracker.Clear();
-        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var powerOperation = await GetOwnedOperationForUpdateAsync(operation, ct);
         var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
             x.Id == context.Snapshot.Id && x.EnvironmentId == operation.EnvironmentId &&
             x.OrganizationId == operation.OrganizationId &&
@@ -636,7 +636,31 @@ public sealed class EnvironmentWakeProcessor(
             if (registration.HostKeyFingerprint is null &&
                 string.IsNullOrWhiteSpace(registration.HostKeyEnrollmentSecret))
                 throw new InvalidOperationException("The pending restore registration has no host-key enrollment secret.");
-            SavePendingRestoreLineage(snapshot, operation, registration.Id);
+            var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+            if (lineage is not null &&
+                (lineage.RestoredServerInstanceId is not null || lineage.RestoredProviderServerId is not null))
+            {
+                if (lineage.PendingRestore is not null ||
+                    lineage.RestoredServerInstanceId != registration.Id ||
+                    lineage.RestoredProviderServerId != discoveredProviderServerId ||
+                    string.IsNullOrWhiteSpace(discoveredProviderServerId) ||
+                    registration.Status != "active" ||
+                    registration.Region != snapshot.Region || registration.Sku != snapshot.Sku ||
+                    registration.ProviderServerId != discoveredProviderServerId ||
+                    powerOperation.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged ||
+                    powerOperation.RestoreProviderServerId != discoveredProviderServerId ||
+                    !await db.RuntimeServers.AnyAsync(x =>
+                        x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
+                        x.ProviderServerId == discoveredProviderServerId, ct))
+                    throw new InvalidDataException("Restored snapshot lineage does not match this acknowledged placement.");
+
+                // Finalizing placement clears pendingRestore, so re-prove the wake identity at the provider.
+                await EnsureRestoreIdentityAsync(operation, context, discoveredProviderServerId, ct);
+            }
+            else
+            {
+                SavePendingRestoreLineage(snapshot, operation, registration.Id);
+            }
             await authority.EnsureCommitAuthorityAsync(db, ct);
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
@@ -911,7 +935,8 @@ public sealed class EnvironmentWakeProcessor(
             server.BuildPlatformObservedAt = lineage.PlatformObservedAt;
         }
         server.Status = "active";
-        server.BootstrapStatus = "pending";
+        if (server.HostKeyFingerprint is null)
+            server.BootstrapStatus = "pending";
         server.UpdatedAt = now;
         if (lineage is not null)
             snapshot.PlacementJson = ImageBuildTargetSnapshotLineageJson.SetRestoredServer(

@@ -2,6 +2,7 @@ using System.Net;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
@@ -437,6 +438,242 @@ public sealed class EnvironmentPowerProcessorTests
         AssertBefore(fixture.Events, "restore_server", "start_services");
         AssertBefore(fixture.Events, "start_services", "dns_upsert:app.example.apps.example.com");
         AssertBefore(fixture.Events, "dns_upsert:app.example.apps.example.com", "dns_propagated:app.example.apps.example.com");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WakeResumesCommittedRestoredPlacementWithoutRedispatch(bool pinPersisted)
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: false, priorSnapshot: true, durableStorage: true);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        await InterruptWakeAfterRestoredPlacementAsync(fixture, pinPersisted);
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
+            EnvironmentRestoreDispatchStates.Acknowledged);
+        var savedPin = await fixture.Db.ServerInstances.AsNoTracking()
+            .Where(x => x.Status != ServerInstance.RetiredStatus)
+            .Select(x => new { x.HostKeyFingerprint, x.HostKeyVerifiedAt }).SingleAsync();
+        var pinnedBootstrapStates = new List<string?>();
+        fixture.Db.SavedChanges += (_, _) =>
+        {
+            pinnedBootstrapStates.AddRange(fixture.Db.ChangeTracker.Entries<ServerInstance>()
+                .Where(x => x.Entity.Status == "active" && x.Entity.HostKeyFingerprint is not null)
+                .Select(x => x.Entity.BootstrapStatus));
+        };
+
+        fixture.Provider.BeforeGetVolume = () =>
+        {
+            var server = fixture.Db.ServerInstances.AsNoTracking().Single(x =>
+                x.Status != ServerInstance.RetiredStatus);
+            Assert.Equal("ready", server.BootstrapStatus);
+            Assert.NotNull(server.HostKeyFingerprint);
+            Assert.Null(server.HostKeyEnrollmentSecret);
+        };
+        var probe = new FakeHostKeyProbe(fixture.Provider, () => Assert.False(pinPersisted));
+        Assert.True(await CreateWakeProcessor(fixture, hostKeyProbe: probe).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.True(operation.Status == EnvironmentPowerOperationStatuses.Completed,
+            $"{operation.Step}: {operation.ErrorCode}: {operation.ErrorMessage}");
+        Assert.Equal(EnvironmentPowerStates.Awake,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.Equal("restored-server", operation.RestoreProviderServerId);
+        var registration = await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus);
+        if (pinPersisted)
+        {
+            Assert.Equal(savedPin.HostKeyFingerprint, registration.HostKeyFingerprint);
+            Assert.Equal(savedPin.HostKeyVerifiedAt, registration.HostKeyVerifiedAt);
+        }
+        Assert.NotEmpty(pinnedBootstrapStates);
+        Assert.All(pinnedBootstrapStates, state => Assert.Equal("ready", state));
+        Assert.Equal("restored-server", (await fixture.Db.RuntimeServers.SingleAsync()).ProviderServerId);
+        Assert.Equal("restored-server", (await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
+        Assert.Single(await fixture.Db.ServerInstances.Where(x => x.Status != ServerInstance.RetiredStatus).ToListAsync());
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Status == EnvironmentSnapshotStatuses.Current);
+        Assert.Equal(fixture.Provider.NewSnapshotId, snapshot.ProviderImageId);
+        Assert.NotNull(await fixture.Provider.GetSnapshotAsync(snapshot.ProviderImageId!, default));
+    }
+
+    [Theory]
+    [InlineData("registration")]
+    [InlineData("placement")]
+    [InlineData("provider")]
+    [InlineData("source")]
+    [InlineData("source-platform")]
+    [InlineData("runtime")]
+    [InlineData("acknowledgement")]
+    [InlineData("operation")]
+    [InlineData("pending-operation")]
+    public async Task WakeRejectsConflictingCommittedRestoredPlacement(string conflict)
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: false, priorSnapshot: true, durableStorage: true);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        await InterruptWakeAfterRestoredPlacementAsync(fixture, pinPersisted: false);
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
+            EnvironmentRestoreDispatchStates.Acknowledged);
+
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Status == EnvironmentSnapshotStatuses.Current);
+        var placement = JsonNode.Parse(snapshot.PlacementJson)!.AsObject();
+        var lineage = placement["buildTarget"]!.AsObject();
+        switch (conflict)
+        {
+            case "registration":
+                lineage["restoredServerInstanceId"] = "another-registration";
+                break;
+            case "placement":
+                (await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus)).Region = "another-region";
+                break;
+            case "provider":
+                lineage["restoredProviderServerId"] = "another-provider-server";
+                break;
+            case "source":
+                lineage["snapshotSourceProviderServerId"] = "another-source-server";
+                break;
+            case "source-platform":
+                var source = await fixture.Db.ServerInstances.SingleAsync(x => x.Status == ServerInstance.RetiredStatus);
+                source.BuildPlatformObservedAt = source.BuildPlatformObservedAt!.Value.AddMinutes(1);
+                break;
+            case "runtime":
+                (await fixture.Db.RuntimeServers.SingleAsync()).ProviderServerId = "another-provider-server";
+                break;
+            case "acknowledgement":
+                operation.RestoreProviderServerId = "another-provider-server";
+                break;
+            case "operation":
+                operation.Status = EnvironmentPowerOperationStatuses.Cancelled;
+                await fixture.Db.SaveChangesAsync();
+                await EnqueueWakeAsync(fixture, "different-wake-operation");
+                operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "different-wake-operation");
+                operation.Step = "restore_pending";
+                operation.RestoreDispatchState = EnvironmentRestoreDispatchStates.Acknowledged;
+                operation.RestoreProviderServerId = "restored-server";
+                (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState = EnvironmentPowerStates.WakeFailed;
+                break;
+            case "pending-operation":
+                lineage["pendingRestore"] = new JsonObject
+                {
+                    ["wakeOperationId"] = "different-wake-operation",
+                    ["snapshotId"] = snapshot.Id,
+                    ["serverInstanceId"] = lineage["restoredServerInstanceId"]!.GetValue<string>()
+                };
+                break;
+        }
+        snapshot.PlacementJson = placement.ToJsonString();
+        await fixture.Db.SaveChangesAsync();
+        var eventsBeforeRetry = fixture.Events.Count;
+        var keyObserved = false;
+        var probe = new FakeHostKeyProbe(fixture.Provider, () => keyObserved = true);
+
+        Assert.True(await CreateWakeProcessor(fixture, hostKeyProbe: probe).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id)).Status);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.False(keyObserved);
+        Assert.DoesNotContain("attach_volume", fixture.Events.Skip(eventsBeforeRetry));
+        Assert.DoesNotContain("start_services", fixture.Events.Skip(eventsBeforeRetry));
+        Assert.Null((await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
+        Assert.Equal(EnvironmentSnapshotStatuses.Current,
+            (await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Id == snapshot.Id)).Status);
+        Assert.Null((await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus)).HostKeyFingerprint);
+    }
+
+    [Fact]
+    public async Task WakeResumeDoesNotPersistEnrollmentAfterOwnershipChanges()
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: false, priorSnapshot: true, durableStorage: true);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        await InterruptWakeAfterRestoredPlacementAsync(fixture, pinPersisted: false);
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
+            EnvironmentRestoreDispatchStates.Acknowledged);
+        var probe = new FakeHostKeyProbe(fixture.Provider, () =>
+        {
+            using var successorDb = fixture.Harness.CreateDbContext();
+            var operation = successorDb.EnvironmentPowerOperations.Single(x => x.Kind == "wake");
+            operation.OwnershipToken = "successor-owner";
+            operation.LeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5);
+            successorDb.SaveChanges();
+        });
+
+        Assert.True(await CreateWakeProcessor(fixture, hostKeyProbe: probe).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal("successor-owner", operation.OwnershipToken);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Running, operation.Status);
+        Assert.Null((await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus)).HostKeyFingerprint);
+        Assert.Null((await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Fact]
+    public async Task WakeResumeStillRequiresOperationBoundEnrollmentProof()
+    {
+        await using var fixture = await CreateFixture(
+            retainedAddress: false, priorSnapshot: true, durableStorage: true);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        await InterruptWakeAfterRestoredPlacementAsync(fixture, pinPersisted: false);
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
+            EnvironmentRestoreDispatchStates.Acknowledged);
+        File.WriteAllText(fixture.Provider.Guest.CurrentBannerPath, fixture.Provider.Guest.PriorBanner);
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var registration = await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus);
+        Assert.Null(registration.HostKeyFingerprint);
+        Assert.NotNull(registration.HostKeyEnrollmentSecret);
+        Assert.Equal("pending", registration.BootstrapStatus);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Null((await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    private static async Task InterruptWakeAfterRestoredPlacementAsync(Fixture fixture, bool pinPersisted)
+    {
+        using var cancellation = new CancellationTokenSource();
+        void Interrupt()
+        {
+            cancellation.Cancel();
+            cancellation.Token.ThrowIfCancellationRequested();
+        }
+        fixture.Provider.BeforeGetVolume = pinPersisted ? Interrupt : null;
+        var probe = new FakeHostKeyProbe(fixture.Provider, pinPersisted ? null : Interrupt);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CreateWakeProcessor(fixture, hostKeyProbe: probe).ProcessNextAsync(cancellation.Token));
+        fixture.Provider.BeforeGetVolume = null;
+        fixture.Db.ChangeTracker.Clear();
+
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal("restore_pending", operation.Step);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
+        Assert.Equal("restored-server", operation.RestoreProviderServerId);
+        var registration = await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus);
+        Assert.Equal("active", registration.Status);
+        Assert.Equal("restored-server", registration.ProviderServerId);
+        Assert.Equal(fixture.Provider.ServerIp, registration.IpAddress);
+        Assert.Equal(pinPersisted, registration.HostKeyFingerprint is not null);
+        Assert.Equal(pinPersisted, registration.HostKeyEnrollmentSecret is null);
+        Assert.Equal(pinPersisted ? "ready" : "pending", registration.BootstrapStatus);
+        Assert.Equal("restored-server", (await fixture.Db.RuntimeServers.SingleAsync()).ProviderServerId);
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Status == EnvironmentSnapshotStatuses.Current);
+        var lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+        Assert.Equal(registration.Id, lineage?.RestoredServerInstanceId);
+        Assert.Equal(registration.ProviderServerId, lineage?.RestoredProviderServerId);
+        Assert.Null(lineage?.PendingRestore);
+        Assert.Null((await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
     }
 
     [Fact]
@@ -1817,7 +2054,8 @@ public sealed class EnvironmentPowerProcessorTests
 
     private static EnvironmentWakeProcessor CreateWakeProcessor(
         Fixture fixture, IServiceScopeFactory? scopeFactory = null,
-        CustomDomainVerificationService? customDomainVerification = null) =>
+        CustomDomainVerificationService? customDomainVerification = null,
+        IServerHostKeyProbe? hostKeyProbe = null) =>
         new(
             fixture.Db,
             new FakeAccountClientFactory(fixture.Provider),
@@ -1843,7 +2081,7 @@ public sealed class EnvironmentPowerProcessorTests
             {
                 SshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHsynthetic selfrun@test"
             }),
-            hostKeyProbe: new FakeHostKeyProbe(fixture.Provider));
+            hostKeyProbe: hostKeyProbe ?? new FakeHostKeyProbe(fixture.Provider));
 
     private sealed class Fixture(
         WorkerSqliteTestHarness harness,
@@ -2021,6 +2259,7 @@ public sealed class EnvironmentPowerProcessorTests
         public ProviderRetainedAddress? RetainedAddress { get; set; }
         public Func<Task>? AfterSnapshotCreated { get; set; }
         public Func<Task>? BeforeRestoreCreation { get; set; }
+        public Action? BeforeGetVolume { get; set; }
         public CreateServerRequest? LastRestoreRequest { get; private set; }
 
         public void AddVolume(string id, string appId, string name, string serverId)
@@ -2227,6 +2466,7 @@ public sealed class EnvironmentPowerProcessorTests
 
         public Task<ProviderStorageVolume?> GetVolumeAsync(string id, CancellationToken ct)
         {
+            BeforeGetVolume?.Invoke();
             volumes.TryGetValue(id, out var volume);
             return Task.FromResult(volume);
         }
@@ -2338,10 +2578,13 @@ public sealed class EnvironmentPowerProcessorTests
         }
     }
 
-    private sealed class FakeHostKeyProbe(FakeProvider provider) : IServerHostKeyProbe
+    private sealed class FakeHostKeyProbe(FakeProvider provider, Action? beforeObservation = null) : IServerHostKeyProbe
     {
         public Task<SshHostKeyObservation?> ObserveAsync(
-            string host, int port, TimeSpan timeout, CancellationToken cancellationToken) =>
-            Task.FromResult(provider.Guest.ReadObservation());
+            string host, int port, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            beforeObservation?.Invoke();
+            return Task.FromResult(provider.Guest.ReadObservation());
+        }
     }
 }
