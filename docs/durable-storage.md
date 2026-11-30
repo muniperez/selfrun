@@ -38,6 +38,24 @@ Removing a mount stops mounting that volume for the updated service. Scoped depl
 
 Upgrade API and worker together and apply the included database migration before using the updated CLI. This is source/local-test support until separately qualified with a disposable Hetzner VPS. No paid provider resources are created by the local tests.
 
+Managed ext4 fstab entries use `defaults,x-systemd.automount,x-systemd.device-timeout=30s`.
+On systemd hosts, boot/enrollment does not require the external device: an automount
+covers the mount point and access triggers the real mount (or fails if the device
+is missing), rather than exposing a writable root-disk fallback to Docker's ordinary
+restart policy. The automount itself remains required at boot: failure to establish
+that protective mount must not allow services to start. Wake still attaches volumes
+only after host enrollment, then explicitly
+mounts and verifies the exact target and provider device before starting services.
+Do not replace this with `nofail` alone or disable the automount.
+
+A successful storage deployment migrates matching legacy `ext4 defaults 0 2` entries
+after device and ownership checks. Unrelated entries are preserved; conflicting,
+duplicate, or operator-modified matching entries are rejected. **Upgrading the control
+plane alone does not update existing guests or snapshots.** Redeploy storage on an
+awake guest with its volume attached before taking a new sleep snapshot. Existing
+snapshots retain their old boot dependency and require separately authorized recovery;
+this change neither modifies them nor establishes the cause of an unreachable guest.
+
 Provider behavior was checked against [Hetzner’s volume client](https://github.com/hetznercloud/hcloud-go/blob/main/hcloud/volume.go) and [volume documentation](https://docs.hetzner.com/cloud/volumes/overview/).
 
 ## Local validation

@@ -7,9 +7,11 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path('/var/lib/selfrun/customer-storage')
+MOUNT_OPTIONS = 'defaults,x-systemd.automount,x-systemd.device-timeout=30s'
 
 
 def run(*args):
@@ -24,18 +26,45 @@ def safe_directory(path):
 
 
 def configure_fstab(uuid, target, fstab=Path('/etc/fstab')):
-    lines = fstab.read_text().splitlines()
+    original = fstab.read_text()
+    lines = original.splitlines(keepends=True)
     source = 'UUID=' + uuid
-    for line in lines:
-        fields = line.split()
+    matching = []
+    for index, line in enumerate(lines):
+        fields = line.split('#', 1)[0].split()
         if not fields or fields[0].startswith('#') or len(fields) < 2:
             continue
         if fields[0] == source or fields[1] == str(target):
-            if fields[:3] != [source, str(target), 'ext4']:
+            if (fields[:3] != [source, str(target), 'ext4'] or
+                    len(fields) != 6 or fields[3] not in ('defaults', MOUNT_OPTIONS) or
+                    fields[4:] != ['0', '2']):
                 raise ValueError('Conflicting existing fstab entry for storage')
+            matching.append(index)
+    if len(matching) > 1:
+        raise ValueError('Conflicting duplicate fstab entries for storage')
+    entry = f'{source} {target} ext4 {MOUNT_OPTIONS} 0 2'
+    if matching:
+        index = matching[0]
+        if lines[index].split()[3] == MOUNT_OPTIONS:
             return
-    with fstab.open('a') as output:
-        output.write(f'\n{source} {target} ext4 defaults 0 2\n')
+        comment = ' #' + lines[index].split('#', 1)[1].rstrip('\n') if '#' in lines[index] else ''
+        lines[index] = entry + comment + '\n'
+        updated = ''.join(lines)
+    else:
+        updated = original + '\n' + entry + '\n'
+    metadata = fstab.stat()
+    # Replace atomically so an interrupted migration cannot leave a truncated boot table.
+    with tempfile.NamedTemporaryFile(mode='w', dir=fstab.parent, prefix='.selfrun-fstab-', delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(output.fileno(), stat.S_IMODE(metadata.st_mode))
+            output.write(updated)
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(temporary, fstab)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def is_block_device(device):
@@ -70,6 +99,11 @@ def prepare(mount, root=ROOT, fstab=Path('/etc/fstab'), command=run, wait=time.s
         source = command('findmnt', '--noheadings', '--output', 'SOURCE', '--mountpoint', str(target))
     except subprocess.CalledProcessError:
         source = ''
+    if source == 'systemd-1' and command('findmnt', '--noheadings', '--output', 'FSTYPE',
+                                        '--mountpoint', str(target)) == 'autofs':
+        # A dormant automount is only a guard, not proof the ext4 device is mounted.
+        next(target.iterdir(), None)
+        source = command('findmnt', '--noheadings', '--output', 'SOURCE', '--mountpoint', str(target))
     if source:
         if os.path.realpath(source) != os.path.realpath(device):
             raise ValueError('Storage path is mounted from an unexpected device')
@@ -80,7 +114,6 @@ def prepare(mount, root=ROOT, fstab=Path('/etc/fstab'), command=run, wait=time.s
         source = command('findmnt', '--noheadings', '--output', 'SOURCE', '--mountpoint', str(target))
         if os.path.realpath(source) != os.path.realpath(device):
             raise ValueError('Storage mount verification failed')
-    configure_fstab(uuid, target, fstab)
     command('resize2fs', str(device))
     marker = target / '.selfrun-storage.json'
     expected = dict(volume_id=volume_id, uid=uid, gid=gid)
@@ -91,11 +124,12 @@ def prepare(mount, root=ROOT, fstab=Path('/etc/fstab'), command=run, wait=time.s
     data = target / 'data'
     if data.is_symlink():
         raise ValueError('Storage data directory must not be a symlink')
+    if data.exists() and not marker.exists():
+        raise ValueError('Unrecognized storage directory; refusing ownership changes')
+    configure_fstab(uuid, target, fstab)
     if not data.exists():
         data.mkdir(mode=0o755)
         os.chown(data, uid, gid)
-    elif not marker.exists():
-        raise ValueError('Unrecognized storage directory; refusing ownership changes')
     if not marker.exists():
         marker.write_text(json.dumps(expected))
         marker.chmod(0o600)

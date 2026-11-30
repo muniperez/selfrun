@@ -34,6 +34,8 @@ class StorageTests(unittest.TestCase):
         if args[0] == 'findmnt':
             if not self.mounted:
                 raise subprocess.CalledProcessError(1, args)
+            if args[3] == 'FSTYPE':
+                return 'autofs' if self.source == 'systemd-1' else self.fs
             return self.source
         if args[0] == 'mount':
             self.mounted = True
@@ -72,6 +74,25 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unexpected device'):
             self.prepare()
 
+    def test_dormant_automount_must_resolve_to_expected_device_before_redeploy(self):
+        self.prepare()
+        sentinel = self.root / '901/data/upload.txt'
+        sentinel.write_text('customer data')
+        for resolved in (self.device, 'systemd-1', '/dev/other'):
+            with self.subTest(resolved=resolved):
+                self.source = 'systemd-1'
+                def activate(_):
+                    self.source = resolved
+                    return iter([])
+                with patch.object(Path, 'iterdir', activate):
+                    if resolved == self.device:
+                        self.prepare()
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'unexpected device'):
+                            self.prepare()
+                self.assertEqual(sentinel.read_text(), 'customer data')
+        self.assertEqual(sum(c[0] == 'mount' for c in self.calls), 1)
+
     def test_local_files_are_not_hidden_by_mount(self):
         target = self.root / '901'
         target.mkdir(parents=True)
@@ -97,6 +118,70 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Conflicting'):
             self.prepare()
         self.assertIn('UUID=other', self.fstab.read_text())
+
+    def test_managed_legacy_fstab_migrates_without_changing_other_mounts(self):
+        other = '# operator mount\nUUID=other /srv/other ext4 defaults 0 2\n'
+        self.fstab.write_text(other +
+                              f'UUID=12345678-1234-1234-1234-123456789abc {self.root}/901 ext4 defaults 0 2 # retained\n')
+        self.fstab.chmod(0o640)
+        self.prepare()
+        updated = self.fstab.read_text()
+        self.assertTrue(updated.startswith(other))
+        self.assertIn(' # retained\n', updated)
+        self.assertIn(storage.MOUNT_OPTIONS, updated)
+        self.assertEqual(self.fstab.stat().st_mode & 0o777, 0o640)
+        self.prepare()
+        self.assertEqual(self.fstab.read_text(), updated)
+
+    def test_modified_or_duplicate_fstab_entries_are_not_rewritten(self):
+        source = 'UUID=12345678-1234-1234-1234-123456789abc'
+        legacy = f'{source} {self.root}/901 ext4 defaults 0 2\n'
+        for contents in (legacy.replace('defaults', 'defaults,ro'),
+                         legacy + legacy,
+                         legacy + f'UUID=other {self.root}/901 ext4 defaults 0 2\n',
+                         legacy + f'{source} /srv/other ext4 defaults 0 2\n'):
+            with self.subTest(contents=contents):
+                self.fstab.write_text(contents)
+                with self.assertRaisesRegex(ValueError, 'Conflicting'):
+                    self.prepare()
+                self.assertEqual(self.fstab.read_text(), contents)
+
+    def test_ownership_mismatch_does_not_migrate_fstab(self):
+        self.prepare()
+        legacy = self.fstab.read_text().replace(storage.MOUNT_OPTIONS, 'defaults')
+        self.fstab.write_text(legacy)
+        self.mount['uid'] += 1
+        with self.assertRaisesRegex(ValueError, 'ownership does not match'):
+            self.prepare()
+        self.assertEqual(self.fstab.read_text(), legacy)
+
+    @unittest.skipUnless(Path('/lib/systemd/system-generators/systemd-fstab-generator').exists(),
+                         'Requires the Linux systemd fstab generator')
+    def test_generated_boot_dependencies_do_not_require_detached_device(self):
+        generator = '/lib/systemd/system-generators/systemd-fstab-generator'
+        target = Path('/var/lib/selfrun/customer-storage/901')
+        uuid = '12345678-1234-1234-1234-123456789abc'
+        self.fstab.write_text(f'UUID={uuid} {target} ext4 defaults 0 2\n')
+        unit = 'var-lib-selfrun-customer\\x2dstorage-901'
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated):
+                if migrated:
+                    storage.configure_fstab(uuid, target, self.fstab)
+                output = Path(self.temp.name) / str(migrated)
+                directories = [output / name for name in ('normal', 'early', 'late')]
+                for directory in directories:
+                    directory.mkdir(parents=True)
+                subprocess.run([generator, *map(str, directories)], check=True, capture_output=True,
+                               env={**os.environ, 'SYSTEMD_FSTAB': str(self.fstab),
+                                    'SYSTEMD_SYSROOT_FSTAB': '/dev/null', 'SYSTEMD_IN_INITRD': '0',
+                                    'SYSTEMD_SYSFS_CHECK': '0'})
+                normal = directories[0]
+                required = normal / 'local-fs.target.requires' / (unit + '.mount')
+                self.assertEqual(required.is_symlink(), not migrated)
+                if migrated:
+                    self.assertTrue((normal / (unit + '.automount')).exists())
+                    self.assertTrue((normal / 'local-fs.target.requires' / (unit + '.automount')).is_symlink())
+                    self.assertFalse((normal / 'local-fs.target.wants' / (unit + '.mount')).is_symlink())
 
     def test_duplicate_shared_disk_is_prepared_once(self):
         with patch.object(storage, 'prepare') as prepare:

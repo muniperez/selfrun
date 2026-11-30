@@ -79,6 +79,27 @@ public sealed class EnvironmentComposeCommandsTests
     }
 
     [Theory]
+    [InlineData("/var/lib/selfrun/customer-storage/123456", "systemd-1")]
+    [InlineData("/", "/dev/sda1")]
+    [InlineData("/var/lib/selfrun/customer-storage/123456", "/dev/other")]
+    [InlineData("", "")]
+    public async Task SuccessfulMountCommandWithoutExactVolumeStopsServices(string target, string source)
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [], ["123456"]),
+            new Dictionary<string, string>
+            {
+                ["EXPECTED_MOUNT_PATH"] = target,
+                ["EXPECTED_DEVICE"] = source
+            });
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("sudo:mount -a", trace);
+        Assert.DoesNotContain("docker:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Theory]
     [InlineData("stream")]
     [InlineData("array")]
     [InlineData("orphan")]
@@ -252,8 +273,8 @@ public sealed class EnvironmentComposeCommandsTests
                 findmnt() {
                   printf 'findmnt:%s\n' "$*" >> "$TRACE_PATH"
                   case " $* " in
-                    *" TARGET "*) printf '%s\n' "${EXPECTED_MOUNT_PATH:-/var/lib/selfrun/customer-storage/123456}" ;;
-                    *" SOURCE "*) printf '%s\n' "${EXPECTED_DEVICE:-/dev/disk/by-id/scsi-0HC_Volume_123456}" ;;
+                    *" TARGET "*) printf '%s\n' "${EXPECTED_MOUNT_PATH-/var/lib/selfrun/customer-storage/123456}" ;;
+                    *" SOURCE "*) printf '%s\n' "${EXPECTED_DEVICE-/dev/disk/by-id/scsi-0HC_Volume_123456}" ;;
                     *) return 1 ;;
                   esac
                 }
