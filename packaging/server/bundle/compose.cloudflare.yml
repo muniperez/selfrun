@@ -1,0 +1,16 @@
+# Selected only for explicit managed DNS; the token never enters the environment.
+services:
+  api:
+    environment: &cloudflare-environment
+      Cloudflare__ZoneId: ${SELFRUN_CLOUDFLARE_ZONE_ID:?set the managed DNS zone ID}
+      Cloudflare__ApiTokenFile: /run/secrets/cloudflare-api-token
+    secrets:
+      - cloudflare-api-token
+  worker:
+    environment: *cloudflare-environment
+    secrets:
+      - cloudflare-api-token
+
+secrets:
+  cloudflare-api-token:
+    file: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/cloudflare-api-token

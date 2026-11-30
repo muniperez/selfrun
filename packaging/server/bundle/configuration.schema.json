@@ -12,6 +12,19 @@
     "apiHostname": { "$ref": "#/$defs/hostname" },
     "consoleHostname": { "$ref": "#/$defs/hostname" },
     "manageDnsRecords": { "type": "boolean", "default": false },
+    "cloudflare": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["zoneId", "apiTokenFile"],
+      "properties": {
+        "zoneId": { "type": "string", "minLength": 32, "maxLength": 32, "pattern": "^[a-fA-F0-9]{32}$" },
+        "apiTokenFile": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "Absolute protected operator token file path, never a token value."
+        }
+      }
+    },
     "emailRecovery": {
       "type": "object",
       "additionalProperties": false,
@@ -97,6 +110,9 @@
       }
     }
   },
+  "if": { "required": ["manageDnsRecords"], "properties": { "manageDnsRecords": { "const": true } } },
+  "then": { "required": ["cloudflare"] },
+  "else": { "not": { "required": ["cloudflare"] } },
   "$defs": {
     "httpsOrigin": {
       "type": "string",

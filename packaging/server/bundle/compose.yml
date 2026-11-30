@@ -10,6 +10,7 @@ x-shared-environment: &shared-environment
   ManagedDomains__Suffix: ${APP_DOMAIN:?set APP_DOMAIN}
   ManagedDomains__ReservedHostnames__0: ${API_HOSTNAME:?set API_HOSTNAME}
   ManagedDomains__ReservedHostnames__1: ${CONSOLE_HOSTNAME:?set CONSOLE_HOSTNAME}
+  # The installer selects compose.cloudflare.yml for explicit managed DNS credentials.
   ManagedDomains__ManageDnsRecords: ${MANAGE_DNS_RECORDS:-false}
   OpenBao__Address: https://openbao:8200
   OpenBao__MountPath: selfrun-apps

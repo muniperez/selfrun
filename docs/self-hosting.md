@@ -135,7 +135,8 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `CONSOLE_URL` | Public HTTPS dashboard origin. It is also used for CORS, the exact-origin CSRF check and Kratos return URLs. |
 | `API_HOSTNAME`, `CONSOLE_HOSTNAME` | The Caddy site hostnames for the API and dashboard. These are also reserved from app routing. |
 | `APP_DOMAIN` | The managed application domain suffix. |
-| `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. |
+| `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. Explicit installer opt-in requires the [protected Cloudflare configuration](server-installer.md#optional-managed-application-dns). |
+| `SELFRUN_CLOUDFLARE_ZONE_ID` | Set by the installer only for managed DNS; `compose.cloudflare.yml` shares the zone and mounted token file with API and worker. Never put a token in the environment. |
 | `SELFRUN_SOURCE_URL` | Optional. The public source link shown in the dashboard. |
 | `SELFRUN_GOOGLE_OIDC_ENABLED` | Defaults to `false`; the installer derives it only from explicit `googleOidc.enabled`. Shared API/Kratos switch, not a qualification assertion. |
 | `SELFRUN_EMAIL_RECOVERY_ENABLED` | Unset by default; set to `true` only when the verified installer selects `compose.email-recovery.yml` for an explicit first-install `emailRecovery.enabled` opt-in. Basic password installs need no SMTP configuration. |
@@ -162,6 +163,10 @@ independent random values:
 
 - `postgres-admin-password`, `app-db-password`, `kratos-db-password`
 - `secret-encryption-key`
+- `cloudflare-api-token`: only for explicit managed DNS, imported from the
+  protected operator `cloudflare.apiTokenFile` input. The verified Cloudflare
+  overlay mounts this file read-only into API and worker; basic installs need
+  neither the file nor the overlay.
 - `kratos.env`: credentials only. See `secrets.env.example`. The `DSN`
   password must match `kratos-db-password`, URL-encoded. Explicit Google opt-in
   also imports the single fixed Google provider JSON here, and explicit

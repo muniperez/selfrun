@@ -129,7 +129,7 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(release.ReleaseError, "canonical"):
                     release.validate_manifest(manifest, TAG)
 
-    def test_current_payload_packages_email_recovery_in_signed_inventory_without_new_images(self):
+    def test_current_payload_packages_optional_credentials_in_signed_inventory_without_new_images(self):
         root = Path(__file__).resolve().parents[2]
         config = root / "packaging/server/release.json"
         selected = release.read_json(config)
@@ -142,7 +142,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(manifest, release.verify_assets(self.output, tag))
         with tarfile.open(self.output / manifest["bundle"]["name"]) as archive:
             for name in ("compose.email-recovery.yml", "identity.recovery.schema.json",
-                         "email-recovery.smtp.example.json", "server_install.py"):
+                         "email-recovery.smtp.example.json", "compose.cloudflare.yml", "server_install.py"):
                 data = archive.extractfile(name).read()
                 self.assertEqual((payload / name).read_bytes(), data)
                 self.assertEqual(release.sha256(data), manifest["files"][name])
