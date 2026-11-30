@@ -70,9 +70,14 @@ internal static class EnvironmentComposeCommands
             var mountPath = $"/var/lib/selfrun/customer-storage/{id}";
             var devicePath = $"/dev/disk/by-id/scsi-0HC_Volume_{id}";
             var quotedMountPath = Quote(mountPath);
-            return $"test \"$(findmnt --noheadings --output TARGET --mountpoint {quotedMountPath})\" = {quotedMountPath} && " +
-                $"test \"$(readlink -f \"$(findmnt --noheadings --output SOURCE --mountpoint {quotedMountPath})\")\" = " +
-                $"\"$(readlink -f {Quote(devicePath)})\"";
+            // Uniq removes overmounted entries, including the protective systemd automount.
+            var query = $"--uniq --target {quotedMountPath}";
+            return $"test \"$(findmnt --noheadings --output TARGET {query})\" = {quotedMountPath} && " +
+                $"test \"$(findmnt --noheadings --output FSTYPE {query})\" = ext4 && " +
+                $"storage_source=\"$(findmnt --noheadings --output SOURCE {query})\" && " +
+                "storage_source=\"$(readlink -f \"$storage_source\")\" && " +
+                $"storage_device=\"$(readlink -f {Quote(devicePath)})\" && " +
+                "test -n \"$storage_device\" && test \"$storage_source\" = \"$storage_device\"";
         });
 
         return "sudo mount -a && " + string.Join(" && ", checks) + " && ";

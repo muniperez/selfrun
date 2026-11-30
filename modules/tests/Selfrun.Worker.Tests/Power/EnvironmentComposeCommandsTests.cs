@@ -82,6 +82,9 @@ public sealed class EnvironmentComposeCommandsTests
     [InlineData("/var/lib/selfrun/customer-storage/123456", "systemd-1")]
     [InlineData("/", "/dev/sda1")]
     [InlineData("/var/lib/selfrun/customer-storage/123456", "/dev/other")]
+    [InlineData("/var/lib/selfrun/customer-storage/123456", "")]
+    [InlineData("/var/lib/selfrun/customer-storage/123456", "/dev/sdb\n/dev/sdb")]
+    [InlineData("/var/lib/selfrun/customer-storage", "/dev/disk/by-id/scsi-0HC_Volume_123456")]
     [InlineData("", "")]
     public async Task SuccessfulMountCommandWithoutExactVolumeStopsServices(string target, string source)
     {
@@ -95,6 +98,55 @@ public sealed class EnvironmentComposeCommandsTests
 
         Assert.NotEqual(0, result.ExitCode);
         Assert.Contains("sudo:mount -a", trace);
+        Assert.DoesNotContain("docker:", trace);
+        Assert.DoesNotContain("agent-start", trace);
+    }
+
+    [Theory]
+    [InlineData("ext4", "/dev/sdb", true)]
+    [InlineData("ext4", "/dev/other", false)]
+    [InlineData("autofs", "systemd-1", false)]
+    [InlineData("xfs", "/dev/sdb", false)]
+    public async Task VisibleFilesystemControlsStartupAboveAutomount(
+        string filesystem, string source, bool succeeds)
+    {
+        var directory = ServerHostKeyEnrollmentTests.CreateFixtureDirectory("compose-mountinfo-");
+        try
+        {
+            var mountinfo = Path.Combine(directory.FullName, "mountinfo");
+            const string target = "/var/lib/selfrun/customer-storage/123456";
+            await File.WriteAllTextAsync(mountinfo,
+                "10 1 0:1 / / rw - ext4 /dev/root rw\n" +
+                $"11 10 0:2 / {target} rw - autofs systemd-1 rw\n" +
+                $"12 11 8:16 / {target} rw - ext4 /dev/sdb rw\n" +
+                $"13 12 8:17 / {target} rw - {filesystem} {source} rw\n");
+
+            var (result, trace) = await ExecuteAsync(
+                EnvironmentComposeCommands.StartServices("demo", [], ["123456"]),
+                new Dictionary<string, string> { ["MOUNTINFO"] = mountinfo });
+
+            Assert.True(succeeds == (result.ExitCode == 0), result.StandardError + "\n" + trace);
+            Assert.Equal(succeeds, trace.Contains("docker:", StringComparison.Ordinal));
+            Assert.Equal(succeeds, trace.Contains("agent-start", StringComparison.Ordinal));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("autofs")]
+    [InlineData("xfs")]
+    [InlineData("")]
+    [InlineData("ext4\next4")]
+    public async Task MissingOrUnexpectedFilesystemStopsServices(string filesystem)
+    {
+        var (result, trace) = await ExecuteAsync(
+            EnvironmentComposeCommands.StartServices("demo", [], ["123456"]),
+            new Dictionary<string, string> { ["EXPECTED_FSTYPE"] = filesystem });
+
+        Assert.NotEqual(0, result.ExitCode);
         Assert.DoesNotContain("docker:", trace);
         Assert.DoesNotContain("agent-start", trace);
     }
@@ -272,13 +324,24 @@ public sealed class EnvironmentComposeCommandsTests
                 }
                 findmnt() {
                   printf 'findmnt:%s\n' "$*" >> "$TRACE_PATH"
+                  if [ -n "${MOUNTINFO:-}" ]; then
+                    command findmnt --tab-file "$MOUNTINFO" "$@"
+                    return $?
+                  fi
                   case " $* " in
                     *" TARGET "*) printf '%s\n' "${EXPECTED_MOUNT_PATH-/var/lib/selfrun/customer-storage/123456}" ;;
                     *" SOURCE "*) printf '%s\n' "${EXPECTED_DEVICE-/dev/disk/by-id/scsi-0HC_Volume_123456}" ;;
+                    *" FSTYPE "*) printf '%s\n' "${EXPECTED_FSTYPE-ext4}" ;;
                     *) return 1 ;;
                   esac
                 }
-                readlink() { printf '%s\n' "$2"; }
+                readlink() {
+                  case "$2" in
+                    /dev/disk/by-id/scsi-0HC_Volume_123456) printf '/dev/sdb\n' ;;
+                    "") return 1 ;;
+                    *) printf '%s\n' "$2" ;;
+                  esac
+                }
                 curl() {
                   url="${@: -1}"
                   printf 'curl:%s\n' "$url" >> "$TRACE_PATH"

@@ -45,7 +45,9 @@ is missing), rather than exposing a writable root-disk fallback to Docker's ordi
 restart policy. The automount itself remains required at boot: failure to establish
 that protective mount must not allow services to start. Wake still attaches volumes
 only after host enrollment, then explicitly
-mounts and verifies the exact target and provider device before starting services.
+mounts and verifies the visible ext4 filesystem at the exact target and provider
+device before starting services. Mount verification searches stacked mounts from
+the top: an underlying automount or matching hidden device is not sufficient.
 Do not replace this with `nofail` alone or disable the automount.
 
 A successful storage deployment migrates matching legacy `ext4 defaults 0 2` entries

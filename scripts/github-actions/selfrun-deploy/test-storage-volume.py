@@ -74,6 +74,44 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unexpected device'):
             self.prepare()
 
+    def test_malformed_mounted_source_is_not_treated_as_unmounted(self):
+        self.mounted = True
+        for source in ('', self.device + '\n' + self.device):
+            with self.subTest(source=source):
+                self.source = source
+                with self.assertRaisesRegex(ValueError, 'Malformed'):
+                    self.prepare()
+        self.assertFalse(any(c[0] in ('mount', 'resize2fs') for c in self.calls))
+        self.assertFalse((self.root / '901/data').exists())
+
+    def test_visible_stacked_mount_is_verified_with_real_findmnt(self):
+        self.prepare()
+        sentinel = self.root / '901/data/upload.txt'
+        sentinel.write_text('customer data')
+        target = self.root / '901'
+        mountinfo = Path(self.temp.name) / 'mountinfo'
+        for filesystem, source in (('ext4', self.device), ('ext4', '/dev/other'),
+                                   ('autofs', 'systemd-1'), ('xfs', self.device)):
+            with self.subTest(filesystem=filesystem, source=source):
+                mountinfo.write_text(
+                    '10 1 0:1 / / rw - ext4 /dev/root rw\n'
+                    f'11 10 0:2 / {target} rw - autofs systemd-1 rw\n'
+                    f'12 11 8:16 / {target} rw - ext4 {self.device} rw\n'
+                    f'13 12 8:17 / {target} rw - {filesystem} {source} rw\n')
+                def command(*args):
+                    if args[0] == 'findmnt':
+                        return storage.run('findmnt', '--tab-file', str(mountinfo), *args[1:])
+                    return self.command(*args)
+                if filesystem == 'ext4' and source == self.device:
+                    storage.prepare(self.mount, root=self.root, fstab=self.fstab, command=command,
+                                    wait=lambda _: None, block_device=lambda _: True)
+                else:
+                    with self.assertRaises(ValueError):
+                        storage.prepare(self.mount, root=self.root, fstab=self.fstab, command=command,
+                                        wait=lambda _: None, block_device=lambda _: True)
+                self.assertEqual(sentinel.read_text(), 'customer data')
+        self.assertEqual(sum(c[0] == 'mount' for c in self.calls), 1)
+
     def test_dormant_automount_must_resolve_to_expected_device_before_redeploy(self):
         self.prepare()
         sentinel = self.root / '901/data/upload.txt'

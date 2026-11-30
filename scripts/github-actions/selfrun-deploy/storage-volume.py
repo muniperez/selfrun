@@ -74,6 +74,18 @@ def is_block_device(device):
         return False
 
 
+def mounted_filesystem(target, command):
+    # Uniq removes overmounted entries, including the protective systemd automount.
+    query = ('--uniq', '--mountpoint', str(target))
+    try:
+        source = command('findmnt', '--noheadings', '--output', 'SOURCE', *query)
+    except subprocess.CalledProcessError:
+        return '', ''
+    if not source or '\n' in source:
+        raise ValueError('Malformed storage mount')
+    return source, command('findmnt', '--noheadings', '--output', 'FSTYPE', *query)
+
+
 def prepare(mount, root=ROOT, fstab=Path('/etc/fstab'), command=run, wait=time.sleep, block_device=is_block_device):
     volume_id = str(mount['volume_id'])
     if not re.fullmatch(r'[1-9][0-9]*', volume_id):
@@ -95,24 +107,22 @@ def prepare(mount, root=ROOT, fstab=Path('/etc/fstab'), command=run, wait=time.s
     uuid = command('blkid', '-s', 'UUID', '-o', 'value', str(device))
     if not re.fullmatch(r'[0-9a-fA-F-]{36}', uuid):
         raise ValueError('Invalid filesystem UUID')
-    try:
-        source = command('findmnt', '--noheadings', '--output', 'SOURCE', '--mountpoint', str(target))
-    except subprocess.CalledProcessError:
-        source = ''
-    if source == 'systemd-1' and command('findmnt', '--noheadings', '--output', 'FSTYPE',
-                                        '--mountpoint', str(target)) == 'autofs':
+    source, filesystem = mounted_filesystem(target, command)
+    if source == 'systemd-1' and filesystem == 'autofs':
         # A dormant automount is only a guard, not proof the ext4 device is mounted.
         next(target.iterdir(), None)
-        source = command('findmnt', '--noheadings', '--output', 'SOURCE', '--mountpoint', str(target))
+        source, filesystem = mounted_filesystem(target, command)
+        if not source:
+            raise ValueError('Storage path is mounted from an unexpected device')
     if source:
-        if os.path.realpath(source) != os.path.realpath(device):
+        if filesystem != 'ext4' or os.path.realpath(source) != os.path.realpath(device):
             raise ValueError('Storage path is mounted from an unexpected device')
     else:
         if any(target.iterdir()):
             raise ValueError('Refusing to hide existing files beneath a storage mount')
         command('mount', '-t', 'ext4', str(device), str(target))
-        source = command('findmnt', '--noheadings', '--output', 'SOURCE', '--mountpoint', str(target))
-        if os.path.realpath(source) != os.path.realpath(device):
+        source, filesystem = mounted_filesystem(target, command)
+        if filesystem != 'ext4' or os.path.realpath(source) != os.path.realpath(device):
             raise ValueError('Storage mount verification failed')
     command('resize2fs', str(device))
     marker = target / '.selfrun-storage.json'
