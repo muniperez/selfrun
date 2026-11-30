@@ -9,6 +9,7 @@ using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
 
 namespace Selfrun.Api.Services;
@@ -65,7 +66,11 @@ public sealed class EnvironmentSleepPolicyService(
         var operations = await db.EnvironmentPowerOperations.AsNoTracking()
             .Where(x => x.EnvironmentId == environmentId)
             .ToListAsync(ct);
-        var operation = operations.OrderByDescending(x => x.CreatedAt)
+        var operation = operations.OrderByDescending(x => x.Kind == "wake" &&
+                x.Status is EnvironmentPowerOperationStatuses.Queued or
+                    EnvironmentPowerOperationStatuses.Running or EnvironmentPowerOperationStatuses.Cancelling)
+            .ThenByDescending(x => x.UpdatedAt)
+            .ThenByDescending(x => x.CreatedAt)
             .ThenByDescending(x => x.Id, StringComparer.Ordinal).FirstOrDefault();
         if (state == EnvironmentPowerStates.Awake &&
             settings?.KeepAwakeUntil is { } keepAwakeUntil &&
@@ -379,6 +384,7 @@ public sealed class EnvironmentSleepPolicyService(
             throw new EnvironmentSleepException("environment_wake_failed", "The environment is not in a state that can be woken.");
 
         var snapshotExists = await db.EnvironmentSnapshots.AnyAsync(x => x.EnvironmentId == env.Id &&
+            x.OrganizationId == currentEnvironment.OrganizationId &&
             x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct);
         if (!snapshotExists)
             throw new EnvironmentSleepException("snapshot_failed", "The current environment snapshot is unavailable.");
@@ -387,8 +393,121 @@ public sealed class EnvironmentSleepPolicyService(
             throw new EnvironmentSleepException("environment_power_busy",
                 "A power operation is already in progress for this environment.");
 
+        if (settings.PowerState == EnvironmentPowerStates.WakeFailed &&
+            await RequeueCommittedWakeAsync(currentEnvironment, settings, actor, ct) is { } retry)
+            return retry;
+
         return AddOperation(env, "wake", actor);
     }
+
+    private async Task<EnvironmentPowerOperation?> RequeueCommittedWakeAsync(
+        SelfrunApp env, EnvironmentSleepSettings settings, ActorIdentity actor, CancellationToken ct)
+    {
+        var snapshot = await db.EnvironmentSnapshots.SingleAsync(x =>
+            x.EnvironmentId == env.Id && x.OrganizationId == env.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct);
+        ImageBuildTargetSnapshotLineage? lineage;
+        try
+        {
+            lineage = ImageBuildTargetSnapshotLineageJson.Read(snapshot.PlacementJson);
+        }
+        catch (JsonException)
+        {
+            throw UnsafeCommittedWake();
+        }
+        var history = (await db.EnvironmentPowerOperations.Where(x =>
+            x.EnvironmentId == env.Id && x.OrganizationId == env.OrganizationId && x.Kind == "wake")
+            .ToListAsync(ct)).Where(x => (x.RestoreDispatchedAt ?? x.CreatedAt) >= snapshot.CreatedAt).ToList();
+        var committed = history.Where(x => x.Status == EnvironmentPowerOperationStatuses.Failed &&
+            x.Step is "start_services" or "publish_dns" or "finish" &&
+            x.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged &&
+            !string.IsNullOrWhiteSpace(x.RestoreProviderServerId)).ToList();
+        if (committed.Count == 0 &&
+            lineage?.RestoredServerInstanceId is null && lineage?.RestoredProviderServerId is null)
+        {
+            if (await db.ServerInstances.AnyAsync(x => x.AppId == env.Id &&
+                x.OrganizationId == env.OrganizationId && x.Status == "active", ct))
+                throw UnsafeCommittedWake();
+            return null;
+        }
+        if (committed.Count != 1 || lineage is not { Version: 1, PendingRestore: null } ||
+            string.IsNullOrWhiteSpace(lineage.RestoredServerInstanceId) ||
+            string.IsNullOrWhiteSpace(lineage.RestoredProviderServerId))
+            throw UnsafeCommittedWake();
+
+        var operation = committed[0];
+        var now = timeProvider.GetUtcNow();
+        var registrations = await db.ServerInstances.AsNoTracking().Where(x =>
+            x.AppId == env.Id && x.OrganizationId == env.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
+        var runtimes = await db.RuntimeServers.AsNoTracking().Where(x =>
+            x.AppId == env.Id && x.OrganizationId == env.OrganizationId).ToListAsync(ct);
+        if (registrations.Count != 1 || runtimes.Count != 1)
+            throw UnsafeCommittedWake();
+        var registration = registrations[0];
+        var runtime = runtimes[0];
+        if (operation.RestoreProviderServerId != lineage.RestoredProviderServerId ||
+            operation.OwnershipToken is not null || operation.LeaseExpiresAt > now ||
+            registration.Id != lineage.RestoredServerInstanceId ||
+            registration.ProviderServerId != lineage.RestoredProviderServerId ||
+            registration.Status != "active" || registration.BootstrapStatus != "ready" ||
+            string.IsNullOrWhiteSpace(registration.HostKeyFingerprint) ||
+            registration.HostKeyVerifiedAt is null || registration.HostKeyEnrollmentSecret is not null ||
+            registration.ProviderAccountId != snapshot.ProviderAccountId ||
+            !string.Equals(registration.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+            registration.Region != snapshot.Region || registration.Sku != snapshot.Sku ||
+            runtime.ProviderServerId != registration.ProviderServerId ||
+            runtime.ProviderAccountId != snapshot.ProviderAccountId ||
+            !string.Equals(runtime.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+            !await db.ProviderAccounts.AnyAsync(x =>
+                x.Id == snapshot.ProviderAccountId && x.OrganizationId == env.OrganizationId, ct) ||
+            history.Any(x => x.Id != operation.Id &&
+                (x.RestoreProviderServerId is not null ||
+                 x.RestoreDispatchState is EnvironmentRestoreDispatchStates.Dispatching or
+                     EnvironmentRestoreDispatchStates.Ambiguous or EnvironmentRestoreDispatchStates.Acknowledged)))
+            throw UnsafeCommittedWake();
+
+        if (operation.DeploymentId is { } deploymentId)
+        {
+            var deployment = await db.Deployments.SingleOrDefaultAsync(x =>
+                x.Id == deploymentId && x.AppId == env.Id && x.OrganizationId == env.OrganizationId, ct);
+            if (deployment is null || deployment.OwnershipToken is not null ||
+                deployment.Status is not (DeploymentStatus.Failed or DeploymentStatus.Canceled))
+                throw UnsafeCommittedWake();
+        }
+
+        db.AuditEvents.Add(new AuditEvent
+        {
+            Id = ids.NewId("audit"), OrganizationId = env.OrganizationId, AppId = env.Id,
+            Actor = AuditEventService.ActorFor(actor), Action = "environment.wake_retried",
+            Details = JsonSerializer.Serialize(new
+            {
+                operationId = operation.Id, operation.Step, operation.ErrorCode, operation.DeploymentId,
+                operation.Trigger, operation.ActorJson
+            }),
+            CreatedAt = now
+        });
+        // Re-run the existing exact snapshot/provider/volume ownership checks, without a new create or enrollment.
+        operation.Step = "restore_pending";
+        operation.Status = EnvironmentPowerOperationStatuses.Queued;
+        operation.OwnershipToken = null;
+        operation.LeaseExpiresAt = null;
+        operation.CompletedAt = null;
+        operation.ErrorCode = null;
+        operation.ErrorMessage = null;
+        operation.RestoreReconcileAfter = null;
+        operation.DeploymentId = null;
+        operation.Trigger = actor.IsApiKey ? "manual_cli" : "manual_dashboard";
+        operation.ActorJson = JsonSerializer.Serialize(new { actor.UserId, actor.ApiKeyId, actor.OrganizationId });
+        operation.UpdatedAt = now;
+        settings.LastErrorCode = null;
+        settings.LastErrorMessage = null;
+        return operation;
+    }
+
+    private static EnvironmentSleepException UnsafeCommittedWake() =>
+        new("environment_wake_failed",
+            "The failed wake cannot be safely resumed from the current acknowledged placement.");
 
     public async Task EnsureWakeForDeploymentAsync(
         SelfrunApp env, ActorIdentity actor, string deploymentId, CancellationToken ct)

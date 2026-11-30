@@ -917,6 +917,250 @@ public sealed class EnvironmentPowerProcessorTests
     }
 
     [Fact]
+    public async Task ManualWakeRetryResumesOriginalCommittedOperationBehindFailedRestoreOnlyRetry()
+    {
+        await using var fixture = await CreateFailedCommittedWakeAsync();
+        await EnqueueWakeAsync(fixture, "later-restore-only");
+        var later = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "later-restore-only");
+        later.Status = EnvironmentPowerOperationStatuses.Failed;
+        later.Step = "restore_server";
+        later.ErrorCode = "environment_restore_failed";
+        (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation"))
+            .LeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await fixture.Db.SaveChangesAsync();
+
+        var serverBefore = await fixture.Db.ServerInstances.AsNoTracking()
+            .SingleAsync(x => x.Status == "active");
+        var operation = await RequestWakeRetryAsync(fixture);
+        Assert.Equal("wake-operation", operation!.Id);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Null(operation.ErrorCode);
+        Assert.Null(operation.ErrorMessage);
+        Assert.Null(operation.CompletedAt);
+        Assert.Null(operation.OwnershipToken);
+        Assert.Null(operation.LeaseExpiresAt);
+        var response = await CreateWakePolicy(fixture.Db).BuildResponseAsync(operation.EnvironmentId, default);
+        Assert.Equal(operation.Id, response.Operation!.Id);
+        Assert.Null(response.LastError);
+
+        fixture.Ssh.FailServiceStart = false;
+        var eventsBeforeRetry = fixture.Events.Count;
+        var probe = new FakeHostKeyProbe(fixture.Provider, () => Assert.Fail("Retry must not reenroll SSH trust."));
+        Assert.True(await CreateWakeProcessor(fixture, hostKeyProbe: probe).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var completed = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, completed.Status);
+        Assert.Equal(2, completed.AttemptCount);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.DoesNotContain("attach_volume", fixture.Events.Skip(eventsBeforeRetry));
+        Assert.Equal("restored-server", (await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
+        var serverAfter = await fixture.Db.ServerInstances.SingleAsync(x => x.Status == "active");
+        Assert.Equal(serverBefore.Id, serverAfter.Id);
+        Assert.Equal(serverBefore.HostKeyFingerprint, serverAfter.HostKeyFingerprint);
+        Assert.Equal(serverBefore.HostKeyVerifiedAt, serverAfter.HostKeyVerifiedAt);
+        Assert.Null(serverAfter.HostKeyEnrollmentSecret);
+        Assert.Equal("wake-operation",
+            (await CreateWakePolicy(fixture.Db).BuildResponseAsync(operation.EnvironmentId, default)).Operation!.Id);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == later.Id)).Status);
+        Assert.Single(await fixture.Db.AuditEvents.Where(x => x.Action == "environment.wake_retried").ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CommittedWakeRetryDetachesFailedDeploymentWithoutRevivingIt(bool newDeployment)
+    {
+        await using var fixture = await CreateFailedCommittedWakeAsync();
+        var app = await fixture.Db.Apps.SingleAsync();
+        var old = new Deployment
+        {
+            Id = "failed-deployment", AppId = app.Id, OrganizationId = app.OrganizationId,
+            Status = DeploymentStatus.Failed, CompletedAt = DateTimeOffset.UtcNow
+        };
+        fixture.Db.Deployments.Add(old);
+        var original = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        original.DeploymentId = old.Id;
+        original.Trigger = "deployment";
+        if (newDeployment)
+            fixture.Db.Deployments.Add(new Deployment
+            {
+                Id = "new-deployment", AppId = app.Id, OrganizationId = app.OrganizationId,
+                Status = DeploymentStatus.WaitingForBuild
+            });
+        await fixture.Db.SaveChangesAsync();
+
+        var retry = await RequestWakeRetryAsync(fixture, newDeployment ? "new-deployment" : null);
+        Assert.Equal(original.Id, retry!.Id);
+        Assert.Equal(newDeployment ? "new-deployment" : null, retry.DeploymentId);
+        fixture.Ssh.FailServiceStart = false;
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == original.Id)).Status);
+        Assert.Equal(DeploymentStatus.Failed, (await fixture.Db.Deployments.SingleAsync(x => x.Id == old.Id)).Status);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Theory]
+    [InlineData("registration")]
+    [InlineData("runtime")]
+    [InlineData("pin")]
+    [InlineData("provider-account")]
+    [InlineData("pending-operation")]
+    [InlineData("acknowledgement")]
+    [InlineData("ambiguous-operation")]
+    [InlineData("duplicate-acknowledgement")]
+    [InlineData("snapshot")]
+    [InlineData("missing-lineage")]
+    [InlineData("owned-deployment")]
+    public async Task CommittedWakeRetryRejectsContradictoryAdmissionLineage(string conflict)
+    {
+        await using var fixture = await CreateFailedCommittedWakeAsync();
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Status == EnvironmentSnapshotStatuses.Current);
+        var placement = JsonNode.Parse(snapshot.PlacementJson)!.AsObject();
+        var lineage = placement["buildTarget"]!.AsObject();
+        var original = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        switch (conflict)
+        {
+            case "registration":
+                lineage["restoredServerInstanceId"] = "other-registration";
+                break;
+            case "runtime":
+                (await fixture.Db.RuntimeServers.SingleAsync()).ProviderServerId = "other-server";
+                break;
+            case "pin":
+                (await fixture.Db.ServerInstances.SingleAsync(x => x.Status == "active")).HostKeyFingerprint = null;
+                break;
+            case "provider-account":
+                (await fixture.Db.ServerInstances.SingleAsync(x => x.Status == "active")).ProviderAccountId = null;
+                break;
+            case "pending-operation":
+                lineage["pendingRestore"] = new JsonObject
+                {
+                    ["wakeOperationId"] = original.Id, ["snapshotId"] = snapshot.Id,
+                    ["serverInstanceId"] = lineage["restoredServerInstanceId"]!.GetValue<string>()
+                };
+                break;
+            case "acknowledgement":
+                original.RestoreProviderServerId = "other-server";
+                break;
+            case "ambiguous-operation":
+            case "duplicate-acknowledgement":
+                await EnqueueWakeAsync(fixture, "contradictory-operation");
+                var other = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "contradictory-operation");
+                other.Status = EnvironmentPowerOperationStatuses.Failed;
+                other.Step = "start_services";
+                other.RestoreDispatchState = conflict == "ambiguous-operation"
+                    ? EnvironmentRestoreDispatchStates.Ambiguous : EnvironmentRestoreDispatchStates.Acknowledged;
+                other.RestoreProviderServerId = "restored-server";
+                break;
+            case "snapshot":
+                snapshot.CreatedAt = original.CreatedAt.AddMinutes(1);
+                break;
+            case "missing-lineage":
+                placement.Remove("buildTarget");
+                break;
+            case "owned-deployment":
+                fixture.Db.Deployments.Add(new Deployment
+                {
+                    Id = "owned-deployment", AppId = original.EnvironmentId, OrganizationId = original.OrganizationId,
+                    Status = DeploymentStatus.Failed, OwnershipToken = "still-owned"
+                });
+                original.DeploymentId = "owned-deployment";
+                break;
+        }
+        snapshot.PlacementJson = placement.ToJsonString();
+        await fixture.Db.SaveChangesAsync();
+        var count = await fixture.Db.EnvironmentPowerOperations.CountAsync();
+
+        await Assert.ThrowsAsync<EnvironmentSleepException>(() => RequestWakeRetryAsync(fixture));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(count, await fixture.Db.EnvironmentPowerOperations.CountAsync());
+        Assert.All(await fixture.Db.EnvironmentPowerOperations.Where(x => x.Kind == "wake").ToListAsync(),
+            x => Assert.Equal(EnvironmentPowerOperationStatuses.Failed, x.Status));
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    private static async Task<Fixture> CreateFailedCommittedWakeAsync()
+    {
+        var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: true, durableStorage: true);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        fixture.Ssh.FailServiceStart = true;
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("start_services", operation.Step);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
+        Assert.Equal("restored-server", operation.RestoreProviderServerId);
+        return fixture;
+    }
+
+    [Theory]
+    [InlineData("provider-identity")]
+    [InlineData("source")]
+    [InlineData("source-platform")]
+    [InlineData("snapshot-image")]
+    public async Task CommittedWakeRetryRevalidatesOwnershipBeforeServices(string conflict)
+    {
+        await using var fixture = await CreateFailedCommittedWakeAsync();
+        var snapshot = await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Status == EnvironmentSnapshotStatuses.Current);
+        var placement = JsonNode.Parse(snapshot.PlacementJson)!.AsObject();
+        switch (conflict)
+        {
+            case "provider-identity":
+                fixture.Provider.RestoreLabels = new Dictionary<string, string>
+                {
+                    ["selfrun-restore-operation"] = "another-operation"
+                };
+                break;
+            case "source":
+                placement["buildTarget"]!["snapshotSourceProviderServerId"] = "another-source";
+                break;
+            case "source-platform":
+                var source = await fixture.Db.ServerInstances.SingleAsync(x => x.Status == ServerInstance.RetiredStatus);
+                source.BuildPlatformObservedAt = source.BuildPlatformObservedAt!.Value.AddMinutes(1);
+                break;
+            case "snapshot-image":
+                snapshot.ProviderImageId = "another-image";
+                break;
+        }
+        snapshot.PlacementJson = placement.ToJsonString();
+        await fixture.Db.SaveChangesAsync();
+        var retry = await RequestWakeRetryAsync(fixture);
+        Assert.Equal("wake-operation", retry!.Id);
+        var eventsBefore = fixture.Events.Count;
+        var pinBefore = (await fixture.Db.ServerInstances.AsNoTracking().SingleAsync(x => x.Status == "active"))
+            .HostKeyFingerprint;
+        fixture.Ssh.FailServiceStart = false;
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.NotEqual(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == retry.Id)).Status);
+        Assert.DoesNotContain("start_services", fixture.Events.Skip(eventsBefore));
+        Assert.DoesNotContain("attach_volume", fixture.Events.Skip(eventsBefore));
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(pinBefore, (await fixture.Db.ServerInstances.SingleAsync(x => x.Status == "active")).HostKeyFingerprint);
+    }
+
+    private static async Task<EnvironmentPowerOperation?> RequestWakeRetryAsync(Fixture fixture, string? deploymentId = null)
+    {
+        var app = await fixture.Db.Apps.SingleAsync();
+        var actor = new ActorIdentity("api_key", null, "retry-key", app.OrganizationId, new HashSet<string>());
+        return await CreatePreparations(fixture.Db).LockedAsync(app.Id, async () =>
+        {
+            var policy = CreateWakePolicy(fixture.Db);
+            if (deploymentId is null)
+                return await policy.RequestWakeAsync(app, actor, null, default);
+            await policy.EnsureWakeForDeploymentAsync(app, actor, deploymentId, default);
+            return fixture.Db.EnvironmentPowerOperations.Local.Single(x =>
+                x.Kind == "wake" && x.Status == EnvironmentPowerOperationStatuses.Queued);
+        }, default);
+    }
+
+    [Fact]
     public async Task WakeDoesNotPublishDnsWhenCurrentServiceHealthCheckFails()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
@@ -2248,7 +2492,7 @@ public sealed class EnvironmentPowerProcessorTests
         public string ServerId { get; set; } = "provider-server";
         public string? RestoreOperationId { get; private set; }
         public int RestoreCreateCount { get; private set; }
-        private IReadOnlyDictionary<string, string>? RestoreLabels { get; set; }
+        public IReadOnlyDictionary<string, string>? RestoreLabels { get; set; }
         private IReadOnlyList<string>? RestoreTags { get; set; }
         public string ServerIp { get; set; } = "203.0.113.20";
         public string? ServerStatusIpOverride { get; set; }
