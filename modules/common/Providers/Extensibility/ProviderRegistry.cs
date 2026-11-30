@@ -257,7 +257,9 @@ public static class BuiltInProviderDescriptors
             SupportsCloudInit: true,
             SupportsDurableVolumes: true,
             SupportsVolumeResize: true,
-            SupportsSnapshots: false,
+            // Temporary unpublished staging validation only (refs #410), not release qualification.
+            // Automatic managed DNS and full product live-flow validation remain incomplete.
+            SupportsSnapshots: true,
             SupportsPrivateNetworks: true,
             SupportsPublicIpv4: true,
             SupportsPublicIpv6: true,

@@ -341,6 +341,8 @@ Each provider needs fake-HTTP tests in `modules/tests/Selfrun.Worker.Tests/Provi
 
 Set `SupportsSnapshots = true` only for providers that pass the snapshot checks, and `SupportsRetainedAddresses = true` only for providers that also pass the retained-address checks. A provider with snapshots but no qualified retained addresses supports sleep in `dynamic` mode only.
 
+**Temporary staging-only exception (refs #410):** the unpublished local staging candidate enables only Hetzner's `SupportsSnapshots` after dynamic and retained provider-layer cycles passed on `f1674cc` ([evidence](https://github.com/muniperez/selfrun/issues/410#issuecomment-7267525710)). This enables staging validation, not release qualification; automatic managed DNS and full product live flows remain unverified. Do not publish this enablement as release-qualified until the remaining checks pass.
+
 ## Data model
 
 Names may follow repository conventions. Responsibilities must stay separate.
