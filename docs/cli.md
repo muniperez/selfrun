@@ -600,8 +600,12 @@ A deployment number is only unique within its organization, so the CLI always se
 
 `status` checks the current status of a deployment. Use `--watch` (or `-w`) to follow an ongoing deployment until completion. Deployment tracking automatically tolerates transient network disconnections and sleep/wake cycles, reconnecting when the network becomes available. Add `--diagnostics` to also print the internal deployment ID when correlating with support or server logs; ordinary output shows only the number.
 
-`apps inspect` prints the latest deployment and the active service inventory,
-including public/private state, port, runtime state, and assigned domains.
+`apps inspect <app> --environment <name>` prints the selected environment's sleep
+policy (idle timeout and HTTP traffic activity), power state, address mode,
+retained address, and snapshot time in UTC, along with the latest deployment and
+active service inventory (public/private state, port, runtime state, and assigned
+domains). Disabled policies and absent addresses or snapshots are explicit;
+older servers that do not report sleep settings show them as unavailable.
 `apps list` also shows application and environment deletion status and any stored
 safe deletion error. When deletion blocks `apps inspect`, its error includes the
 stored recovery guidance (when available). Follow that guidance to import or

@@ -207,6 +207,110 @@ public sealed class CliSleepingEnvironmentTests
         Assert.Equal(0, fixture.Handler.PowerPollCount);
     }
 
+    [Fact]
+    public async Task Apps_inspect_shows_sleep_details_for_the_selected_environment()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.IncludeProduction = true;
+        fixture.Handler.AddressMode = "retained";
+        fixture.Handler.Ipv4 = "203.0.113.20";
+        fixture.Handler.IncludeRetainedAddress = true;
+        fixture.Handler.SnapshotCreatedAt = new DateTimeOffset(2026, 11, 28, 20, 15, 0, TimeSpan.FromHours(2));
+        fixture.Handler.HttpTrafficIsActivity = false;
+
+        var exitCode = await fixture.Cli.RunAsync(
+            ["apps", "inspect", "application_demo", "--environment", "staging"], default);
+
+        Assert.True(exitCode == CliExitCodes.Success, fixture.Console.Output + fixture.Console.Errors);
+        Assert.Contains("Environment: staging (environment_staging)", fixture.Console.Output);
+        Assert.Contains("Sleep policy: after 120 minutes idle; HTTP traffic activity: off", fixture.Console.Output);
+        Assert.Contains("Power state: asleep", fixture.Console.Output);
+        Assert.Contains("Address mode: retained", fixture.Console.Output);
+        Assert.Contains("Retained address: 203.0.113.20 (assigned)", fixture.Console.Output);
+        Assert.Contains("Snapshot time: 2026-11-28 18:15 UTC", fixture.Console.Output);
+        Assert.Equal(1, fixture.Handler.PowerPollCount);
+    }
+
+    [Theory]
+    [InlineData("dynamic")]
+    [InlineData("retained")]
+    public async Task Apps_inspect_shows_disabled_policy_and_no_unallocated_address_or_snapshot(string addressMode)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.SleepAfterMinutes = null;
+        fixture.Handler.ListState = "awake";
+        fixture.Handler.AddressMode = addressMode;
+
+        var exitCode = await fixture.Cli.RunAsync(
+            ["apps", "inspect", "demo", "--environment", "staging"], default);
+
+        Assert.True(exitCode == CliExitCodes.Success, fixture.Console.Output + fixture.Console.Errors);
+        Assert.Contains("Sleep policy: disabled; HTTP traffic activity: on", fixture.Console.Output);
+        Assert.Contains("Power state: awake", fixture.Console.Output);
+        Assert.Contains($"Address mode: {addressMode}", fixture.Console.Output);
+        Assert.Contains("Retained address: none", fixture.Console.Output);
+        Assert.Contains("Snapshot time: none", fixture.Console.Output);
+        Assert.DoesNotContain("203.0.113.", fixture.Console.Output);
+    }
+
+    [Fact]
+    public async Task Apps_inspect_keeps_working_with_an_api_without_sleep_support()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.IncludeSleepSummary = false;
+
+        var exitCode = await fixture.Cli.RunAsync(["apps", "inspect", "demo"], default);
+
+        Assert.True(exitCode == CliExitCodes.Success, fixture.Console.Output + fixture.Console.Errors);
+        Assert.Contains("Sleep policy: unavailable", fixture.Console.Output);
+        Assert.Contains("Power state: unavailable", fixture.Console.Output);
+        Assert.Contains("Address mode: unavailable", fixture.Console.Output);
+        Assert.Contains("Retained address: none", fixture.Console.Output);
+        Assert.Contains("Snapshot time: none", fixture.Console.Output);
+        Assert.Equal(0, fixture.Handler.PowerPollCount);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task Apps_inspect_does_not_hide_sleep_detail_authorization_errors(HttpStatusCode status)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.SleepReadError = status;
+
+        var exitCode = await fixture.Cli.RunAsync(["apps", "inspect", "demo"], default);
+
+        Assert.Equal(CliExitCodes.AuthError, exitCode);
+        Assert.DoesNotContain("Sleep policy:", fixture.Console.Output);
+        Assert.Contains("Auth error:", fixture.Console.Errors);
+    }
+
+    [Fact]
+    public async Task Apps_inspect_rejects_sleep_details_from_another_environment()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.SleepEnvironmentId = "environment_production";
+
+        var exitCode = await fixture.Cli.RunAsync(["apps", "inspect", "demo"], default);
+
+        Assert.Equal(CliExitCodes.ValidationError, exitCode);
+        Assert.Contains("does not belong to this application", fixture.Console.Errors);
+        Assert.DoesNotContain("Sleep policy:", fixture.Console.Output);
+    }
+
+    [Fact]
+    public async Task Apps_inspect_still_requires_a_selector_for_multiple_environments()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.IncludeProduction = true;
+
+        var exitCode = await fixture.Cli.RunAsync(["apps", "inspect", "demo"], default);
+
+        Assert.Equal(CliExitCodes.ValidationError, exitCode);
+        Assert.Contains("Choose an environment with --environment", fixture.Console.Errors);
+        Assert.Equal(0, fixture.Handler.PowerPollCount);
+    }
+
     private sealed class Fixture(DirectoryInfo directory, string config, Handler handler, TestConsole console, CliApplication cli) : IAsyncDisposable
     {
         public string Config { get; } = config;
@@ -216,7 +320,7 @@ public sealed class CliSleepingEnvironmentTests
 
         public static async Task<Fixture> CreateAsync()
         {
-            var directory = Directory.CreateTempSubdirectory("sleeping-environment-");
+            var directory = Directory.CreateDirectory(Path.Combine(".local", "artifacts", $"sleeping-environment-{Guid.NewGuid():N}"));
             var config = Path.Combine(directory.FullName, "selfrun.yml");
             await File.WriteAllTextAsync(config, "app: demo\nappId: application_demo\ndatabase: sqlite\nservices:\n  web:\n    image: example/web:latest\n    port: 8080\n    public: true\n    path: /\n    healthPath: /health\n");
             var handler = new Handler();
@@ -265,6 +369,13 @@ public sealed class CliSleepingEnvironmentTests
         public string Ipv4 { get; set; } = "203.0.113.10";
         public string? PreviousIpv4 { get; set; }
         public string ListState { get; set; } = "asleep";
+        public bool IncludeProduction { get; set; }
+        public bool IncludeRetainedAddress { get; set; }
+        public int? SleepAfterMinutes { get; set; } = 120;
+        public bool HttpTrafficIsActivity { get; set; } = true;
+        public DateTimeOffset? SnapshotCreatedAt { get; set; }
+        public HttpStatusCode? SleepReadError { get; set; }
+        public string SleepEnvironmentId { get; set; } = "environment_staging";
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -274,16 +385,13 @@ public sealed class CliSleepingEnvironmentTests
             {
                 response = CliApiFixtures.Me("org");
             }
+            else if (path == "/api/apps")
+            {
+                response = new[] { Application() };
+            }
             else if (path == "/api/apps/application_demo")
             {
-                response = new
-                {
-                    id = "application_demo",
-                    organizationId = "org",
-                    name = "Demo",
-                    slug = "demo",
-                    environments = new[] { EnvironmentSummary("environment_staging", "staging", IncludeSleepSummary) }
-                };
+                response = Application();
             }
             else if (path == "/api/environments/environment_staging" && request.Method == HttpMethod.Get)
             {
@@ -296,6 +404,7 @@ public sealed class CliSleepingEnvironmentTests
                     slug = "staging",
                     plan = "p0",
                     database = "sqlite",
+                    environmentName = "staging",
                     branches = Array.Empty<object>(),
                     domains = Array.Empty<object>(),
                     sshAccess = _sshAccess
@@ -311,6 +420,8 @@ public sealed class CliSleepingEnvironmentTests
             else if (path == "/api/apps/application_demo/environments/environment_staging" && request.Method == HttpMethod.Get)
             {
                 _powerPollCount++;
+                if (SleepReadError is { } status)
+                    return Json(status, new { error = new { code = "forbidden", message = "Access denied." } });
                 if (FailPowerOperation)
                     return Json(HttpStatusCode.OK, EnvironmentSleepResponse("sleep_failed", error: new { code = "snapshot_failed", message = "snapshot creation failed" }));
                 if (CancelPowerOperation)
@@ -364,6 +475,10 @@ public sealed class CliSleepingEnvironmentTests
                     }
                 };
             }
+            else if (path == "/api/domains/services" && request.Method == HttpMethod.Get)
+            {
+                response = Array.Empty<object>();
+            }
             else
             {
                 throw new InvalidOperationException(request.Method + " " + path);
@@ -388,12 +503,12 @@ public sealed class CliSleepingEnvironmentTests
                 : null;
             return new
             {
-                id = "environment_staging",
+                id = SleepEnvironmentId,
                 applicationId = "application_demo",
                 name = "staging",
                 sleep = new
                 {
-                    policy = new { sleepAfterMinutes = 120, httpTrafficIsActivity = true, revision = 5 },
+                    policy = new { sleepAfterMinutes = SleepAfterMinutes, httpTrafficIsActivity = HttpTrafficIsActivity, revision = 5 },
                     state,
                     stateChangedAt = _sleepTime,
                     lastActivityAt = _sleepTime,
@@ -403,10 +518,12 @@ public sealed class CliSleepingEnvironmentTests
                     eligible = true,
                     ineligibleReason = (string?)null,
                     addressMode = AddressMode,
-                    retainedAddress = retainedAddress
+                    retainedAddress = retainedAddress || IncludeRetainedAddress
                         ? new { ipv4 = Ipv4, state = "assigned", previousIpv4 = PreviousIpv4 }
                         : null,
-                    snapshot = (object?)null,
+                    snapshot = SnapshotCreatedAt is { } createdAt
+                        ? new { createdAt, sizeGb = 9, pendingPurge = false }
+                        : null,
                     operation,
                     lastError = error
                 },
@@ -416,6 +533,17 @@ public sealed class CliSleepingEnvironmentTests
 
         private static object Operation(string kind, string status, string step) =>
             new { id = "operation-1", kind, status, step, trigger = "manual_cli" };
+
+        private object Application() => new
+        {
+            id = "application_demo",
+            organizationId = "org",
+            name = "Demo",
+            slug = "demo",
+            environments = IncludeProduction
+                ? new[] { EnvironmentSummary("environment_production", "production", IncludeSleepSummary), EnvironmentSummary("environment_staging", "staging", IncludeSleepSummary) }
+                : new[] { EnvironmentSummary("environment_staging", "staging", IncludeSleepSummary) }
+        };
 
         private static object EnvironmentSummary(string id, string name, bool includeSleep) =>
             includeSleep
