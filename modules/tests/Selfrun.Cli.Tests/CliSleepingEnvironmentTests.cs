@@ -128,6 +128,25 @@ public sealed class CliSleepingEnvironmentTests
         Assert.Equal(3, fixture.Handler.PowerPollCount);
     }
 
+    [Theory]
+    [InlineData("failed")]
+    [InlineData("cancelled")]
+    [InlineData("completed")]
+    [InlineData(null)]
+    public async Task WakeRetryIgnoresStaleTerminalStateUntilRequestedOperationFails(string? priorStatus)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.StaleWakeRetry = true;
+        fixture.Handler.PriorOperationStatus = priorStatus;
+        var exitCode = await fixture.Cli.RunAsync(
+            ["environments", "wake", "staging", "--config", fixture.Config], default);
+
+        Assert.Equal(CliExitCodes.DeploymentFailed, exitCode);
+        Assert.Equal(4, fixture.Handler.PowerPollCount);
+        Assert.Contains("environment_restore_failed", fixture.Console.Errors);
+        Assert.DoesNotContain("environment_health_check_failed", fixture.Console.Errors);
+    }
+
     [Fact]
     public async Task Failed_sleep_reports_api_error_and_returns_deployment_failure()
     {
@@ -364,6 +383,8 @@ public sealed class CliSleepingEnvironmentTests
         public int PowerPollCount => _powerPollCount;
         public bool FailPowerOperation { get; set; }
         public bool CancelPowerOperation { get; set; }
+        public bool StaleWakeRetry { get; set; }
+        public string? PriorOperationStatus { get; set; } = "failed";
         public bool IncludeSleepSummary { get; set; } = true;
         public string AddressMode { get; set; } = "dynamic";
         public string Ipv4 { get; set; } = "203.0.113.10";
@@ -422,8 +443,19 @@ public sealed class CliSleepingEnvironmentTests
                 _powerPollCount++;
                 if (SleepReadError is { } status)
                     return Json(status, new { error = new { code = "forbidden", message = "Access denied." } });
+                if (StaleWakeRetry)
+                    return Json(HttpStatusCode.OK, EnvironmentSleepResponse(
+                        _powerPollCount <= 2 && PriorOperationStatus == "completed" ? "awake" : "wake_failed",
+                        operationStatus: _powerPollCount <= 2 ? PriorOperationStatus : _powerPollCount == 3 ? "queued" : "failed",
+                        operationId: _powerPollCount <= 2 ? "previous-operation" : "operation-1",
+                        error: new
+                        {
+                            code = _powerPollCount < 4 ? "environment_health_check_failed" : "environment_restore_failed",
+                            message = _powerPollCount < 4 ? "old service health failure" : "current restore failure"
+                        }));
                 if (FailPowerOperation)
-                    return Json(HttpStatusCode.OK, EnvironmentSleepResponse("sleep_failed", error: new { code = "snapshot_failed", message = "snapshot creation failed" }));
+                    return Json(HttpStatusCode.OK, EnvironmentSleepResponse("sleep_failed", operationStatus: "failed",
+                        error: new { code = "snapshot_failed", message = "snapshot creation failed" }));
                 if (CancelPowerOperation)
                     return Json(HttpStatusCode.OK, EnvironmentSleepResponse("awake", operationStatus: "cancelled"));
 
@@ -491,13 +523,14 @@ public sealed class CliSleepingEnvironmentTests
             string state,
             bool retainedAddress = false,
             object? error = null,
-            string? operationStatus = null)
+            string? operationStatus = null,
+            string operationId = "operation-1")
         {
             var isPolling = _powerPollCount > 0;
             if (isPolling && state == "sleeping" && _powerPollCount > 2)
                 state = "asleep";
             var operation = operationStatus is not null
-                ? Operation(_powerKind ?? "sleep", operationStatus, "completed")
+                ? new { id = operationId, kind = _powerKind ?? "sleep", status = operationStatus, step = "completed", trigger = "manual_cli" }
                 : isPolling && state is "sleeping" or "waking"
                 ? Operation(_powerKind ?? "sleep", "running", _powerKind == "wake" ? "restore_server" : _powerPollCount == 1 ? "stop_services" : "create_snapshot")
                 : null;

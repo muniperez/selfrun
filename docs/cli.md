@@ -812,6 +812,8 @@ progress by default; `--no-wait` returns the queued operation ID. Wake accepts
 `--keep-awake <duration>` from 30 minutes to 24 hours. An operation failure
 prints its API error code and exits non-zero. Deploying to a sleeping environment
 requests a wake automatically; the CLI says when it is asleep or already waking.
+Wake retries may resume the original acknowledged operation. Polling follows the
+requested operation, ignoring stale terminal state from an earlier attempt.
 
 Sleep-enabled environments derive their address mode from their hostnames:
 `dynamic` means Selfrun-managed hostnames follow the server's address after

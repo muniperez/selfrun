@@ -243,22 +243,23 @@ public sealed partial class CliApplication
     {
         var targetState = action == "sleep" ? "asleep" : "awake";
         var lastStep = operation.Step;
+        var observedOperation = false;
         while (true)
         {
             var current = await GetApplicationEnvironmentForSleepAsync(applicationId, environment.Id, ct);
             var sleep = current.Sleep
                 ?? throw new CliCommandException(CliExitCodes.NetworkOrApiUnavailable, "The Selfrun API did not return this environment's sleep state.");
             var currentOperation = sleep.Operation;
-            if (currentOperation is not null && currentOperation.Id == operation.Id && currentOperation.Step != lastStep)
+            var matchesOperation = currentOperation?.Id == operation.Id;
+            observedOperation |= matchesOperation;
+            if (matchesOperation && currentOperation!.Step != lastStep)
             {
                 lastStep = currentOperation.Step;
                 WritePowerProgress(action, lastStep);
             }
 
-            var operationCancelled = currentOperation?.Status is "cancelled" or "canceled";
-            if (sleep.State is "sleep_failed" or "wake_failed" ||
-                currentOperation?.Status == "failed" ||
-                operationCancelled)
+            var operationCancelled = matchesOperation && currentOperation?.Status is ("cancelled" or "canceled");
+            if (matchesOperation && (currentOperation?.Status == "failed" || operationCancelled))
             {
                 var error = sleep.LastError;
                 return WriteEnvironmentPowerFailure(
@@ -267,13 +268,13 @@ public sealed partial class CliApplication
                     error?.Message ?? $"The {action} operation did not complete.");
             }
 
-            if (sleep.State == targetState &&
-                (currentOperation is null || currentOperation.Status is "succeeded" or "completed"))
+            if (observedOperation && sleep.State == targetState &&
+                (currentOperation is null || matchesOperation && currentOperation.Status is ("succeeded" or "completed")))
             {
                 _console.WriteLine($"Environment '{environment.Name}' is {targetState}.");
                 return CliExitCodes.Success;
             }
-            if (currentOperation is null || currentOperation.Id != operation.Id)
+            if (observedOperation && !matchesOperation)
             {
                 return WriteEnvironmentPowerFailure(
                     action,
