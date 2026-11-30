@@ -103,7 +103,7 @@ public sealed class DnsSetupStep : IPipelineStep
                         if (!_managedDomains.ManageDnsRecords)
                         {
                             await RecordEventAsync(context.DeploymentId, context.OwnershipToken, EventLevel.Info,
-                                $"Manual DNS: {ManualDnsInstructions(context, [hostname])} Waiting for propagation.", ct);
+                                $"Manual DNS: {await ManualDnsInstructionsAsync(context, [hostname], ct)} Waiting for propagation.", ct);
                         }
                     }
                 });
@@ -187,7 +187,7 @@ public sealed class DnsSetupStep : IPipelineStep
         catch (TimeoutException ex) when (!managed)
         {
             throw new PipelineStepException(PendingFailureCode,
-                $"DNS pending for {hostname}. {ManualDnsInstructions(context, managedHostnames)} " +
+                $"DNS pending for {hostname}. {await ManualDnsInstructionsAsync(context, managedHostnames, cancellationToken)} " +
                 "Wait for DNS propagation, then retry the deployment on the existing server; do not provision a replacement.", ex);
         }
 
@@ -236,11 +236,20 @@ public sealed class DnsSetupStep : IPipelineStep
         }, cancellationToken);
     }
 
-    private static string ManualDnsInstructions(PipelineStepContext context, IEnumerable<string> hostnames)
+    private async Task<string> ManualDnsInstructionsAsync(
+        PipelineStepContext context, IEnumerable<string> hostnames, CancellationToken cancellationToken)
     {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var sleepEnabled = await db.EnvironmentSleepSettings.AnyAsync(settings =>
+            settings.EnvironmentId == context.AppId && settings.SleepAfterMinutes != null &&
+            db.Apps.Any(app => app.Id == settings.EnvironmentId && app.OrganizationId == context.OrganizationId),
+            cancellationToken);
         var records = hostnames.Select(host =>
             $"A {host} -> {context.ServerIp}; " +
-            (string.IsNullOrWhiteSpace(context.ServerIpv6)
+            (sleepEnabled
+                ? $"remove any AAAA record for {host} (sleep-enabled environments are IPv4-only; IPv6 is not retained)"
+                : string.IsNullOrWhiteSpace(context.ServerIpv6)
                 ? $"remove any AAAA record for {host} (no public IPv6 address was reported)"
                 : $"if using IPv6, AAAA {host} -> {context.ServerIpv6}, otherwise remove its AAAA record"));
         return $"Set these records at your DNS provider: {string.Join("; ", records)}. Use the application server IP, not the control-plane IP.";

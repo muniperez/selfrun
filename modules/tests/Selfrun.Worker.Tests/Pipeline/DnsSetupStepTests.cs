@@ -509,9 +509,11 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("2001:db8::42")]
-    public async Task ManualDnsTimeout_NamesAllRequiredRecordsAndAllowsRetry(string? ipv6)
+    [InlineData(null, false)]
+    [InlineData("2001:db8::42", false)]
+    [InlineData(null, true)]
+    [InlineData("2001:db8::42", true)]
+    public async Task ManualDnsTimeout_NamesAllRequiredRecordsAndAllowsRetry(string? ipv6, bool sleepEnabled)
     {
         var suffix = Guid.NewGuid().ToString("N");
         var hostname = $"web.{suffix}.apps.example.test";
@@ -521,6 +523,7 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
         var ownershipToken = "owner-manual-" + suffix;
         var hostnames = new[] { hostname, "second." + hostname };
         await SeedDeploymentAsync(deploymentId, ownershipToken, organizationId, appId, hostnames);
+        await SeedSleepSettingsAsync(appId, sleepEnabled);
         var pending = true;
         var upserts = 0;
         var step = new DnsSetupStep(_harness.CreateScopeFactory(),
@@ -548,8 +551,18 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
         foreach (var host in context.Hostnames.Where(host => host.EndsWith(".apps.example.test")))
         {
             Assert.Contains($"A {host} -> 192.0.2.42", failure.Message);
-            Assert.Contains(ipv6 is null ? $"remove any AAAA record for {host}" : $"AAAA {host} -> {ipv6}", failure.Message);
+            Assert.Contains(sleepEnabled || ipv6 is null
+                ? $"remove any AAAA record for {host}"
+                : $"AAAA {host} -> {ipv6}", failure.Message);
         }
+        if (sleepEnabled)
+        {
+            Assert.Contains("IPv4-only", failure.Message);
+            Assert.DoesNotContain("if using IPv6", failure.Message);
+            if (ipv6 is not null)
+                Assert.DoesNotContain(ipv6, failure.Message);
+        }
+        Assert.Contains("Use the application server IP, not the control-plane IP", failure.Message);
         Assert.Contains("retry the deployment on the existing server", failure.Message);
         Assert.DoesNotContain("custom.example.test", failure.Message);
         Assert.Equal(0, upserts);
@@ -557,6 +570,56 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
         pending = false;
         await step.ExecuteAsync(context, default);
         Assert.Equal(0, upserts);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ManualDnsSuccess_UsesPersistedSleepPolicyForIpv6Guidance(bool sleepEnabled)
+    {
+        var suffix = Guid.NewGuid().ToString("N");
+        var hostname = $"web.{suffix}.apps.example.test";
+        var organizationId = "org-manual-" + suffix;
+        var appId = "app-manual-" + suffix;
+        var deploymentId = "dep-manual-" + suffix;
+        var ownershipToken = "owner-manual-" + suffix;
+        await SeedDeploymentAsync(deploymentId, ownershipToken, organizationId, appId, [hostname]);
+        await SeedSleepSettingsAsync(appId, sleepEnabled);
+        var step = new DnsSetupStep(_harness.CreateScopeFactory(),
+            new MockCloudflareDnsClient(
+                upsert: (_, _) => throw new InvalidOperationException("Manual DNS must not be changed")),
+            Options.Create(new DeploymentPipelineOptions()), TimeProvider.System,
+            managedDomains: Options.Create(new ManagedDomainOptions { Suffix = "apps.example.test", ManageDnsRecords = false }));
+        var context = new PipelineStepContext
+        {
+            DeploymentId = deploymentId, OwnershipToken = ownershipToken,
+            OrganizationId = organizationId, AppId = appId,
+            ServerIp = "192.0.2.42", ServerIpv6 = "2001:db8::/64",
+            DnsHostnamesResolved = true, Hostnames = [hostname]
+        };
+
+        await step.ExecuteAsync(context, default);
+
+        await using var db = _harness.CreateDbContext();
+        var message = await db.DeploymentEvents
+            .Where(x => x.DeploymentId == deploymentId && x.Message.StartsWith("Manual DNS:"))
+            .Select(x => x.Message).SingleAsync();
+        Assert.Contains($"A {hostname} -> 192.0.2.42", message);
+        Assert.Contains("Use the application server IP, not the control-plane IP", message);
+        if (sleepEnabled)
+        {
+            Assert.Contains($"remove any AAAA record for {hostname}", message);
+            Assert.Contains("IPv4-only", message);
+            Assert.DoesNotContain("if using IPv6", message);
+            Assert.DoesNotContain(context.ServerIpv6, message);
+        }
+        else
+        {
+            Assert.Contains($"if using IPv6, AAAA {hostname} -> {context.ServerIpv6}", message);
+        }
+        var binding = await db.Domains.SingleAsync(x => x.AppId == appId);
+        Assert.Equal(DomainBindingService.DnsVerified, binding.DnsStatus);
+        Assert.Equal(context.ServerIp, binding.TargetIp);
     }
 
     [Theory]
@@ -607,6 +670,19 @@ public sealed class DnsSetupStepTests : IClassFixture<WorkerSqliteTestHarness>
 
         Assert.Equal("provider_provision_failed", failure.FailureCode);
         Assert.True(upserted);
+    }
+
+    private async Task SeedSleepSettingsAsync(string appId, bool enabled)
+    {
+        await using var db = _harness.CreateDbContext();
+        db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+        {
+            EnvironmentId = appId,
+            SleepAfterMinutes = enabled ? 30 : null,
+            AddressMode = EnvironmentAddressModes.Retained,
+            StateChangedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
     }
 
     private async Task SeedDeploymentAsync(
