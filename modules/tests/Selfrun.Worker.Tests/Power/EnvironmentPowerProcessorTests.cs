@@ -27,7 +27,7 @@ using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Tests.Power;
 
-public sealed class EnvironmentPowerProcessorTests
+public sealed partial class EnvironmentPowerProcessorTests
 {
     [Fact]
     public async Task SleepsInSafeOrderAndKeepsOnlyTheNewCurrentSnapshot()
@@ -1979,12 +1979,23 @@ public sealed class EnvironmentPowerProcessorTests
 
     private static async Task<Fixture> CreateFixture(
         bool retainedAddress, bool priorSnapshot, string? sshReferences = null, bool durableStorage = false,
-        CloudProvider providerType = CloudProvider.Hetzner)
+        CloudProvider providerType = CloudProvider.Hetzner,
+        DbContextOptions<Selfrun.Common.Data.SelfrunDbContext>? postgresOptions = null,
+        string operationId = "sleep-operation", string priorSnapshotId = "old-operation",
+        TimeProvider? clock = null)
     {
+        clock ??= TimeProvider.System;
         var harness = new WorkerSqliteTestHarness();
         await harness.InitializeAsync();
         var (organization, app) = await harness.SeedOrgAndAppAsync("sleep");
-        var db = harness.CreateDbContext();
+        var db = postgresOptions is null
+            ? harness.CreateDbContext()
+            : new Selfrun.Common.Data.SelfrunDbContext(postgresOptions);
+        if (postgresOptions is not null)
+        {
+            db.Organizations.Add(organization);
+            db.Apps.Add(app);
+        }
         var now = DateTimeOffset.UtcNow;
         var accountId = "provider-account";
         var serverName = ManagedServerName.ForApp(organization.Slug, app.Slug);
@@ -2119,7 +2130,7 @@ public sealed class EnvironmentPowerProcessorTests
 
         db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
         {
-            Id = "sleep-operation",
+            Id = operationId,
             OrganizationId = organization.Id,
             EnvironmentId = app.Id,
             Kind = "sleep",
@@ -2132,7 +2143,7 @@ public sealed class EnvironmentPowerProcessorTests
         {
             db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
             {
-                Id = "old-operation",
+                Id = priorSnapshotId,
                 EnvironmentId = app.Id,
                 OrganizationId = organization.Id,
                 Provider = providerName,
@@ -2145,11 +2156,15 @@ public sealed class EnvironmentPowerProcessorTests
                 Status = EnvironmentSnapshotStatuses.Current,
                 CreatedAt = now.AddDays(-1)
             });
-            provider.AddSnapshot("old-image", "old-operation", organization.Id, app.Id, now.AddDays(-1));
+            provider.AddSnapshot("old-image", priorSnapshotId, organization.Id, app.Id, now.AddDays(-1));
         }
         await db.SaveChangesAsync();
 
-        var scopes = harness.CreateScopeFactory();
+        var scopes = harness.CreateScopeFactory(services =>
+        {
+            if (postgresOptions is not null)
+                services.AddScoped(_ => new Selfrun.Common.Data.SelfrunDbContext(postgresOptions));
+        });
         var dns = new FakeDns(provider.Events);
         var ssh = new FakeSsh(provider.Events);
         var processor = new EnvironmentPowerProcessor(
@@ -2167,9 +2182,9 @@ public sealed class EnvironmentPowerProcessorTests
                 SnapshotDeleteAttempts = 1
             }),
             scopes,
-            TimeProvider.System,
+            clock,
             NullLogger<EnvironmentPowerProcessor>.Instance,
-            MaintenanceParticipant.CreateLocal("worker-test", TimeProvider.System));
+            MaintenanceParticipant.CreateLocal("worker-test", clock));
         return new Fixture(harness, db, provider, dns, ssh, processor);
     }
 
@@ -2502,6 +2517,7 @@ public sealed class EnvironmentPowerProcessorTests
         public Func<Task>? BeforeRestoreCreate { get; set; }
         public ProviderRetainedAddress? RetainedAddress { get; set; }
         public Func<Task>? AfterSnapshotCreated { get; set; }
+        public Func<Task>? BeforeSnapshotDeleted { get; set; }
         public Func<Task>? BeforeRestoreCreation { get; set; }
         public Action? BeforeGetVolume { get; set; }
         public CreateServerRequest? LastRestoreRequest { get; private set; }
@@ -2619,11 +2635,12 @@ public sealed class EnvironmentPowerProcessorTests
                     snapshot.Labels.TryGetValue(label.Key, out var value) && value == label.Value))
                 .ToArray());
 
-        public Task DeleteSnapshotAsync(string snapshotId, CancellationToken ct)
+        public async Task DeleteSnapshotAsync(string snapshotId, CancellationToken ct)
         {
+            if (BeforeSnapshotDeleted is not null)
+                await BeforeSnapshotDeleted();
             Events.Add($"delete_snapshot:{snapshotId}");
             snapshots.Remove(snapshotId);
-            return Task.CompletedTask;
         }
 
         public async Task<ProviderServerInfo> CreateServerFromSnapshotAsync(

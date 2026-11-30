@@ -784,20 +784,28 @@ public sealed class EnvironmentPowerProcessor(
     {
         await EnsureOwnedAsync(operation, ct);
         db.ChangeTracker.Clear();
-        var current = await db.EnvironmentSnapshots.SingleOrDefaultAsync(x => x.Id == operation.Id, ct)
-            ?? throw new InvalidOperationException("Verified snapshot record is missing.");
-        if (current.Status is not (EnvironmentSnapshotStatuses.Current or EnvironmentSnapshotStatuses.Pending) ||
-            string.IsNullOrWhiteSpace(current.ProviderImageId))
-            throw new InvalidOperationException("A verified snapshot is required before replacing the current image.");
+        await using (var transaction = await db.Database.BeginTransactionAsync(ct))
+        {
+            _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+            await authority.EnsureCommitAuthorityAsync(db, ct);
+            var current = await db.EnvironmentSnapshots.SingleOrDefaultAsync(x => x.Id == operation.Id, ct)
+                ?? throw new InvalidOperationException("Verified snapshot record is missing.");
+            if (current.Status is not (EnvironmentSnapshotStatuses.Current or EnvironmentSnapshotStatuses.Pending) ||
+                string.IsNullOrWhiteSpace(current.ProviderImageId))
+                throw new InvalidOperationException("A verified snapshot is required before replacing the current image.");
 
-        var previous = await db.EnvironmentSnapshots.Where(x =>
-            x.EnvironmentId == operation.EnvironmentId &&
-            x.Status == EnvironmentSnapshotStatuses.Current &&
-            x.Id != operation.Id).ToListAsync(ct);
-        foreach (var old in previous)
-            old.Status = EnvironmentSnapshotStatuses.Superseded;
-        current.Status = EnvironmentSnapshotStatuses.Current;
-        await SaveOwnedAsync(operation, ct);
+            var previous = await db.EnvironmentSnapshots.Where(x =>
+                x.EnvironmentId == operation.EnvironmentId &&
+                x.Status == EnvironmentSnapshotStatuses.Current &&
+                x.Id != operation.Id).ToListAsync(ct);
+            foreach (var old in previous)
+                old.Status = EnvironmentSnapshotStatuses.Superseded;
+            // PostgreSQL checks the partial unique index per UPDATE, not at transaction commit.
+            await SaveOwnedAsync(operation, ct);
+            current.Status = EnvironmentSnapshotStatuses.Current;
+            await SaveOwnedAsync(operation, ct);
+            await transaction.CommitAsync(ct);
+        }
 
         var stale = await db.EnvironmentSnapshots.AsNoTracking().Where(x =>
                 x.EnvironmentId == operation.EnvironmentId &&
