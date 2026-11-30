@@ -59,3 +59,28 @@ in a browser to navigate the real shell by hand. The harness url query
   keyboard sweep + overflow measurement). Copy it to where `puppeteer` is
   installed (e.g. `/tmp/shoot.mjs`) before running; the retained source of
   truth stays here.
+
+## Sleep settings layout regression
+
+`sleep-layout.mjs` checks the real Settings page inside the dashboard shell at
+1440, 1280, 768, 640, 390 and 320px. It verifies the full-width environment detail
+row, usable panel width, room for timeout text and its native select arrow,
+paired/stacked custom fields, keyboard disclosure and disabled ineligible controls.
+Horizontal-overflow checks alone do not catch a narrow desktop table cell.
+
+With the fixture-enabled Vite server above running, use a local Puppeteer
+installation (not a dashboard dependency):
+
+```sh
+# From the repository root; install only if Puppeteer is not already available.
+git check-ignore .local/artifacts/browser-tools
+mkdir -p .local/artifacts/browser-tools
+PUPPETEER_SKIP_DOWNLOAD=1 npm --prefix .local/artifacts/browser-tools install --no-save puppeteer
+cp modules/dashboard/test-harness/sleep-layout.mjs .local/artifacts/browser-tools/
+CHROME_EXE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  node .local/artifacts/browser-tools/sleep-layout.mjs
+```
+
+Set `CHROME_EXE` for the installed browser on other platforms and optionally
+`HARNESS_URL` for another local port. Screenshots and measurements are written
+only to the git-ignored `.local/artifacts/sleep-layout/` directory.

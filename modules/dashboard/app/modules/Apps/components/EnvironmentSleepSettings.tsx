@@ -137,7 +137,7 @@ export function EnvironmentSleepSettings({
           </span>
         </label>
 
-        <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:items-end">
+        <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] items-end gap-2">
           <div className="grid min-w-0 gap-1">
             <Label htmlFor={`sleep-timeout-${environment.id}`}>Idle timeout</Label>
             <select

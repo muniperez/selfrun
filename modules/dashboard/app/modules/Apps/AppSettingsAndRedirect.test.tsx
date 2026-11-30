@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppLandingRedirect } from "./AppLandingRedirect";
@@ -205,6 +205,39 @@ describe("AppLandingRedirect & AppSettingsModule", () => {
     expect(screen.queryByRole("button", { name: "Save name" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add environment" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Delete" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Sleep settings" })[0]);
+    await waitFor(() => expect(getEnvironment).toHaveBeenCalledWith("appl_munipages", "app_prod"));
+    expect(await screen.findByText("You need environment-management access to change this policy.")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Sleep when idle" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save sleep settings" })).toBeDisabled();
+  });
+
+  it("discloses each environment's sleep policy in a full-width detail row", async () => {
+    vi.mocked(getApplication).mockResolvedValue(sampleApplication());
+    const router = createMemoryRouter([
+      { path: "/apps/:applicationId/settings", element: <AppSettingsModule /> },
+    ], { initialEntries: ["/apps/appl_munipages/settings"] });
+    render(<RouterProvider router={router} />);
+
+    const triggers = await screen.findAllByRole("button", { name: "Sleep settings" });
+    expect(triggers[0]).toHaveAttribute("aria-expanded", "false");
+    expect(getEnvironment).not.toHaveBeenCalled();
+    fireEvent.click(triggers[0]);
+
+    const policy = await screen.findByRole("group", { name: "Sleep policy for production" });
+    const detailCell = policy.closest("td")!;
+    expect(detailCell).toHaveAttribute("colspan", "7");
+    expect(detailCell).toHaveAttribute("data-label", "Sleep settings for production");
+    expect(detailCell.closest("tr")).toHaveAttribute("id", triggers[0].getAttribute("aria-controls"));
+    expect(triggers[0].closest("tr")?.nextElementSibling).toBe(detailCell.closest("tr"));
+    expect(triggers[0]).toHaveAttribute("aria-expanded", "true");
+    expect(triggers[1]).toHaveAttribute("aria-expanded", "false");
+    await waitFor(() => expect(within(policy).getByRole("switch", { name: "Sleep when idle" })).toBeEnabled());
+    expect(getEnvironment).toHaveBeenCalledWith("appl_munipages", "app_prod");
+
+    fireEvent.click(triggers[0]);
+    expect(screen.queryByRole("group", { name: "Sleep policy for production" })).not.toBeInTheDocument();
+    expect(triggers[0]).toHaveAttribute("aria-expanded", "false");
   });
 
   it("blocks configuration changes while application deletion is queued", async () => {
