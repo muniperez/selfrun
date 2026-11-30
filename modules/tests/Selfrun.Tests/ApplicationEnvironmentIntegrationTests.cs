@@ -193,6 +193,111 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
         Assert.NotEqual("healthy", listedProd.RuntimeObservation.State);
     }
 
+    [Theory]
+    [InlineData("healthy")]
+    [InlineData("unhealthy")]
+    [InlineData(null)]
+    public async Task RuntimeObservation_AsleepIsUnavailable_AndAwakeKeepsCachedHealth(string? health)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var org = await SeedOrgWithCatalogAsync("org_sleep_observation", now);
+        using var client = CreateAuthorizedClient(org.ApiKeyToken);
+        var create = await client.PostAsJsonAsync("/api/apps", new CreateApplicationRequest(
+            org.OrganizationId, "Sleep observation", "sleep-observation",
+            new CreateInitialEnvironmentRequest("production", "p0", "sqlite")));
+        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+        var application = (await create.Content.ReadFromJsonAsync<ApplicationResponse>())!;
+        var environment = Assert.Single(application.Environments);
+        var statusJson = JsonSerializer.Serialize(new
+        {
+            observedAt = now,
+            services = new[]
+            {
+                new { name = "web", state = "running", health },
+                new { name = "worker", state = "running", health }
+            }
+        });
+
+        if (health is not null)
+        {
+            await using var scope = _factory!.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.RuntimeServers.Add(new RuntimeServer
+            {
+                Id = "runtime_sleep",
+                OrganizationId = org.OrganizationId,
+                AppId = environment.Id,
+                Provider = "fixture",
+                CreatedAt = now,
+                UpdatedAt = now,
+                LastSeenAt = now
+            });
+            db.RuntimeStatusSnapshots.Add(new RuntimeStatusSnapshot
+            {
+                Id = "snapshot_sleep",
+                OrganizationId = org.OrganizationId,
+                AppId = environment.Id,
+                RuntimeServerId = "runtime_sleep",
+                StatusJson = statusJson,
+                ObservedAt = now,
+                ReceivedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var awake = await ReadObservationAsync();
+        Assert.Equal(health is null ? "unprovisioned" : health == "healthy" ? "healthy" : "degraded", awake.State);
+        Assert.Equal(health is not null, awake.Connected);
+        Assert.False(awake.Stale);
+        Assert.Equal(health is null ? 0 : 2, awake.TotalServices);
+        Assert.Equal(health == "healthy" ? 2 : 0, awake.HealthyServices);
+        Assert.Equal(health is null ? (DateTimeOffset?)null : now, awake.ObservedAt);
+        Assert.Equal(awake.ObservedAt, awake.LastSeenAt);
+
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = environment.Id,
+                PowerState = EnvironmentPowerStates.Asleep,
+                StateChangedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var asleep = await ReadObservationAsync();
+        Assert.Equal("unavailable", asleep.State);
+        Assert.False(asleep.Connected);
+        Assert.False(asleep.Stale);
+        Assert.Equal(0, asleep.TotalServices);
+        Assert.Equal(0, asleep.HealthyServices);
+        Assert.Equal(awake.ObservedAt, asleep.ObservedAt);
+        Assert.Equal(awake.LastSeenAt, asleep.LastSeenAt);
+
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var settings = await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == environment.Id);
+            settings.PowerState = EnvironmentPowerStates.Awake;
+            await db.SaveChangesAsync();
+            if (health is not null)
+                Assert.Equal(statusJson, (await db.RuntimeStatusSnapshots.SingleAsync()).StatusJson);
+        }
+
+        Assert.Equal(awake, await ReadObservationAsync());
+
+        async Task<EnvironmentRuntimeObservationResponse> ReadObservationAsync()
+        {
+            var detail = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(
+                $"/api/apps/{application.Id}/environments/{environment.Id}"))!;
+            var listed = Assert.Single((await client.GetFromJsonAsync<List<ApplicationResponse>>(
+                $"/api/apps?organizationId={org.OrganizationId}"))!);
+            Assert.Equal(detail.RuntimeObservation, Assert.Single(listed.Environments).RuntimeObservation);
+            return detail.RuntimeObservation;
+        }
+    }
+
     [Fact]
     public async Task ApplicationMetadataMutation_PreservesEnvironmentIdentityAndRejectsInvalidFields()
     {

@@ -934,9 +934,18 @@ public sealed class ApplicationsController : ControllerBase
             return result;
         }
 
-        var servers = await db.RuntimeServers.AsNoTracking()
-            .Where(x => envIds.Contains(x.AppId))
+        var runtimeRows = await (
+            from env in db.Apps.AsNoTracking()
+            where envIds.Contains(env.Id)
+            join settings in db.EnvironmentSleepSettings.AsNoTracking() on env.Id equals settings.EnvironmentId into sleepSettings
+            from settings in sleepSettings.DefaultIfEmpty()
+            join server in db.RuntimeServers.AsNoTracking() on env.Id equals server.AppId into runtimeServers
+            from server in runtimeServers.DefaultIfEmpty()
+            select new { env.Id, PowerState = settings == null ? null : settings.PowerState, Server = server })
             .ToListAsync(ct);
+        var asleepEnvIds = runtimeRows.Where(x => x.PowerState == EnvironmentPowerStates.Asleep)
+            .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+        var servers = runtimeRows.Where(x => x.Server is not null).Select(x => x.Server!).ToList();
         var serverIds = servers.Select(x => x.Id).ToArray();
         var snapshots = serverIds.Length == 0
             ? []
@@ -963,7 +972,7 @@ public sealed class ApplicationsController : ControllerBase
             if (!newestServers.TryGetValue(envId, out var server))
             {
                 result[envId] = new EnvironmentRuntimeObservationResponse(
-                    "unprovisioned",
+                    asleepEnvIds.Contains(envId) ? "unavailable" : "unprovisioned",
                     Connected: false,
                     Stale: false,
                     ObservedAt: null,
@@ -978,6 +987,19 @@ public sealed class ApplicationsController : ControllerBase
                 ? null
                 : JsonSerializer.Deserialize<StoredRuntimeStatus>(snapshot.StatusJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             var observedAt = stored?.ObservedAt ?? snapshot?.ObservedAt;
+            if (asleepEnvIds.Contains(envId))
+            {
+                result[envId] = new EnvironmentRuntimeObservationResponse(
+                    "unavailable",
+                    Connected: false,
+                    Stale: false,
+                    ObservedAt: observedAt,
+                    LastSeenAt: server.LastSeenAt,
+                    TotalServices: 0,
+                    HealthyServices: 0);
+                continue;
+            }
+
             var agentOnline = server.LastSeenAt is not null && server.LastSeenAt > now.Subtract(ObservationStaleThreshold);
             var observationFresh = observedAt is not null && observedAt > now.Subtract(ObservationStaleThreshold);
             var services = stored?.Services ?? [];

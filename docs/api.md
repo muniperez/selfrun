@@ -18,6 +18,10 @@ API routes and identity aliases. Clients and server must be updated together.
   `manualSleepReady` / `manualSleepIneligibleReason`. A retained-address
   environment can be eligible to enable its policy before its address has
   been reserved, while immediate sleep remains unavailable until it is ready.
+- An asleep environment's `runtimeObservation` is `unavailable`, with
+  `connected: false`, `stale: false` (intentional unavailability, not an aged
+  observation), and zero current service counts. Historical `observedAt` and
+  `lastSeenAt` timestamps remain available; stored observations are not deleted.
 - `/api/environments/{environmentId}` returns the runtime descriptor used by
   operational clients. Its telemetry, logs, storage and image actions use the
   same explicit environment identity. Plan and preview actions also target this
