@@ -72,6 +72,8 @@ exec /usr/bin/ssh-keygen "$@"
     public string CurrentBannerPath => RootPath(EnrollmentPath);
     public string CurrentConfigPath => RootPath(EnrollmentConfigPath);
     public string CurrentPublicKeyPath => RootPath("/etc/ssh/ssh_host_ed25519_key.pub");
+    public string CurrentPrivateKeyPath => RootPath("/etc/ssh/ssh_host_ed25519_key");
+    public string? PublicKeyBeforeEnrollment { get; private set; }
     public bool FailHostKeyGeneration { get; set; }
 
     public async Task<SshHostKeyObservation> BootFromCloudInitAsync(string userData)
@@ -85,6 +87,7 @@ exec /usr/bin/ssh-keygen "$@"
 
     public async Task<GuestExecutionResult> ExecuteCloudInitAsync(string userData)
     {
+        RunSshSetup(userData);
         var script = ExtractEnrollmentScript(userData);
         var command = ExtractEnrollmentCommand(userData);
         const string productionRoot = "ROOT = pathlib.Path(\"/\")";
@@ -112,6 +115,24 @@ exec /usr/bin/ssh-keygen "$@"
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
         return new GuestExecutionResult(process.ExitCode, await stdout, await stderr);
+    }
+
+    private void RunSshSetup(string userData)
+    {
+        // Model cc_ssh's default deletion/generation before the final-stage runcmd, using real keygen.
+        // Previously this fixture skipped that phase and hid snapshot-key replacement before authentication.
+        var deleteKeys = userData.Split('\n')
+            .FirstOrDefault(line => line.StartsWith("ssh_deletekeys:", StringComparison.Ordinal));
+        if (deleteKeys != "ssh_deletekeys: false")
+        {
+            foreach (var path in Directory.EnumerateFiles(RootPath("/etc/ssh"), "ssh_host_*key*"))
+                File.Delete(path);
+        }
+        if (!File.Exists(CurrentPrivateKeyPath))
+            RunProcess("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", CurrentPrivateKeyPath);
+        PublicKeyBeforeEnrollment = File.Exists(CurrentPublicKeyPath)
+            ? File.ReadAllText(CurrentPublicKeyPath)
+            : null;
     }
 
     public SshHostKeyObservation? ReadObservation()

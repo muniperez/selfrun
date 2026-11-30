@@ -807,6 +807,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         {
             "#cloud-config",
             "package_update: false",
+            // The SSH module runs before runcmd; enrollment must authenticate the snapshot key before rotating it.
+            "ssh_deletekeys: false",
             "users:",
             "  - default",
             "  - name: selfrun",
