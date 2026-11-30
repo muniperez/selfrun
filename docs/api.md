@@ -22,6 +22,10 @@ API routes and identity aliases. Clients and server must be updated together.
   `connected: false`, `stale: false` (intentional unavailability, not an aged
   observation), and zero current service counts. Historical `observedAt` and
   `lastSeenAt` timestamps remain available; stored observations are not deleted.
+- Deployment admission retains retired server registrations as history, not
+  current placement. Deploying an asleep environment queues one deployment-linked
+  wake; ambiguous current registrations or mismatched placement still reject
+  admission.
 - `/api/environments/{environmentId}` returns the runtime descriptor used by
   operational clients. Its telemetry, logs, storage and image actions use the
   same explicit environment identity. Plan and preview actions also target this

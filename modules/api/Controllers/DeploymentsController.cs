@@ -189,7 +189,9 @@ public sealed class DeploymentsController : ControllerBase
 
             if (desiredServices.Any(x => x.Storage is { Count: > 0 }))
             {
-                var servers = await db.ServerInstances.Where(x => x.AppId == appRecord.Id).ToListAsync(cancellationToken);
+                var servers = await db.ServerInstances
+                    .Where(x => x.AppId == appRecord.Id && x.Status != ServerInstance.RetiredStatus)
+                    .ToListAsync(cancellationToken);
                 if (servers.Count > 1 || servers.Any(x => x.OrganizationId != appRecord.OrganizationId))
                 { return EndpointResults.Conflict("storage_server_conflict", "Storage requires one verified app server."); }
                 var options = HttpContext.RequestServices.GetRequiredService<Microsoft.Extensions.Options.IOptions<ProviderPlanOptions>>().Value;

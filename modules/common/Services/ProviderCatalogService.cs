@@ -86,7 +86,12 @@ public sealed class ProviderCatalogService(SelfrunDbContext db, IIdGenerator ids
         await LockAccountAsync(db, app.OrganizationId, accountId, ct);
         var plan = await LockedPlanAsync(app.OrganizationId, app.PlanId, ct);
         await CheckCredentialsAsync(plan.ProviderAccount, ct);
-        var server = await db.ServerInstances.SingleOrDefaultAsync(x => x.AppId == app.Id, ct);
+        var servers = await db.ServerInstances
+            .Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus)
+            .Take(2).ToListAsync(ct);
+        if (servers.Count > 1)
+            throw new ProviderCatalogException("provider_binding_inconsistent", "The environment has multiple current server registrations.");
+        var server = servers.SingleOrDefault();
         if (server is null) EnsureEnabled(plan);
         else if (server.OrganizationId != app.OrganizationId || server.ProviderAccountId != plan.ProviderAccountId
             || (server.PlanId is not null && server.PlanId != plan.Id))
