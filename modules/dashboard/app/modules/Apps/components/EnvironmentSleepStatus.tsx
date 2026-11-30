@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -27,6 +27,24 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingOperation, setPendingOperation] = useState<NonNullable<EnvironmentSleep["operation"]> | null>(null);
   const [now, setNow] = useState(Date.now());
+  const refreshCallback = useRef(onRefresh);
+  const refreshInFlight = useRef<Promise<void> | null>(null);
+  const actionScope = useRef<symbol | null>(null);
+
+  useEffect(() => {
+    refreshCallback.current = onRefresh;
+  }, [onRefresh]);
+
+  const refresh = useCallback(async () => {
+    if (refreshInFlight.current) return refreshInFlight.current;
+    const request = refreshCallback.current();
+    refreshInFlight.current = request;
+    try {
+      await request;
+    } finally {
+      refreshInFlight.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (!sleep) return;
@@ -46,10 +64,15 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
   }, [pendingOperation, sleep?.operation?.id, sleep?.state, sleep?.keepAwakeUntil]);
 
   useEffect(() => {
+    actionScope.current = Symbol();
     setPendingOperation(null);
+    setBusy(false);
     setDialog(null);
     setError(null);
     setNotice(null);
+    return () => {
+      actionScope.current = null;
+    };
   }, [applicationId, environment.id]);
 
   const operation = sleep?.operation ?? pendingOperation;
@@ -59,13 +82,27 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
     : activeOperation
       ? operation.kind === "sleep" ? "sleeping" : "waking"
       : sleep?.state;
-  const shouldPoll = pendingOperation !== null || activeOperation || sleep?.state === "sleeping" || sleep?.state === "waking";
+  const shouldPoll = !busy && Boolean(pendingOperation || activeOperation || sleep?.state === "sleeping" || sleep?.state === "waking");
 
   useEffect(() => {
     if (!shouldPoll) return;
-    const timer = setTimeout(() => void onRefresh(), 3_000);
-    return () => clearTimeout(timer);
-  }, [onRefresh, shouldPoll, operation?.status, sleep?.state]);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        await refresh();
+      } catch {
+        // A transient refresh failure must not stop progress polling.
+      } finally {
+        if (!cancelled) timer = setTimeout(() => void poll(), 3_000);
+      }
+    }
+    timer = setTimeout(() => void poll(), 3_000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [applicationId, environment.id, refresh, shouldPoll]);
 
   if (!sleep) return null;
 
@@ -77,17 +114,21 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
   const manualSleepIneligibleReason = sleep.manualSleepIneligibleReason;
 
   async function runAction(action: "sleep" | "wake" | "keep-awake") {
+    const scope = actionScope.current;
+    const isCurrent = () => actionScope.current === scope;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       if (action === "sleep") {
         const result = await sleepEnvironment(applicationId, environment.id);
+        if (!isCurrent()) return;
         setPendingOperation(result.operation);
         setDialog(null);
         setNotice(`Sleep requested for ${applicationName} / ${environment.name}.`);
       } else {
         const result = await wakeEnvironment(applicationId, environment.id, 240);
+        if (!isCurrent()) return;
         if ("state" in result) {
           setNotice(`${environment.name} will stay awake for 4 hours.`);
         } else {
@@ -96,11 +137,12 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
         }
         setDialog(null);
       }
-      await onRefresh();
+      await refresh();
     } catch (actionError) {
-      setError(actionError instanceof Error ? actionError.message : "Unable to update the environment power state.");
+      if (isCurrent())
+        setError(actionError instanceof Error ? actionError.message : "Unable to update the environment power state.");
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }
 
