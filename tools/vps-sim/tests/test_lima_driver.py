@@ -11,6 +11,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -21,7 +23,7 @@ import lima_driver as driver
 import lima_seed
 import lima_smoke
 import lima_ssh_wrapper
-from hetzner import HetznerSimulator
+from hetzner import ApiError, HetznerSimulator
 from harness.components import RunContext
 from harness.runs import RunError
 
@@ -565,6 +567,84 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual(server["id"], simulator.get_server(server["id"])["server"]["id"])
         simulator.delete_server(server["id"])
         self.assertIsNone(simulator.driver.inspect(server["id"]))
+        run.close()
+
+    def test_emulator_reads_and_unrelated_servers_stay_responsive_while_a_vm_boots(self):
+        run = self.new()
+        self.runner.leases = {}
+        simulator = HetznerSimulator(driver.LimaVmDriver(run))
+        create = {"name": "first", "location": "fsn1", "server_type": "cax11", "image": 1002}
+        first = simulator.create_server(dict(create))
+        simulator.wait_for_creates(10)
+        first_id = first["server"]["id"]
+        first_ip = simulator.get_server(first_id)["server"]["public_net"]["ipv4"]["ip"]
+        booting, release = threading.Event(), threading.Event()
+        real_run = self.runner.run
+
+        def gated(argv, **kwargs):
+            if [str(arg) for arg in argv[1:2]] == ["start"]:
+                booting.set()
+                self.assertTrue(release.wait(10))
+            return real_run(argv, **kwargs)
+
+        self.runner.run = gated
+        second = simulator.create_server(dict(create, name="second"))
+        self.assertTrue(booting.wait(10))
+        ssh_before = sum(1 for args, _ in self.runner.calls if args[0] == "/usr/bin/ssh")
+
+        def within(function, seconds=5):
+            box = []
+            worker = threading.Thread(target=lambda: box.append(function()))
+            worker.start()
+            worker.join(seconds)
+            self.assertFalse(worker.is_alive(), "API read blocked behind the VM boot")
+            return box[0]
+
+        # The boot holds the run lock; reads take neither it nor the API lock across driver calls.
+        listed = {item["id"]: item for item in within(lambda: simulator.list_servers({}))["servers"]}
+        self.assertEqual(("running", first_ip), (listed[first_id]["status"],
+                                                 listed[first_id]["public_net"]["ipv4"]["ip"]))
+        self.assertEqual("initializing", listed[second["server"]["id"]]["status"])
+        self.assertEqual("running", within(lambda: simulator.get_server(first_id))["server"]["status"])
+        self.assertEqual("running", within(lambda: simulator.get_action(second["action"]["id"]))["action"]["status"])
+        self.assertEqual(vm_contract.VmInfo(second["server"]["id"], "initializing", None),
+                         within(lambda: simulator.driver.inspect(second["server"]["id"])))
+        self.assertIsNone(within(lambda: simulator.driver.inspect(99)))
+        # No SSH into the booting guest: only the running first VM was inspected.
+        booting_instance = "HostKeyAlias=lima-" + json.loads(next(
+            path for path in (run.home / ".s").glob("*/instance.json")
+            if json.loads(path.read_text())["server_id"] == second["server"]["id"]).read_text())["instance"]
+        self.assertFalse(any(booting_instance in args for args, _ in self.runner.calls[ssh_before:]))
+
+        # Mutations stay serialized: deleting the first VM waits for the boot, visibly `deleting`.
+        deleted = []
+        deleter = threading.Thread(target=lambda: deleted.append(simulator.delete_server(first_id)))
+        deleter.start()
+        for _ in range(100):
+            if within(lambda: simulator.get_server(first_id))["server"]["status"] == "deleting":
+                break
+            time.sleep(0.01)
+        self.assertEqual("deleting", simulator.get_server(first_id)["server"]["status"])
+        with self.assertRaises(ApiError) as locked:
+            simulator.server_action(first_id, "poweroff", None)
+        self.assertEqual(423, locked.exception.status)
+        self.assertTrue(deleter.is_alive())
+        release.set()
+        deleter.join(10)
+        simulator.wait_for_creates(10)
+        self.assertEqual("success", deleted[0]["action"]["status"])
+        self.assertEqual("success", simulator.get_action(second["action"]["id"])["action"]["status"])
+        self.assertEqual([second["server"]["id"]], [item["id"] for item in simulator.list_servers({})["servers"]])
+
+        # Without an in-process holder, a leftover journal is still an unresolved outcome.
+        marker = run.home / ".operation.json"
+        marker.write_text("{}")
+        marker.chmod(0o600)
+        with self.assertRaises(vm_contract.DriverError) as unresolved:
+            simulator.driver.inspect(second["server"]["id"])
+        self.assertTrue(unresolved.exception.outcome_unknown)
+        marker.unlink()
+        simulator.delete_server(second["server"]["id"])
         run.close()
 
     def test_emulator_sleep_and_wake_stop_snapshot_and_restore_on_the_retained_address(self):

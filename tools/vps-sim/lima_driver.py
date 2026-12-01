@@ -330,6 +330,9 @@ class LimaRun:
         info = home.lstat()
         self.identity = (info.st_dev, info.st_ino)
         self._thread_lock = threading.RLock()
+        # Depth of this process's hold on the run lock; readers use it to tell an in-flight
+        # mutation (expected transitional state) from one left unresolved by a prior process.
+        self._lock_depth = 0
         self._closed = False
         self.test_resolver = None
 
@@ -528,7 +531,11 @@ class LimaRun:
                 self._check_owner()
                 if os.path.lexists(self.home / ".operation.json"):
                     raise CleanupRequired("A Lima operation has an unresolved outcome; reconcile it first")
-                yield
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
@@ -642,6 +649,33 @@ class LimaRun:
 
     def _states(self):
         return [(entry.name, *self._state(entry.name)) for entry in (self.home / ".s").iterdir()]
+
+    def read_view(self):
+        """`(states, owned names, inventory, directories, mutating)` without the run lock, for read-only inspection.
+
+        A VM boot holds the run lock for minutes, so reads must not wait for it. While this
+        process mutates, a half-written or vanishing state entry is skipped; otherwise it is
+        an error as under the lock. The state listing must be unchanged across the inventory
+        read, so an inventory name is never compared with a newer or older state set."""
+        self._check_owner()
+        root = self.home / ".s"
+        for _ in range(5):
+            mutating = self._lock_depth > 0
+            if not mutating and os.path.lexists(self.home / ".operation.json"):
+                raise CleanupRequired("A Lima operation has an unresolved outcome; reconcile it first")
+            before = sorted(entry.name for entry in root.iterdir())
+            inventory = self._inventory()
+            directories = self._instance_entries()
+            states = []
+            for name in before:
+                try:
+                    states.append((name, *self._state(name)))
+                except (OwnershipError, OSError, ValueError):
+                    if not mutating:
+                        raise
+            if sorted(entry.name for entry in root.iterdir()) == before:
+                return states, set(before), inventory, directories, mutating
+        raise DriverError("Run state kept changing during inspection")
 
     def _instance_entries(self):
         return {entry.name for entry in self.home.iterdir() if not entry.name.startswith(("_", "."))}
@@ -1136,34 +1170,52 @@ class LimaVmDriver:
                 raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
             return expected
 
+    BOOTING = ("allocating", "creating", "starting")
+    SETTLING = ("powering", "stopping")
+
     def inspect(self, server_id):
+        """Read-only; never waits for the run lock, so it stays responsive while a VM boots."""
         if not self._valid_id(server_id):
             raise vm_contract.DriverError("invalid_request")
-        with self._lock:
-            try:
-                with self.run._locked():
-                    match, inventory = self._find(server_id)
-                    if match is None:
-                        return None
-                    instance, _, meta = match
-                    items = [item for item in inventory if item.get("name") == instance]
-                    if not items:
-                        if not (self.run.home / instance).exists() and meta.get("phase") == "allocating":
-                            return None
-                        raise DriverError("Cannot determine whether the VM exists")
-                    if len(items) != 1:
-                        raise DriverError("Ambiguous Lima instance")
-                    status = self.run._instance_inventory(instance).get("status")
-                    if status == "Running":
-                        info = self.run._inspect(instance)
-                        return vm_contract.VmInfo(server_id, "running", info["ipv4"])
-                    if status == "Stopped":
-                        return vm_contract.VmInfo(server_id, "off", None)
-                    if status in ("Uninitialized", "Installing"):
-                        return vm_contract.VmInfo(server_id, "initializing", None)
-                    raise DriverError("Lima instance status is unresolved")
-            except Exception as exc:
-                raise vm_contract.DriverError("inspect_failed", outcome_unknown=True) from exc
+        try:
+            states, owned, inventory, directories, mutating = self.run.read_view()
+            matches = [(name, state, meta) for name, state, meta in states if meta.get("server_id") == server_id]
+            if len(matches) > 1:
+                raise OwnershipError("Server ID has multiple owned instances")
+            if not {item.get("name") for item in inventory}.issubset(owned) or not directories.issubset(owned):
+                raise OwnershipError("An unowned instance prevents absence verification")
+            if not matches:
+                return None
+            instance, _, meta = matches[0]
+            phase = meta.get("phase")
+            items = [item for item in inventory if item.get("name") == instance]
+            if mutating and phase in self.BOOTING:
+                return vm_contract.VmInfo(server_id, "initializing", None)
+            if mutating and phase == "deleting":
+                return vm_contract.VmInfo(server_id, "off", None)
+            if not items:
+                if not (self.run.home / instance).exists() and phase == "allocating":
+                    return None
+                raise DriverError("Cannot determine whether the VM exists")
+            if len(items) != 1:
+                raise DriverError("Ambiguous Lima instance")
+            item = items[0]
+            if item.get("dir") != str(self.run.home / instance) or item.get("vmType") != "vz" \
+                    or item.get("arch") != "aarch64":
+                raise OwnershipError("Lima inventory does not match the owned instance")
+            status = item.get("status")
+            if mutating and phase in self.SETTLING:
+                return vm_contract.VmInfo(server_id, "off" if status == "Stopped" else "initializing", None)
+            if status == "Running":
+                info = self.run._inspect(instance)
+                return vm_contract.VmInfo(server_id, "running", info["ipv4"])
+            if status == "Stopped":
+                return vm_contract.VmInfo(server_id, "off", None)
+            if status in ("Uninitialized", "Installing"):
+                return vm_contract.VmInfo(server_id, "initializing", None)
+            raise DriverError("Lima instance status is unresolved")
+        except Exception as exc:
+            raise vm_contract.DriverError("inspect_failed", outcome_unknown=True) from exc
 
     def delete(self, server_id):
         if not self._valid_id(server_id):

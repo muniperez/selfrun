@@ -632,9 +632,25 @@ class HetznerSimulator:
             records = list(self._servers.values())
             metadata = [{"id": record.id, "name": record.name, "labels": record.labels}
                         for record in records]
-            selected = {item["id"] for item in _filter(metadata, query, labels=True)}
-            servers = [self._server(record) for record in records if record.id in selected]
-            return _pagination(servers, "servers", query)
+            matched = {item["id"] for item in _filter(metadata, query, labels=True)}
+            selected = [record.id for record in records if record.id in matched]
+        return _pagination(self._server_views(selected), "servers", query)
+
+    def _server_views(self, server_ids):
+        """Server responses without holding the API lock across driver inspection.
+
+        A VM boot can hold the driver for minutes; only bookkeeping takes the lock, so
+        unrelated reads and actions stay responsive."""
+        infos = {}
+        for _ in range(5):
+            with self._lock:
+                records = [self._servers[i] for i in server_ids if i in self._servers]
+                needed = [record for record in records if record.busy_status is None and record.id not in infos]
+                if not needed:
+                    return [self._server(record, infos.get(record.id)) for record in records]
+            for record in needed:
+                infos[record.id] = self._observe(record)
+        raise driver_failed()
 
     def create_server(self, payload):
         _object(payload, {"name", "location", "server_type", "image"},
@@ -760,16 +776,16 @@ class HetznerSimulator:
                     code = "unsupported_operation"
         except Exception:
             pass
+        observed = None
+        if info is not None and info.status != "off" and info.ipv4 is not None:
+            try:
+                observed = self._inspect(record)  # outside the API lock; fills an empty Primary IP
+            except ApiError:
+                pass
         with self._lock:
             primary = self._primary_ips[record.primary_ip_id]
-            if info is not None and info.status != "off" and info.ipv4 is not None:
-                if not primary.ip:
-                    primary.ip = info.ipv4
-                try:
-                    if info.ipv4 == primary.ip and self._inspect(record).status != "off":
-                        outcome = "ready"
-                except ApiError:
-                    pass
+            if observed is not None and observed.status != "off" and info.ipv4 == primary.ip:
+                outcome = "ready"
             if outcome == "ready":
                 record.state = "ready"
                 self._finish(action)
@@ -791,11 +807,10 @@ class HetznerSimulator:
             thread.join(timeout)
 
     def get_server(self, server_id):
-        with self._lock:
-            record = self._servers.get(server_id)
-            if record is None:
-                raise missing()
-            return {"server": self._server(record)}
+        servers = self._server_views([server_id])
+        if not servers:
+            raise missing()
+        return {"server": servers[0]}
 
     def delete_server(self, server_id):
         with self._lock:
@@ -804,22 +819,31 @@ class HetznerSimulator:
                 raise missing()
             if record.state == "creating" or record.busy_status is not None:
                 raise locked()
-            try:
-                self.driver.delete(server_id)
-                if self.driver.inspect(server_id) is not None:
-                    raise driver_failed()
-            except Exception:
+            # The driver runs outside the API lock (it may wait for another VM's boot);
+            # meanwhile the server reports `deleting` and other actions get 423.
+            record.busy_status = "deleting"
+        try:
+            self.driver.delete(server_id)
+            if self.driver.inspect(server_id) is not None:
                 raise driver_failed()
+        except Exception:
+            with self._lock:
+                record.busy_status = None
+            raise driver_failed()
+        release_ip = None
+        with self._lock:
             del self._servers[server_id]
             primary = self._primary_ips.get(record.primary_ip_id)
             if primary is not None:
                 primary.assignee_id = None
                 if primary.auto_delete:
                     del self._primary_ips[primary.id]
-                    release = getattr(self.driver, "release_ipv4", None)
-                    if callable(release) and primary.ip:
-                        self._call_driver(release, primary.ip)
-            return {"action": self._action("delete_server", [{"id": server_id, "type": "server"}])}
+                    release_ip = primary.ip
+            action = self._action("delete_server", [{"id": server_id, "type": "server"}])
+        release = getattr(self.driver, "release_ipv4", None)
+        if callable(release) and release_ip:
+            self._call_driver(release, release_ip)
+        return {"action": action}
 
     def server_action(self, server_id, command, payload, fault=None):
         if command not in POWER_COMMANDS + ("create_image",):
@@ -930,7 +954,16 @@ class HetznerSimulator:
                 raise missing()
             if image.status != "available":
                 raise ApiError(409, "conflict", "Snapshot is still being created.")
-            self._call_driver(self._require_capability("snapshot_delete"), image_id)
+            delete = self._require_capability("snapshot_delete")
+            image.status = "unavailable"
+        # The driver may wait behind another VM's boot; keep the API lock free meanwhile.
+        try:
+            self._call_driver(delete, image_id)
+        except BaseException:
+            with self._lock:
+                image.status = "available"
+            raise
+        with self._lock:
             del self._images[image_id]
 
     def get_primary_ip(self, ip_id):
@@ -962,9 +995,14 @@ class HetznerSimulator:
             if primary.assignee_id is not None:
                 raise unsupported()
             release = getattr(self.driver, "release_ipv4", None)
-            if callable(release) and primary.ip:
-                self._call_driver(release, primary.ip)
             del self._primary_ips[ip_id]
+        if callable(release) and primary.ip:
+            try:
+                self._call_driver(release, primary.ip)
+            except BaseException:
+                with self._lock:
+                    self._primary_ips[ip_id] = primary
+                raise
 
     def assign_primary_ip(self, ip_id, payload):
         _object(payload, {"assignee_id"}, {"assignee_id", "assignee_type"})

@@ -735,6 +735,34 @@ class HetznerHttpTests(HttpTestCase):
 class HetznerLifecycleAndFaultTests(HttpTestCase):
     """Sleep/wake API surface (#475) and the test-only fault control surface (#469)."""
 
+    def test_a_slow_driver_inspect_does_not_block_other_endpoints(self):
+        first, _ = self.create_action("slow")
+        second, created = self.create_action("fast")
+        stuck, release = threading.Event(), threading.Event()
+        real_inspect = self.driver.inspect
+
+        def inspect(server_id):
+            if server_id == first:
+                stuck.set()
+                release.wait(10)
+            return real_inspect(server_id)
+
+        self.driver.inspect = inspect
+        self.addCleanup(release.set)
+        with ThreadPoolExecutor(1) as pool:
+            slow = pool.submit(self.request, "GET", "/v1/servers/{}".format(first))
+            self.assertTrue(stuck.wait(3))
+            # Each request uses a 3 s client timeout; any of these would have hung behind the API lock.
+            status, body = self.request("GET", "/v1/servers/{}".format(second))
+            self.assertEqual((200, "running"), (status, body["server"]["status"]))
+            self.assertEqual(200, self.request("GET", "/v1/actions/{}".format(created["id"]))[0])
+            self.assertEqual(200, self.request("GET", "/v1/primary_ips/{}".format(body["server"]["public_net"]["ipv4"]["id"]))[0])
+            self.assertEqual(200, self.request("GET", "/v1/ssh_keys")[0])
+            self.assertFalse(slow.done())
+            release.set()
+            status, body = slow.result(5)
+            self.assertEqual((200, "running"), (status, body["server"]["status"]))
+
     def raw_request(self, method, path, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
