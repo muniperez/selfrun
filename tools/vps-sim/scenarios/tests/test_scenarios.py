@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -379,6 +380,23 @@ class SeedDeployTests(unittest.TestCase):
         self.assertTrue(heartbeats and "possible stall" not in heartbeats[0])
         self.assertTrue(any("possible stall: deployment 1 still provisioning" in line for line in heartbeats))
         self.assertLessEqual(len(heartbeats), 9)
+
+    def test_value_cgi_stores_put_body_with_busybox_http_content_length(self):
+        store = os.path.join(self.root, "value")
+        script = seed_deploy.APP_VALUE_CGI.replace("/data/sqlite/vps-sim-value", store)
+        self.assertNotEqual(script, seed_deploy.APP_VALUE_CGI)
+
+        def cgi(method, body=b"", **env):
+            return subprocess.run(["/bin/sh", "-c", script], input=body, capture_output=True, timeout=10,
+                                  env=dict({"PATH": "/usr/bin:/bin", "REQUEST_METHOD": method}, **env)).stdout
+
+        # BusyBox httpd sets HTTP_CONTENT_LENGTH (not CONTENT_LENGTH) for PUT; trailing stdin is not stored.
+        self.assertEqual(cgi("PUT", b"abcXYZ", HTTP_CONTENT_LENGTH="3"), b"Status: 204 No Content\r\n\r\n")
+        self.assertEqual(cgi("GET"), b"Content-Type: text/plain\r\n\r\nabc")
+        self.assertEqual(cgi("PUT", b"de", CONTENT_LENGTH="2"), b"Status: 204 No Content\r\n\r\n")
+        self.assertEqual(cgi("PUT", b"zz"), b"Status: 411 Length Required\r\n\r\n")
+        self.assertEqual(cgi("PUT", b"zz", HTTP_CONTENT_LENGTH="2; x"), b"Status: 411 Length Required\r\n\r\n")
+        self.assertEqual(cgi("GET"), b"Content-Type: text/plain\r\n\r\nde")
 
     def test_owner_status_reports_bounded_redacted_events(self):
         from scenarios.guest import owner

@@ -596,10 +596,13 @@ EXPOSE 8080
 CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
 """
 # BusyBox httpd hands PUT to CGI with the body on stdin. /data/sqlite is the app's SQLite bind mount on the server disk.
+# BusyBox httpd passes the PUT body length as HTTP_CONTENT_LENGTH rather than CONTENT_LENGTH.
 APP_VALUE_CGI = r"""#!/bin/sh
 f=/data/sqlite/vps-sim-value
 case "$REQUEST_METHOD" in
-PUT) if head -c "${CONTENT_LENGTH:-0}" >"$f.tmp" && mv "$f.tmp" "$f" && sync; then
+PUT) n=${CONTENT_LENGTH:-$HTTP_CONTENT_LENGTH}
+     case "$n" in ''|*[!0-9]*) printf 'Status: 411 Length Required\r\n\r\n'; exit 0 ;; esac
+     if head -c "$n" >"$f.tmp" && mv "$f.tmp" "$f" && sync; then
        printf 'Status: 204 No Content\r\n\r\n'
      else
        printf 'Status: 500 Internal Server Error\r\n\r\n'
