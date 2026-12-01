@@ -6,6 +6,31 @@ change.** Historical releases remain immutable and are not retroactively
 authenticated by the new workflow. CLI `v*` and server `server-v*` are distinct;
 neither installer uses repository-wide `latest`.
 
+## Prepared server 1.0.0 and CLI 1.0.4
+
+The selected pair is **server `server-v1.0.0` and CLI `v1.0.4`**, pending
+publication approval and release qualification. Both eventual tags must select
+the **same eventual canonical `main` commit**, including the reviewed release
+preparation changes, not merely two compatible-looking version numbers.
+Protocol 1 and exact-source compatibility remain unchanged; no CLI version
+interval is introduced.
+
+CLI 1.0.4 is an **intentional version reset from historical CLI 4.x**, not a
+SemVer upgrade. It replaces the initial CLI 1.0.0 selection: `v1.0.0` through
+`v1.0.3` already exist and must never be moved, deleted or reused. Existing
+releases are not authenticated or replaced by this preparation. Select the
+exact newly signed CLI tag only after publication; neither `latest` nor
+choosing the largest version number identifies this candidate. No automatic
+downgrade is added.
+
+The CLI release workflow takes its version from `RELEASE_TAG` and passes
+`-p:Version="${RELEASE_TAG#v}"` with the exact source SHA to `dotnet publish`.
+The project file's local-build default is not the release selector. Exact
+source installation still accepts only canonical-main full SHAs or exact CLI
+tags; selecting a stable tag does not bypass its canonical-main/source checks.
+See the [server preparation preflight](../packaging/server/README.md#local-preparation-preflight)
+and [release scope and limitations](../packaging/server/bundle/release-notes.md).
+
 For guided server setup from a **review candidate**, or to publish your own
 CLI with matching committed server source, see the [two seed paths](stateless-seed.md#guided-installation).
 Future versioned CLI archives built by the updated release workflow also carry
