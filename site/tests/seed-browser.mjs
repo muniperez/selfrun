@@ -21,7 +21,7 @@ try {
     assert.equal(await page.locator("#artifact-source").inputValue(), "signed");
     const id = await page.locator("#seedId").inputValue();
     assert.match(id, /^[0-9a-f]{32}$/);
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
+    await page.getByRole("button", { name: "Review settings", exact: true }).click();
     await page.locator("#form-errors").waitFor({ state: "visible" });
     assert.equal(await page.locator("#seedId").inputValue(), id);
     assert.equal(await page.locator("#providerAccount").getAttribute("aria-invalid"), "true");
@@ -34,7 +34,6 @@ try {
       await page.getByLabel(await page.locator(`label[for="${key}"]`).textContent(), { exact: true }).fill(value);
     }
     await page.locator("#initialCreationIntent").check();
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
     const connection = await page.locator("#connection-output").inputValue();
     assert.ok(connection.includes("%2B") && connection.includes("%E6%9D%B1"));
     assert.ok(connection.includes("initialCreationIntent=one-authorized-creator-no-unresolved-create"));
@@ -60,7 +59,6 @@ try {
     assert.equal(await page.locator("#provider").inputValue(), "hetzner");
     assert.equal(await page.locator("#seedId").inputValue(), id);
     assert.equal(await page.locator("#initialCreationIntent").isChecked(), true);
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
     assert.equal(await page.locator("#seed-output").isVisible(), true);
     await page.locator("#artifact-source").selectOption("local-source");
     assert.equal(await page.locator("#seed-output").isVisible(), false);
@@ -70,7 +68,7 @@ try {
     assert.equal(await page.locator("#seedId").inputValue(), id);
     for (const version of ["server-v1.2.3-test.1", "server-v1.2.3"]) {
       await page.locator("#serverVersion").fill(version);
-      await page.getByRole("button", { name: "Generate connection & workflow" }).click();
+      await page.getByRole("button", { name: "Review settings", exact: true }).click();
       assert.equal(await page.locator("#seed-output").isVisible(), false);
       assert.equal(await page.locator("#workflow-output").inputValue(), "");
       assert.equal(await page.locator("#serverVersion").getAttribute("aria-invalid"), "true");
@@ -82,12 +80,10 @@ try {
       }
     }
     await page.locator("#artifact-source").selectOption("signed");
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
     assert.equal(await page.locator("#seed-output").isVisible(), true);
     assert.match(await page.locator("#workflow-output").inputValue(), /artifact_source: signed/);
     await page.locator("#artifact-source").selectOption("local-source");
     await page.locator("#serverVersion").fill("server-v1.2.3-local.reviewed");
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
     assert.match(await page.locator("#workflow-output").inputValue(), /artifact_source: local-source/);
     assert.equal(await page.locator("#seedId").inputValue(), id);
 
@@ -102,7 +98,6 @@ try {
     await page.locator("#serverId").fill("123-abc");
     await page.locator("#ipv4").fill("192.0.2.1");
     await page.locator("#hostFingerprint").fill("SHA256:" + "a".repeat(43));
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
     assert.equal(await page.locator("#seedId").inputValue(), id);
     assert.match(await page.locator("#connection-output").inputValue(), /serverId=123-abc/);
     assert.doesNotMatch(await page.locator("#connection-output").inputValue(), /initialCreationIntent/);
@@ -112,7 +107,6 @@ try {
     assert.equal(await page.locator("#seedId").inputValue(), "a".repeat(32));
     assert.equal(await page.locator("#serverId").inputValue(), "123-abc");
     assert.equal(await page.locator("#hostFingerprint").inputValue(), "SHA256:" + "a".repeat(43));
-    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
 
     for (const width of [1440, 320, 360, 390]) {
       await page.setViewportSize({ width, height: 1000 });
@@ -143,7 +137,7 @@ try {
     await context.close();
   }
   assert.deepEqual(failures, []);
-  console.log("PASS: root/project hosting; desktop/320/360/390px; source/version validation and mode-switch invalidation; encoding/import/stable identity; clipboard/fallback; labels/keyboard; no data requests or storage.");
+  console.log("PASS: 2 root/project manual-fallback scenarios; desktop/320/360/390px; live source/version validation; encoding/import/stable identity; clipboard/fallback; labels/keyboard; no form-data requests or storage.");
 } finally {
   await browser.close();
 }

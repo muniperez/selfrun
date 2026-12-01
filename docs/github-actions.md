@@ -311,6 +311,24 @@ remains open; publishing this page does not qualify the flow.
    or connection string. Actions accepts this string directly; the later
    workstation recovery export needs a protected JSON copy as shown below.
 
+   Region and size offer published provider choices, with **Custom** last for
+   exact IDs. Custom reveals a labeled manual input; absent or unusable provider
+   data falls back to manual entry without blocking the generator. Check the
+   displayed collection time and official sources: snapshots, resource counts
+   and indicative prices do not promise availability. Choices filter by
+   architecture and known region availability; an empty availability list is
+   unknown. Changing provider requires explicitly confirming placement/image
+   IDs, not accepting a silently substituted choice. Imported IDs and the
+   original seed identity are preserved, including unknown Custom IDs.
+
+   The connection, settings summary and caller YAML update while you edit or
+   load a saved connection; **Review settings** is optional. Incomplete or invalid
+   settings clear stale copyable output. Creation still uses official Ubuntu
+   24.04 only; optional image choices record an **existing target's** identity,
+   never select arbitrary creation images. The page makes at most one
+   credential-free, same-origin GET for `provider-catalog.json` at startup.
+   No entered settings are sent, persisted or written to the URL.
+
    Add these **Environment** secrets. Repository-secret duplicates are not needed.
 
    | Secret | Required | Contents |

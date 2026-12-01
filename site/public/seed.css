@@ -15,6 +15,10 @@
 .seed-tool textarea, #seedId { font-family: var(--font-mono); font-size: 0.875rem; overflow-wrap: anywhere; }
 .seed-tool textarea { resize: vertical; }
 .seed-tool input[readonly], .seed-tool textarea[readonly] { color: #d4d4d8; }
+.seed-tool [hidden] { display: none !important; }
+.seed-tool [id$="-manual"] { margin-top: 0.75rem; }
+#catalog-status { font-size: 0.9rem; color: var(--muted); }
+#catalog-status p { margin-bottom: 0.4rem; }
 .seed-tool small { display: block; font-size: 0.85rem; color: #b0b0b9; margin-top: 0.5rem; }
 .seed-tool summary { cursor: pointer; font-weight: 600; padding-block: 0.25rem; }
 .seed-tool details[open] summary { margin-bottom: 1rem; }
