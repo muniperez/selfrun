@@ -555,19 +555,30 @@ class LimaRun:
         return self.runner.run([self.limactl] + args, env=self._env(wrapper_instance=wrapper_instance, port=port),
                                cwd=str(self.home), timeout=timeout)
 
-    def _mutating_lima(self, args, *, timeout=60, wrapper_instance=None, port=None):
+    @contextlib.contextmanager
+    def _journal(self, operation):
+        """Durably mark an in-flight mutation; only a definite outcome clears it.
+
+        A timeout or interruption (including KeyboardInterrupt) leaves the marker,
+        which blocks further driver operations and harness teardown."""
         marker = self.home / ".operation.json"
-        _write_json(marker, {"version": 1, "run_id": self.run_id, "operation": args[0]})
+        _write_json(marker, {"version": 1, "run_id": self.run_id, "operation": operation})
         try:
-            result = self._lima(args, timeout=timeout, wrapper_instance=wrapper_instance, port=port)
+            yield
         except ProcessTimeout:
             raise
-        except DriverError:
+        except Exception:
             marker.unlink()
             raise
-        else:
-            marker.unlink()
-            return result
+        marker.unlink()
+
+    def _mutating_lima(self, args, *, timeout=60, wrapper_instance=None, port=None):
+        with self._journal(args[0]):
+            return self._lima(args, timeout=timeout, wrapper_instance=wrapper_instance, port=port)
+
+    @staticmethod
+    def _write_meta(state, meta):
+        lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
 
     def _state(self, instance):
         server = isinstance(instance, str) and INSTANCE.fullmatch(instance) and instance[0] == self.network
@@ -799,19 +810,39 @@ class LimaRun:
         status = self._instance_inventory(instance).get("status")
         if status not in ("Running", "Stopped"):
             raise DriverError("Lima instance status is unresolved")
-        if operation in ("shutdown", "poweroff", "reboot") and status == "Running":
-            if operation == "reboot" or operation == "shutdown":
-                self._lima(["stop", instance], timeout=180)
-            else:
-                self._lima(["stop", "--force", instance], timeout=120)
-            if self._instance_inventory(instance).get("status") != "Stopped":
-                raise DriverError("Lima instance did not stop")
-        elif operation == "reboot":
+        if operation == "reboot" and status != "Running":
             raise DriverError("Only a running VM can be rebooted")
-        if operation in ("shutdown", "poweroff"):
-            return None
-        if self._instance_inventory(instance).get("status") != "Running":
-            self._start(instance, state)
+        if (status == "Running") == (operation == "poweron"):
+            return None if operation != "poweron" else self._power_info(instance, meta)
+        settled = meta.get("phase")
+        # The phase stays "powering" unless the outcome is definite, so teardown refuses a
+        # stop or start that timed out or was interrupted between steps.
+        meta["phase"] = "powering"
+        self._write_meta(state, meta)
+        try:
+            if status == "Running":
+                if operation == "poweroff":
+                    self._mutating_lima(["stop", "--force", instance], timeout=120)
+                else:
+                    self._mutating_lima(["stop", instance], timeout=180)
+                if self._instance_inventory(instance).get("status") != "Stopped":
+                    raise DriverError("Lima instance did not stop")
+            info = None
+            if operation in ("poweron", "reboot"):
+                if self._instance_inventory(instance).get("status") != "Running":
+                    self._start(instance, state)
+                info = self._power_info(instance, meta)
+        except (ProcessTimeout, CleanupRequired):
+            raise
+        except Exception:
+            meta["phase"] = settled
+            self._write_meta(state, meta)
+            raise
+        meta["phase"] = settled
+        self._write_meta(state, meta)
+        return info
+
+    def _power_info(self, instance, meta):
         info = self._inspect(instance)
         if meta.get("ipv4") not in (None, info["ipv4"]):
             raise DriverError("Lima assigned a different IPv4 after power on")
@@ -835,13 +866,17 @@ class LimaRun:
         if os.path.lexists(disk) or os.path.lexists(record) or os.path.lexists(partial):
             raise AlreadyExists("Snapshot ID is already used")
         try:
-            # APFS clonefile: atomic, instant and copy-on-write, so the source VM is unaffected.
-            self.runner.run(["/bin/cp", "-c", str(source), str(partial)], env=self._env(),
-                            cwd=str(self.home), timeout=600)
-            os.chmod(partial, 0o600)
-            os.rename(partial, disk)
-            _write_json(record, {"version": 1, "source": instance, "disk_gib": meta.get("disk_gib")})
-        except BaseException:
+            with self._journal("snapshot"):
+                # APFS clonefile: atomic, instant and copy-on-write, so the source VM is unaffected.
+                self.runner.run(["/bin/cp", "-c", str(source), str(partial)], env=self._env(),
+                                cwd=str(self.home), timeout=600)
+                os.chmod(partial, 0o600)
+                os.rename(partial, disk)
+                _write_json(record, {"version": 1, "source": instance, "disk_gib": meta.get("disk_gib")})
+        except ProcessTimeout:
+            # Keep the journal and any partial clone until the copy is verified gone.
+            raise CleanupRequired("Snapshot clone timed out; reconcile it before teardown")
+        except Exception:
             for path in (partial, disk, record):
                 with contextlib.suppress(FileNotFoundError):
                     path.unlink()
@@ -1180,6 +1215,8 @@ class LimaVmDriver:
                 raise
             except AlreadyExists as exc:
                 raise vm_contract.DriverError("invalid_request") from exc
+            except CleanupRequired as exc:
+                raise vm_contract.DriverError("snapshot_failed", outcome_unknown=True) from exc
             except Exception as exc:
                 raise vm_contract.DriverError("snapshot_failed") from exc
             return vm_contract.SnapshotInfo(snapshot_id, size)

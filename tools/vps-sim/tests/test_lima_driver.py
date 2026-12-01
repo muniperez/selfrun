@@ -101,6 +101,8 @@ class FakeRunner:
             state = home / ".s" / instance
             if self.fail == "start-timeout":
                 raise driver.ProcessTimeout("start timed out")
+            if self.fail == "start-interrupt":
+                raise KeyboardInterrupt()
             if self.fail in ("start", "start-delete"):
                 raise driver.DriverError("start failed")
             (home / instance / "cidata.iso").write_bytes(b"synthetic ISO")
@@ -112,10 +114,22 @@ class FakeRunner:
             self.statuses[instance] = "Running"
             return b""
         if args[1] == "stop":
+            if self.fail == "stop-timeout":
+                raise driver.ProcessTimeout("stop timed out")
+            if self.fail == "stop":
+                raise driver.DriverError("stop failed")
             self.statuses[args[-1]] = "Stopped"
+            if self.fail == "stop-then-interrupt":
+                self.fail = "start-interrupt"
             return b""
         if args[:2] == ["/bin/cp", "-c"]:
             shutil.copyfile(args[2], args[3])
+            if self.fail == "cp-timeout":
+                raise driver.ProcessTimeout("cp timed out")
+            if self.fail == "cp-interrupt":
+                raise KeyboardInterrupt()
+            if self.fail == "cp":
+                raise driver.DriverError("cp failed")
             return b""
         if args[1] == "delete":
             if self.fail == "delete-timeout":
@@ -734,6 +748,89 @@ class LimaDriverTests(unittest.TestCase):
         self.assertTrue((run.home / instance.name).exists())
         # Model a completed manual reconciliation of the timed-out command.
         (run.home / ".operation.json").unlink()
+        adapter.delete(4)
+        run.close()
+
+    def _powered_server(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        adapter.create(vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None))
+        state, = (run.home / ".s").iterdir()
+        return run, adapter, state
+
+    def _phase(self, state):
+        return json.loads((state / "instance.json").read_text())["phase"]
+
+    def test_unresolved_power_actions_keep_their_journal_and_phase(self):
+        for fail, operation, error in (("stop-timeout", "shutdown", vm_contract.DriverError),
+                                       ("stop-timeout", "poweroff", vm_contract.DriverError),
+                                       ("stop-then-interrupt", "reboot", KeyboardInterrupt)):
+            with self.subTest(fail=fail, operation=operation):
+                run, adapter, state = self._powered_server()
+                self.runner.fail = fail
+                with self.assertRaises(error) as raised:
+                    adapter.power(4, operation)
+                if error is vm_contract.DriverError:
+                    self.assertTrue(raised.exception.outcome_unknown)
+                self.assertTrue((run.home / ".operation.json").is_file())
+                self.assertEqual("powering", self._phase(state))
+                self.runner.fail = None
+                with self.assertRaises(vm_contract.DriverError):
+                    adapter.power(4, "poweron")
+                # Model a manual reconciliation before scoped cleanup.
+                (run.home / ".operation.json").unlink()
+                adapter.delete(4)
+                run.close()
+
+    def test_definite_power_outcomes_restore_the_settled_phase(self):
+        run, adapter, state = self._powered_server()
+        self.runner.fail = "stop"
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.power(4, "shutdown")
+        self.assertFalse(os.path.lexists(run.home / ".operation.json"))
+        self.assertEqual("running", self._phase(state))
+        self.runner.fail = None
+        self.assertEqual("off", adapter.power(4, "poweroff").status)
+        self.assertEqual("running", self._phase(state))
+        self.assertEqual("running", adapter.power(4, "poweron").status)
+        self.assertEqual("running", self._phase(state))
+        self.assertFalse(os.path.lexists(run.home / ".operation.json"))
+        adapter.delete(4)
+        run.close()
+
+    def test_unresolved_snapshot_clone_keeps_its_journal(self):
+        for fail, error in (("cp-timeout", vm_contract.DriverError), ("cp-interrupt", KeyboardInterrupt)):
+            with self.subTest(fail=fail):
+                run, adapter, state = self._powered_server()
+                self.runner.fail = fail
+                with self.assertRaises(error) as raised:
+                    adapter.snapshot_create(4, 7)
+                if error is vm_contract.DriverError:
+                    self.assertTrue(raised.exception.outcome_unknown)
+                self.assertEqual("snapshot", json.loads((run.home / ".operation.json").read_text())["operation"])
+                self.assertTrue((run.home / "_snapshots" / "7.partial").is_file())
+                self.assertEqual("running", self._phase(state))
+                self.runner.fail = None
+                with self.assertRaises(vm_contract.DriverError):
+                    adapter.delete(4)
+                (run.home / ".operation.json").unlink()
+                (run.home / "_snapshots" / "7.partial").unlink()
+                adapter.delete(4)
+                run.close()
+
+    def test_definite_snapshot_failure_clears_its_journal_and_clone(self):
+        run, adapter, _ = self._powered_server()
+        self.runner.fail = "cp"
+        with self.assertRaises(vm_contract.DriverError) as raised:
+            adapter.snapshot_create(4, 7)
+        self.assertFalse(raised.exception.outcome_unknown)
+        self.assertFalse(os.path.lexists(run.home / ".operation.json"))
+        self.assertEqual([], list((run.home / "_snapshots").iterdir()))
+        self.runner.fail = None
+        self.assertEqual(7, adapter.snapshot_create(4, 7).snapshot_id)
+        self.assertFalse(os.path.lexists(run.home / ".operation.json"))
+        adapter.snapshot_delete(7)
         adapter.delete(4)
         run.close()
 
