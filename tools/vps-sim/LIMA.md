@@ -105,7 +105,10 @@ home_name, run_id)` can retry scoped cleanup after a definite failure is
 resolved. Never remove another home or kill processes by name.
 
 The smoke retains its runs on any error or interruption. The driver journals
-mutating Lima commands, and harness teardown takes the driver lock and refuses
+mutating Lima commands, including power stop/start and the snapshot clone. A
+power action keeps the instance in a `powering` phase until its outcome is
+definite, so a timeout or interruption leaves the journal or phase and the
+snapshot's partial clone in place. Harness teardown takes the driver lock and refuses
 in-flight or unresolved operations, uncertain instance phases, and an
 interrupted/failed teardown. Missing inventory is not proof of absence after a
 timeout. There is no automatic reconciliation: retain the exact home and

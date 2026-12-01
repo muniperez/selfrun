@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: MPL-2.0
 """Runner VM `r`: a run-owned Lima guest that executes the Linux CLI.
 
-The #472 harness seam `lima_driver.start_runner` is not implemented by #487,
-so the scenario creates the runner through the run's own `LimaRun` (the same
+The scenario creates the runner through the run's own `LimaRun` (the same
 owned network, ownership metadata and authenticated SSH pin as provider VMs).
 It has no provider server ID, so the emulator never reports or deletes it.
 Lima names it `<network><4 hex>`; `r` is its scenario role, not its name.
+
+This intentionally does not yet delegate to the pinned `lima_driver.RunnerVm`
+behind `start_runner` (#487). That guest is the reserved Lima instance `r` with
+a run-home key; its reverse forward records itself in the manifest, whereas
+`step_emulator_forward` records the PID it is given, so delegating would record
+the process twice. Its stdin-framed commands raise `DriverError`, not
+`StepFailed`. Switch only after seed-deploy has been revalidated live on it.
 
 Commands run as the unprivileged `simops` user through the driver's strict,
 host-key-pinned SSH. The emulator is reached from the runner only through an
