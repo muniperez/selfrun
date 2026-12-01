@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Per-run isolation: run IDs, protected output, manifest and scoped teardown.
+
+A run owns exactly the resources recorded in its manifest. `down` never looks
+up resources by name pattern outside the run's own LIMA_HOME and never removes
+anything that the manifest does not list.
+"""
+
+import json
+import os
+import plistlib
+import re
+import secrets
+import shutil
+import signal
+import stat
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Mapping, Optional
+
+from . import sockets
+from .checkout import Checkout, require_ignored
+from .sanitize import RunLog
+from .system import Host
+
+SCHEMA = 1
+RUN_ID = re.compile(r"^[0-9a-f]{6}$")
+SLOT = re.compile(r"^[a-z0-9]{1,2}$")
+LIMA_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,15}$")
+SLOT_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+RUNS_RELATIVE = "vps-sim"
+MANIFEST = "manifest.json"
+LOG = "harness.log"
+
+
+class RunError(Exception):
+    pass
+
+
+def validate_run_id(run_id: str) -> str:
+    if not isinstance(run_id, str) or not RUN_ID.match(run_id):
+        raise RunError("invalid run id (expected 6 lowercase hex characters)")
+    return run_id
+
+
+def _identity(path: str) -> Dict[str, int]:
+    info = os.lstat(path)
+    return {"dev": info.st_dev, "ino": info.st_ino}
+
+
+def _write_private(path: str, data: str) -> None:
+    tmp = "{}.tmp-{}".format(path, secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def child_env(base: Mapping[str, str], manifest: Mapping) -> Dict[str, str]:
+    """Environment for processes the harness spawns; host config is untouched."""
+    env = dict(base)
+    env["LIMA_HOME"] = manifest["lima_home"]["path"]
+    openssl_dir = manifest.get("openssl_dir")
+    if openssl_dir:
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and p != openssl_dir]
+        env["PATH"] = os.pathsep.join([openssl_dir] + parts)
+    return env
+
+
+@dataclass
+class TeardownResult:
+    removed: List[str]
+    failures: List[str]
+
+    @property
+    def ok(self) -> bool:
+        return not self.failures
+
+
+class RunStore:
+    def __init__(self, host: Host, checkout: Checkout, log: Optional[RunLog] = None,
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
+        self.host = host
+        self.checkout = checkout
+        self.log = log or RunLog()
+        self.clock = clock
+        self.sleep = sleep
+
+    @property
+    def runs_root(self) -> str:
+        return os.path.join(self.checkout.artifacts, RUNS_RELATIVE)
+
+    def run_dir(self, run_id: str) -> str:
+        return os.path.join(self.runs_root, validate_run_id(run_id))
+
+    def manifest_path(self, run_id: str) -> str:
+        return os.path.join(self.run_dir(run_id), MANIFEST)
+
+    # -- creation -------------------------------------------------------
+
+    def create(self, facts: Mapping[str, str]) -> Dict:
+        require_ignored(self.host, self.checkout, os.path.relpath(self.runs_root, self.checkout.root))
+        os.makedirs(self.runs_root, mode=0o700, exist_ok=True)
+        run_id, run_dir = self._allocate_run_dir()
+        manifest = {
+            "schema": SCHEMA,
+            "run_id": run_id,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())),
+            "checkout": self.checkout.root,
+            "run_dir": dict(path=run_dir, **_identity(run_dir)),
+            "lima_home": None,
+            "network": sockets.NETWORK_NAME,
+            "python": facts.get("python"),
+            "openssl_dir": facts.get("openssl_dir"),
+            "limactl": facts.get("limactl"),
+            "resources": [],
+            "state": "creating",
+        }
+        self.save(manifest)
+        try:
+            home = self._allocate_lima_home(run_id)
+        except Exception:
+            manifest["state"] = "failed"
+            self.save(manifest)
+            raise
+        manifest["lima_home"] = dict(path=home, **_identity(home))
+        manifest["resources"].append({"kind": "directory", "role": "lima-home", "path": home,
+                                      **_identity(home), "state": "present"})
+        manifest["state"] = "isolated"
+        self.save(manifest)
+        return manifest
+
+    def _allocate_run_dir(self):
+        for _ in range(32):
+            run_id = secrets.token_hex(3)
+            path = self.run_dir(run_id)
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                continue
+            os.chmod(path, 0o700)
+            return run_id, path
+        raise RunError("could not allocate a unique run id")
+
+    def _allocate_lima_home(self, run_id: str) -> str:
+        require_ignored(self.host, self.checkout, os.path.join(".local", "artifacts", "x"))
+        _, planned = sockets.planned_socket_paths(self.checkout.artifacts)
+        if any(not p.ok for p in planned):
+            raise RunError("LIMA_HOME socket paths exceed the macOS limit; run `vps-sim doctor`")
+        candidates = list(SLOT_ALPHABET)
+        secrets.SystemRandom().shuffle(candidates)
+        for slot in candidates:
+            path = os.path.join(self.checkout.artifacts, slot)
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                continue
+            os.chmod(path, 0o700)
+            self.log("run {}: LIMA_HOME {}".format(run_id, path), echo=False)
+            return path
+        raise RunError("no free one-character LIMA_HOME slot under {}".format(self.checkout.artifacts))
+
+    # -- manifest -------------------------------------------------------
+
+    def save(self, manifest: Mapping) -> None:
+        _write_private(self.manifest_path(manifest["run_id"]), json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    def load(self, run_id: str) -> Dict:
+        path = self.manifest_path(run_id)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            raise RunError("no manifest for run {}".format(run_id))
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RunError("manifest for run {} is not a regular file owned by this user".format(run_id))
+        with open(path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        if manifest.get("schema") != SCHEMA or manifest.get("run_id") != run_id:
+            raise RunError("manifest for run {} is invalid".format(run_id))
+        if manifest.get("checkout") != self.checkout.root:
+            raise RunError("run {} belongs to another checkout".format(run_id))
+        return manifest
+
+    def list_runs(self) -> List[Dict]:
+        if not os.path.isdir(self.runs_root):
+            return []
+        runs = []
+        for name in sorted(os.listdir(self.runs_root)):
+            if RUN_ID.match(name):
+                try:
+                    runs.append(self.load(name))
+                except (RunError, ValueError, OSError):
+                    continue
+        return runs
+
+    def record(self, manifest: Dict, resource: Dict) -> None:
+        """Record an owned resource before (or atomically with) creating it."""
+        kind = resource.get("kind")
+        if kind in ("lima-instance", "lima-network") and not LIMA_NAME.match(resource.get("name", "")):
+            raise RunError("unsafe Lima resource name")
+        if kind == "process" and not (isinstance(resource.get("pid"), int) and resource["pid"] > 1
+                                      and isinstance(resource.get("fingerprint"), str) and resource["fingerprint"]):
+            raise RunError("invalid process resource")
+        if kind == "disk-image" and not self._disk_image_paths_ok(manifest, resource):
+            raise RunError("disk image paths must be inside the run directory")
+        if kind not in ("lima-instance", "lima-network", "process", "directory", "disk-image"):
+            raise RunError("unknown resource kind")
+        manifest["resources"].append(dict(resource, state="present"))
+        self.save(manifest)
+
+    # -- teardown -------------------------------------------------------
+
+    def teardown(self, run_id: str, purge: bool = False) -> TeardownResult:
+        manifest = self.load(run_id)
+        result = TeardownResult([], [])
+        env = child_env(self.host.environ(), manifest)
+        order = {"process": 0, "lima-instance": 1, "lima-network": 2, "disk-image": 3, "directory": 4}
+        pending = [r for r in manifest["resources"] if r.get("state") != "removed"]
+        for resource in sorted(pending, key=lambda r: order.get(r.get("kind"), 9)):
+            if result.failures:
+                break
+            label = self._label(resource)
+            try:
+                self._remove(manifest, resource, env)
+            except RunError as error:
+                result.failures.append("{}: {}".format(label, error))
+                continue
+            resource["state"] = "removed"
+            result.removed.append(label)
+            self.save(manifest)
+        manifest["state"] = "down" if result.ok else "teardown-incomplete"
+        self.save(manifest)
+        if result.ok and purge:
+            self._remove_run_dir(manifest)
+            result.removed.append("run directory")
+        return result
+
+    @staticmethod
+    def _label(resource: Mapping) -> str:
+        kind = resource.get("kind")
+        if kind == "process":
+            return "process {}".format(resource.get("pid"))
+        if kind == "directory":
+            return "directory {}".format(resource.get("role", ""))
+        if kind == "disk-image":
+            return "disk image {}".format(os.path.basename(resource.get("image", "")))
+        return "{} {}".format(kind, resource.get("name"))
+
+    def _remove(self, manifest: Mapping, resource: Mapping, env: Mapping[str, str]) -> None:
+        kind = resource.get("kind")
+        if kind == "process":
+            self._stop_process(resource)
+        elif kind == "lima-instance":
+            self._delete_lima(manifest, env, resource, ["list", "--quiet"], ["delete", "--force"])
+        elif kind == "lima-network":
+            self._delete_lima(manifest, env, resource, ["network", "list", "--json"],
+                              ["network", "delete", "--force"])
+        elif kind == "disk-image":
+            self._remove_disk_image(manifest, resource)
+        elif kind == "directory":
+            self._remove_directory(manifest, resource, env)
+        else:
+            raise RunError("unknown resource kind")
+
+    def _verify_lima_home(self, manifest: Mapping) -> str:
+        home = manifest.get("lima_home") or {}
+        path = home.get("path", "")
+        if os.path.dirname(path) != self.checkout.artifacts or not SLOT.match(os.path.basename(path)):
+            raise RunError("recorded LIMA_HOME is outside this checkout's artifact root")
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            raise RunError("recorded LIMA_HOME is missing")
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or \
+                (info.st_dev, info.st_ino) != (home.get("dev"), home.get("ino")):
+            raise RunError("LIMA_HOME identity changed; refusing to touch it")
+        return path
+
+    def _limactl(self, manifest: Mapping) -> str:
+        limactl = manifest.get("limactl") or self.host.which("limactl")
+        if not limactl:
+            raise RunError("limactl not found")
+        return limactl
+
+    def _lima_names(self, limactl: str, env: Mapping[str, str], list_args: List[str]) -> List[str]:
+        listed = self.host.run([limactl, "--tty=false"] + list_args, env=env, timeout=60)
+        if not listed.ok:
+            raise RunError("could not list Lima resources in the run's LIMA_HOME")
+        if "--json" in list_args:
+            names = []
+            for line in listed.stdout.splitlines():
+                try:
+                    names.append(json.loads(line).get("name"))
+                except ValueError:
+                    raise RunError("unexpected limactl output")
+            return names
+        return [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+
+    def _delete_lima(self, manifest, env, resource, list_args, delete_args) -> None:
+        name = resource.get("name", "")
+        if not LIMA_NAME.match(name):
+            raise RunError("unsafe Lima resource name")
+        if not os.path.lexists((manifest.get("lima_home") or {}).get("path", "")):
+            return
+        if env.get("LIMA_HOME") != self._verify_lima_home(manifest):
+            raise RunError("LIMA_HOME mismatch")
+        limactl = self._limactl(manifest)
+        if name not in self._lima_names(limactl, env, list_args):
+            return
+        deleted = self.host.run([limactl, "--tty=false"] + delete_args + [name], env=env, timeout=300)
+        if not deleted.ok or name in self._lima_names(limactl, env, list_args):
+            raise RunError("limactl could not delete it")
+
+    def process_fingerprint(self, pid: int) -> Optional[str]:
+        """Start time plus command line, used to avoid signalling a reused PID."""
+        result = self.host.run(["ps", "-o", "lstart=", "-o", "command=", "-p", str(pid)], timeout=10)
+        text = result.stdout.strip()
+        return text if result.ok and text else None
+
+    def _stop_process(self, resource: Mapping) -> None:
+        pid, expected = resource.get("pid"), resource.get("fingerprint")
+        if not isinstance(pid, int) or pid <= 1 or not expected:
+            raise RunError("process record lacks a pid/fingerprint")
+        current = self.process_fingerprint(pid)
+        if current != expected:
+            # Exited, or the PID now belongs to an unrelated process.
+            return
+        for sig, wait in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                return
+            deadline = self.clock() + wait
+            while self.clock() < deadline:
+                if self.process_fingerprint(pid) != expected:
+                    return
+                self.sleep(0.2)
+            if self.process_fingerprint(pid) != expected:
+                return
+        raise RunError("process did not exit")
+
+    def _remove_directory(self, manifest: Mapping, resource: Mapping, env: Mapping[str, str]) -> None:
+        if resource.get("role") != "lima-home":
+            raise RunError("only the run's LIMA_HOME directory can be removed")
+        path = resource.get("path")
+        if path != (manifest.get("lima_home") or {}).get("path"):
+            raise RunError("directory is not the recorded LIMA_HOME")
+        if not os.path.lexists(path):
+            return
+        self._verify_lima_home(manifest)
+        # Lima keeps instances in non-underscore subdirectories; never delete
+        # one implicitly, even inside the run's own home.
+        if any(not name.startswith(("_", ".")) for name in os.listdir(path)):
+            raise RunError("LIMA_HOME still contains instance directories; refusing to remove it")
+        shutil.rmtree(path)
+
+    # -- run-scoped sparse disk image -----------------------------------
+
+    def _disk_image_paths_ok(self, manifest: Mapping, resource: Mapping) -> bool:
+        run_dir = manifest["run_dir"]["path"]
+        image, mount = resource.get("image", ""), resource.get("mountpoint", "")
+        return (os.path.dirname(image) == run_dir and image.endswith(".sparseimage")
+                and os.path.dirname(mount) == run_dir and image != mount)
+
+    def create_disk_image(self, manifest: Dict, name: str, size_gib: int) -> str:
+        """Create and mount a sparse APFS image inside the run directory."""
+        if not re.match(r"^[a-z][a-z0-9-]{0,15}$", name) or not (1 <= size_gib <= 512):
+            raise RunError("invalid disk image name or size")
+        run_dir = manifest["run_dir"]["path"]
+        image = os.path.join(run_dir, name + ".sparseimage")
+        mount = os.path.join(run_dir, name)
+        self.record(manifest, {"kind": "disk-image", "image": image, "mountpoint": mount})
+        created = self.host.run(["hdiutil", "create", "-quiet", "-size", "{}g".format(size_gib), "-type", "SPARSE",
+                                 "-fs", "APFS", "-volname", "vpssim-{}-{}".format(manifest["run_id"], name),
+                                 image[:-len(".sparseimage")]], timeout=120)
+        if not created.ok:
+            raise RunError("hdiutil create failed")
+        os.chmod(image, 0o600)
+        os.mkdir(mount, 0o700)
+        attached = self.host.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen",
+                                  "-mountpoint", mount, image], timeout=120)
+        if not attached.ok:
+            raise RunError("hdiutil attach failed")
+        return mount
+
+    def _attached_devices(self, image: str) -> List[str]:
+        info = self.host.run(["hdiutil", "info", "-plist"], timeout=30)
+        if not info.ok:
+            raise RunError("hdiutil info failed")
+        try:
+            data = plistlib.loads(info.stdout.encode("utf-8"))
+        except Exception:
+            raise RunError("unexpected hdiutil info output")
+        target = self.host.realpath(image)
+        devices = []
+        for entry in data.get("images", []):
+            if self.host.realpath(entry.get("image-path", "")) != target:
+                continue
+            entries = sorted(e.get("dev-entry", "") for e in entry.get("system-entities", []) if e.get("dev-entry"))
+            if entries:
+                devices.append(entries[0])
+        return devices
+
+    def _remove_disk_image(self, manifest: Mapping, resource: Mapping) -> None:
+        if not self._disk_image_paths_ok(manifest, resource):
+            raise RunError("disk image paths are outside the run directory")
+        image, mount = resource["image"], resource["mountpoint"]
+        for device in self._attached_devices(image):
+            if not self.host.run(["hdiutil", "detach", "-quiet", device], timeout=120).ok:
+                raise RunError("hdiutil detach failed")
+        if self._attached_devices(image):
+            raise RunError("image is still attached")
+        if os.path.lexists(image):
+            info = os.lstat(image)
+            if not stat.S_ISREG(info.st_mode):
+                raise RunError("disk image is not a regular file")
+            os.unlink(image)
+        if os.path.isdir(mount) and not os.path.islink(mount):
+            try:
+                os.rmdir(mount)
+            except OSError:
+                raise RunError("mountpoint is not empty after detach")
+
+    def _remove_run_dir(self, manifest: Mapping) -> None:
+        record = manifest["run_dir"]
+        path = record["path"]
+        if path != self.run_dir(manifest["run_id"]):
+            raise RunError("recorded run directory is unexpected")
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != (record["dev"], record["ino"]):
+            raise RunError("run directory identity changed; refusing to remove it")
+        shutil.rmtree(path)

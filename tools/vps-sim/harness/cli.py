@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: MPL-2.0
+"""`vps-sim` command line."""
+
+import argparse
+import os
+import signal
+import sys
+import threading
+from typing import List, Optional
+
+from . import components, doctor
+from .checkout import CheckoutError, resolve_checkout
+from .runs import RunError, RunStore, child_env, validate_run_id, LOG
+from .sanitize import RunLog
+from .system import Host
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_NOT_IMPLEMENTED, EXIT_TEARDOWN = 0, 1, 2, 3, 4
+SCENARIOS = ("smoke",)
+
+
+def _default_checkout(host: Host) -> str:
+    return host.environ().get("VPS_SIM_CHECKOUT") or components.TOOLS_DIR
+
+
+def _store(host: Host, args, log: Optional[RunLog] = None) -> RunStore:
+    return RunStore(host, resolve_checkout(host, args.checkout or _default_checkout(host)), log)
+
+
+def _thresholds(args) -> doctor.Thresholds:
+    return doctor.Thresholds(min_disk_gib=args.min_disk_gib, min_total_ram_gib=args.min_ram_gib,
+                             min_available_ram_gib=args.min_available_ram_gib)
+
+
+def cmd_doctor(host: Host, args) -> int:
+    report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
+    print(report.to_json() if args.json else report.render())
+    return EXIT_FAILED if report.failed else EXIT_OK
+
+
+def _context(store: RunStore, manifest, log: RunLog) -> components.RunContext:
+    return components.RunContext(
+        run_id=manifest["run_id"], checkout=manifest["checkout"], run_dir=manifest["run_dir"]["path"],
+        lima_home=manifest["lima_home"]["path"], network=manifest["network"],
+        env=child_env(store.host.environ(), manifest), python=manifest.get("python"), log=log,
+        record=lambda resource: store.record(manifest, resource))
+
+
+def cmd_up(host: Host, args) -> int:
+    report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
+    if report.failed:
+        print(report.render(), file=sys.stderr)
+        return EXIT_FAILED
+    if not args.isolation_only:
+        components.require("up", [components.LIMA_DRIVER, components.RUNNER_VM, components.DNS_ACME],
+                           runner_cli=args.runner_cli, needs_cli=True)
+    store = _store(host, args)
+    manifest = store.create(report.facts)
+    log = RunLog(os.path.join(manifest["run_dir"]["path"], LOG))
+    store.log = log
+    log("run {} created; LIMA_HOME {}".format(manifest["run_id"], manifest["lima_home"]["path"]))
+    try:
+        if args.registry_disk_gib:
+            mount = store.create_disk_image(manifest, "registry", args.registry_disk_gib)
+            log("registry storage: {} GiB sparse image mounted at {}".format(args.registry_disk_gib, mount))
+        if args.isolation_only:
+            print("run id: {}\nrun dir: {}\nLIMA_HOME: {}\nremove with: vps-sim down --run-id {}".format(
+                manifest["run_id"], manifest["run_dir"]["path"], manifest["lima_home"]["path"],
+                manifest["run_id"]))
+            return EXIT_OK
+        return _supervise(store, manifest, log, args)
+    except BaseException as error:
+        if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+            log("up failed: {}".format(error))
+        if args.keep_on_failure:
+            log("keeping run {} for inspection; remove with `vps-sim down --run-id {}`".format(
+                manifest["run_id"], manifest["run_id"]))
+        else:
+            result = store.teardown(manifest["run_id"])
+            if not result.ok:
+                log("teardown incomplete: {}".format("; ".join(result.failures)))
+        raise
+
+
+def _supervise(store: RunStore, manifest, log: RunLog, args) -> int:
+    """Foreground supervisor: owns the emulator until interrupted or `down`."""
+    context = _context(store, manifest, log)
+    pid = os.getpid()
+    store.record(manifest, {"kind": "process", "role": "supervisor", "pid": pid,
+                            "fingerprint": store.process_fingerprint(pid)})
+    driver = components.create_driver(context)
+    emulator = components.start_emulator(driver)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    try:
+        dns = components.start_dns_acme(context)
+        try:
+            components.start_runner(context, args.runner_cli, emulator.url)
+            log("run {} is up".format(manifest["run_id"]))
+            stop.wait()
+        finally:
+            dns.close()
+    finally:
+        emulator.close()
+        log("supervisor stopped; remove recorded resources with `vps-sim down --run-id {}`".format(
+            manifest["run_id"]))
+    return EXIT_OK
+
+
+def _require_run(host: Host, args):
+    validate_run_id(args.run_id)
+    return _store(host, args).load(args.run_id)
+
+
+def cmd_run(host: Host, args) -> int:
+    _require_run(host, args)
+    components.require("scenario {}".format(args.scenario),
+                       [components.LIMA_DRIVER, components.RUNNER_VM, components.DNS_ACME],
+                       runner_cli=args.runner_cli, needs_cli=True, needs_routing=True)
+    raise components.ComponentUnavailable("scenario runner", ["#472 (later slice)"])
+
+
+def cmd_shell(host: Host, args) -> int:
+    _require_run(host, args)
+    components.require("shell", [components.RUNNER_VM])
+    raise components.ComponentUnavailable("runner shell", ["#472 (later slice)"])
+
+
+def cmd_proxy(host: Host, args) -> int:
+    _require_run(host, args)
+    components.require("browser proxy", [components.RUNNER_VM, components.DNS_ACME])
+    raise components.ComponentUnavailable("browser proxy", ["#472 (later slice)"])
+
+
+def cmd_down(host: Host, args) -> int:
+    validate_run_id(args.run_id)
+    store = _store(host, args)
+    manifest = store.load(args.run_id)
+    store.log = RunLog(os.path.join(manifest["run_dir"]["path"], LOG))
+    result = store.teardown(args.run_id, purge=args.purge)
+    for item in result.removed:
+        print("removed: {}".format(item))
+    for item in result.failures:
+        print("FAILED: {}".format(item), file=sys.stderr)
+    if not result.ok:
+        print("teardown incomplete; resources above were left in place", file=sys.stderr)
+        return EXIT_TEARDOWN
+    print("run {} is down{}".format(args.run_id, "" if args.purge else
+                                     "; output kept in {}".format(store.run_dir(args.run_id))))
+    return EXIT_OK
+
+
+def cmd_list(host: Host, args) -> int:
+    for manifest in _store(host, args).list_runs():
+        live = sum(1 for r in manifest["resources"] if r.get("state") != "removed")
+        print("{}  {:<20} {} live resource(s)  {}".format(
+            manifest["run_id"], manifest.get("state"), live, manifest.get("created_at")))
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator harness (macOS Lima/VZ).")
+    parser.add_argument("--checkout", help="owning git checkout (default: VPS_SIM_CHECKOUT or this checkout)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def thresholds(p):
+        p.add_argument("--min-disk-gib", type=float, default=doctor.Thresholds.min_disk_gib)
+        p.add_argument("--min-ram-gib", type=float, default=doctor.Thresholds.min_total_ram_gib)
+        p.add_argument("--min-available-ram-gib", type=float, default=doctor.Thresholds.min_available_ram_gib)
+
+    p = sub.add_parser("doctor", help="check host prerequisites")
+    p.add_argument("--json", action="store_true")
+    thresholds(p)
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("up", help="create an isolated run and start the simulator")
+    p.add_argument("--isolation-only", action="store_true",
+                   help="only create the run directory, LIMA_HOME and manifest (no VMs)")
+    p.add_argument("--runner-cli", help="Linux ARM64 Seed CLI built with EnableVpsSimulator=true (#468)")
+    p.add_argument("--registry-disk-gib", type=int, default=0,
+                   help="mount a run-scoped sparse APFS image of this size for registry storage")
+    p.add_argument("--keep-on-failure", action="store_true")
+    thresholds(p)
+    p.set_defaults(func=cmd_up)
+
+    p = sub.add_parser("run", help="run a scenario in an existing run")
+    p.add_argument("scenario", choices=SCENARIOS)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--runner-cli")
+    p.set_defaults(func=cmd_run)
+
+    for name, func, text in (("shell", cmd_shell, "open a shell on the runner VM"),
+                             ("proxy", cmd_proxy, "start the isolated browser proxy")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--run-id", required=True)
+        p.set_defaults(func=func)
+
+    p = sub.add_parser("down", help="remove only the resources recorded in a run's manifest")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--purge", action="store_true", help="also remove the run's output directory")
+    p.set_defaults(func=cmd_down)
+
+    p = sub.add_parser("list", help="list runs in this checkout")
+    p.set_defaults(func=cmd_list)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None, host: Optional[Host] = None) -> int:
+    args = build_parser().parse_args(argv)
+    host = host or Host()
+    try:
+        return args.func(host, args)
+    except components.ComponentUnavailable as error:
+        print("vps-sim: {}".format(error), file=sys.stderr)
+        return EXIT_NOT_IMPLEMENTED
+    except (RunError, CheckoutError) as error:
+        print("vps-sim: {}".format(error), file=sys.stderr)
+        return EXIT_FAILED
