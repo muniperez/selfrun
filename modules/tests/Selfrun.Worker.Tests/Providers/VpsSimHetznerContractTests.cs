@@ -52,7 +52,9 @@ public sealed class VpsSimHetznerContractTests
             "#cloud-config\nsynthetic: true\n", labels, Image: "ubuntu-24.04"));
         Assert.Equal("1", created.Id);
         Assert.Equal("198.18.0.1", created.Ipv4Address);
-        Assert.Equal("running", created.Status);
+        Assert.Equal("initializing", created.Status);
+        using var api = NewAuthenticatedClient(simulator.BaseUri);
+        await WaitForRunningAsync(api, created.Id);
         Assert.NotNull(created.Labels);
         Assert.Equal(labels.OrderBy(pair => pair.Key), created.Labels.OrderBy(pair => pair.Key));
         var found = await client.FindServerAsync("sim-worker");
@@ -68,7 +70,6 @@ public sealed class VpsSimHetznerContractTests
         var status = await client.GetServerStatusAsync(created.Id);
         Assert.True(status.IsRunning);
         Assert.Equal(created.Ipv4Address, status.Ipv4Address);
-        using var api = NewAuthenticatedClient(simulator.BaseUri);
         var json = await api.GetFromJsonAsync<JsonElement>("servers/" + created.Id);
         var primaryIpId = json.GetProperty("server").GetProperty("public_net")
             .GetProperty("ipv4").GetProperty("id").GetInt64().ToString();
@@ -143,6 +144,7 @@ public sealed class VpsSimHetznerContractTests
             var response = await foreignServer.Content.ReadFromJsonAsync<JsonElement>();
             var foreignId = response.GetProperty("server").GetProperty("id").GetInt64();
             Assert.Null(await InvokeAsync(provider, "FindServerAsync", Operation, CancellationToken.None));
+            await WaitForRunningAsync(api, foreignId.ToString());
             using var deleted = await api.DeleteAsync("servers/" + foreignId);
             deleted.EnsureSuccessStatusCode();
         }
@@ -182,12 +184,25 @@ public sealed class VpsSimHetznerContractTests
         Assert.Equal(size, Property<string>(server, "Size"));
         Assert.NotNull(Property<string>(server, "Address"));
         Assert.NotNull(Property<string>(server, "PrimaryIpId"));
+        await WaitForRunningAsync(api, Property<string>(server, "Id"));
         var found = (await InvokeAsync(provider, "FindServerAsync", Operation, CancellationToken.None))!;
         Assert.Equal(Property<string>(server, "Id"), Property<string>(found, "Id"));
         Assert.Equal(true, await InvokeAsync(provider, "DeleteServerAsync", state, CancellationToken.None));
         Assert.Null(await InvokeAsync(provider, "FindServerAsync", Operation, CancellationToken.None));
         await InvokeAsync(provider, "DeleteKeyAsync", keyId, Operation, publicKey, CancellationToken.None);
         Assert.Null(await InvokeAsync(provider, "FindKeyAsync", Operation, publicKey, CancellationToken.None));
+    }
+
+    // POST /servers answers before the driver finishes, like Hetzner's asynchronous create action.
+    private static async Task WaitForRunningAsync(HttpClient api, string serverId)
+    {
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            var server = (await api.GetFromJsonAsync<JsonElement>("servers/" + serverId)).GetProperty("server");
+            if (server.GetProperty("status").GetString() == "running") return;
+            await Task.Delay(50);
+        }
+        Assert.Fail("Simulator create did not reach running.");
     }
 
     private static T Property<T>(object instance, string name) =>

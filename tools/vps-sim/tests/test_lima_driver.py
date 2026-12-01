@@ -500,13 +500,15 @@ class LimaDriverTests(unittest.TestCase):
 
     def test_emulator_integration_uses_actual_driver_contract(self):
         run = self.new()
-        simulator = HetznerSimulator(driver.LimaVmDriver(run))
+        simulator = HetznerSimulator(driver.LimaVmDriver(run), create_runner=lambda job: job())
         key = simulator.create_key({"name": "synthetic", "public_key": public_key(9)})["ssh_key"]
         response = simulator.create_server({
             "name": "contract-check", "location": "fsn1", "server_type": "cax11", "image": 1002,
             "ssh_keys": [key["id"]], "user_data": "#cloud-config\nruncmd: []\n",
         })
-        server = response["server"]
+        self.assertEqual("initializing", response["server"]["status"])
+        server = simulator.get_server(response["server"]["id"])["server"]
+        self.assertEqual("success", simulator.get_action(response["action"]["id"])["action"]["status"])
         self.assertEqual("running", server["status"])
         self.assertTrue(server["public_net"]["ipv4"]["ip"].startswith("192.168."))
         self.assertEqual(server["id"], simulator.get_server(server["id"])["server"]["id"])

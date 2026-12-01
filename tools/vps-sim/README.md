@@ -52,9 +52,9 @@ deleted or failed creates; it fails explicitly after that limit.
 | `GET images?type=system&architecture=x86` or `arm` | One available synthetic Ubuntu 24.04 image per architecture. `type=system` is mandatory so a snapshot inventory is never falsely reported empty. |
 | `GET pricing` | Synthetic EUR server and auto-assigned IPv4 prices with the fields consumed by seed. |
 | `GET/POST ssh_keys`, `GET/DELETE ssh_keys/{id}` | Numeric IDs, public key and labels; duplicate names or key material conflict. OpenSSH Ed25519, RSA, and NIST P-256/P-384/P-521 key encodings are checked structurally, not cryptographically. |
-| `GET/POST servers`, `GET/DELETE servers/{id}` | Name and labels are preserved; registered numeric key IDs, Ubuntu image ID or `ubuntu-24.04`, requested size, location, and optional `user_data` go to the driver. Name conflicts are refused. |
+| `GET/POST servers`, `GET/DELETE servers/{id}` | Name and labels are preserved; registered numeric key IDs, Ubuntu image ID or `ubuntu-24.04`, requested size, location, and optional `user_data` go to the driver. Name conflicts are refused. `POST servers` answers at once with status `initializing` and a `running` `create_server` action; the driver create continues in the background. `DELETE` during that create returns 423 `locked`. |
 | `GET primary_ips/{id}` | The server's synthetic IPv4, location, server assignee, and `auto_delete: true`; successful server deletion removes it. |
-| `GET actions/{id}`, `GET servers/actions/{id}` | Read the synchronous create/delete actions. An action succeeds only after the driver call succeeds; it does not assert that the guest has finished booting. |
+| `GET actions/{id}`, `GET servers/actions/{id}` | Poll actions. A create action moves from `running` (progress 0) to `success` (100) after the driver create and inspection succeed, or to `error` with code `action_failed`. Delete actions are synchronous. Success does not assert that the guest has finished booting. |
 
 List responses use `meta.pagination` with `page`, `per_page`, `previous_page`,
 `next_page`, `last_page`, and `total_entries`. The default page size is 25;
@@ -72,7 +72,7 @@ The simulated create default is IPv4-only, including when `public_net` is
 omitted by the worker; this differs from a real provider's networking defaults.
 Explicit IPv6, disabling IPv4, retaining/assigning a primary IP, creating a
 stopped VM, volumes, networks, snapshots, power actions, other image operations,
-async action transitions, and HTTP fault injection are **unsupported** (501),
+and HTTP fault injection are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
 guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) is
 separate; it does not complete the harness. #469 tracks remaining API work.
@@ -109,16 +109,23 @@ an `off` create result fails closed. The new VM must be immediately
 inspectable: the API verifies it before reporting create success. `inspect`
 returns `None` only for confirmed absence and otherwise reports actual state.
 `delete` is idempotent, touches only VMs owned by this driver/run, and returns
-only after absence is confirmed. Calls are serialized by the API; the fake
-driver also protects its own state. The fake's test-only `inspect_request`
+only after absence is confirmed. `create` runs on a background thread without
+the API lock, so other requests are answered while a VM boots; drivers must
+protect their own state, as the fake and Lima drivers do. `server_close()`
+waits for in-flight creates. A driver may implement optional
+`planned_ipv4(server_id) -> Optional[str]` to report the address at create
+time, as Hetzner does; the fake does, while the Lima driver's DHCP address
+appears only once the create action succeeds. A different final address marks
+the create unresolved. The fake's test-only `inspect_request`
 exposes the in-memory request for assertions and is not an HTTP endpoint.
 
 Drivers raise `DriverError(code, outcome_unknown=False)` for a definite failure
 only when no VM was created. Set `outcome_unknown=True` for an ambiguous create;
-unexpected exceptions are also treated as ambiguous. The API returns a
-sanitized 503 and reserves the server ID/name rather than allowing a duplicate.
-If inspection can prove a VM exists, it can be found by name/ownership label
-and explicitly deleted; if inspection cannot resolve it, reads fail closed.
+unexpected exceptions are also treated as ambiguous. Either way the create
+action ends in a sanitized `error`. A definite failure removes the server; an
+ambiguous one reserves the server ID/name rather than allowing a duplicate and
+reports the inspected state, or `off` if inspection cannot prove the VM exists,
+so it can be found by name/ownership label and explicitly deleted.
 A failed delete keeps the API record, and successful deletion is verified by
 inspection. Exception text and `code` are never sent to clients or logged.
 No automatic mutation retry is performed.

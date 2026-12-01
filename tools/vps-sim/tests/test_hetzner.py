@@ -200,7 +200,21 @@ class HetznerHttpTests(unittest.TestCase):
     def server_create(self, name, **changes):
         status, body = self.request("POST", "/v1/servers", create_payload(name, **changes))
         self.assertEqual(201, status)
+        self.settle()
         return body
+
+    def settle(self):
+        self.server.simulator.wait_for_creates(5)
+
+    def create_action(self, name, **changes):
+        """Dispatches a create, waits for the driver, and returns the settled create action."""
+        status, body = self.request("POST", "/v1/servers", create_payload(name, **changes))
+        self.assertEqual(201, status)
+        self.assertEqual(("initializing", "running"), (body["server"]["status"], body["action"]["status"]))
+        self.settle()
+        status, action = self.request("GET", "/v1/actions/{}".format(body["action"]["id"]))
+        self.assertEqual(200, status)
+        return body["server"]["id"], action["action"]
 
     def test_authentication_is_required_for_every_operation(self):
         for case, token in enumerate((None, "real-looking-provider-token", "", TOKEN + "-wrong")):
@@ -306,7 +320,11 @@ class HetznerHttpTests(unittest.TestCase):
         data = "#cloud-config\nsynthetic:\n  utf8: 雪\n  nul: \u0000"
         created = self.server_create("mc-seed-op-1", ssh_keys=[key["id"]],
                                      labels={"selfrun-seed": "op-1"}, user_data=data)
-        server = created["server"]
+        self.assertEqual((1, "initializing", {"id": 1, "ip": "198.18.0.1"}),
+                         (created["server"]["id"], created["server"]["status"], created["server"]["public_net"]["ipv4"]))
+        self.assertEqual(("create_server", "running", 0), (created["action"]["command"],
+                         created["action"]["status"], created["action"]["progress"]))
+        server = self.request("GET", "/v1/servers/1")[1]["server"]
         self.assertEqual((1, "running"), (server["id"], server["status"]))
         self.assertEqual({"selfrun-seed": "op-1"}, server["labels"])
         self.assertEqual("fsn1", server["location"]["name"])
@@ -329,7 +347,7 @@ class HetznerHttpTests(unittest.TestCase):
                          (primary["primary_ip"]["id"], primary["primary_ip"]["ip"],
                           primary["primary_ip"]["auto_delete"], primary["primary_ip"]["assignee_type"],
                           primary["primary_ip"]["assignee_id"], primary["primary_ip"]["location"]["name"]))
-        action = created["action"]
+        action = self.request("GET", "/v1/actions/1")[1]["action"]
         self.assertEqual(("create_server", "success", 100),
                          (action["command"], action["status"], action["progress"]))
         for path in ("/v1/actions/1", "/v1/servers/actions/1"):
@@ -512,8 +530,9 @@ class HetznerHttpTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             key = self.key(12)
             self.assert_error("GET", "/v1/servers", 401, "unauthorized", token="other-credential")
-            result = self.assert_error("POST", "/v1/servers", 503, "driver_error",
-                                       body=create_payload("retry-safe", ssh_keys=[key["id"]], user_data=data))
+            server_id, result = self.create_action("retry-safe", ssh_keys=[key["id"]], user_data=data)
+        self.assertEqual(("error", "action_failed"), (result["status"], result["error"]["code"]))
+        self.assert_error("GET", "/v1/servers/{}".format(server_id), 404, "not_found")
         for sensitive in (data, public_key(12), TOKEN, "other-credential"):
             self.assertFalse(sensitive in json.dumps(result) + output.getvalue() + errors.getvalue(),
                              "Error or output exposed sensitive request material.")
@@ -530,7 +549,8 @@ class HetznerHttpTests(unittest.TestCase):
         driver = AmbiguousDriver()
         self.server.simulator.driver = driver
         payload = create_payload("uncertain", labels={"selfrun-seed": "op"})
-        self.assert_error("POST", "/v1/servers", 503, "driver_error", body=payload)
+        _, action = self.create_action("uncertain", labels={"selfrun-seed": "op"})
+        self.assertEqual(("error", "action_failed"), (action["status"], action["error"]["code"]))
         status, found = self.request("GET", "/v1/servers?name=uncertain")
         self.assertEqual(200, status)
         self.assertEqual((1, {"selfrun-seed": "op"}),
@@ -546,9 +566,9 @@ class HetznerHttpTests(unittest.TestCase):
 
         self.server.simulator.driver = UnknownDriver()
         payload = create_payload("unknown")
-        self.assert_error("POST", "/v1/servers", 503, "driver_error", body=payload)
-        self.assert_error("GET", "/v1/servers", 503, "driver_error")
-        self.assert_error("GET", "/v1/servers/1", 503, "driver_error")
+        _, action = self.create_action("unknown")
+        self.assertEqual("error", action["status"])
+        self.assertEqual("off", self.request("GET", "/v1/servers/1")[1]["server"]["status"])
         self.assert_error("POST", "/v1/servers", 409, "uniqueness_error", body=payload)
         self.assertEqual(200, self.request("DELETE", "/v1/servers/1")[0])
 
@@ -558,7 +578,8 @@ class HetznerHttpTests(unittest.TestCase):
 
         driver = FailDelete()
         self.server.simulator.driver = driver
-        server = self.server_create("survives-failed-delete")["server"]
+        self.server_create("survives-failed-delete")
+        server = self.request("GET", "/v1/servers/2")[1]["server"]
         self.assert_error("DELETE", "/v1/servers/2", 503, "driver_error")
         self.assertEqual((200, server), (lambda result: (result[0], result[1]["server"]))(
             self.request("GET", "/v1/servers/2")))
@@ -599,8 +620,8 @@ class HetznerHttpTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 driver = InvalidResult()
                 self.server.simulator.driver = driver
-                self.assert_error("POST", "/v1/servers", 503, "driver_error",
-                                  body=create_payload(mode, labels={"owner": mode}))
+                _, action = self.create_action(mode, labels={"owner": mode})
+                self.assertEqual("error", action["status"])
                 status, found = self.request("GET", "/v1/servers?" + urlencode({"name": mode}))
                 self.assertEqual(200, status)
                 server_id = found["servers"][0]["id"]
@@ -615,8 +636,9 @@ class HetznerHttpTests(unittest.TestCase):
 
         self.server.simulator.driver = FabricatingDriver()
         payload = create_payload("unconfirmed")
-        self.assert_error("POST", "/v1/servers", 503, "driver_error", body=payload)
-        self.assert_error("GET", "/v1/servers/1", 503, "driver_error")
+        _, action = self.create_action("unconfirmed")
+        self.assertEqual("error", action["status"])
+        self.assertEqual("off", self.request("GET", "/v1/servers/1")[1]["server"]["status"])
         self.assert_error("POST", "/v1/servers", 409, "uniqueness_error", body=payload)
         self.assertEqual(200, self.request("DELETE", "/v1/servers/1")[0])
         self.assert_error("GET", "/v1/servers/1", 404, "not_found")
@@ -629,6 +651,39 @@ class HetznerHttpTests(unittest.TestCase):
         self.assertEqual(1, len(self.request("GET", "/v1/servers")[1]["servers"]))
         self.assertIsNotNone(self.driver.inspect(1))
         self.assertIsNone(self.driver.inspect(2))
+
+    def test_create_returns_before_the_driver_finishes_and_locks_delete(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowDriver(FakeVmDriver):
+            def create(self, request):
+                entered.set()
+                if not release.wait(5):
+                    raise DriverError("timeout", outcome_unknown=True)
+                return super().create(request)
+
+        self.server.simulator.driver = SlowDriver()
+        status, body = self.request("POST", "/v1/servers", create_payload("slow-boot"))
+        self.assertEqual((201, "initializing", "running"),
+                         (status, body["server"]["status"], body["action"]["status"]))
+        self.assertTrue(entered.wait(3))
+        self.assertEqual(("initializing", "198.18.0.1"), (lambda server: (server["status"], server["public_net"]["ipv4"]["ip"]))(
+            self.request("GET", "/v1/servers/1")[1]["server"]))
+        self.assertEqual("198.18.0.1", self.request("GET", "/v1/primary_ips/1")[1]["primary_ip"]["ip"])
+        self.server.simulator.driver.planned_ipv4 = lambda server_id: None
+        status, unplanned = self.request("POST", "/v1/servers", create_payload("unplanned"))
+        self.assertEqual((201, None), (status, unplanned["server"]["public_net"]["ipv4"]["ip"]))
+        self.assertEqual("running", self.request("GET", "/v1/actions/1")[1]["action"]["status"])
+        self.assert_error("DELETE", "/v1/servers/1", 423, "locked")
+        self.assert_error("POST", "/v1/servers", 409, "uniqueness_error", body=create_payload("slow-boot"))
+        release.set()
+        self.settle()
+        self.assertEqual(("success", 100), (lambda action: (action["status"], action["progress"]))(
+            self.request("GET", "/v1/actions/1")[1]["action"]))
+        server = self.request("GET", "/v1/servers/1")[1]["server"]
+        self.assertEqual(("running", "198.18.0.1"), (server["status"], server["public_net"]["ipv4"]["ip"]))
+        self.assertEqual(200, self.request("DELETE", "/v1/servers/1")[0])
+        self.assertEqual("running", self.request("GET", "/v1/servers/2")[1]["server"]["status"])
 
     def test_server_close_waits_for_inflight_driver_call(self):
         entered, release, closed = threading.Event(), threading.Event(), threading.Event()

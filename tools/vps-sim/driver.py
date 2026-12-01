@@ -74,11 +74,18 @@ class FakeVmDriver:
         with self._lock:
             if request.server_id in self._vms:
                 raise DriverError("already_exists")
-            ip = str(IPv4Address(int(IPv4Address("198.18.0.0")) + request.server_id))
-            info = VmInfo(request.server_id, "running", ip)
+            info = VmInfo(request.server_id, "running", self._address(request.server_id))
             self._vms[request.server_id] = info
             self._requests[request.server_id] = request
             return info
+
+    def planned_ipv4(self, server_id: int) -> Optional[str]:
+        """Optional hook: an address known before create completes, as Hetzner reports at create."""
+        return self._address(server_id) if 0 < server_id <= 131070 else None
+
+    @staticmethod
+    def _address(server_id: int) -> str:
+        return str(IPv4Address(int(IPv4Address("198.18.0.0")) + server_id))
 
     def inspect(self, server_id: int) -> Optional[VmInfo]:
         with self._lock:

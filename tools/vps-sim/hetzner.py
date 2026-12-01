@@ -53,6 +53,10 @@ def conflict():
     return ApiError(409, "uniqueness_error", "Resource conflicts with an existing resource.")
 
 
+def locked():
+    return ApiError(423, "locked", "The server has a running action.")
+
+
 def driver_failed():
     return ApiError(503, "driver_error", "VM driver outcome unavailable; reconcile before retrying.")
 
@@ -259,11 +263,25 @@ class ServerRecord:
     image: dict
     labels: Dict[str, str]
     primary_ip_id: int
+    # "creating" until the asynchronous driver create settles, then "ready";
+    # "unresolved" when the create outcome is unknown and the VM must be reconciled.
+    state: str = "ready"
+    planned_ipv4: Optional[str] = None
+
+
+def _start_thread(job):
+    thread = threading.Thread(target=job, name="vps-sim-create", daemon=False)
+    thread.start()
+    return thread
 
 
 class HetznerSimulator:
-    def __init__(self, driver: VmDriver):
+    def __init__(self, driver: VmDriver, create_runner=None):
         self.driver = driver
+        # Runs the driver create after POST /servers has answered. The default uses a thread like
+        # real Hetzner's asynchronous create action; tests pass an inline runner for determinism.
+        self.create_runner = create_runner or _start_thread
+        self._pending = []
         self._lock = threading.RLock()
         self._keys: Dict[int, KeyRecord] = {}
         self._servers: Dict[int, ServerRecord] = {}
@@ -301,8 +319,19 @@ class HetznerSimulator:
             raise driver_failed()
         return self._checked_info(record.id, info)
 
+    def _observe(self, record):
+        if record.state == "creating":
+            return VmInfo(record.id, "initializing", record.planned_ipv4)
+        if record.state == "unresolved":
+            try:
+                info = self._inspect(record)
+            except ApiError:
+                info = None
+            return info if info is not None else VmInfo(record.id, "off", None)
+        return self._inspect(record)
+
     def _server(self, record, info=None):
-        info = info if info is not None else self._inspect(record)
+        info = info if info is not None else self._observe(record)
         return {
             "id": record.id, "name": record.name, "status": info.status,
             "labels": dict(record.labels), "location": dict(record.location),
@@ -313,15 +342,15 @@ class HetznerSimulator:
         }
 
     def _primary_ip(self, record):
-        info = self._inspect(record)
+        info = self._observe(record)
         return {"id": record.primary_ip_id, "ip": info.ipv4, "type": "ipv4",
                 "location": dict(record.location), "auto_delete": True,
                 "assignee_type": "server", "assignee_id": record.id}
 
-    def _action(self, command, server_id):
-        action = {"id": self._next_action, "command": command, "status": "success",
-                  "progress": 100, "resources": [{"id": server_id, "type": "server"}],
-                  "error": None}
+    def _action(self, command, server_id, status="success"):
+        action = {"id": self._next_action, "command": command, "status": status,
+                  "progress": 100 if status == "success" else 0,
+                  "resources": [{"id": server_id, "type": "server"}], "error": None}
         self._actions[self._next_action] = action
         self._next_action += 1
         return action
@@ -420,26 +449,56 @@ class HetznerSimulator:
             record = ServerRecord(server_id, name, location, size, image, labels, ip_id)
             self._servers[server_id] = record
             self._primary_ips[ip_id] = server_id
+            record.state = "creating"
+            planned = getattr(self.driver, "planned_ipv4", None)
+            if planned is not None:
+                try:
+                    record.planned_ipv4 = self._checked_info(server_id, VmInfo(
+                        server_id, "initializing", planned(server_id))).ipv4
+                except Exception:
+                    record.planned_ipv4 = None
             request = VmCreateRequest(
                 server_id, name, size["name"], location["name"], image["name"],
                 size["architecture"], size["cores"], size["memory"] * 1024, size["disk"],
                 tuple(self._keys[key_id].public_key for key_id in key_ids), user_data)
-            try:
-                info = self.driver.create(request)
-            except DriverError as error:
-                if not error.outcome_unknown:
-                    del self._servers[server_id]
-                    del self._primary_ips[ip_id]
-                raise driver_failed()
-            except Exception:
-                raise driver_failed()
-            info = self._checked_info(server_id, info)
-            if info.status == "off":
-                raise driver_failed()
-            info = self._inspect(record)
-            if info.status == "off":
-                raise driver_failed()
-            return {"server": self._server(record, info), "action": self._action("create_server", server_id)}
+            action = self._action("create_server", server_id, "running")
+            response = {"server": self._server(record), "action": dict(action)}
+            started = self.create_runner(lambda: self._complete_create(record, request, action))
+            if isinstance(started, threading.Thread):
+                self._pending = [thread for thread in self._pending if thread.is_alive()] + [started]
+            return response
+
+    def _complete_create(self, record, request, action):
+        """Runs the driver create outside the API lock and settles the create action."""
+        outcome = "unresolved"
+        try:
+            info = self._checked_info(record.id, self.driver.create(request))
+            current = self._inspect(record)
+            if (info.status != "off" and current.status != "off"
+                    and record.planned_ipv4 in (None, current.ipv4)):
+                outcome = "ready"
+        except DriverError as error:
+            if not error.outcome_unknown:
+                outcome = "failed"
+        except Exception:
+            pass
+        with self._lock:
+            action["progress"] = 100
+            if outcome == "ready":
+                record.state = "ready"
+                action["status"] = "success"
+                return
+            action["status"] = "error"
+            action["error"] = {"code": "action_failed", "message": "The VM driver could not create the server."}
+            if outcome == "failed":
+                del self._servers[record.id]
+                del self._primary_ips[record.primary_ip_id]
+            else:
+                record.state = "unresolved"
+
+    def wait_for_creates(self, timeout=None):
+        for thread in list(self._pending):
+            thread.join(timeout)
 
     def get_server(self, server_id):
         with self._lock:
@@ -453,6 +512,8 @@ class HetznerSimulator:
             record = self._servers.get(server_id)
             if record is None:
                 raise missing()
+            if record.state == "creating":
+                raise locked()
             try:
                 self.driver.delete(server_id)
                 if self.driver.inspect(server_id) is not None:
@@ -705,6 +766,10 @@ class LoopbackServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         pass
+
+    def server_close(self):
+        super().server_close()
+        self.simulator.wait_for_creates()
 
 
 def main(argv=None):
