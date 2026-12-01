@@ -61,14 +61,16 @@ The default network name `user-v2` would need 107 bytes at the same home.
   `lima-instance`, `lima-network`, `process` (PID plus a start-time/command
   fingerprint), `disk-image` and `guest-endpoint` (a process inside a recorded
   Lima instance, released only after that instance is removed). Components
-  record a resource **before** they create it.
+  record each resource before it is used.
 - `down` acts only on recorded resources, in this order: processes, Lima
-  instances, Lima networks, disk images, then `LIMA_HOME`. Lima commands run
-  with the run's own `LIMA_HOME`. If the PID belongs to another process, it is
-  not signalled. Identity mismatches, unrecorded instance directories and
-  failed deletions stop teardown, leave the remaining resources in place and
-  mark the run `teardown-incomplete`. Output is kept unless you pass `--purge`.
-  There is no prune, name-pattern matching or default Lima home.
+  instances, guest endpoints, Lima networks, disk images, then `LIMA_HOME`.
+  Lima commands run with the run's own `LIMA_HOME`. If the PID belongs to
+  another process, it is not signalled. Teardown takes the driver's lock and
+  refuses unresolved operations or uncertain prior deletions. Identity
+  mismatches, unrecorded instance directories and failed deletions stop teardown
+  and leave remaining resources in place. There is no automatic reconciliation
+  of an uncertain outcome. Output is kept unless you pass `--purge`. There is
+  no prune, name-pattern matching or default Lima home.
 - `up --registry-disk-gib N` mounts a run-scoped sparse APFS image at
   `<run>/registry` (`hdiutil`, `-nobrowse`). Use it when the data volume is
   below the registry free-space rule. `down` detaches only the device backed by

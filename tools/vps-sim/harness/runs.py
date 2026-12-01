@@ -6,6 +6,8 @@ up resources by name pattern outside the run's own LIMA_HOME and never removes
 anything that the manifest does not list.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import plistlib
@@ -207,8 +209,14 @@ class RunStore:
             raise RunError("invalid process resource")
         if kind == "disk-image" and not self._disk_image_paths_ok(manifest, resource):
             raise RunError("disk image paths must be inside the run directory")
-        if kind == "guest-endpoint" and not LIMA_NAME.match(resource.get("instance", "")):
-            raise RunError("guest endpoint needs its Lima instance")
+        if kind == "guest-endpoint":
+            instance, role, url = resource.get("instance"), resource.get("role"), resource.get("url")
+            if (not isinstance(instance, str) or not LIMA_NAME.fullmatch(instance)
+                    or not isinstance(role, str) or not re.fullmatch(r"[a-z0-9-]{1,32}", role)
+                    or not isinstance(url, str) or not url or any(ord(char) < 32 for char in url)
+                    or not any(item.get("kind") == "lima-instance" and item.get("name") == instance
+                               and item.get("state") == "present" for item in manifest["resources"])):
+                raise RunError("guest endpoint needs a recorded Lima instance, role and URL")
         if kind not in ("lima-instance", "lima-network", "process", "directory", "disk-image", "guest-endpoint"):
             raise RunError("unknown resource kind")
         manifest["resources"].append(dict(resource, state="present"))
@@ -218,6 +226,118 @@ class RunStore:
 
     def teardown(self, run_id: str, purge: bool = False) -> TeardownResult:
         manifest = self.load(run_id)
+        try:
+            with self._teardown_guard(manifest):
+                current = self.load(run_id)
+                if current.get("lima_home") != manifest.get("lima_home"):
+                    raise RunError("LIMA_HOME changed while starting teardown")
+                self._check_unresolved(current)
+                return self._teardown_owned(current, purge)
+        except RunError as error:
+            return TeardownResult([], [str(error)])
+
+    @contextlib.contextmanager
+    def _teardown_guard(self, manifest: Mapping):
+        path = (manifest.get("lima_home") or {}).get("path", "")
+        if not path or not os.path.lexists(path):
+            yield
+            return
+        home = self._verify_lima_home(manifest)
+        lock_path = os.path.join(home, ".lock")
+        if not os.path.lexists(lock_path):
+            if os.path.lexists(os.path.join(home, ".owner.json")) or os.path.lexists(os.path.join(home, ".s")):
+                raise RunError("Lima driver lock is missing; reconcile the run")
+            yield
+            return
+        try:
+            fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as error:
+            raise RunError("Cannot safely open the Lima driver lock") from error
+        locked = False
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RunError("Lima driver lock is not private and owned")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError as error:
+                raise RunError("A Lima operation is in progress; retry after it finishes") from error
+            self._verify_lima_home(manifest)
+            yield
+        finally:
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @staticmethod
+    def _read_private_json(path: str) -> Dict:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise ValueError()
+                value = json.load(handle)
+            if not isinstance(value, dict):
+                raise ValueError()
+            return value
+        except (OSError, ValueError) as error:
+            raise RunError("Invalid or unowned Lima operation metadata") from error
+
+    def _check_unresolved(self, manifest: Mapping) -> None:
+        if any(resource.get("state") == "removing" for resource in manifest["resources"]):
+            raise RunError("A prior teardown operation has an unresolved outcome; reconcile it first")
+        home = (manifest.get("lima_home") or {}).get("path", "")
+        if not home or not os.path.lexists(home):
+            if any(resource.get("kind") in ("lima-instance", "lima-network")
+                   and resource.get("state") != "removed" for resource in manifest["resources"]):
+                raise RunError("LIMA_HOME is missing; the Lima resource outcomes cannot be verified")
+            return
+        self._verify_lima_home(manifest)
+        if os.path.lexists(os.path.join(home, ".operation.json")):
+            raise RunError("A Lima operation has an unresolved outcome; reconcile it first")
+        owner_path = os.path.join(home, ".owner.json")
+        state_path = os.path.join(home, ".s")
+        if not os.path.lexists(owner_path) and not os.path.lexists(state_path):
+            return
+        owner = self._read_private_json(owner_path)
+        if (owner.get("manager") != "harness" or owner.get("harness_run_id") != manifest["run_id"]
+                or owner.get("network") != manifest.get("network")
+                or not re.fullmatch(r"[0-9a-f]{32}", str(owner.get("run_id", "")))):
+            raise RunError("Lima driver ownership does not match the manifest")
+        try:
+            info = os.lstat(state_path)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError()
+            entries = list(os.scandir(state_path))
+        except (OSError, ValueError) as error:
+            raise RunError("Invalid Lima instance state directory") from error
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False) or not re.fullmatch(r"(?:r|n[0-9a-f]{4})", entry.name):
+                raise RunError("Unrecognized Lima instance state; reconcile the run")
+            info = entry.stat(follow_symlinks=False)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RunError("Lima instance state is not private and owned")
+            metadata = self._read_private_json(os.path.join(entry.path, "instance.json"))
+            if metadata.get("run_id") != owner["run_id"] or metadata.get("instance") != entry.name:
+                raise RunError("Lima instance ownership does not match the run")
+            phase = metadata.get("phase")
+            instance_path = os.path.join(home, entry.name)
+            if phase == "allocating" and not os.path.lexists(instance_path):
+                continue
+            records = [r for r in manifest["resources"] if r.get("kind") == "lima-instance"
+                       and r.get("name") == entry.name]
+            if records and all(r.get("state") == "removed" for r in records):
+                if os.path.lexists(instance_path):
+                    raise RunError("A removed Lima instance has reappeared; reconcile the run")
+                continue
+            if not records:
+                raise RunError("An owned Lima instance is missing from the manifest")
+            if phase != "running" or os.path.islink(instance_path) or not os.path.isdir(instance_path):
+                raise RunError("A Lima instance outcome is unresolved; reconcile it first")
+
+    def _teardown_owned(self, manifest: Dict, purge: bool) -> TeardownResult:
         result = TeardownResult([], [])
         env = child_env(self.host.environ(), manifest)
         order = {"process": 0, "lima-instance": 1, "guest-endpoint": 2, "lima-network": 3, "disk-image": 4,
@@ -228,6 +348,9 @@ class RunStore:
                 break
             label = self._label(resource)
             try:
+                if resource.get("kind") in ("process", "lima-instance", "lima-network", "disk-image"):
+                    resource["state"] = "removing"
+                    self.save(manifest)
                 self._remove(manifest, resource, env)
             except RunError as error:
                 result.failures.append("{}: {}".format(label, error))
@@ -269,9 +392,9 @@ class RunStore:
         elif kind == "directory":
             self._remove_directory(manifest, resource, env)
         elif kind == "guest-endpoint":
-            # A guest process stops with its VM; refuse to forget it while the VM may still run.
-            if any(r.get("kind") == "lima-instance" and r.get("name") == resource.get("instance")
-                   and r.get("state") != "removed" for r in manifest["resources"]):
+            instances = [r for r in manifest["resources"] if r.get("kind") == "lima-instance"
+                         and r.get("name") == resource.get("instance")]
+            if not instances or any(r.get("state") != "removed" for r in instances):
                 raise RunError("its Lima instance is still present")
         else:
             raise RunError("unknown resource kind")
@@ -335,9 +458,24 @@ class RunStore:
         pid, expected = resource.get("pid"), resource.get("fingerprint")
         if not isinstance(pid, int) or pid <= 1 or not expected:
             raise RunError("process record lacks a pid/fingerprint")
-        current = self.process_fingerprint(pid)
-        if current != expected:
-            # Exited, or the PID now belongs to an unrelated process.
+        if pid == os.getpid():
+            if resource.get("role") != "supervisor":
+                raise RunError("refusing to signal the current process")
+            return
+
+        def matches():
+            current = self.process_fingerprint(pid)
+            if current is None:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                except PermissionError as error:
+                    raise RunError("cannot verify process identity") from error
+                raise RunError("cannot verify process identity")
+            return current == expected
+
+        if not matches():
             return
         for sig, wait in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
             try:
@@ -346,10 +484,10 @@ class RunStore:
                 return
             deadline = self.clock() + wait
             while self.clock() < deadline:
-                if self.process_fingerprint(pid) != expected:
+                if not matches():
                     return
                 self.sleep(0.2)
-            if self.process_fingerprint(pid) != expected:
+            if not matches():
                 return
         raise RunError("process did not exit")
 

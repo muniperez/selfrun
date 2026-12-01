@@ -107,6 +107,8 @@ class FakeRunner:
             shutil.copyfile(args[2], args[3])
             return b""
         if args[1] == "delete":
+            if self.fail == "delete-timeout":
+                raise driver.ProcessTimeout("delete timed out")
             if self.fail in ("delete", "start-delete"):
                 raise driver.DriverError("delete failed")
             shutil.rmtree(home / args[-1])
@@ -442,6 +444,9 @@ class LimaDriverTests(unittest.TestCase):
         self.runner.fail = None
         recovered = driver.LimaRun.resume(self.root, home.name, owner["run_id"], runner=self.runner,
                                           limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        with self.assertRaises(driver.CleanupRequired):
+            recovered.close()
+        (home / ".operation.json").unlink()
         recovered.close()
 
     def test_interrupted_setup_reports_and_preserves_the_isolated_home(self):
@@ -454,6 +459,9 @@ class LimaDriverTests(unittest.TestCase):
         self.runner.fail = None
         recovered = driver.LimaRun.resume(self.root, home.name, owner["run_id"], runner=self.runner,
                                           limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        with self.assertRaises(driver.CleanupRequired):
+            recovered.close()
+        (home / ".operation.json").unlink()
         recovered.close()
 
     def test_setup_failure_does_not_remove_a_replaced_home(self):
@@ -471,6 +479,7 @@ class LimaDriverTests(unittest.TestCase):
         self.runner.fail = None
         recovered = driver.LimaRun.resume(self.root, replacement.name, owner["run_id"], runner=self.runner,
                                           limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        (replacement / ".operation.json").unlink()
         recovered.close()
 
     def test_invalid_key_or_resource_is_rejected(self):
@@ -659,6 +668,7 @@ class LimaDriverTests(unittest.TestCase):
         state, = (run.home / ".s").iterdir()
         self.assertEqual("creating", json.loads((state / "instance.json").read_text())["phase"])
         self.runner.fail = None
+        (run.home / ".operation.json").unlink()
         (run.home / state.name).mkdir()
         adapter.delete(4)
         run.close()
@@ -681,6 +691,34 @@ class LimaDriverTests(unittest.TestCase):
         self.assertTrue(error.exception.outcome_unknown)
         self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
         self.runner.fail = None
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.delete(4)
+        (run.home / ".operation.json").unlink()
+        adapter.delete(4)
+        run.close()
+
+    def test_delete_timeout_blocks_followup_mutations_and_preserves_ownership(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        adapter.create(request)
+        instance, = (run.home / ".s").iterdir()
+        self.runner.fail = "delete-timeout"
+        with self.assertRaises(vm_contract.DriverError) as error:
+            adapter.delete(4)
+        self.assertTrue(error.exception.outcome_unknown)
+        self.assertTrue((run.home / ".operation.json").is_file())
+        self.assertEqual("deleting", json.loads((instance / "instance.json").read_text())["phase"])
+        self.runner.fail = None
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.inspect(4)
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.delete(4)
+        self.assertTrue((run.home / instance.name).exists())
+        # Model a completed manual reconciliation of the timed-out command.
+        (run.home / ".operation.json").unlink()
         adapter.delete(4)
         run.close()
 

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+import fcntl
 import json
 import os
 import plistlib
@@ -55,6 +56,28 @@ class RunStoreTests(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def driver_state(self, run, instance="n1234", phase="running", exists=True):
+        home = run["lima_home"]["path"]
+        owner_id = "1" * 32
+        os.mkdir(os.path.join(home, ".s"), 0o700)
+        path = os.path.join(home, ".owner.json")
+        with open(path, "w") as handle:
+            json.dump({"version": 1, "run_id": owner_id, "network": "n", "manager": "harness",
+                       "harness_run_id": run["run_id"]}, handle)
+        os.chmod(path, 0o600)
+        lock = os.path.join(home, ".lock")
+        open(lock, "w").close()
+        os.chmod(lock, 0o600)
+        state = os.path.join(home, ".s", instance)
+        os.mkdir(state, 0o700)
+        path = os.path.join(state, "instance.json")
+        with open(path, "w") as handle:
+            json.dump({"run_id": owner_id, "instance": instance, "phase": phase}, handle)
+        os.chmod(path, 0o600)
+        if exists:
+            os.mkdir(os.path.join(home, instance), 0o700)
+        return lock
 
     def test_create_isolates_run_with_protected_manifest(self):
         first, second = self.store.create(FACTS), self.store.create(FACTS)
@@ -155,6 +178,100 @@ class RunStoreTests(unittest.TestCase):
         self.assertTrue(os.path.isdir(home))
         self.assertEqual(self.lima.instances[home], {"r"})
 
+    def test_driver_lock_blocks_teardown_while_operation_is_active(self):
+        run = self.store.create(FACTS)
+        lock = self.driver_state(run)
+        self.store.record(run, {"kind": "lima-instance", "name": "n1234"})
+        with open(lock, "r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.store.teardown(run["run_id"])
+        self.assertFalse(result.ok)
+        self.assertIn("operation is in progress", result.failures[0])
+        self.assertTrue(os.path.isdir(os.path.join(run["lima_home"]["path"], "n1234")))
+        self.assertFalse(any("delete" in argv for argv, _ in self.host.calls))
+
+    def test_ambiguous_creation_or_journal_keeps_owned_and_other_runs(self):
+        for marker in (False, True):
+            with self.subTest(marker=marker):
+                mine, other = self.store.create(FACTS), self.store.create(FACTS)
+                home = mine["lima_home"]["path"]
+                self.driver_state(mine, phase="creating" if not marker else "running", exists=marker)
+                self.store.record(mine, {"kind": "lima-instance", "name": "n1234"})
+                if marker:
+                    path = os.path.join(home, ".operation.json")
+                    with open(path, "w") as handle:
+                        handle.write("{}")
+                    os.chmod(path, 0o600)
+                result = self.store.teardown(mine["run_id"], purge=True)
+                self.assertFalse(result.ok)
+                self.assertIn("unresolved", result.failures[0])
+                self.assertTrue(os.path.isdir(home))
+                self.assertTrue(os.path.isdir(other["lima_home"]["path"]))
+                self.assertTrue(os.path.exists(self.store.manifest_path(mine["run_id"])))
+
+    def test_timed_out_delete_is_not_retried_from_missing_inventory(self):
+        run, other = self.store.create(FACTS), self.store.create(FACTS)
+        home = run["lima_home"]["path"]
+        self.lima.instances[home] = {"r"}
+        self.store.record(run, {"kind": "lima-instance", "name": "r"})
+        original = self.lima.handle
+        self.host.handlers[(LIMACTL, "--tty=false")] = \
+            lambda argv, env: Result(124) if "delete" in argv else original(argv, env)
+
+        first = self.store.teardown(run["run_id"])
+        self.assertFalse(first.ok)
+        self.assertEqual("removing", self.store.load(run["run_id"])["resources"][-1]["state"])
+        self.lima.instances[home].clear()
+        deletes = sum("delete" in argv for argv, _ in self.host.calls)
+        second = self.store.teardown(run["run_id"], purge=True)
+        self.assertFalse(second.ok)
+        self.assertIn("unresolved outcome", second.failures[0])
+        self.assertEqual(deletes, sum("delete" in argv for argv, _ in self.host.calls))
+        self.assertTrue(os.path.isdir(home))
+        self.assertTrue(os.path.isdir(other["lima_home"]["path"]))
+
+    def test_confirmed_removed_instance_allows_partial_teardown_retry(self):
+        run = self.store.create(FACTS)
+        home = run["lima_home"]["path"]
+        self.driver_state(run, exists=False)
+        self.store.record(run, {"kind": "lima-instance", "name": "n1234"})
+        run["resources"][-1]["state"] = "removed"
+        self.store.record(run, {"kind": "lima-network", "name": "n"})
+        self.lima.networks[home] = {"n"}
+        result = self.store.teardown(run["run_id"])
+        self.assertTrue(result.ok, result.failures)
+        self.assertFalse(os.path.exists(home))
+
+    def test_missing_lima_home_does_not_prove_a_recorded_vm_is_absent(self):
+        run = self.store.create(FACTS)
+        home = run["lima_home"]["path"]
+        self.store.record(run, {"kind": "lima-instance", "name": "r"})
+        os.rmdir(home)
+        result = self.store.teardown(run["run_id"], purge=True)
+        self.assertFalse(result.ok)
+        self.assertIn("cannot be verified", result.failures[0])
+        self.assertTrue(os.path.exists(self.store.manifest_path(run["run_id"])))
+
+    def test_guest_endpoint_is_recorded_and_removed_after_its_instance(self):
+        run = self.store.create(FACTS)
+        home = run["lima_home"]["path"]
+        endpoint = {"kind": "guest-endpoint", "role": "emulator-relay", "instance": "r",
+                    "url": "http://192.168.160.2:1234/v1/"}
+        with self.assertRaises(runs.RunError):
+            self.store.record(run, endpoint)
+        self.store.record(run, {"kind": "lima-instance", "name": "r"})
+        self.store.record(run, endpoint)
+        self.store.record(run, {"kind": "lima-network", "name": "n"})
+        self.lima.instances[home], self.lima.networks[home] = {"r"}, {"n"}
+        with self.assertRaises(runs.RunError):
+            self.store._remove(run, run["resources"][-2], runs.child_env(self.host.environ(), run))
+        result = self.store.teardown(run["run_id"])
+        self.assertTrue(result.ok, result.failures)
+        self.assertLess(result.removed.index("lima-instance r"),
+                        result.removed.index("guest endpoint emulator-relay on r"))
+        self.assertLess(result.removed.index("guest endpoint emulator-relay on r"),
+                        result.removed.index("lima-network n"))
+
     def test_rejects_unsafe_resource_records(self):
         run = self.store.create(FACTS)
         bad = [{"kind": "lima-instance", "name": "../x"}, {"kind": "lima-network", "name": "a b"},
@@ -184,12 +301,25 @@ class RunStoreTests(unittest.TestCase):
 
         def kill(pid, sig):
             self.assertEqual(pid, 4242)
+            if sig == 0:
+                raise ProcessLookupError()
             alive["value"] = False
 
         with mock.patch.object(runs.os, "kill", side_effect=kill) as killed:
             result = self.store.teardown(run["run_id"])
         self.assertTrue(result.ok, result.failures)
-        self.assertEqual(killed.call_count, 1)
+        self.assertEqual(killed.call_args_list[0], mock.call(4242, runs.signal.SIGTERM))
+
+    def test_unavailable_process_fingerprint_does_not_abandon_live_process(self):
+        run = self.store.create(FACTS)
+        self.store.record(run, {"kind": "process", "pid": 4242, "fingerprint": "expected"})
+        self.host.handlers[("ps",)] = Result(124)
+        with mock.patch.object(runs.os, "kill") as kill:
+            result = self.store.teardown(run["run_id"])
+        self.assertFalse(result.ok)
+        self.assertIn("cannot verify process identity", result.failures[0])
+        kill.assert_called_once_with(4242, 0)
+        self.assertTrue(os.path.isdir(run["lima_home"]["path"]))
 
     def test_disk_image_teardown_detaches_only_its_image(self):
         run = self.store.create(FACTS)

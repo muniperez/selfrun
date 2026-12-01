@@ -392,8 +392,9 @@ class LimaRun:
             owner = {"version": 1, "run_id": run_id, "network": home.name}
             _initialize_home(home, owner, sys.executable)
             run = cls(root, home, run_id, str(limactl), runner, enroller_factory)
-            run._lima(["network", "create", run.network, "--mode", "user-v2",
-                       "--gateway", str(run.subnet.network_address + 1) + "/24"])
+            with run._locked():
+                run._mutating_lima(["network", "create", run.network, "--mode", "user-v2",
+                                    "--gateway", str(run.subnet.network_address + 1) + "/24"])
             return run
         except ProcessTimeout as exc:
             raise CleanupRequired("Run setup timed out; reconcile the isolated home " + str(home)) from exc
@@ -473,9 +474,10 @@ class LimaRun:
         _initialize_home(home, owner, context.python or sys.executable)
         run = cls(root, home, run_id, str(limactl), runner, enroller_factory,
                   network=context.network, owner=owner, record=context.record, path=path)
-        context.record({"kind": "lima-network", "name": run.network})
-        run._lima(["network", "create", run.network, "--mode", "user-v2",
-                   "--gateway", str(run.subnet.network_address + 1) + "/24"])
+        with run._locked():
+            context.record({"kind": "lima-network", "name": run.network})
+            run._mutating_lima(["network", "create", run.network, "--mode", "user-v2",
+                                "--gateway", str(run.subnet.network_address + 1) + "/24"])
         return run
 
     @classmethod
@@ -518,6 +520,8 @@ class LimaRun:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 self._check_owner()
+                if os.path.lexists(self.home / ".operation.json"):
+                    raise CleanupRequired("A Lima operation has an unresolved outcome; reconcile it first")
                 yield
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -544,6 +548,20 @@ class LimaRun:
     def _lima(self, args, *, timeout=60, wrapper_instance=None, port=None):
         return self.runner.run([self.limactl] + args, env=self._env(wrapper_instance=wrapper_instance, port=port),
                                cwd=str(self.home), timeout=timeout)
+
+    def _mutating_lima(self, args, *, timeout=60, wrapper_instance=None, port=None):
+        marker = self.home / ".operation.json"
+        _write_json(marker, {"version": 1, "run_id": self.run_id, "operation": args[0]})
+        try:
+            result = self._lima(args, timeout=timeout, wrapper_instance=wrapper_instance, port=port)
+        except ProcessTimeout:
+            raise
+        except DriverError:
+            marker.unlink()
+            raise
+        else:
+            marker.unlink()
+            return result
 
     def _state(self, instance):
         if not isinstance(instance, str) or not INSTANCE.fullmatch(instance) or instance[0] != self.network:
@@ -652,7 +670,8 @@ class LimaRun:
                 meta["phase"] = "creating"
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 try:
-                    self._lima(["create", "--tty=false", "--name", instance, str(state / "lima.yaml")], timeout=300)
+                    self._mutating_lima(
+                        ["create", "--tty=false", "--name", instance, str(state / "lima.yaml")], timeout=300)
                     create_finished = True
                 except ProcessTimeout:
                     raise
@@ -830,8 +849,8 @@ class LimaRun:
         enrollment = self.enroller_factory(state, self.home / instance)
         try:
             try:
-                self._lima(["start", "--tty=false", "--timeout", "180s", instance], timeout=210,
-                           wrapper_instance=instance, port=enrollment.port)
+                self._mutating_lima(["start", "--tty=false", "--timeout", "180s", instance], timeout=210,
+                                    wrapper_instance=instance, port=enrollment.port)
             except ProcessTimeout:
                 raise
             except DriverError as exc:
@@ -904,7 +923,9 @@ class LimaRun:
         instance_dir = self.home / instance
         if instance_dir.exists():
             self._instance_inventory(instance)
-            self._lima(["delete", "--force", instance], timeout=120)
+            meta["phase"] = "deleting"
+            lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+            self._mutating_lima(["delete", "--force", instance], timeout=120)
             if instance_dir.exists() or any(item.get("name") == instance for item in self._inventory()):
                 raise CleanupRequired("Owned instance remains after deletion")
         else:
@@ -922,10 +943,17 @@ class LimaRun:
     def restart_for_validation(self, instance):
         """Stop/start only for first-boot validation, not a provider reboot API."""
         with self._locked():
-            state, _ = self._state(instance)
-            self._lima(["stop", instance], timeout=120)
+            state, meta = self._state(instance)
+            meta["phase"] = "stopping"
+            lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+            self._mutating_lima(["stop", instance], timeout=120)
+            meta["phase"] = "starting"
+            lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
             self._start(instance, state)
-            return self._inspect(instance)
+            info = self._inspect(instance)
+            meta["phase"] = "running"
+            lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+            return info
 
     def close(self):
         if self.record is not None:
@@ -956,7 +984,7 @@ class LimaRun:
                     pass
                 except (ValueError, PermissionError) as exc:
                     raise CleanupRequired("Cannot verify Lima process cleanup") from exc
-            self._lima(["network", "delete", "--force", self.network])
+            self._mutating_lima(["network", "delete", "--force", self.network])
             if any(item.get("name") == self.network for item in _parse_inventory(
                     self._lima(["network", "list", "--json"]))):
                 raise CleanupRequired("Owned Lima network remains after deletion")

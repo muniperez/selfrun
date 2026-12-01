@@ -99,19 +99,18 @@ the same run network; this is reachability, not peer authentication.
 records the network and each instance **before** creating them. The harness
 owns teardown; use `vps-sim --checkout OWNER down --run-id ID` (optionally
 `--purge`) only after the run is quiescent and its VM outcomes are known.
-Standalone callers must call `LimaRun.close()`. If standalone cleanup fails,
-retain that exact home and its private ownership metadata;
-`LimaRun.resume(owner, home_name, run_id)` can retry scoped cleanup after the
-cause is resolved. Never remove another home or kill processes by name.
+Standalone callers must call `LimaRun.close()`. If cleanup fails, retain that
+exact home and its private ownership metadata; `LimaRun.resume(owner,
+home_name, run_id)` can retry scoped cleanup after a definite failure is
+resolved. Never remove another home or kill processes by name.
 
-The smoke retains its runs on any error or interruption for reconciliation.
-Driver inspection and deletion fail closed on a timed-out create, even if its
-instance directory is missing. **The #472 harness teardown does not yet
-enforce that protection or coordinate with the driver lock**: it can remove
-that retained state if `down` is run while a create outcome is unresolved.
-Before using `down`, verify the exact run's processes and VM outcome are
-settled and reconcile the owned state; there is no automatic harness
-reconciliation for an ambiguous create yet.
+The smoke retains its runs on any error or interruption. The driver journals
+mutating Lima commands, and harness teardown takes the driver lock and refuses
+in-flight or unresolved operations, uncertain instance phases, and an
+interrupted/failed teardown. Missing inventory is not proof of absence after a
+timeout. There is no automatic reconciliation: retain the exact home and
+manifest until the operation and its descendants have been verified and the
+outcome is known. A pending journal also blocks `LimaRun.resume` operations.
 
 The #472 `start_runner` seam is deliberately **absent**, so full `vps-sim up`
 still fails early. Test DNS and Pebble for Lima guests run inside the runner
