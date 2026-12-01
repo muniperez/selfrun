@@ -15,6 +15,7 @@ simulator CLI build requires (#468).
 
 import base64
 import hashlib
+import os
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -42,16 +43,32 @@ class CommandResult:
 
 
 class RunnerVm:
-    def __init__(self, run, instance: str, ipv4: str, popen: Callable = subprocess.Popen):
+    def __init__(self, run, instance: str, ipv4: str, popen: Callable = subprocess.Popen, root_key=None):
         self.run = run
         self.instance = instance
         self.ipv4 = ipv4
+        self.root_key = root_key
         self._popen = popen
 
     @classmethod
-    def create(cls, run, *, cpus: int = 2, memory_mib: int = 4096, disk_gib: int = 12) -> "RunnerVm":
-        info = run.create("runner", cpus=cpus, memory_mib=memory_mib, disk_gib=disk_gib)
-        return cls(run, info["id"], info["ipv4"])
+    def create(cls, run, *, key_dir: str, cpus: int = 2, memory_mib: int = 4096, disk_gib: int = 12) -> "RunnerVm":
+        """Create runner VM `r` with a run-scoped root key (the #471 seam needs root on `r`)."""
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        key = os.path.join(key_dir, "runner-root")
+        if not os.path.exists(key):
+            run.runner.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "vps-sim-runner-root",
+                            "-f", key], env=run._env(), cwd=str(run.home), timeout=30)
+        with open(key + ".pub", encoding="ascii") as handle:
+            public = handle.read().strip()
+        info = run.create("r", ssh_public_keys=[public], cpus=cpus, memory_mib=memory_mib, disk_gib=disk_gib)
+        return cls(run, info["id"], info["ipv4"], root_key=key)
+
+    def root(self, command: str, *, input_bytes: Optional[bytes] = None, timeout: float = 180, allowed=(0,)) -> bytes:
+        """#487 runner interface used by the DNS/ACME seam: root command over pinned SSH."""
+        if not self.root_key:
+            raise StepFailed("runner has no root key")
+        return self.run._ssh(self.instance, [command], user="root", identity=self.root_key,
+                             input_bytes=input_bytes, timeout=timeout, allowed=allowed)
 
     def sh(self, script: str, *, timeout: float = 300, input_bytes: Optional[bytes] = None) -> CommandResult:
         """Run `script` with bash on the runner; combined output and exit code are returned, never raised."""

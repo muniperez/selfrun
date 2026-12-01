@@ -54,7 +54,7 @@ class SeedDeployState:
     """Everything a step needs. Collaborators are injectable for unit tests."""
 
     def __init__(self, *, host, context: components.RunContext, source_root: str, runner_cli: Optional[str] = None,
-                 dotnet: str = "dotnet", comp=components, runner_factory=RunnerVm.create,
+                 dotnet: str = "dotnet", comp=components, runner_factory=None,
                  caps=capabilities, port_picker=None):
         self.host = host
         self.context = context
@@ -62,7 +62,8 @@ class SeedDeployState:
         self.runner_cli = runner_cli
         self.dotnet = dotnet
         self.components = comp
-        self.runner_factory = runner_factory
+        self.runner_factory = runner_factory or (
+            lambda run: RunnerVm.create(run, key_dir=os.path.join(context.run_dir, "runner-keys")))
         self.capabilities = caps
         self.port_picker = port_picker or _free_port
         self.closers = Closers()
@@ -214,6 +215,7 @@ def step_emulator(state: SeedDeployState) -> Dict[str, Any]:
 
 def step_runner(state: SeedDeployState) -> Dict[str, Any]:
     state.runner = state.runner_factory(state.driver.run)
+    state.context.runner = state.runner
     facts = state.runner.facts()
     if facts.get("machine") != "aarch64":
         raise StepFailed("runner is not aarch64")
@@ -226,7 +228,13 @@ def step_dns_acme(state: SeedDeployState) -> Dict[str, Any]:
     except components.ComponentUnavailable as error:
         raise Blocked(error.issues, error.what)
     state.closers.add("dns-acme", state.dns.close)
-    return {"directory_url": getattr(state.dns, "directory_url", None)}
+    # `r` predates the seam's resolver hook (only later VMs get it); route its test zone the same way.
+    dropin = "[Resolve]\nDNS={}\nDomains=~{}\n".format(state.dns.address, state.dns.zone)
+    state.runner.root("install -d -m 755 /etc/systemd/resolved.conf.d && "
+                      "cat > /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf && systemctl restart systemd-resolved",
+                      input_bytes=dropin.encode("ascii"))
+    return {"directory_url": state.dns.directory_url, "dns": state.dns.address,
+            "directory_ca_sha256": state.dns.directory_ca["sha256"], "issuer_root_sha256": state.dns.issuer_root["sha256"]}
 
 
 def step_upload(state: SeedDeployState) -> Dict[str, Any]:
@@ -392,12 +400,22 @@ def step_host_key_handoff(state: SeedDeployState) -> Dict[str, Any]:
             "source": "lima enrollment HMAC pin (simulated provider console)"}
 
 
+def step_dns_records(state: SeedDeployState) -> Dict[str, Any]:
+    """Publish the seed report's A records in the test zone and check them from `r`."""
+    ip = state.target["ipv4"]
+    names = [DOMAIN, "api." + DOMAIN]
+    state.dns.set_records({name: ip for name in names})
+    for name in names:
+        answer = state.runner.check("getent ahostsv4 {} | awk 'NR==1{{print $1}}'".format(name), what="resolve " + name)
+        if answer.strip() != ip:
+            raise StepFailed("{} does not resolve to the target through the test DNS".format(name))
+    return {"records": names, "ipv4": ip}
+
+
 def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
     state.capabilities.require(state.source_root, ["seed-private-ip", "seed-test-acme", "seed-test-hetzner"])
-    ca = getattr(state.dns, "directory_ca_pem", None)
-    if not callable(ca) or not getattr(state.dns, "directory_url", None):
-        raise Blocked(["#471"], "DNS/ACME seam lacks directory_url/directory_ca_pem")
-    state.runner.upload(ca(), WORKDIR + "/seed/acme-directory-ca.pem")
+    with open(state.dns.directory_ca["path"], "rb") as handle:
+        state.runner.upload(handle.read(), WORKDIR + "/seed/acme-directory-ca.pem")
     extra = ["--test-acme-directory", state.dns.directory_url,
              "--test-acme-directory-ca", WORKDIR + "/seed/acme-directory-ca.pem",
              "--test-hetzner-api", state.test_hetzner_api, "--vps-simulator-ipv4", state.target["ipv4"]]
@@ -420,10 +438,9 @@ def _https(state: SeedDeployState, host: str, path: str) -> Dict[str, Any]:
 
 
 def step_control_plane_health(state: SeedDeployState) -> Dict[str, Any]:
-    root = getattr(state.dns, "issuing_root_pem", None)
-    if not callable(root):
-        raise Blocked(["#471"], "DNS/ACME seam lacks issuing_root_pem")
-    state.runner.upload(root(), WORKDIR + "/seed/issuing-root.pem")
+    root = state.dns.verify_root()
+    with open(root["path"], "rb") as handle:
+        state.runner.upload(handle.read(), WORKDIR + "/seed/issuing-root.pem")
     api = _https(state, "api." + DOMAIN, "/api/instance")
     if api["exit"] != 0 or api["http"] != "200":
         raise StepFailed("API /api/instance over test-CA HTTPS failed (curl {}, HTTP {})".format(api["exit"], api["http"]))
@@ -462,7 +479,8 @@ STEPS = [
     Step("seed-create", step_seed_create, ("seed-plan",)),
     Step("host-key-handoff", step_host_key_handoff, ("seed-create",)),
     Step("emulator-private", step_emulator_private, ("emulator-forward",)),
-    Step("seed-install", step_seed_install, ("host-key-handoff", "dns-acme", "emulator-private")),
+    Step("dns-records", step_dns_records, ("host-key-handoff", "dns-acme")),
+    Step("seed-install", step_seed_install, ("dns-records", "emulator-private")),
     Step("control-plane-health", step_control_plane_health, ("seed-install",)),
     Step("deploy-app", step_deploy_app, ("control-plane-health",)),
 ]

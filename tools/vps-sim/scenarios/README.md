@@ -43,12 +43,13 @@ like secrets are dropped.
 | `source` | Requires a clean tree. Records the revision and [capability probes](capabilities.py). |
 | `build-cli` | Runs `dotnet publish` for linux-arm64 with `-p:EnableVpsSimulator=true`, or uses `--runner-cli`. Checks the ELF is aarch64. |
 | `package-source` | Runs `local_source.py package` and checks the archive SHA256 and revision. |
-| `lima-driver`, `emulator`, `runner` | Runs the Lima driver, the host-loopback emulator and the runner VM (`2 CPU / 4 GiB / 12 GiB`). |
-| `dns-acme` | Starts the DNS/Pebble seam (#471). |
+| `lima-driver`, `emulator`, `runner` | Runs the Lima driver, the host-loopback emulator and the runner VM `r` (`2 CPU / 4 GiB / 12 GiB`, with a run-scoped root key). Sets `context.driver` and `context.runner`. |
+| `dns-acme` | Starts the #471 seam (DNS and Pebble on `r`). Also routes `r`'s own test zone to it, because `r` predates the resolver hook. |
 | `upload` | Uploads the CLI, archive and descriptor, with hashes verified on the guest. |
 | `emulator-forward` | Opens an SSH `-R` reverse forward to runner loopback for the seed CLI, which requires literal loopback. The forward is recorded as a `process`. |
 | `seed-plan`, `seed-create` | Runs `selfrun seed plan/apply --new-seed` against the emulator. |
 | `host-key-handoff` | Pins the target fingerprint from the driver's `known_hosts`. |
+| `dns-records` | Publishes the report's `DOMAIN` and `api.DOMAIN` A records through `set_records`, and checks them from `r`. |
 | `emulator-private` | Runs [`guest/relay.py`](guest/relay.py) unprivileged on `runner.ipv4:PORT`. It accepts only the run's `/24` and forwards to the loopback forward. It is recorded as a `guest-endpoint` and passed as `--test-hetzner-api` (#485). |
 | `seed-install` | Runs a continuation plan/apply with the test ACME directory and emulator routing. Needs #484, #471 and #485 seed wiring. |
 | `control-plane-health` | Checks `/api/instance` `sourceRevision` and dashboard HTTP 200 over HTTPS, trusting only the test CA. |

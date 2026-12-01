@@ -138,11 +138,34 @@ class SeedDeployTests(unittest.TestCase):
         seed = Path(self.root, "modules/cli/Seed")
         seed.mkdir(parents=True)
         (seed / "SeedSim.cs").write_text('"--vps-simulator-ipv4" "--test-acme-directory" "--test-hetzner-api"')
-        state.dns = SimpleNamespace()
-        with self.assertRaises(Blocked) as caught:
-            seed_deploy.step_seed_install(state)
-        self.assertEqual(caught.exception.issues, ("#471",))
-        self.assertIn("directory_url", str(caught.exception))
+        ca = Path(self.root, "directory-ca.pem")
+        ca.write_bytes(b"CA")
+        state.dns = SimpleNamespace(directory_url="https://acme.vps-sim.example.com:14000/dir",
+                                    directory_ca={"path": str(ca)})
+        state.target = {"serverId": "7", "ipv4": "192.168.170.9"}
+        state.test_hetzner_api = "http://192.168.170.3:41000/v1/"
+        state.remote_port = 1
+        state.facts.update(archive_sha256="f" * 64)
+        state.runner = FakeRunner({"cat ": CommandResult(0, json.dumps({"approval": "e" * 64, "result": "ready"}))})
+        seed_deploy.step_seed_install(state)
+        apply = next(s for s in state.runner.scripts if "bin/selfrun seed apply" in s)
+        for flag in ("--vps-simulator-ipv4 192.168.170.9", "--test-acme-directory https://acme.vps-sim.example.com",
+                     "--test-acme-directory-ca", "--test-hetzner-api http://192.168.170.3:41000/v1/",
+                     "--approve " + "e" * 64):
+            self.assertIn(flag, apply)
+        self.assertEqual(state.runner.uploads[seed_deploy.WORKDIR + "/seed/acme-directory-ca.pem"], b"CA")
+
+    def test_dns_records_publish_report_names_and_check_resolution(self):
+        state = make_state(self.root)
+        state.dns = mock.Mock()
+        state.target = {"ipv4": "192.168.170.9"}
+        state.runner = FakeRunner({"getent": CommandResult(0, "192.168.170.9")})
+        seed_deploy.step_dns_records(state)
+        state.dns.set_records.assert_called_once_with({seed_deploy.DOMAIN: "192.168.170.9",
+                                                       "api." + seed_deploy.DOMAIN: "192.168.170.9"})
+        state.runner.responses["getent"] = CommandResult(0, "10.0.0.1")
+        with self.assertRaisesRegex(StepFailed, "does not resolve"):
+            seed_deploy.step_dns_records(state)
 
     def test_deploy_requires_routing_and_app_acme(self):
         with self.assertRaises(Blocked) as caught:
