@@ -189,6 +189,17 @@ for i in range(20):
         with self.assertRaises(runs.RunError):
             self.store.record(snapshot, one)
 
+    def test_record_does_not_persist_stale_resource_state_mutations(self):
+        self.store.record(self.run, {"kind": "lima-instance", "name": "r"})
+        stale = self.store.load(self.id)
+        stale["resources"][-1]["state"] = "removed"
+        self.store.record(stale, {"kind": "lima-network", "name": "n"})
+        current = self.store.load(self.id)
+        self.assertEqual("present", next(resource["state"] for resource in current["resources"]
+                                          if resource["kind"] == "lima-instance"))
+        self.assertEqual("present", next(resource["state"] for resource in current["resources"]
+                                          if resource["kind"] == "lima-network"))
+
     def test_guest_lock_cannot_be_taken_under_manifest_lock(self):
         with self.store._manifest_lock(self.id):
             with self.assertRaisesRegex(runs.RunError, "must precede"):

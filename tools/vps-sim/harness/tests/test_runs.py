@@ -234,14 +234,38 @@ class RunStoreTests(unittest.TestCase):
     def test_confirmed_removed_instance_allows_partial_teardown_retry(self):
         run = self.store.create(FACTS)
         home = run["lima_home"]["path"]
-        self.driver_state(run, exists=False)
+        self.driver_state(run)
         self.store.record(run, {"kind": "lima-instance", "name": "n1234"})
-        run["resources"][-1]["state"] = "removed"
         self.store.record(run, {"kind": "lima-network", "name": "n"})
+        self.lima.instances[home] = {"n1234"}
         self.lima.networks[home] = {"n"}
+
+        original = self.lima.handle
+
+        def delete_instance(argv, env):
+            result = original(argv, env)
+            if list(argv[2:]) == ["delete", "--force", "n1234"] and result.ok:
+                os.rmdir(os.path.join(home, "n1234"))
+            return result
+
+        self.host.handlers[(LIMACTL, "--tty=false")] = delete_instance
+        blocker = os.path.join(home, "unexpected")
+        os.mkdir(blocker)
+        first = self.store.teardown(run["run_id"])
+        self.assertFalse(first.ok)
+        self.assertIn("still contains instance directories", first.failures[0])
+        durable = self.store.load(run["run_id"])
+        self.assertEqual("teardown-incomplete", durable["state"])
+        self.assertEqual("removed", next(r["state"] for r in durable["resources"]
+                                         if r["kind"] == "lima-instance"))
+        self.assertEqual("removed", next(r["state"] for r in durable["resources"]
+                                         if r["kind"] == "lima-network"))
+        deletes = sum("delete" in argv for argv, _ in self.host.calls)
+        os.rmdir(blocker)
         result = self.store.teardown(run["run_id"])
         self.assertTrue(result.ok, result.failures)
         self.assertFalse(os.path.exists(home))
+        self.assertEqual(deletes, sum("delete" in argv for argv, _ in self.host.calls))
 
     def test_missing_lima_home_does_not_prove_a_recorded_vm_is_absent(self):
         run = self.store.create(FACTS)
