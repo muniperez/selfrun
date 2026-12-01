@@ -79,8 +79,8 @@ moving a Primary IP, creating a stopped VM, volumes, networks (including
 are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
 guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) provides
-fresh guests and a runner; experimental [product scenarios](scenarios/README.md)
-are implemented but have not passed end to end live.
+fresh guests and a runner; an experimental [combined product scenario](scenarios/README.md)
+passed once on a Mac, not as provider qualification or broad reliability proof.
 
 ## Test-only fault injection
 

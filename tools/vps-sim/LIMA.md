@@ -149,9 +149,9 @@ fixture's internal networks are not used by Lima guests.
 run's Pebble issuing root) to the system trust of VMs created afterwards
 through the same vendor-data, so provider-created app guests (the runtime
 agent) can verify the test-CA control API. Host trust, provider user-data and
-TLS verification are unchanged. Live run `3d6331` at `6e02931` passed
-seed/deploy steps including app health over normal TLS, using the experimental
-worker trust fixture. The combined sleep/wake run did not pass; see
+TLS verification are unchanged. Live run `13314d` at `e582e66` passed the
+combined product scenario, including app health over normal TLS with the
+experimental worker trust fixture; see
 [local-e2e status](../../docs/local-e2e.md#local-e2e-scenarios).
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
@@ -160,14 +160,14 @@ same pinned enrollment path. `create_image` APFS-clones (`cp -c`, atomic)
 the raw root `disk` to `_snapshots/<id>.raw` in the run home. As on Hetzner, a
 running VM's snapshot is only crash-consistent; Selfrun sleep powers off and
 confirms `off` before it snapshots; creating from that image uses it as the Lima image location. Each
-create gets a new cloud-init instance-id and enrollment marker. A live wake
-attempt stalled on an SSH identity mismatch for the restored guest; strict
-verification was not bypassed ([#544](https://github.com/muniperez/selfrun/issues/544)).
+create gets a new cloud-init instance-id and enrollment marker. Following an
+earlier SSH identity mismatch ([#544](https://github.com/muniperez/selfrun/issues/544)),
+run `13314d` passed restore and wake with strict SSH.
 Snapshots and retained addresses live only in the run home and are removed with it.
 The emulator runs these actions in the background and reports
 `stopping`/`starting` meanwhile.
 
 Provider volumes and networks are not implemented, and Windows is not
 validated. The driver alone does not establish a full Selfrun deployment;
-one combined run passed seed/deploy steps but not sleep/wake.
+one combined Mac run passed, without establishing broad reliability.
 `restart_for_validation` is only a smoke helper.

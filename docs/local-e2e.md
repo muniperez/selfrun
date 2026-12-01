@@ -23,19 +23,19 @@ qualification.
 | --- | --- |
 | Fresh VM lifecycle: raw cloud-init user data, first boot, reboot, stop/start, authenticated SSH, run isolation and cleanup | Available as an opt-in smoke ([LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup)). |
 | Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Experimental application-proxy test ACME passed as part of one combined run below. |
-| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed once within a combined `sleep-wake` run, not yet established as reliable. |
-| Redeploy and rollback | Experimental optional `redeploy-rollback` and `sleep-wake-lifecycle` scenarios are implemented but not live-validated ([#536](https://github.com/muniperez/selfrun/issues/536)). |
+| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed in the combined run below, not yet established as reliable. |
+| Redeploy and manual redispatch | Experimental `sleep-wake-lifecycle` passed these steps in the combined run below ([#536](https://github.com/muniperez/selfrun/issues/536)); this is not automatic rollback. Standalone `redeploy-rollback` has not been live-validated. |
 | Migration, upgrade, backup and restore | Pending live validation. Local-source maintenance overlay support passed offline tests ([#542](https://github.com/muniperez/selfrun/issues/542)); backup and restore remain unverified ([#540](https://github.com/muniperez/selfrun/issues/540)). |
-| Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); no complete live pass. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
+| Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); its steps passed in the combined run below. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
 
-Live Mac run `3d6331` at revision `6e029318564799228ef54414b0a45a711e6d685f`
-passed all seed/deploy steps once within `sleep-wake`, including app health and
-data checks over normally verified TLS. Sleep policy and sleep passed, with a
-snapshot and retained unassigned IP. Wake stalled after a restored VM's SSH
-identity mismatch ([#544](https://github.com/muniperez/selfrun/issues/544));
-post-wake persistence was not reached. Run-owned resources were cleaned up.
-This single partial combined run does not establish reliability or qualify a
-provider; full sleep/wake has not passed live. See
+Live Mac `sleep-wake-lifecycle` run `13314d` passed at exact source revision
+`e582e6601d515a268e455c90e521461eb39e90ca` in 543.9 seconds with three VMs,
+normal TLS and strict SSH. Seed/deploy, snapshot sleep, retained IP, wake and
+persisted data, a second deployment, and manual redispatch of the first
+version with data all passed. Run-owned resources were cleaned up. The later
+coordinator revision `7bf69e1` includes a unit-tested guest mutation guard
+but was not used for this run. One Mac pass does not establish broad
+reliability or qualify a provider. See
 [#474](https://github.com/muniperez/selfrun/issues/474) and
 [#475](https://github.com/muniperez/selfrun/issues/475) for sanitized evidence.
 
@@ -198,7 +198,7 @@ These create no VMs. The .NET emulator contract tests are in the
 
 ## Windows, WSL2 and Linux
 
-Windows 11 with WSL2 is **not yet validated**. Its nested-KVM validation is
+Windows 11 with WSL2 on Ryzen is **not yet validated**. Its nested-KVM validation is
 tracked in [#473](https://github.com/muniperez/selfrun/issues/473), and the
 Linux QEMU/KVM driver for WSL2 and CI is tracked in
 [#478](https://github.com/muniperez/selfrun/issues/478). Do not infer
