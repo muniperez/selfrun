@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Prepare non-secret Selfrun seed settings for your own GitHub Environment. No credentials enter this page.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Seed connection generator | Selfrun</title>
   <link rel="icon" href="./mark.svg" type="image/svg+xml">
@@ -58,12 +58,13 @@
     <form id="seed-form" novalidate autocomplete="off">
       <fieldset id="seed-fields" disabled>
         <legend>1. Review your server settings</legend>
-        <p>Only official <strong>Ubuntu 24.04</strong> is supported. Provider IDs below are manual choices, not a live catalog or availability promise. Check architecture, quota, price and capacity with your provider.</p>
+        <p>Only official <strong>Ubuntu 24.04</strong> is supported for creation. Published choices are snapshots, not availability promises. Choose Custom for exact provider IDs. Check architecture, quota, price and capacity with your provider.</p>
+        <div id="catalog-status"><p>Loading published provider choices. Manual IDs remain available.</p></div>
         <div class="seed-grid">
           <div class="field"><label for="provider">Provider</label><select id="provider" name="provider"><option value="hetzner">Hetzner</option><option value="digitalocean">DigitalOcean</option><option value="vultr">Vultr</option></select></div>
           <div class="field"><label for="providerAccount">Stable provider account / project scope</label><input id="providerAccount" name="providerAccount" required maxlength="200" placeholder="Independently obtained account scope" aria-describedby="account-help"><small id="account-help">Use the independently verified scope described above. This is not a token or proof of ownership.</small></div>
-          <div class="field"><label for="region">Region ID</label><input id="region" name="region" required placeholder="Provider region ID"><small>Examples only: fsn1 / nyc3 / ewr. Verify before use.</small></div>
-          <div class="field"><label for="size">Size / plan ID</label><input id="size" name="size" required placeholder="Provider size ID"><small>Review the provider's current IDs, resources and billable price.</small></div>
+          <div class="field"><label for="region-choice">Region</label><select id="region-choice" aria-describedby="region-help"></select><div id="region-manual"><label for="region">Custom region ID</label><input id="region" name="region" required placeholder="Provider region ID"></div><small id="region-help">Exact provider ID. Availability is not guaranteed.</small><small id="region-guidance"></small></div>
+          <div class="field"><label for="size-choice">Size / plan</label><select id="size-choice" aria-describedby="size-help"></select><div id="size-manual"><label for="size">Custom size / plan ID</label><input id="size" name="size" required placeholder="Provider size ID"></div><small id="size-help">Review resources and indicative price with your provider.</small><small id="size-guidance"></small></div>
           <div class="field"><label for="architecture">Architecture</label><select id="architecture" name="architecture"><option value="linux/amd64">linux/amd64 (x64)</option><option value="linux/arm64">linux/arm64 (Hetzner only)</option></select></div>
           <div class="field"><label for="serverVersion">Exact server version</label><input id="serverVersion" name="serverVersion" required placeholder="server-vMAJOR.MINOR.PATCH" aria-describedby="version-help"><small id="version-help" aria-live="polite">Enter a reviewed version. A signed V1 release is not asserted available. Verify the exact signed release assets independently.</small></div>
           <div class="field"><label for="domain">Dashboard domain</label><input id="domain" name="domain" required placeholder="cloud.example.com" spellcheck="false"><small>API will use api.&lt;dashboard domain&gt;.</small></div>
@@ -80,7 +81,7 @@
             <div class="field"><label for="serverId">Existing provider server ID</label><input id="serverId" name="serverId" spellcheck="false"></div>
             <div class="field"><label for="ipv4">Existing server IPv4</label><input id="ipv4" name="ipv4" spellcheck="false" inputmode="decimal"></div>
             <div class="field seed-wide"><label for="hostFingerprint">Independently verified ed25519 host fingerprint</label><input id="hostFingerprint" name="hostFingerprint" placeholder="SHA256:…" spellcheck="false"><small>Verify through an authenticated provider console, not an unauthenticated network scan. Required before trusted SSH work; never accept a guessed pin.</small></div>
-            <div class="field"><label for="image">Existing target image ID (optional)</label><input id="image" name="image" spellcheck="false"><small>Recorded identity for an existing Ubuntu 24.04 target only. Not a new-image selector.</small></div>
+            <div class="field"><label for="image-choice">Existing target image (optional)</label><select id="image-choice" aria-describedby="image-help"></select><div id="image-manual"><label for="image">Custom existing target image ID (optional)</label><input id="image" name="image" spellcheck="false"></div><small id="image-help">Recorded identity for an existing Ubuntu 24.04 target only. Not a new-image selector.</small><small id="image-guidance"></small></div>
             <div class="field"><label for="primaryIpId">Existing primary IP resource ID (optional)</label><input id="primaryIpId" name="primaryIpId" spellcheck="false"></div>
           </div>
         </details>
@@ -95,7 +96,8 @@
         <select id="artifact-source"><option value="signed">Signed release (default)</option><option value="local-source">Explicit local-source TEST build</option></select>
         <p id="source-help">Signed mode requires available, verified release assets. For the pre-release example above, explicitly select TEST and use <code>server-v1.0.0-local.seed1</code>. TEST trusts one reviewed canonical-main commit for both CLI and server; it is not a signed release. There is no automatic fallback.</p>
         <div id="form-errors" role="alert" tabindex="-1" hidden></div>
-        <button type="submit" class="btn btn-primary">Generate connection &amp; workflow</button>
+        <p id="preview-guidance">Complete the required settings to see your connection and workflow automatically.</p>
+        <button type="submit" class="btn btn-primary">Review settings</button>
       </fieldset>
     </form>
 
