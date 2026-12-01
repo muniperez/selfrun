@@ -150,6 +150,7 @@ public static class SelfrunApiServiceCollectionExtensions
             .Bind(configuration.GetSection(PortalSessionOptions.SectionName))
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<PortalSessionOptions>, PortalSessionOptionsValidator>();
+        services.AddSingleton<BrowserSessionValidationCache>();
         services.AddScoped<BrowserSessionService>();
         services.AddHttpClient<KratosBrowserFlowClient>(client =>
             client.Timeout = Timeout.InfiniteTimeSpan) // The flow client bounds each operation, including response bodies.

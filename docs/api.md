@@ -148,6 +148,13 @@ Session cookies are Secure, HttpOnly and host-only. Session and CSRF secrets are
 not stored in browser storage. `/api/me` retains its existing organization
 membership response for both browser users and authorized machine credentials.
 
+Browser authentication always checks the local session. The API can reuse a
+successful Kratos check for up to 30 seconds, including during an outage. Local
+sign-out and revocation are immediate; revocation performed directly in Kratos
+may take up to 30 seconds to be reflected. If the local session is valid but
+Kratos is unavailable and has no valid cached result, authentication returns
+`503 auth_unavailable`.
+
 | Route | Behavior |
 | --- | --- |
 | `GET /api/account/capabilities` | Password, passkey (`passkey`), Google, and email-recovery availability, whether **Keep me signed in** is offered (`keepSignedIn`), and authoritative `required`, `ready` or `blocked` bootstrap state. |
