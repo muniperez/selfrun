@@ -131,6 +131,9 @@ class FakeRunner:
             (home / instance / "ssh.known_hosts").write_bytes(pin)
             (state / "known_hosts").write_bytes(pin)
             (state / "verified").write_bytes(b"verified\n")
+            if self.fail == "corrupt-final":
+                (home / instance / "ssh.known_hosts").write_bytes(
+                    ("lima-" + instance + " " + public_key(8) + "\n").encode())
             if self.fail != "no-final":
                 (state / "final").write_bytes(b"final\n")
             (state / "iso.sha256").write_text(lima_seed.digest(home / instance / "cidata.iso"))
@@ -449,21 +452,28 @@ class LimaDriverTests(unittest.TestCase):
         self.assertIn(" -B ", (run.home / "_bin" / "ssh").read_text())
         run.close()
 
-    def test_missing_final_host_key_report_fails_closed_and_removes_the_vm(self):
-        run = self.new()
-        adapter = driver.LimaVmDriver(run)
-        request = vm_contract.VmCreateRequest(
-            8, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
-        )
-        self.runner.fail = "no-final"
-        with mock.patch.object(driver, "FINAL_ENROLLMENT_TIMEOUT", 0.2):
-            with self.assertRaises(vm_contract.DriverError) as error:
-                adapter.create(request)
-        self.assertFalse(error.exception.outcome_unknown)
-        self.assertTrue(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
-        self.assertFalse((run.home / ".operation.json").exists())
-        self.assertIsNone(adapter.inspect(8))
-        run.close()
+    def test_missing_or_unverifiable_final_report_on_create_keeps_the_vm(self):
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                run = self.new()
+                adapter = driver.LimaVmDriver(run)
+                request = vm_contract.VmCreateRequest(
+                    8, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+                )
+                self.runner.calls.clear()
+                self.runner.fail = "corrupt-final" if corrupt else "no-final"
+                with mock.patch.object(driver, "FINAL_ENROLLMENT_TIMEOUT", 0.2):
+                    with self.assertRaises(vm_contract.DriverError) as error:
+                        adapter.create(request)
+                self.assertEqual("create_unresolved", error.exception.code)
+                self.assertTrue(error.exception.outcome_unknown)
+                self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
+                state, = (run.home / ".s").iterdir()
+                self.assertEqual("starting", json.loads((state / "instance.json").read_text())["phase"])
+                self.assertTrue((run.home / state.name).is_dir())
+                self.runner.fail = None
+                adapter.delete(8)
+                run.close()
 
     def test_validation_restart_uses_graceful_stop(self):
         run = self.new()
@@ -980,6 +990,25 @@ class LimaDriverTests(unittest.TestCase):
                     adapter.power(4, "poweron")
                 # Model a manual reconciliation before scoped cleanup.
                 (run.home / ".operation.json").unlink()
+                adapter.delete(4)
+                run.close()
+
+    def test_missing_final_report_after_power_start_keeps_the_powering_phase(self):
+        for operation in ("poweron", "reboot"):
+            with self.subTest(operation=operation):
+                run, adapter, state = self._powered_server()
+                if operation == "poweron":
+                    adapter.power(4, "shutdown")
+                self.runner.calls.clear()
+                self.runner.fail = "no-final"
+                with mock.patch.object(driver, "FINAL_ENROLLMENT_TIMEOUT", 0.2):
+                    with self.assertRaises(vm_contract.DriverError) as error:
+                        adapter.power(4, operation)
+                self.assertTrue(error.exception.outcome_unknown)
+                self.assertEqual("powering", self._phase(state))
+                self.assertFalse((run.home / ".operation.json").exists())
+                self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
+                self.runner.fail = None
                 adapter.delete(4)
                 run.close()
 

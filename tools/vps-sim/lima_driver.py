@@ -994,10 +994,12 @@ class LimaRun:
                 raise
             # User-data (e.g. a product wake) may rotate the host key after the early
             # enrollment; keep the authenticated channel open until cloud-final reports.
+            # A missing report or an unverifiable pin proves nothing about the guest, which
+            # may still be running user-data: keep the VM and its non-settled phase.
             try:
                 lima_seed.wait_for_final_enrollment(self.home, instance, state, FINAL_ENROLLMENT_TIMEOUT)
-            except lima_seed.SeedError as exc:
-                raise DriverError("The guest did not report an authenticated final host key") from exc
+            except (lima_seed.SeedError, OSError, ValueError) as exc:
+                raise CleanupRequired("The guest's final host key is unresolved; reconcile the VM") from exc
         finally:
             enrollment.close()
         if not (state / "verified").is_file() or not (state / "iso.sha256").is_file():

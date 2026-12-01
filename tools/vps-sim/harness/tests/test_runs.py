@@ -191,11 +191,12 @@ class RunStoreTests(unittest.TestCase):
         self.assertFalse(any("delete" in argv for argv, _ in self.host.calls))
 
     def test_ambiguous_creation_or_journal_keeps_owned_and_other_runs(self):
-        for marker in (False, True):
-            with self.subTest(marker=marker):
+        # "starting"/"powering": e.g. a VM whose final host-key report never arrived.
+        for marker, phase in ((False, "creating"), (True, "running"), (False, "starting"), (False, "powering")):
+            with self.subTest(marker=marker, phase=phase):
                 mine, other = self.store.create(FACTS), self.store.create(FACTS)
                 home = mine["lima_home"]["path"]
-                self.driver_state(mine, phase="creating" if not marker else "running", exists=marker)
+                self.driver_state(mine, phase=phase, exists=marker or phase != "creating")
                 self.store.record(mine, {"kind": "lima-instance", "name": "n1234"})
                 if marker:
                     path = os.path.join(home, ".operation.json")

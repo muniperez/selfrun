@@ -63,7 +63,10 @@ Selfrun's wake cloud-init does when it restores a snapshot (#544). On every
 boot the guest therefore reports its key again after `cloud-final`, with an
 HMAC that also binds this start's listener port. Only that proof, after this
 create's authenticated enrollment, can move both pins. Each start keeps the
-listener open until the report arrives and fails closed after 10 minutes.
+listener open until the report arrives. A missing report after 10 minutes, or
+an unverifiable pin, is an unresolved outcome: the guest may still be running
+user-data, so the VM is kept in its `starting` or `powering` phase and
+teardown refuses it until it is reconciled.
 
 Only trusted synthetic guest data and keys are allowed. A guest with root
 access can read its seed secret; same-user host access and malicious guest
