@@ -20,9 +20,11 @@ For runner-specific API runtime package failures, manually dispatch **Backend
 tests** with `runtime_apt_diagnostic: true` on the candidate branch. The separate
 ten-minute job reports the runner OS/image, runtime image ID/digest/architecture,
 container root identity, and full APT output for the API runtime packages. It
-compares the original Ubuntu sources with HTTPS-only archive/security sources
-in separate disposable containers from the same image, retaining signature and
-TLS verification. Both probes run even if the first fails; any failure fails the
+compares the original Ubuntu sources, HTTPS-only archive/security sources, and
+the official Azure Ubuntu archive in separate disposable containers from the
+same image, retaining suites, signing keys, signature and TLS verification.
+Bounded host requests distinguish runner-host access from container APT access.
+All probes run even if an earlier one fails; any container failure fails the
 job. APT uses ten-second HTTP/HTTPS timeouts, no retries, and strict update error
 handling. It checks out no source, mounts nothing, uses no secrets,
 and calls no infrastructure providers. This explicit diagnostic mode does not

@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Compare original and HTTPS runtime-base APT sources with verification enabled
+      - name: Compare host and container access to verified official Ubuntu archives
         shell: bash
         run: |
           set -euo pipefail
@@ -28,15 +28,31 @@ jobs:
           cat /etc/os-release
           uname -m
           docker version
+          for url in \
+            http://archive.ubuntu.com/ubuntu/dists/noble/InRelease \
+            http://security.ubuntu.com/ubuntu/dists/noble-security/InRelease \
+            https://archive.ubuntu.com/ubuntu/dists/noble/InRelease \
+            https://security.ubuntu.com/ubuntu/dists/noble-security/InRelease \
+            https://azure.archive.ubuntu.com/ubuntu/dists/noble/InRelease \
+            https://azure.archive.ubuntu.com/ubuntu/dists/noble-security/InRelease; do
+            echo "=== Host reachability: $url ==="
+            if curl -fsS --connect-timeout 5 --max-time 15 --retry 0 \
+              -o /dev/null -w 'HTTP %{http_code}, peer %{remote_ip}, TLS verification %{ssl_verify_result}\n' "$url"; then
+              echo "Host request succeeded"
+            else
+              echo "Host request exit: $?"
+            fi
+          done
           docker pull mcr.microsoft.com/dotnet/aspnet:10.0
           docker image inspect mcr.microsoft.com/dotnet/aspnet:10.0 \
             --format 'ID={{.Id}} Digests={{json .RepoDigests}} OS={{.Os}} Architecture={{.Architecture}}'
           image_id="$(docker image inspect mcr.microsoft.com/dotnet/aspnet:10.0 --format '{{.Id}}')"
           status=0
-          for sources in original https; do
+          for sources in original https azure; do
             echo "=== Runtime APT sources: $sources ==="
             if docker run --rm --entrypoint sh "$image_id" -c '
               set -ex
+              whoami
               id
               test "$(id -u)" -eq 0
               cat /etc/os-release
@@ -47,6 +63,11 @@ jobs:
                   sed -i \
                     -e "s|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g" \
                     -e "s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g" \
+                    "$source"
+                elif [ "$1" = azure ]; then
+                  sed -i \
+                    -e "s|http[s]*://archive.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g" \
+                    -e "s|http[s]*://security.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g" \
                     "$source"
                 fi
                 cat "$source"
@@ -66,6 +87,7 @@ jobs:
               }
               apt_diagnostic update \
                 && apt_diagnostic install -y --no-install-recommends libgssapi-krb5-2 curl \
+                && dpkg-query -W libgssapi-krb5-2 curl \
                 && rm -rf /var/lib/apt/lists/*
             ' selfrun-apt-diagnostic "$sources"; then
               result=0
