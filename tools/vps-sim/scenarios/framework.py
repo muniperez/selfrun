@@ -153,13 +153,18 @@ class Closers:
     def __init__(self):
         self._items: List = []
 
-    def add(self, label: str, func: Callable[[], None]) -> None:
-        self._items.append((label, func))
+    def add(self, label: str, func: Callable[[], None], *, guest: bool = False) -> None:
+        """`guest` marks cleanup of state that lives only inside run VMs; `--keep` leaves it
+        running for diagnosis and manifest teardown removes it with the VM."""
+        self._items.append((label, func, guest))
 
-    def close_all(self, log: Callable[[str], None]) -> List[str]:
+    def close_all(self, log: Callable[[str], None], *, keep: bool = False) -> List[str]:
         failures = []
         while self._items:
-            label, func = self._items.pop()
+            label, func, guest = self._items.pop()
+            if keep and guest:
+                log("keeping {} for inspection".format(label))
+                continue
             try:
                 func()
             except Exception as error:  # noqa: BLE001 - every closer must get its turn

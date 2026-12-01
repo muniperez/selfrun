@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 import contextlib
 import io
+import hashlib
 import json
 import os
 import stat
@@ -83,6 +84,14 @@ class FrameworkTests(unittest.TestCase):
         self.assertEqual(order, [3, 1])
         self.assertEqual(len(failures), 1)
 
+    def test_keep_skips_guest_closers_only(self):
+        order = []
+        closers = framework.Closers()
+        closers.add("host", lambda: order.append("host"))
+        closers.add("guest", lambda: order.append("guest"), guest=True)
+        self.assertEqual(closers.close_all(self.messages.append, keep=True), [])
+        self.assertEqual(order, ["host"])
+
     def test_requirements_must_precede(self):
         with self.assertRaises(ValueError):
             Scenario("t", [Step("a", ok, ("b",)), Step("b", ok)])
@@ -146,7 +155,9 @@ class SeedDeployTests(unittest.TestCase):
         state.test_hetzner_api = "http://192.168.170.3:41000/v1/"
         state.remote_port = 1
         state.facts.update(archive_sha256="f" * 64)
-        state.runner = FakeRunner({"cat ": CommandResult(0, json.dumps({"approval": "e" * 64, "result": "ready"}))})
+        report = {"approval": "e" * 64, "result": "pending", "observation": {"progress": "awaiting_operator"}}
+        state.runner = FakeRunner({"cat ": CommandResult(0, json.dumps(report)),
+                                   "seed apply": CommandResult(10, "")})
         seed_deploy.step_seed_install(state)
         apply = next(s for s in state.runner.scripts if "bin/selfrun seed apply" in s)
         for flag in ("--vps-simulator-ipv4 192.168.170.9", "--test-acme-directory https://acme.vps-sim.example.com",
@@ -154,6 +165,36 @@ class SeedDeployTests(unittest.TestCase):
                      "--approve " + "e" * 64):
             self.assertIn(flag, apply)
         self.assertEqual(state.runner.uploads[seed_deploy.WORKDIR + "/seed/acme-directory-ca.pem"], b"CA")
+
+        report["observation"]["progress"] = "awaiting_dns_tls"
+        state.runner.responses["cat "] = CommandResult(0, json.dumps(report))
+        with self.assertRaisesRegex(StepFailed, "progress awaiting_dns_tls"):
+            seed_deploy.step_seed_install(state)
+
+    def test_test_ca_trust_installs_verified_root_on_runner_and_pinned_target(self):
+        state = make_state(self.root)
+        pem = b"-----BEGIN CERTIFICATE-----\nroot\n"
+        root = Path(self.root, "issuer-root.pem")
+        root.write_bytes(pem)
+        state.dns = mock.Mock(verify_root=mock.Mock(return_value={"path": str(root),
+                                                                  "sha256": hashlib.sha256(pem).hexdigest()}))
+        state.target = {"ipv4": "192.168.170.9"}
+        state.target_host_key = "ssh-ed25519 AAAAkey"
+        state.runner = FakeRunner()
+        state.runner.root = mock.Mock(return_value=b"")
+        seed_deploy.step_test_ca_trust(state)
+        state.runner.root.assert_called_once_with(seed_deploy.TRUST_SCRIPT, input_bytes=pem, timeout=120)
+        self.assertEqual(state.runner.uploads[seed_deploy.WORKDIR + "/keys/target_known_hosts"],
+                         b"192.168.170.9 ssh-ed25519 AAAAkey\n")
+        hop = state.runner.scripts[-1]
+        self.assertIn("StrictHostKeyChecking=yes", hop)
+        self.assertIn("root@192.168.170.9", hop)
+        state.runner.responses["root@"] = CommandResult(1, "")
+        with self.assertRaisesRegex(StepFailed, "target"):
+            seed_deploy.step_test_ca_trust(state)
+        root.write_bytes(b"other")
+        with self.assertRaisesRegex(StepFailed, "SHA256"):
+            seed_deploy.step_test_ca_trust(state)
 
     def test_dns_records_publish_report_names_and_check_resolution(self):
         state = make_state(self.root)

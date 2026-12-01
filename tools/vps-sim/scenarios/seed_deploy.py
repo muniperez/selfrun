@@ -17,9 +17,14 @@ Steps (requirements in brackets):
 11. `seed-create` [seed-plan] - `selfrun seed apply --approve` creates the provider VM.
 12. `host-key-handoff` [seed-create] - the driver's authenticated host-key pin stands in for
     the provider console; the target is pinned in the config.
-13. `seed-install` [host-key-handoff, dns-acme] - continuation plan/apply. Needs #484 and #471 seed wiring.
-14. `control-plane-health` [seed-install] - API `/api/instance` revision and dashboard over test-CA HTTPS.
-15. `deploy-app` [control-plane-health] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
+13. `emulator-private` [emulator-forward] - runner relay exposing the emulator on `r`'s private IPv4.
+14. `dns-records` [host-key-handoff, dns-acme] - console/API A records in the test zone.
+15. `test-ca-trust` [dns-records] - Pebble issuing root in system trust on `r` and the target,
+    standing in for public ACME roots.
+16. `seed-install` [test-ca-trust, emulator-private] - continuation plan/apply; passes when the
+    installer reports `awaiting_operator` (owner setup) or `ready`.
+17. `control-plane-health` [seed-install] - API `/api/instance` revision and dashboard over test-CA HTTPS.
+18. `deploy-app` [control-plane-health] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
 
 Provider VMs plus the runner stay within two VMs. All evidence is sanitized.
 """
@@ -78,6 +83,7 @@ class SeedDeployState:
         self.test_hetzner_api: Optional[str] = None
         self.seed_id = secrets.token_hex(16)
         self.target: Optional[Dict[str, str]] = None
+        self.target_host_key: Optional[str] = None
 
     @property
     def log(self):
@@ -227,7 +233,7 @@ def step_dns_acme(state: SeedDeployState) -> Dict[str, Any]:
         state.dns = state.components.start_dns_acme(state.context)
     except components.ComponentUnavailable as error:
         raise Blocked(error.issues, error.what)
-    state.closers.add("dns-acme", state.dns.close)
+    state.closers.add("dns-acme", state.dns.close, guest=True)
     # `r` predates the seam's resolver hook (only later VMs get it); route its test zone the same way.
     dropin = "[Resolve]\nDNS={}\nDomains=~{}\n".format(state.dns.address, state.dns.zone)
     state.runner.root("install -d -m 755 /etc/systemd/resolved.conf.d && "
@@ -378,7 +384,7 @@ def step_seed_create(state: SeedDeployState) -> Dict[str, Any]:
     return evidence
 
 
-def _pinned_fingerprint(state: SeedDeployState, server_id: int) -> str:
+def _pinned_key(state: SeedDeployState, server_id: int) -> str:
     run = state.driver.run
     import lima_seed  # beside the harness; loaded by the driver
     for name, path, meta in run._states():
@@ -386,7 +392,7 @@ def _pinned_fingerprint(state: SeedDeployState, server_id: int) -> str:
             key = lima_seed.known_key(path / "known_hosts")
             if not key:
                 raise StepFailed("provider VM has no authenticated host-key pin")
-            return host_key_fingerprint(key)
+            return key
     raise StepFailed("provider VM {} is not owned by this run".format(server_id))
 
 
@@ -395,7 +401,8 @@ def step_host_key_handoff(state: SeedDeployState) -> Dict[str, Any]:
     info = state.driver.inspect(server_id)
     if info is None or info.status != "running" or info.ipv4 != state.target["ipv4"]:
         raise StepFailed("emulator target does not match the running provider VM")
-    state.target["hostFingerprint"] = _pinned_fingerprint(state, server_id)
+    state.target_host_key = _pinned_key(state, server_id)
+    state.target["hostFingerprint"] = host_key_fingerprint(state.target_host_key)
     return {"server_id": server_id, "ipv4": info.ipv4, "host_fingerprint": state.target["hostFingerprint"],
             "source": "lima enrollment HMAC pin (simulated provider console)"}
 
@@ -412,6 +419,40 @@ def step_dns_records(state: SeedDeployState) -> Dict[str, Any]:
     return {"records": names, "ipv4": ip}
 
 
+TRUST_PATH = "/usr/local/share/ca-certificates/selfrun-vps-sim-test-root.crt"
+TRUST_SCRIPT = "set -e; umask 022; cat > {p}.new; mv {p}.new {p}; update-ca-certificates >/dev/null".format(p=TRUST_PATH)
+
+
+def _target_root(state: SeedDeployState, command: str, *, input_bytes: Optional[bytes] = None,
+                 timeout: float = 120):
+    """Run `command` as root on the target from `r`, over the seed key and the authenticated host-key pin."""
+    known = WORKDIR + "/keys/target_known_hosts"
+    state.runner.upload("{} {}\n".format(state.target["ipv4"], state.target_host_key).encode(), known)
+    ssh = ("ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={k} "
+           "-o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 "
+           "-i {w}/keys/seed root@{ip} {c}").format(k=known, w=WORKDIR, ip=state.target["ipv4"], c=shlex.quote(command))
+    return state.runner.sh(ssh, timeout=timeout, input_bytes=input_bytes)
+
+
+def step_test_ca_trust(state: SeedDeployState) -> Dict[str, Any]:
+    """Trust the run's Pebble issuing root on `r` and the target, as public ACME roots are on a real VPS.
+
+    The installer's HTTPS readiness and the seed CLI's HTTPS verification use the system trust store."""
+    root = state.dns.verify_root()
+    with open(root["path"], "rb") as handle:
+        pem = handle.read()
+    if hashlib.sha256(pem).hexdigest() != root["sha256"]:
+        raise StepFailed("issuing root file differs from the seam's recorded SHA256")
+    state.runner.root(TRUST_SCRIPT, input_bytes=pem, timeout=120)
+    result = _target_root(state, TRUST_SCRIPT, input_bytes=pem)
+    if result.returncode != 0:
+        raise StepFailed("could not trust the test issuing root on the target (exit {})".format(result.returncode))
+    return {"issuer_root_sha256": root["sha256"], "hosts": ["r", "target"]}
+
+
+SEED_INSTALLED = ("ready", "awaiting_operator")
+
+
 def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
     state.capabilities.require(state.source_root, ["seed-private-ip", "seed-test-acme", "seed-test-hetzner"])
     with open(state.dns.directory_ca["path"], "rb") as handle:
@@ -423,9 +464,11 @@ def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
     if plan["exit"] != 0 or not plan.get("approval"):
         raise StepFailed("continuation plan failed (exit {}): {}".format(plan["exit"], plan.get("reasons")))
     applied = _seed(state, "apply", extra + ["--approve", plan["approval"]], timeout=5400)
-    if applied["exit"] != 0:
-        raise StepFailed("seed apply install failed (exit {}, result {}): {} | {}".format(
-            applied["exit"], applied.get("result"), applied.get("reasons"),
+    # A fresh install stops (exit 10) at owner setup; a claimed one is ready (exit 0).
+    progress = (applied.get("observation") or {}).get("progress")
+    if applied["exit"] not in (0, 10) or progress not in SEED_INSTALLED:
+        raise StepFailed("seed apply install failed (exit {}, result {}, progress {}): {} | {}".format(
+            applied["exit"], applied.get("result"), progress, applied.get("reasons"),
             applied["output_tail"].strip().splitlines()[-3:] if applied.get("output_tail") else ""))
     return {"plan": plan, "apply": applied}
 
@@ -481,7 +524,8 @@ STEPS = [
     Step("host-key-handoff", step_host_key_handoff, ("seed-create",)),
     Step("emulator-private", step_emulator_private, ("emulator-forward",)),
     Step("dns-records", step_dns_records, ("host-key-handoff", "dns-acme")),
-    Step("seed-install", step_seed_install, ("dns-records", "emulator-private")),
+    Step("test-ca-trust", step_test_ca_trust, ("dns-records",)),
+    Step("seed-install", step_seed_install, ("test-ca-trust", "emulator-private")),
     Step("control-plane-health", step_control_plane_health, ("seed-install",)),
     Step("deploy-app", step_deploy_app, ("control-plane-health",)),
 ]

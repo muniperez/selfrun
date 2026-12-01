@@ -6,6 +6,8 @@ requires. `vps-sim run NAME` creates a fresh isolated run (doctor, run dir,
 `LIMA_HOME`, manifest), executes the steps, then closes the step resources in
 reverse and tears the run down through its manifest, also on failure or
 interrupt. `--keep` leaves the run for inspection (`vps-sim down --run-id ID`).
+It also leaves in-guest services such as the DNS/ACME units running, because
+manifest teardown removes them with their VM.
 
 ```sh
 PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
@@ -51,7 +53,8 @@ like secrets are dropped.
 | `host-key-handoff` | Pins the target fingerprint from the driver's `known_hosts`. |
 | `dns-records` | Publishes the report's `DOMAIN` and `api.DOMAIN` A records through `set_records`, and checks them from `r`. |
 | `emulator-private` | Runs [`guest/relay.py`](guest/relay.py) unprivileged on `runner.ipv4:PORT`. It accepts only the run's `/24` and forwards to the loopback forward. It is recorded as a `guest-endpoint` and passed as `--test-hetzner-api` (#485). |
-| `seed-install` | Runs a continuation plan/apply with the test ACME directory and emulator routing. Needs #484, #471 and #485 seed wiring. |
+| `test-ca-trust` | Adds the run's Pebble issuing root to the system trust store on `r` and on the target (root over the seed key and the pinned host key). It stands in for public ACME roots: the installer's HTTPS readiness and the seed CLI's HTTPS check use system trust. |
+| `seed-install` | Runs a continuation plan/apply with the test ACME directory and emulator routing. Passes when the installer reports `awaiting_operator` (exit 10, owner setup pending) or `ready`. |
 | `control-plane-health` | Checks `/api/instance` `sourceRevision` and dashboard HTTP 200 over HTTPS, trusting only the test CA. |
 | `deploy-app` | Deploys an arm64 app over HTTPS. Needs #485 and #471 application ACME. The client is the next #474 slice. |
 

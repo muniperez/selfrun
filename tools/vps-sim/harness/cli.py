@@ -160,7 +160,7 @@ def _run_scenario(host: Host, args, module) -> int:
     try:
         result = framework.run_scenario(scenario, state, log=log, evidence_path=evidence, meta=meta, until=args.until)
     finally:
-        failures = state.closers.close_all(log)
+        failures = state.closers.close_all(log, keep=bool(args.keep))
         if args.keep:
             log("keeping run {}; remove with `vps-sim down --run-id {}`".format(manifest["run_id"], manifest["run_id"]))
             teardown = {"ok": not failures, "kept": True, "failures": failures}
