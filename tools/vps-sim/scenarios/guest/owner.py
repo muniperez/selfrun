@@ -6,7 +6,9 @@ setup over HTTPS. It then signs in through the dashboard's password flow and
 approves a CLI login session for an API token. `prepare` registers the emulator as a
 Hetzner provider with an arm64 plan and creates an app with SQLite storage; the CLI
 then deploys it. `identity` resolves the test app's organization and environment;
-`dispatch` redispatches a numbered deployment. `status` reports a deployment (default: the environment's latest),
+`dispatch` redispatches a numbered deployment. `plan-create`, `plan-delete` and `plan-list` manage
+named marker plans (`vps-sim-*`) for the backup/restore scenario; `plan-fenced-probe` asserts a governed
+write is refused while maintenance fences the API. `status` reports a deployment (default: the environment's latest),
 its latest events (bounded and redacted) and its domain bindings. HTTPS uses system trust, which `test-ca-trust`
 extends with the run's test root. Secrets stay in `--secret-dir` (0600) and are
 never printed. stdout carries one JSON object of non-secret identifiers.
@@ -240,9 +242,61 @@ def dispatch(args):
     print(json.dumps({"number": result.get("number"), "status": result.get("status")}))
 
 
+PLAN_MARKER = re.compile(r"vps-sim-[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?")
+
+
+def _owner_session(args):
+    client = Client(args.api, args.console)
+    login(client, args.email, secret_file(args.secret_dir, "owner-password", lambda: ""))
+    return client, owned_organization(client)
+
+
+def _hetzner_provider(client, organization):
+    provider = first(client.call("GET", "/api/providers?organizationId=" + urllib.parse.quote(organization, safe="")),
+                     lambda p: p.get("providerType") == "hetzner")
+    if provider is None:
+        raise SystemExit("no Hetzner provider; run prepare first")
+    return provider
+
+
+def _marker_body(args, organization, provider):
+    return {"organizationId": organization, "providerAccountId": provider["id"], "region": args.region,
+            "sku": args.sku, "name": args.name, "image": args.image, "buildPlatform": "linux/arm64"}
+
+
+def plan_marker(args):
+    """Named marker plans, the scenario's observable control-plane state. Prints names, never secrets."""
+    if args.command != "plan-list" and not (args.name and PLAN_MARKER.fullmatch(args.name)):
+        raise SystemExit("{} requires --name vps-sim-<lowercase>".format(args.command))
+    client, organization = _owner_session(args)
+    plans = client.call("GET", "/api/plans?organizationId=" + urllib.parse.quote(organization, safe=""))
+    named = [p for p in plans if p.get("name") == args.name]
+    if args.command == "plan-list":
+        print(json.dumps({"names": sorted(p.get("name") for p in plans if isinstance(p.get("name"), str))}))
+    elif args.command == "plan-create":
+        if named:
+            raise SystemExit("marker plan already exists")
+        created = client.call("POST", "/api/plans", _marker_body(args, organization, _hetzner_provider(client, organization)),
+                              expect=(201,))
+        print(json.dumps({"created": created.get("name"), "planId": created.get("id")}))
+    elif args.command == "plan-delete":
+        if len(named) != 1:
+            raise SystemExit("expected exactly one marker plan to delete")
+        client.call("DELETE", "/api/plans/" + urllib.parse.quote(named[0]["id"], safe=""), expect=(204,))
+        print(json.dumps({"deleted": args.name, "planId": named[0]["id"]}))
+    else:
+        if named:
+            raise SystemExit("fenced probe marker already exists")
+        refused = client.call("POST", "/api/plans", _marker_body(args, organization, _hetzner_provider(client, organization)),
+                              expect=(503,))
+        error = refused.get("error") if isinstance(refused.get("error"), dict) else {}
+        print(json.dumps({"http": 503, "code": error.get("code") or refused.get("code")}))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["bootstrap", "prepare", "status", "identity", "dispatch"])
+    parser.add_argument("command", choices=["bootstrap", "prepare", "status", "identity", "dispatch",
+                                                "plan-create", "plan-delete", "plan-list", "plan-fenced-probe"])
     parser.add_argument("--api", required=True)
     parser.add_argument("--console", required=True)
     parser.add_argument("--email", required=True)
@@ -257,9 +311,10 @@ def main(argv=None):
     parser.add_argument("--deployment")
     parser.add_argument("--environment")
     parser.add_argument("--organization")
+    parser.add_argument("--name")
     args = parser.parse_args(argv)
     {"bootstrap": bootstrap, "prepare": prepare, "status": status,
-     "identity": identity, "dispatch": dispatch}[args.command](args)
+     "identity": identity, "dispatch": dispatch}.get(args.command, plan_marker)(args)
 
 
 if __name__ == "__main__":

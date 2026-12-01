@@ -15,6 +15,7 @@ Assumed interfaces (update here when the owning issue lands):
 | `control-plane-routing` | #485 | `scripts/self-hosting/local_source.py` accepts `--test-hetzner-api` | `local_source.py install --test-hetzner-api http://PRIVATE-IPV4:PORT/v1/` routes the packaged API/worker to the emulator (integrated in 595347c). |
 | `seed-test-hetzner` | #485 | `modules/cli` (non-test `.cs`) contains `--test-hetzner-api` | Simulator-enabled `selfrun seed plan/apply` accept `--test-hetzner-api URL` and pass it to the on-host install, bound like the other test options. The scenario supplies the runner relay URL. |
 | `lima-dns` | #471 | `tools/vps-sim/dns-acme/seam.py` defines `start_for_run` | Integrated in c496a81: `start_for_run(context)` needs `context.driver` and `context.runner` (`ipv4`, `root()`); handle has `address`, `zone`, `directory_url`, `directory_ca`/`issuer_root` (`{path, sha256}`), `set_records()`, `verify_root()`, `close()`. |
+| `local-maintenance` | #540 | `scripts/self-hosting/local_source.py` defines `_maintenance_overlays` | `local_source.py maintenance <operation>` restates the installed test ACME/Hetzner overlays (integrated in 7d3643b/3e22ea7). |
 | `app-acme` | #471 | `modules/worker` mentions `acme_ca` | Worker-generated application Caddy trusts the test ACME directory. |
 """
 
@@ -70,6 +71,8 @@ CAPABILITIES: Dict[str, Capability] = {c.key: c for c in (
                lambda root: _grep(root, "modules/cli", r"--test-hetzner-api", (".cs",))),
     Capability("lima-dns", "#471", "DNS/Pebble seam on the Lima network",
                lambda root: _file_contains(root, "tools/vps-sim/dns-acme/seam.py", r"def start_for_run\b")),
+    Capability("local-maintenance", "#540", "local-source maintenance restating the simulator overlays",
+               lambda root: _file_contains(root, "scripts/self-hosting/local_source.py", r"def _maintenance_overlays\b")),
     Capability("app-acme", "#471", "test ACME for worker-generated application proxies",
                lambda root: _grep(root, "modules/worker", r"acme_ca", (".cs", ".sh", ".py"))),
 )}

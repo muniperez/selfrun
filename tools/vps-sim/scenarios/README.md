@@ -126,6 +126,45 @@ retains resources for inspection; neither resumes the in-memory state or
 continues the remaining steps. Run the combined scenario from the beginning
 for one continuous sleep/wake and redeploy/rollback validation.
 
+## `backup-restore`
+
+`vps-sim run backup-restore` runs `seed-deploy`, then backs up, verifies and
+restores the control plane through the real on-host
+`local_source.py maintenance <operation>` path
+([#540](https://github.com/muniperez/selfrun/issues/540)). It is implemented
+and unit-tested with fakes but **not live-validated**. It is opt-in and
+experimental.
+
+It refuses to run until two prerequisites land. The `prerequisites` step
+blocks every other step, before any VM starts, without them:
+
+- [#546](https://github.com/muniperez/selfrun/issues/546) guest-operation
+  guard. `context.guest_operation(operation, detail)` is a context manager that
+  durably records the guard before the remote command runs. It yields a handle
+  whose `completed(evidence)` is called only after the expected terminal
+  result. Failure, timeout or interrupt leaves the guard unresolved.
+- [#547](https://github.com/muniperez/selfrun/issues/547) supervised emulator.
+  `components.start_supervised_emulator(driver, context)` returns a handle with
+  `url`, `supervised = True`, `verify()` and `close()`. It replaces the
+  in-process `emulator` step and is verified before every guarded command.
+
+Each maintenance command first checks the reviewed archive, runner and test
+ACME CA with `sha256sum --check --strict`. It then restates the original test
+overlays, as described in
+[local-source maintenance](../../../docs/stateless-seed.md#explicit-local-source-alternative).
+
+| Step | What it checks |
+| --- | --- |
+| `maintenance-inputs` | Installs `age` on the target, creates a run-scoped age key pair under `/var/lib/selfrun-vps-sim-maintenance/RUN/` (0700/0600, outside the installation, recovery and assets paths) and escrows the identity to `RUN_DIR/maintenance/age-identity` (0700/0600). The identity is never logged. |
+| `state-baseline` | Creates the `vps-sim-keep-*` marker plan through the API. |
+| `backup` | Guarded `maintenance backup` must report `backup_saved` with a full coordinated archive in the run's backup directory. |
+| `verify-backup` | Guarded `maintenance verify-backup` must report `backup_verified` for that backup. |
+| `state-change` | Deletes the keep marker and creates the `vps-sim-drop-*` marker. |
+| `restore` | Guarded `maintenance restore --confirm-replace-live INSTALLATION_ID` must exit 2 with `restored_fenced` for that backup. |
+| `restored-state` | While fenced, the API and dashboard are healthy over test-CA HTTPS, the keep marker is back, the drop marker is gone and a governed write gets 503 `maintenance_in_progress`. |
+| `restore-confirm` | Guarded `maintenance restore-confirm --confirm-operation-id ID` must report `restore_confirmed`. |
+| `post-restore-health` | Rechecks API `sourceRevision` and dashboard over TLS, re-applies the disposable worker test-CA fixture, rechecks the markers and creates then deletes a marker to prove writes reopened. |
+
 ## Tests
 
 ```sh
