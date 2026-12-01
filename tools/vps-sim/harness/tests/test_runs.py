@@ -257,14 +257,14 @@ class RunStoreTests(unittest.TestCase):
         home = run["lima_home"]["path"]
         endpoint = {"kind": "guest-endpoint", "role": "emulator-relay", "instance": "r",
                     "url": "http://192.168.160.2:1234/v1/"}
-        with self.assertRaises(runs.RunError):
-            self.store.record(run, endpoint)
-        self.store.record(run, {"kind": "lima-instance", "name": "r"})
         self.store.record(run, endpoint)
+        with self.assertRaises(runs.RunError):
+            self.store._remove(run, run["resources"][-1], runs.child_env(self.host.environ(), run))
+        self.store.record(run, {"kind": "lima-instance", "name": "r"})
         self.store.record(run, {"kind": "lima-network", "name": "n"})
         self.lima.instances[home], self.lima.networks[home] = {"r"}, {"n"}
         with self.assertRaises(runs.RunError):
-            self.store._remove(run, run["resources"][-2], runs.child_env(self.host.environ(), run))
+            self.store._remove(run, run["resources"][-3], runs.child_env(self.host.environ(), run))
         result = self.store.teardown(run["run_id"])
         self.assertTrue(result.ok, result.failures)
         self.assertLess(result.removed.index("lima-instance r"),

@@ -213,10 +213,8 @@ class RunStore:
             instance, role, url = resource.get("instance"), resource.get("role"), resource.get("url")
             if (not isinstance(instance, str) or not LIMA_NAME.fullmatch(instance)
                     or not isinstance(role, str) or not re.fullmatch(r"[a-z0-9-]{1,32}", role)
-                    or not isinstance(url, str) or not url or any(ord(char) < 32 for char in url)
-                    or not any(item.get("kind") == "lima-instance" and item.get("name") == instance
-                               and item.get("state") == "present" for item in manifest["resources"])):
-                raise RunError("guest endpoint needs a recorded Lima instance, role and URL")
+                    or not isinstance(url, str) or not url or any(ord(char) < 32 for char in url)):
+                raise RunError("guest endpoint needs a safe Lima instance, role and URL")
         if kind not in ("lima-instance", "lima-network", "process", "directory", "disk-image", "guest-endpoint"):
             raise RunError("unknown resource kind")
         manifest["resources"].append(dict(resource, state="present"))
