@@ -63,6 +63,28 @@ The assumed interfaces of unfinished components are listed in
 [capabilities.py](capabilities.py). Steps never emulate or bypass a missing
 component.
 
+## `sleep-wake`
+
+`vps-sim run sleep-wake` runs every `seed-deploy` step, then sleeps and wakes the
+deployed app through the product's CLI, API and worker against the emulator
+(#475). The CLI uses `SELFRUN_API_URL` and the owner's token file on `r`; the
+token is read inside the guest shell and never printed.
+
+`deploy-app` must hand over `state.app` with `config_dir` (the app's
+`selfrun.json` directory on `r`), `environment`, `hostname` and `data_path`.
+`PUT data_path` stores the body on durable storage and `GET` returns it.
+`server_id` is optional. Without this handoff, the steps are `blocked`.
+
+| Step | What it checks |
+| --- | --- |
+| `app-data` | Finds the app server and its Primary IP in the emulator, stores a random value through the app over test-CA HTTPS, and reads it back. |
+| `sleep-policy` | `selfrun environments update ENV --sleep-after 1h`. The Primary IP must then be `auto_delete: false` and still assigned. |
+| `sleep` | `selfrun environments sleep ENV`. The app server must answer 404, one `available` snapshot `created_from` it must exist, and the Primary IP must keep its address, unassigned with `auto_delete: false`. |
+| `wake` | `selfrun environments wake ENV`. The Primary IP must be assigned to a `running` server with the same IPv4 and the snapshot as its `image`. |
+| `app-after-wake` | App HTTP 200 over test-CA HTTPS at the retained IPv4, and the value stored before sleep is returned. |
+
+Evidence records the snapshot ID, the Primary IP and a short hash of the value.
+
 ## Tests
 
 ```sh

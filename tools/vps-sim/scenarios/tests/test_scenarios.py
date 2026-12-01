@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harness" / "tests"
 from support import FakeHost, Result, scratch_dir  # noqa: E402
 
 from harness import cli, components  # noqa: E402
-from scenarios import capabilities, framework, seed_deploy  # noqa: E402
+from scenarios import capabilities, framework, registry, seed_deploy, sleep_wake  # noqa: E402
 from scenarios.framework import Blocked, Scenario, Step, StepFailed  # noqa: E402
 from scenarios.runner_vm import CommandResult, RunnerVm  # noqa: E402
 
@@ -339,6 +339,109 @@ class SeedDeployTests(unittest.TestCase):
         self.assertIn(seed_deploy.WORKDIR + "/relay.py", runner.uploads)
         self.assertEqual([c.key for c in capabilities.missing(self.root, ["seed-test-hetzner"])],
                          ["seed-test-hetzner"])
+
+
+class FakeEmulator:
+    """`path -> body`; a missing path answers 404 like the emulator."""
+
+    def __init__(self, routes):
+        self.routes = routes
+
+    def __call__(self, path):
+        body = self.routes.get(path)
+        return {"status": 404, "body": {}} if body is None else {"status": 200, "body": body}
+
+
+def server(server_id, ip, image_id=1, status="running"):
+    return {"id": server_id, "status": status, "image": {"id": image_id},
+            "public_net": {"ipv4": {"id": 7, "ip": ip}}}
+
+
+def primary(assignee, auto_delete=False):
+    return {"primary_ip": {"id": 7, "ip": "192.168.170.20", "assignee_id": assignee, "auto_delete": auto_delete}}
+
+
+class SleepWakeTests(unittest.TestCase):
+    APP = {"config_dir": "/home/simops/sim/app", "environment": "production", "hostname": "web.apps.test",
+           "data_path": "/data"}
+
+    def setUp(self):
+        self._tmp = scratch_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = os.path.realpath(self._tmp.name)
+        self.emulator = FakeEmulator({})
+        self.runner = FakeRunner({"-X PUT": CommandResult(0, "\n204"),
+                                  "https://web.apps.test/data": CommandResult(0, "m" * 32 + "\n200"),
+                                  "https://web.apps.test/": CommandResult(0, "<html>\n200"),
+                                  "bin/selfrun environments": CommandResult(0, "done")})
+        context = components.RunContext(run_id="abcdef", checkout=self.root, run_dir=self.root,
+                                        lima_home=self.root + "/a", network="n", env={}, python=None,
+                                        log=lambda *_a, **_k: None, record=mock.Mock())
+        self.state = sleep_wake.SleepWakeState(host=FakeHost(), context=context, source_root=self.root,
+                                               emulator_api=self.emulator)
+        self.state.runner = self.runner
+        self.state.target = {"serverId": "1", "ipv4": "192.168.170.9"}
+        self.state.app = dict(self.APP)
+
+    def test_registered_after_seed_deploy_and_blocked_without_app_handoff(self):
+        self.assertIs(sleep_wake, registry()["sleep-wake"])
+        names = [step.name for step in sleep_wake.build().steps]
+        self.assertEqual([step.name for step in seed_deploy.STEPS], names[:len(seed_deploy.STEPS)])
+        self.assertEqual(("deploy-app",), sleep_wake.STEPS[len(seed_deploy.STEPS)].requires)
+        self.state.app = {"environment": "production"}
+        with self.assertRaises(Blocked) as blocked:
+            sleep_wake.step_app_data(self.state)
+        self.assertEqual(("#475",), tuple(blocked.exception.issues))
+
+    def test_sleep_and_wake_assert_snapshot_retained_ip_https_and_data(self):
+        routes = self.emulator.routes
+        routes["servers"] = {"servers": [server(1, "192.168.170.9"), server(2, "192.168.170.20")]}
+        routes["primary_ips/7"] = primary(2)
+        with mock.patch.object(sleep_wake.secrets, "token_hex", return_value="m" * 32):
+            data = sleep_wake.step_app_data(self.state)
+        self.assertEqual((2, "192.168.170.20"), (data["server_id"], data["ipv4"]))
+        self.assertNotIn("m" * 32, json.dumps(data))
+        put = next(script for script in self.runner.scripts if "-X PUT" in script)
+        self.assertIn("--resolve web.apps.test:443:192.168.170.20", put)
+        self.assertIn("--cacert", put)
+
+        self.assertFalse(sleep_wake.step_sleep_policy(self.state)["primary_ip"]["auto_delete"])
+        update = self.runner.scripts[-1]
+        self.assertIn("environments update production --sleep-after 1h", update)
+        self.assertIn('SELFRUN_TOKEN="$(cat /home/simops/sim/owner/api-token)"', update)
+        self.assertIn("SELFRUN_API_URL=https://api." + seed_deploy.DOMAIN, update)
+
+        routes["primary_ips/7"] = primary(None)
+        routes["images?type=snapshot"] = {"images": [
+            {"id": 40, "status": "available", "created_from": {"id": 2}, "image_size": 1.9},
+            {"id": 41, "status": "available", "created_from": {"id": 99}}]}
+        slept = sleep_wake.step_sleep(self.state)
+        self.assertEqual((40, True), (slept["snapshot"]["id"], slept["server_deleted"]))
+
+        routes["primary_ips/7"] = primary(3)
+        routes["servers/3"] = {"server": server(3, "192.168.170.20", image_id=40)}
+        self.assertTrue(sleep_wake.step_wake(self.state)["same_ipv4"])
+        woken = sleep_wake.step_app_after_wake(self.state)
+        self.assertEqual((200, True), (woken["https"], woken["data_persisted"]))
+
+    def test_sleep_and_wake_fail_on_provider_mismatches(self):
+        routes = self.emulator.routes
+        self.state.app_server_id, self.state.primary_ip, self.state.snapshot_id = 2, {"id": 7, "ip": "192.168.170.20"}, 40
+        routes["servers/2"] = {"server": server(2, "192.168.170.20")}
+        with self.assertRaisesRegex(StepFailed, "still exists"):
+            sleep_wake.step_sleep(self.state)
+        del routes["servers/2"]
+        routes["images?type=snapshot"] = {"images": [{"id": 40, "status": "available", "created_from": {"id": 2}}]}
+        routes["primary_ips/7"] = primary(None, auto_delete=True)
+        with self.assertRaisesRegex(StepFailed, "not retained"):
+            sleep_wake.step_sleep(self.state)
+        routes["primary_ips/7"] = primary(3)
+        routes["servers/3"] = {"server": server(3, "192.168.170.20", image_id=1)}
+        with self.assertRaisesRegex(StepFailed, "sleep snapshot"):
+            sleep_wake.step_wake(self.state)
+        self.runner.responses = {"bin/selfrun environments": CommandResult(5, "Environment wake failed")}
+        with self.assertRaisesRegex(StepFailed, "wake failed"):
+            sleep_wake.step_wake(self.state)
 
 
 class RunnerVmTests(unittest.TestCase):

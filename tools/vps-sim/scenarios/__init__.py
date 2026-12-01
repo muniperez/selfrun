@@ -6,5 +6,5 @@ from .framework import Blocked, Scenario, ScenarioResult, Step, StepFailed, run_
 
 def registry():
     """Scenario name -> module with `build() -> Scenario` and a `State` class. Imported lazily."""
-    from . import seed_deploy
-    return {seed_deploy.NAME: seed_deploy}
+    from . import seed_deploy, sleep_wake
+    return {seed_deploy.NAME: seed_deploy, sleep_wake.NAME: sleep_wake}
