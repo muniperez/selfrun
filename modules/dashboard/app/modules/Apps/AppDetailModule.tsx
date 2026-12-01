@@ -1,4 +1,5 @@
 import { useAppServiceInventory } from "./useAppServiceInventory";
+import { usePolling } from "@/core/hooks/usePolling";
 import { CollectionToolbar } from "@/core/components/CollectionToolbar";
 import { useRecordCollection } from "@/core/components/useRecordCollection";
 import { NavigableTableRow } from "@/core/components/NavigableTableRow";
@@ -282,41 +283,29 @@ function ScopedAppDetail() {
     }
   }, [runtimeAppId, applicationId, environmentId, selectedOrganization?.id, detailScope, refreshServices, refreshDeployments]);
 
-  useEffect(() => {
-    if (
-      !app?.deletionStatus ||
-      app.deletionStatus === "failed" ||
-      !selectedOrganization
-    )
-      return;
-    let canceled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const parent = await getApplication(applicationId!);
-        if (canceled) return;
-        if (!parent.environments.some((environment) => environment.id === app.id)) {
-          navigate(dashboardRoutes.apps.path, { replace: true });
-          return;
-        }
-        const next = await getEnvironmentDetail(app.id);
-        if (!canceled) {
-          setApp(next);
-          setActionError(null);
-        }
-      } catch {
-        if (!canceled)
-          setActionError("Deletion status could not be refreshed. Retrying…");
-      } finally {
-        if (!canceled) timer = setTimeout(poll, 3000);
+  usePolling(async (signal) => {
+    if (!app || !applicationId) return;
+    try {
+      const parent = await getApplication(applicationId, signal);
+      if (signal.aborted) return;
+      if (!parent.environments.some((environment) => environment.id === app.id)) {
+        navigate(dashboardRoutes.apps.path, { replace: true });
+        return;
       }
-    };
-    void poll();
-    return () => {
-      canceled = true;
-      clearTimeout(timer);
-    };
-  }, [app?.id, app?.deletionStatus, selectedOrganization, applicationId, navigate]);
+      const next = await getEnvironmentDetail(app.id, signal);
+      if (!signal.aborted) {
+        setApp(next);
+        setActionError(null);
+      }
+    } catch {
+      if (!signal.aborted)
+        setActionError("Deletion status could not be refreshed. Retrying…");
+    }
+  }, {
+    intervalMs: 3_000,
+    enabled: Boolean(app?.id === environmentId && app?.deletionStatus && app.deletionStatus !== "failed" && selectedOrganization && applicationId),
+    key: detailScope,
+  });
 
   // Capture the immutable scope at operation start. Every post-await state
   // update below is checked against this identity: a response that lands

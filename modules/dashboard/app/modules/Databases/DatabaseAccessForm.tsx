@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { usePolling, waitForPollingBatch } from "@/core/hooks/usePolling";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -23,12 +24,11 @@ export function DatabaseAccessForm({ database, capabilities, organizationId, bus
   const scope = useRef(organizationId); scope.current = organizationId;
   const { plans, error: planError } = usePlanCatalog(organizationId);
   const supported = capabilities.accessModes.includes("private");
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (!supported) return;
-    try { const [value, inventory] = await Promise.all([listDatabaseNetworks(organizationId, signal), listDatabases(organizationId, signal)]); if (!signal?.aborted && scope.current === organizationId) { setNetworks(value); setNetworkUse(inventory.filter(d => d.status !== "deleted").flatMap(d => d.networkId ? [d.networkId] : [])); setInventoryLoaded(true); setNetworkError(null); } }
-    catch (e) { if (!signal?.aborted && scope.current === organizationId) setNetworkError(errorMessage(e)); }
-  }, [organizationId, supported]);
-  useEffect(() => { const c = new AbortController(); setNetworks([]); setNetworkUse([]); setInventoryLoaded(false); setDeleteNotice(null); setCreateOpen(false); setNetworkId(database.networkId ?? ""); setMode(database.accessMode); void refresh(c.signal); const timer = setInterval(() => void refresh(c.signal), 10000); return () => { c.abort(); clearInterval(timer); }; }, [database.id, organizationId, refresh]);
+  useLayoutEffect(() => { setNetworks([]); setNetworkUse([]); setInventoryLoaded(false); setDeleteNotice(null); setCreateOpen(false); setNetworkId(database.networkId ?? ""); setMode(database.accessMode); }, [database.id, organizationId, supported]);
+  const refresh = usePolling(async (signal) => {
+    try { const [value, inventory] = await waitForPollingBatch([listDatabaseNetworks(organizationId, signal), listDatabases(organizationId, signal)] as const); if (!signal.aborted && scope.current === organizationId) { setNetworks(value); setNetworkUse(inventory.filter(d => d.status !== "deleted").flatMap(d => d.networkId ? [d.networkId] : [])); setInventoryLoaded(true); setNetworkError(null); } }
+    catch (e) { if (!signal.aborted && scope.current === organizationId) setNetworkError(errorMessage(e)); }
+  }, { intervalMs: 10_000, enabled: supported, key: JSON.stringify([organizationId, database.id]) });
   const compatible = networks.filter(n => n.providerAccountId === capabilities.providerAccountId && (!capabilities.networkZone || n.networkZone === capabilities.networkZone));
   const ready = compatible.filter(n => n.status === "ready");
   const selectedReady = ready.some(n => n.id === networkId);
@@ -37,7 +37,7 @@ export function DatabaseAccessForm({ database, capabilities, organizationId, bus
   const create = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); const fields = new FormData(e.currentTarget); const requestOrganization = organizationId;
     setCreating(true); setNetworkError(null);
-    try { await createDatabaseNetwork({ organizationId, name: String(fields.get("name")), plan: String(fields.get("plan")), ipRange: String(fields.get("ipRange")), subnetRange: String(fields.get("subnetRange")) }); if (scope.current === requestOrganization) { setCreateOpen(false); await refresh(); } }
+    try { await createDatabaseNetwork({ organizationId, name: String(fields.get("name")), plan: String(fields.get("plan")), ipRange: String(fields.get("ipRange")), subnetRange: String(fields.get("subnetRange")) }); if (scope.current === requestOrganization) { setCreateOpen(false); await refresh({ afterCurrent: true }); } }
     catch (e) { if (scope.current === requestOrganization) setNetworkError(errorMessage(e)); }
     finally { if (scope.current === requestOrganization) setCreating(false); }
   };
@@ -46,7 +46,7 @@ export function DatabaseAccessForm({ database, capabilities, organizationId, bus
     if (!window.confirm(`Delete provider network ${network.name}? It must be unused. This removes the provider network after the worker verifies cleanup.`)) return;
     const requestOrganization = organizationId;
     setDeleting(true); setNetworkError(null); setDeleteNotice(null);
-    try { await deleteDatabaseNetwork(network.id); if (scope.current === requestOrganization) { setDeleteNotice("Deletion requested. The observed network status will update when the worker processes it."); await refresh(); } }
+    try { await deleteDatabaseNetwork(network.id); if (scope.current === requestOrganization) { setDeleteNotice("Deletion requested. The observed network status will update when the worker processes it.");     await refresh({ afterCurrent: true }); } }
     catch (e) { if (scope.current === requestOrganization) setNetworkError(errorMessage(e)); }
     finally { if (scope.current === requestOrganization) setDeleting(false); }
   };
