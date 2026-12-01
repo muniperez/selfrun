@@ -24,7 +24,8 @@ Steps (requirements in brackets):
 16. `seed-install` [test-ca-trust, emulator-private] - continuation plan/apply; passes when the
     installer reports `awaiting_operator` (owner setup) or `ready`.
 17. `control-plane-health` [seed-install] - API `/api/instance` revision and dashboard over test-CA HTTPS.
-18. `deploy-app` [control-plane-health] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
+18. `owner-bootstrap` [control-plane-health] - first operator setup, sign-in and CLI API token.
+19. `deploy-app` [owner-bootstrap] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
 
 Provider VMs plus the runner stay within two VMs. All evidence is sanitized.
 """
@@ -423,15 +424,18 @@ TRUST_PATH = "/usr/local/share/ca-certificates/selfrun-vps-sim-test-root.crt"
 TRUST_SCRIPT = "set -e; umask 022; cat > {p}.new; mv {p}.new {p}; update-ca-certificates >/dev/null".format(p=TRUST_PATH)
 
 
-def _target_root(state: SeedDeployState, command: str, *, input_bytes: Optional[bytes] = None,
-                 timeout: float = 120):
-    """Run `command` as root on the target from `r`, over the seed key and the authenticated host-key pin."""
+def _target_ssh(state: SeedDeployState, command: str) -> str:
+    """Runner shell text running `command` as root on the target, over the seed key and the authenticated pin."""
     known = WORKDIR + "/keys/target_known_hosts"
     state.runner.upload("{} {}\n".format(state.target["ipv4"], state.target_host_key).encode(), known)
-    ssh = ("ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={k} "
-           "-o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 "
-           "-i {w}/keys/seed root@{ip} {c}").format(k=known, w=WORKDIR, ip=state.target["ipv4"], c=shlex.quote(command))
-    return state.runner.sh(ssh, timeout=timeout, input_bytes=input_bytes)
+    return ("ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={k} "
+            "-o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=10 "
+            "-i {w}/keys/seed root@{ip} {c}").format(k=known, w=WORKDIR, ip=state.target["ipv4"], c=shlex.quote(command))
+
+
+def _target_root(state: SeedDeployState, command: str, *, input_bytes: Optional[bytes] = None,
+                 timeout: float = 120):
+    return state.runner.sh(_target_ssh(state, command), timeout=timeout, input_bytes=input_bytes)
 
 
 def step_test_ca_trust(state: SeedDeployState) -> Dict[str, Any]:
@@ -502,11 +506,41 @@ def step_control_plane_health(state: SeedDeployState) -> Dict[str, Any]:
             "dashboard_http": 200}
 
 
+OWNER_EMAIL = "owner@vps-sim.example.com"
+OWNER_DIR = WORKDIR + "/owner"
+# Prints the protected setup token on the target; it only ever flows target -> runner pipe -> owner.py stdin.
+READ_SETUP_TOKEN = ("python3 -c 'import json,pathlib;s=json.load(open(\"/opt/selfrun/installation.json\"));"
+                    "print(pathlib.Path(\"/opt/selfrun/secrets/bootstrap/output\",s[\"setupTokenFile\"]).read_text().strip())'")
+
+
+def step_owner_bootstrap(state: SeedDeployState) -> Dict[str, Any]:
+    """First operator setup, password sign-in and a CLI-scoped API token, all from `r` over test-CA HTTPS."""
+    with open(os.path.join(os.path.dirname(__file__), "guest", "owner.py"), "rb") as handle:
+        state.runner.upload(handle.read(), WORKDIR + "/guest/owner.py")
+    script = "set -o pipefail; umask 077; {ssh} | python3 -B {w}/guest/owner.py bootstrap --api {api} " \
+             "--console {console} --email {email} --secret-dir {d}".format(
+                 ssh=_target_ssh(state, READ_SETUP_TOKEN), w=WORKDIR, api="https://api." + DOMAIN,
+                 console="https://" + DOMAIN, email=OWNER_EMAIL, d=OWNER_DIR)
+    result = state.runner.sh(script, timeout=300)
+    lines = result.output.strip().splitlines()
+    if result.returncode != 0 or not lines:
+        raise StepFailed("owner bootstrap failed (exit {}): {}".format(result.returncode, lines[-1:] or ""))
+    try:
+        summary = json.loads(lines[-1])
+    except ValueError:
+        raise StepFailed("owner bootstrap did not report its result")
+    if "deployments:create" not in (summary.get("scopes") or []):
+        raise StepFailed("CLI token lacks deployments:create")
+    return {"organization_id": summary.get("organizationId"), "scopes": summary.get("scopes"),
+            "setup_before": summary.get("setup"), "token_file": OWNER_DIR + "/api-token"}
+
+
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
-    # Owner bootstrap, app creation, an ARM64 BusyBox fixture (#489) and HTTPS
-    # checks through the app proxy are the next slice of #474.
-    raise StepFailed("not yet implemented: application deploy client (#474 next slice)")
+    # The worker provisions the app server through the emulator: a third VM beside `r` and
+    # the control plane. Provider registration (`selfrun seed register-provider`), an ARM64
+    # image publication (#489) and HTTPS checks through the app proxy follow once that is allowed.
+    raise StepFailed("not yet implemented: app deploy needs a third VM (app server) beyond the 2-VM run budget")
 
 
 STEPS = [
@@ -527,7 +561,8 @@ STEPS = [
     Step("test-ca-trust", step_test_ca_trust, ("dns-records",)),
     Step("seed-install", step_seed_install, ("test-ca-trust", "emulator-private")),
     Step("control-plane-health", step_control_plane_health, ("seed-install",)),
-    Step("deploy-app", step_deploy_app, ("control-plane-health",)),
+    Step("owner-bootstrap", step_owner_bootstrap, ("control-plane-health",)),
+    Step("deploy-app", step_deploy_app, ("owner-bootstrap",)),
 ]
 
 

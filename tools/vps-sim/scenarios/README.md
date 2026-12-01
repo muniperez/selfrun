@@ -56,7 +56,8 @@ like secrets are dropped.
 | `test-ca-trust` | Adds the run's Pebble issuing root to the system trust store on `r` and on the target (root over the seed key and the pinned host key). It stands in for public ACME roots: the installer's HTTPS readiness and the seed CLI's HTTPS check use system trust. |
 | `seed-install` | Runs a continuation plan/apply with the test ACME directory and emulator routing. Passes when the installer reports `awaiting_operator` (exit 10, owner setup pending) or `ready`. |
 | `control-plane-health` | Checks `/api/instance` `sourceRevision` and dashboard HTTP 200 over HTTPS, trusting only the test CA. |
-| `deploy-app` | Deploys an arm64 app over HTTPS. Needs #485 and #471 application ACME. The client is the next #474 slice. |
+| `owner-bootstrap` | From `r`: pipes the protected setup token from the target into `guest/owner.py`, which completes first operator setup, signs in with the password flow and exchanges an approved CLI login session for an API token. The password and token stay 0600 under `/home/simops/sim/owner`; evidence holds only the organization ID and scopes. |
+| `deploy-app` | Deploys an arm64 app over HTTPS. Not implemented yet: the worker provisions the app server through the emulator, so this needs a third VM beyond the 2-VM run budget. |
 
 The assumed interfaces of unfinished components are listed in
 [capabilities.py](capabilities.py). Steps never emulate or bypass a missing

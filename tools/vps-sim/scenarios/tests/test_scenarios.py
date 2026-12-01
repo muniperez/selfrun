@@ -208,6 +208,62 @@ class SeedDeployTests(unittest.TestCase):
         with self.assertRaisesRegex(StepFailed, "does not resolve"):
             seed_deploy.step_dns_records(state)
 
+    def test_owner_bootstrap_pipes_setup_token_over_pinned_ssh_and_reports_scopes(self):
+        state = make_state(self.root)
+        state.target = {"ipv4": "192.168.170.9"}
+        state.target_host_key = "ssh-ed25519 AAAAkey"
+        summary = {"organizationId": "org_1", "scopes": ["deployments:create"], "setup": "pending"}
+        state.runner = FakeRunner({"owner.py bootstrap": CommandResult(0, "noise\n" + json.dumps(summary))})
+        evidence = seed_deploy.step_owner_bootstrap(state)
+        self.assertEqual(evidence["organization_id"], "org_1")
+        self.assertIn(seed_deploy.WORKDIR + "/guest/owner.py", state.runner.uploads)
+        script = state.runner.scripts[-1]
+        self.assertIn("StrictHostKeyChecking=yes", script)
+        self.assertIn("setupTokenFile", script)
+        self.assertLess(script.index("root@192.168.170.9"), script.index("| python3 -B"))
+        state.runner.responses["owner.py bootstrap"] = CommandResult(0, json.dumps({"scopes": ["apps:read"]}))
+        with self.assertRaisesRegex(StepFailed, "deployments:create"):
+            seed_deploy.step_owner_bootstrap(state)
+        state.runner.responses["owner.py bootstrap"] = CommandResult(1, "HTTP 403 csrf_invalid")
+        with self.assertRaisesRegex(StepFailed, "csrf_invalid"):
+            seed_deploy.step_owner_bootstrap(state)
+
+    def test_owner_client_sets_up_signs_in_and_keeps_secrets_private(self):
+        from scenarios.guest import owner
+        calls = []
+        replies = {
+            ("GET", "/api/account/setup"): {"state": "required"},
+            ("POST", "/api/account/setup"): {},
+            ("GET", "/api/account/flows/login/browser"): {"flow": {"id": "f1", "ui": {"nodes": [
+                {"name": "csrf_token", "value": "c1"}]}}},
+            ("POST", "/api/account/flows/login"): {"session": {"csrfToken": "x1"}},
+            ("GET", "/api/me"): {"organizations": [{"id": "org_9", "role": "owner"}], "email": "api-key"},
+            ("POST", "/api/cli-login-sessions"): {"sessionId": "s1"},
+            ("POST", "/api/cli-login-sessions/s1/approve"): {},
+            ("POST", "/api/cli-login-sessions/s1/exchange"): {"token": "tok-secret", "scopes": ["deployments:create"]},
+        }
+
+        def call(client, method, path, body=None, **kwargs):
+            calls.append((method, path, body, kwargs, client.csrf))
+            return replies[(method, path.split("?")[0])]
+
+        secret_dir = Path(self.root, "owner")
+        out = io.StringIO()
+        with mock.patch.object(owner.Client, "call", call), mock.patch("sys.stdin", io.StringIO("setup-secret\n")), \
+                mock.patch("sys.stdout", out):
+            owner.main(["bootstrap", "--api", "https://api.x", "--console", "https://x", "--email", "o@x",
+                        "--secret-dir", str(secret_dir)])
+        setup = next(c for c in calls if c[:2] == ("POST", "/api/account/setup"))
+        self.assertEqual(setup[2]["setupToken"], "setup-secret")
+        approve = next(c for c in calls if c[1].endswith("/approve"))
+        self.assertEqual((approve[2], approve[4]), ({"organizationId": "org_9"}, "x1"))
+        self.assertEqual(calls[-1][3].get("token"), "tok-secret")
+        self.assertEqual((secret_dir / "api-token").read_text(), "tok-secret")
+        self.assertEqual((secret_dir / "api-token").stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("secret", out.getvalue())
+        self.assertNotIn(setup[2]["password"], out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["organizationId"], "org_9")
+
     def test_deploy_requires_routing_and_app_acme(self):
         with self.assertRaises(Blocked) as caught:
             seed_deploy.step_deploy_app(make_state(self.root))
