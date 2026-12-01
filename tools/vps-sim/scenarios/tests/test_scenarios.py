@@ -253,7 +253,7 @@ elif a[0] == "exec":
         pem = b"-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n"
         sha = hashlib.sha256(pem).hexdigest()
         cases = [({"ids": ()}, 30, "found 0"), ({"ids": ("a" * 64, "b" * 64)}, 30, "found 2"),
-                 ({"ids": ("selfrun-worker-1",)}, 31, "id"), ({"status": "exited"}, 32, "not running"),
+                 ({"ids": ("selfrun-worker-1",)}, 31, "id"), ({"ids": ("a" * 12,)}, 31, "id"), ({"status": "exited"}, 32, "not running"),
                  ({"sha": "0" * 64}, 21, "hash mismatch"), ({"fail": "restart"}, 7, ""),
                  ({"fail": "exec"}, 7, "")]
         for options, code, message in cases:
@@ -277,11 +277,23 @@ elif a[0] == "exec":
         shutil.rmtree(Path(self.root, "container"))
         self.run_worker_trust(pem, sha)
         bundle = Path(self.root, "container", "etc", "ssl", "certs", "ca-certificates.crt")
-        bundle.write_bytes(b"PUBLIC-A\n\n" + pem)
-        verify = subprocess.run(["sh", "-c", seed_deploy.WORKER_TRUST_INNER, "sh", "verify", sha, str(bundle),
-                                 str(Path(self.root, "container") / seed_deploy.WORKER_TRUST_DIR.lstrip("/"))],
-                                capture_output=True, timeout=30)
-        self.assertEqual(verify.returncode, 23)
+        installed = bundle.read_bytes()
+        # Rerunning install over a tampered or extended bundle must neither rewrite it nor restart.
+        for changed in (b"PUBLIC-A\n\n" + pem, installed + b"-----BEGIN CERTIFICATE-----\nextra\n"):
+            with self.subTest(changed=changed[-12:]):
+                bundle.write_bytes(changed)
+                Path(self.root, "docker.log").unlink()
+                run, _, log = self.run_worker_trust(pem, sha)
+                self.assertEqual(run.returncode, 23, run.stderr)
+                self.assertEqual(bundle.read_bytes(), changed)
+                self.assertNotIn("restart", log.read_text())
+        bundle.write_bytes(installed)
+        state = Path(self.root, "container") / seed_deploy.WORKER_TRUST_DIR.lstrip("/")
+        (state / "test-root.pem").write_bytes(b"swapped")
+        run, _, log = self.run_worker_trust(pem, sha)
+        self.assertEqual(run.returncode, 21, run.stderr)
+        self.assertEqual(bundle.read_bytes(), installed)
+        self.assertNotIn("restart", log.read_text())
 
     def test_worker_test_ca_trust_step_verifies_root_and_reports_container(self):
         state = make_state(self.root)

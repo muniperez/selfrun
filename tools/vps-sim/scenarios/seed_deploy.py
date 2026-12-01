@@ -27,10 +27,10 @@ Steps (requirements in brackets):
 18. `owner-bootstrap` [control-plane-health] - first operator setup, sign-in and CLI API token.
 19. `worker-test-ca-trust` [seed-install] - disposable-container fixture: the same issuing root
     appended to the single `selfrun` worker container's trust bundle (existing trust kept), then
-    that container restarted. Container recreation drops it; rerun the step afterwards.
+    that container restarted. Container recreation drops it and needs a fresh scenario run.
 20. `deploy-app` [owner-bootstrap, worker-test-ca-trust] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
 
-Provider VMs plus the runner stay within two VMs. All evidence is sanitized.
+Seeding uses two VMs (runner and seed target); `deploy-app` adds a third, the app server. All evidence is sanitized.
 """
 
 import hashlib
@@ -504,23 +504,30 @@ mode=$1 sha=$2 bundle=$3 dir=$4
 orig=$dir/original-ca-certificates.crt root=$dir/test-root.pem
 fail() { echo "$1" >&2; exit "$2"; }
 digest() { sha256sum | cut -d' ' -f1; }
-size() { echo $(($(wc -c < "$1"))); }
 if [ ! -f "$bundle" ] || [ -L "$bundle" ] || [ ! -s "$bundle" ]; then fail "worker trust bundle missing" 20; fi
+expected() { cat "$orig"; printf '\n'; cat "$root"; }
+check() {
+  if [ ! -f "$orig" ] || [ ! -f "$root" ]; then fail "worker trust fixture state missing" 22; fi
+  [ "$(digest < "$root")" = "$sha" ] || fail "issuing root hash mismatch in worker" 21
+  expected | cmp -s - "$bundle" || fail "worker trust bundle is not the original plus the pinned root" 23
+}
 if [ "$mode" = install ]; then
+  if [ -e "$dir" ]; then
+    # Existing fixture: only an exact match is accepted; nothing is rewritten.
+    [ "$(digest)" = "$sha" ] || fail "issuing root hash mismatch in worker" 21
+    check
+    exit 0
+  fi
   umask 022
-  mkdir -p "$dir"
+  mkdir "$dir"
   cat > "$root.new"
-  if [ "$(digest < "$root.new")" != "$sha" ]; then rm -f "$root.new"; fail "issuing root hash mismatch in worker" 21; fi
+  if [ "$(digest < "$root.new")" != "$sha" ]; then rm -rf "$dir"; fail "issuing root hash mismatch in worker" 21; fi
   mv "$root.new" "$root"
-  [ -f "$orig" ] || cp -p "$bundle" "$orig"
-  { cat "$orig"; printf '\n'; cat "$root"; } > "$bundle.new"
+  cp -p "$bundle" "$orig"
+  expected > "$bundle.new"
   mv "$bundle.new" "$bundle"
 fi
-if [ ! -f "$orig" ] || [ ! -f "$root" ]; then fail "worker trust fixture state missing" 22; fi
-[ "$(digest < "$root")" = "$sha" ] || fail "issuing root hash mismatch in worker" 21
-[ "$(size "$bundle")" -eq $(($(size "$orig") + 1 + $(size "$root"))) ] || fail "worker trust bundle has unexpected content" 23
-head -c "$(size "$orig")" "$bundle" | cmp -s - "$orig" || fail "worker existing trust not preserved" 23
-[ "$(tail -c "$(size "$root")" "$bundle" | digest)" = "$sha" ] || fail "issuing root missing from worker trust" 24
+check
 """
 # Runs as root on the target with the root PEM on stdin and its SHA256 as $1.
 WORKER_TRUST_SCRIPT = r"""set -eu
@@ -531,6 +538,7 @@ count=$(printf '%s\n' "$ids" | grep -c . || true)
 if [ "$count" != 1 ]; then echo "expected exactly one selfrun worker container, found $count" >&2; exit 30; fi
 id=$ids
 case "$id" in *[!0-9a-f]*) echo "unexpected worker container id" >&2; exit 31;; esac
+if [ "${#id}" -ne 64 ]; then echo "unexpected worker container id" >&2; exit 31; fi
 if [ "$(docker inspect -f '{{.State.Status}}' "$id")" != running ]; then
   echo "worker container is not running" >&2; exit 32
 fi
@@ -551,7 +559,8 @@ def step_worker_test_ca_trust(state: SeedDeployState) -> Dict[str, Any]:
 
     The worker's pipeline health check uses the container's system trust, which a real VPS gets from
     public ACME roots. Only the single `selfrun` compose worker on the pinned run-owned target is
-    changed, then restarted so .NET reloads trust; recreating the container drops the fixture."""
+    changed, then restarted so .NET reloads trust. Recreating the container drops the fixture;
+    there is no step resume, so that needs a fresh scenario run."""
     root = state.dns.verify_root()
     with open(root["path"], "rb") as handle:
         pem = handle.read()
