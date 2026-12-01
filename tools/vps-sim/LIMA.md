@@ -1,0 +1,125 @@
+# Experimental Mac Lima driver
+
+This synthetic-only foundation for [#487](https://github.com/muniperez/selfrun/issues/487)
+is not a provider qualification or a Selfrun seed/deploy test. It implements
+the `driver.py` create/inspect/delete contract for fresh Ubuntu 24.04 ARM64
+VMs. The standalone Hetzner CLI still uses the fake driver.
+
+## Requirements and bounds
+
+- Apple Silicon macOS 13+ with `kern.hv_support=1`, Python 3.9+, Git,
+  unmodified Lima 2.3.0, and the macOS `ssh`, `bsdtar`, `hdiutil`, and
+  `sysctl` tools. The smoke also uses `ssh-keygen`.
+  The driver checks the Lima version, not the executable's provenance: verify
+  the installed executable separately.
+- A pinned `ubuntu-24.04-server-cloudimg-arm64.img` from Ubuntu, SHA-256
+  `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`.
+  Lima verifies the digest. The first run downloads it.
+- The **main owning checkout**, with an existing git-ignored
+  `.local/artifacts/`. A unique one-character `LIMA_HOME` is created directly
+  beneath it. The network name is one character and instances are five bytes;
+  the expected instance/network sockets and Lima's reserved SSH socket are
+  checked against the 104-byte macOS limit. A deep worktree path is normally
+  too long.
+- At most four VMs per run, each with 1–4 CPUs, 2–8 GiB RAM and an 8–40 GiB
+  root disk. Before each creation the driver requires free space of at least
+  the requested disk size plus 5 GiB. The emulator's `cax11` fixture requests
+  40 GiB, so it needs at least 45 GiB free even if a smaller smoke VM fits.
+  No shared Docker state is pruned.
+
+The driver uses `vz` and a run-owned named `user-v2` network, with no host mounts,
+host-wide configuration, host sudo, host SSH-key loading, or agent forwarding.
+It obtains the actual address from the guest rather than synthesizing one,
+and rejects ambiguous or duplicate active addresses. The Mac cannot assume
+direct routing to that address. No retained-address behavior is promised.
+
+## Bootstrap and trust
+
+Stock Lima has no raw `userData` template field. This version-specific adapter
+intercepts Lima's SSH version probe after it generates the NoCloud ISO but
+before the VM starts, replaces the ISO's user-data with the exact supplied
+bytes, and writes stable instance metadata and the provider public keys. It
+supports empty data, raw `#!` scripts, and `#cloud-config`, up to 32 KiB;
+other formats fail explicitly. A private vendor-data boothook creates the
+reserved `simops` service user, supplies Lima's run-local SSH key, and runs
+Lima's boot script. Payloads must not depend on controlling that reserved
+user or the `/var/lib/selfrun-vps-sim` path. Cloud-init errors fail creation.
+
+Each VM receives a random secret via its private seed. An early guest helper
+uses it to HMAC the actual Ed25519 host public key and the run/instance IDs
+to a short-lived host-loopback listener. The host checks the proof and Lima's
+tentative pin before any driver SSH. Lima's host-agent SSH is also routed
+through a private wrapper that forces the authenticated pin and strict host
+verification. This does not rely on an unauthenticated key scan alone.
+
+Only trusted synthetic guest data and keys are allowed. A guest with root
+access can read its seed secret; same-user host access and malicious guest
+root are not defended against. This proves neither Selfrun's separate SSH
+enrollment nor trust for real provider data. Lima and cloud-init can record
+guest output in serial/cloud-init logs: synthetic payloads must not print keys,
+user-data, tokens, or other sensitive material. Private seed material and
+disks stay under the private ignored run home until scoped teardown.
+
+## Smoke and cleanup
+
+From this checkout, supply the absolute path of the **main** checkout:
+
+```sh
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --scenario isolation
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --scenario peer
+# Optional 40-GiB catalog VM through the real loopback emulator API:
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --emulator --scenario cloud-config
+# Optional cloud-config root-login override check:
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --scenario root-disabled
+```
+
+The first command sequentially checks synthetic script and cloud-config
+first-boot behavior, a guest reboot, a graceful Lima stop/start, raw-data
+hashes, SSH positive/negative checks, actual addresses and cleanup. The
+second holds two runs concurrently, tests the SSH wrapper against the other
+guest, then removes the first run and verifies the second survives. These
+checks are opt-in, can download images, and print only sanitized results. Omit
+`--harness` to use the standalone owner directly. `--scenario script` or
+`--scenario cloud-config` selects one case. `--emulator` uses the loopback
+HTTP API and its actual `cax11` catalog resources instead of the smaller
+direct-contract smoke VM; it requires `--harness`. The `root-disabled` case
+checks that user cloud-config can restrict root login while the provider key
+still authenticates the default Ubuntu user.
+The `peer` case checks bidirectional TCP/SSH banners between two guests on
+the same run network; this is reachability, not peer authentication.
+
+`create_run_driver(context)` adopts a fresh #472 manifest-owned Lima home and
+records the network and each instance **before** creating them. The harness
+owns teardown; use `vps-sim --checkout OWNER down --run-id ID` (optionally
+`--purge`) only after the run is quiescent and its VM outcomes are known.
+Standalone callers must call `LimaRun.close()`. If standalone cleanup fails,
+retain that exact home and its private ownership metadata;
+`LimaRun.resume(owner, home_name, run_id)` can retry scoped cleanup after the
+cause is resolved. Never remove another home or kill processes by name.
+
+The smoke retains its runs on any error or interruption for reconciliation.
+Driver inspection and deletion fail closed on a timed-out create, even if its
+instance directory is missing. **The #472 harness teardown does not yet
+enforce that protection or coordinate with the driver lock**: it can remove
+that retained state if `down` is run while a create outcome is unresolved.
+Before using `down`, verify the exact run's processes and VM outcome are
+settled and reconcile the owned state; there is no automatic harness
+reconciliation for an ambiguous create yet.
+
+The #472 `start_runner` seam is deliberately **absent**, so full `vps-sim up`
+still fails early. The #471 DNS/Pebble fixture's Docker internal networks have
+no published ports; their reachability from Lima guests and Pebble's challenge
+path to guests have not been established. A runner/service placement or
+explicit forwards, guest/container DNS configuration, and scoped CA trust
+remain integration work. The observed guest-to-host loopback TCP path used
+for enrollment does not establish DNS/ACME reachability.
+The harness starts DNS/ACME before the runner and does not yet define a runner
+command/transfer API; the simulator CLI override also requires a literal
+guest-loopback endpoint. These seams need an agreed placement and authenticated
+forward rather than assuming that a host or Docker address is directly usable.
+
+Snapshots, volumes, retained IPs, provider power actions, Windows, full
+Selfrun enrollment, application deployment, and signed-path changes are not
+implemented. `restart_for_validation` is only a smoke helper, not a provider
+power API.

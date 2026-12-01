@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Private NoCloud seed preparation for the experimental Lima driver."""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+
+PROTOCOL = "selfrun-lima-enroll-v1"
+USER = "simops"
+UID = 52161
+
+
+class SeedError(RuntimeError):
+    pass
+
+
+def atomic_write(path, data):
+    path = Path(path)
+    temporary = path.with_name(path.name + ".new")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(temporary), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(str(temporary), str(path))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def ed25519_key(text):
+    if not isinstance(text, str):
+        raise SeedError("Invalid host public key")
+    fields = text.strip().split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise SeedError("An Ed25519 host public key is required")
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+    except (ValueError, TypeError) as exc:
+        raise SeedError("Invalid host public key") from exc
+    if len(blob) != 4 + 11 + 4 + 32 or blob[:15] != b"\0\0\0\x0bssh-ed25519" or blob[15:19] != b"\0\0\0 ":
+        raise SeedError("Invalid host public key")
+    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+
+
+def proof(secret, run_id, instance, public_key):
+    message = "\n".join((PROTOCOL, run_id, instance, ed25519_key(public_key))).encode("ascii")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def known_key(path):
+    try:
+        lines = Path(path).read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        return None
+    keys = []
+    for line in lines:
+        fields = line.split()
+        if fields and not fields[0].startswith("#"):
+            if len(fields) < 3:
+                raise SeedError("Invalid Lima host-key pin")
+            keys.append(ed25519_key(" ".join(fields[1:3])))
+    if len(keys) > 1:
+        raise SeedError("Ambiguous Lima host-key pin")
+    return keys[0] if keys else None
+
+
+def accept_proof(state, instance_dir, message):
+    state = Path(state)
+    instance_dir = Path(instance_dir)
+    metadata = json.loads((state / "instance.json").read_text(encoding="utf-8"))
+    secret = (state / "enrollment").read_bytes()
+    if len(secret) != 32 or not isinstance(message, dict) or set(message) != {"key", "proof"}:
+        raise SeedError("Invalid enrollment proof")
+    candidate = ed25519_key(message["key"])
+    supplied = message["proof"]
+    expected = proof(secret, metadata["run_id"], metadata["instance"], candidate)
+    if not isinstance(supplied, str) or not hmac.compare_digest(supplied, expected):
+        raise SeedError("Invalid enrollment proof")
+
+    lima_hosts = instance_dir / "ssh.known_hosts"
+    existing = known_key(lima_hosts)
+    if existing is not None and existing != candidate:
+        raise SeedError("Lima's tentative host key does not match authenticated enrollment")
+    line = ("lima-" + metadata["instance"] + " " + candidate + "\n").encode("ascii")
+    if existing is None:
+        atomic_write(lima_hosts, line)
+    atomic_write(state / "known_hosts", line)
+    atomic_write(state / "verified", b"verified\n")
+
+
+def vendor_data(run_id, instance, port, secret, lima_public_key):
+    if len(secret) != 32 or not 1 <= port <= 65535:
+        raise SeedError("Invalid private enrollment setup")
+    public_key = base64.b64encode(lima_public_key.encode("ascii")).decode("ascii")
+    enrollment = """\
+import hashlib, hmac, json, pathlib, socket, time
+
+done = pathlib.Path("/var/lib/selfrun-vps-sim/enrolled")
+if not done.exists():
+    key = " ".join(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
+    message = "\\n".join(({protocol!r}, {run_id!r}, {instance!r}, key)).encode("ascii")
+    mac = hmac.new(bytes.fromhex({secret!r}), message, hashlib.sha256).hexdigest()
+    payload = (json.dumps({{"key": key, "proof": mac}}) + "\\n").encode("ascii")
+    for attempt in range(90):
+        try:
+            with socket.create_connection(("host.lima.internal", {port}), timeout=2) as connection:
+                connection.sendall(payload)
+                if connection.recv(8) == b"ok\\n":
+                    done.touch(mode=0o600)
+                    break
+        except OSError:
+            time.sleep(1)
+    else:
+        raise SystemExit(1)
+""".format(protocol=PROTOCOL, run_id=run_id, instance=instance, secret=secret.hex(), port=port)
+    boot_script = """\
+#!/bin/sh
+set -eu
+/usr/bin/python3 /var/lib/selfrun-vps-sim/enroll.py
+mkdir -p -m 700 /mnt/lima-cidata
+mount -o ro,mode=0700,dmode=0700,overriderockperm,exec,uid=0 /dev/disk/by-label/cidata /mnt/lima-cidata
+export LIMA_CIDATA_MNT=/mnt/lima-cidata
+exec /mnt/lima-cidata/boot.sh
+"""
+    hook = """\
+#cloud-boothook
+#!/bin/sh
+set -eu
+umask 077
+if ! id -u {user} >/dev/null 2>&1; then
+    useradd --uid {uid} --user-group --home-dir /home/{user} --create-home --shell /bin/bash {user}
+fi
+install -d -m 700 -o {user} -g {user} /home/{user}/.ssh
+printf %s '{public_key}' | base64 -d > /home/{user}/.ssh/authorized_keys
+chown {user}:{user} /home/{user}/.ssh/authorized_keys
+chmod 600 /home/{user}/.ssh/authorized_keys
+install -d -m 700 /var/lib/selfrun-vps-sim
+cat > /var/lib/selfrun-vps-sim/enroll.py <<'SELFRUN_ENROLL_EOF'
+{enrollment}SELFRUN_ENROLL_EOF
+chmod 600 /var/lib/selfrun-vps-sim/enroll.py
+install -d -m 755 /var/lib/cloud/scripts/per-boot
+cat > /var/lib/cloud/scripts/per-boot/00-selfrun-lima <<'SELFRUN_BOOT_EOF'
+{boot_script}SELFRUN_BOOT_EOF
+chmod 700 /var/lib/cloud/scripts/per-boot/00-selfrun-lima
+""".format(user=USER, uid=UID, public_key=public_key, enrollment=enrollment, boot_script=boot_script)
+    message = MIMEMultipart()
+    message.attach(MIMEText("#cloud-config\ndisable_root: false\n", "cloud-config", "utf-8"))
+    message.attach(MIMEText(hook, "cloud-boothook", "utf-8"))
+    return message.as_bytes()
+
+
+def _run(argv, env, cwd=None):
+    operation = Path(argv[0]).name
+    try:
+        result = subprocess.run(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SeedError("NoCloud {} operation failed".format(operation)) from exc
+    if result.returncode:
+        raise SeedError("NoCloud {} operation failed".format(operation))
+    return result.stdout
+
+
+def prepare_iso(home, instance, state, port, env):
+    """Replace only this instance's generated seed before its VZ driver starts."""
+    home, state = Path(home), Path(state)
+    instance_dir = home / instance
+    iso = instance_dir / "cidata.iso"
+    stamp = state / "iso.sha256"
+    if not iso.is_file():
+        return False
+    before = digest(iso)
+    if stamp.exists() and stamp.read_text(encoding="ascii").strip() == before:
+        return True
+
+    metadata = json.loads((state / "instance.json").read_text(encoding="utf-8"))
+    if metadata["instance"] != instance or metadata["run_id"] != json.loads((home / ".owner.json").read_text())["run_id"]:
+        raise SeedError("Unowned Lima seed")
+    user_data = (state / "user-data").read_bytes()
+    public_keys = json.loads((state / "ssh-keys.json").read_text(encoding="utf-8"))
+    lima_key = (home / "_config" / "user.pub").read_text(encoding="ascii").strip()
+    secret = (state / "enrollment").read_bytes()
+    image = state / "patched.iso"
+    extracted = state / "iso-tree"
+    if image.exists() or extracted.exists():
+        raise SeedError("Incomplete prior NoCloud image preparation")
+    extracted.mkdir(mode=0o700)
+    try:
+        _run(["/usr/bin/bsdtar", "-xf", str(iso), "-C", str(extracted)], env)
+        if any(path.is_symlink() for path in extracted.rglob("*")):
+            raise SeedError("Unexpected link in Lima seed")
+        for required in ("user-data", "meta-data", "boot.sh", "lima.env"):
+            if not (extracted / required).is_file():
+                raise SeedError("Unexpected Lima seed layout")
+        (extracted / "user-data").write_bytes(user_data)
+        nocloud = {
+            "instance-id": "selfrun-" + metadata["run_id"] + "-" + instance,
+            "local-hostname": "lima-" + instance,
+            "public-keys": public_keys,
+        }
+        (extracted / "meta-data").write_bytes(json.dumps(nocloud).encode("ascii"))
+        (extracted / "vendor-data").write_bytes(
+            vendor_data(metadata["run_id"], instance, port, secret, lima_key)
+        )
+        _run([
+            "/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
+            "-iso-volume-name", "cidata", "-joliet-volume-name", "cidata",
+            "-o", str(image), str(extracted),
+        ], env)
+        if _run(["/usr/bin/bsdtar", "-xOf", str(image), "user-data"], env) != user_data:
+            raise SeedError("NoCloud user-data verification failed")
+        os.replace(str(image), str(iso))
+        atomic_write(stamp, (digest(iso) + "\n").encode("ascii"))
+    finally:
+        if image.exists():
+            image.unlink()
+        if extracted.exists():
+            shutil.rmtree(extracted)
+    return True
+
+
+def wait_for_authenticated_pin(home, instance, state, timeout=180):
+    state, home = Path(state), Path(home)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (state / "enrollment-failed").exists():
+            raise SeedError("Authenticated host-key enrollment failed")
+        if (state / "verified").is_file():
+            authenticated = known_key(state / "known_hosts")
+            if authenticated and known_key(home / instance / "ssh.known_hosts") == authenticated:
+                return
+            raise SeedError("Lima host-key pin does not match authenticated enrollment")
+        time.sleep(0.1)
+    raise SeedError("Authenticated host-key enrollment timed out")

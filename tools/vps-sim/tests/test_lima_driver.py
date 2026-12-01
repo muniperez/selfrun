@@ -1,0 +1,801 @@
+# SPDX-License-Identifier: MPL-2.0
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import driver as vm_contract
+import lima_driver as driver
+import lima_seed
+import lima_smoke
+import lima_ssh_wrapper
+from hetzner import HetznerSimulator
+from harness.components import RunContext
+from harness.runs import RunError
+
+
+def public_key(byte):
+    blob = b"\0\0\0\x0bssh-ed25519\0\0\0 " + bytes([byte]) * 32
+    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+
+
+class FakeRunner:
+    def __init__(self):
+        self.calls = []
+        self.fail = None
+        self.foreign = []
+        self.bad_ip = False
+        self.statuses = {}
+
+    def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
+        args = [str(x) for x in argv]
+        self.calls.append((args, dict(env)))
+        if args[-1:] == ["--version"]:
+            return b"limactl version 2.3.0\n"
+        if "check-ignore" in args:
+            if self.fail == "ignore":
+                raise driver.DriverError("not ignored")
+            return b""
+        if args[0] == "/usr/sbin/sysctl":
+            return b"0\n" if self.fail == "no-hypervisor" else b"1\n"
+        home = Path(env["LIMA_HOME"])
+        if args[1:3] == ["network", "create"]:
+            if self.fail == "network-replaced-home":
+                home.rename(home.with_name(home.name + "-old"))
+                home.mkdir(mode=0o700)
+                (home / "foreign").write_text("do not remove")
+                raise driver.DriverError("network failed")
+            if self.fail == "network-timeout":
+                raise driver.ProcessTimeout("network timed out")
+            if self.fail == "network-interrupted":
+                raise KeyboardInterrupt()
+            if self.fail == "network":
+                raise driver.DriverError("network failed")
+            return b""
+        if args[1:3] == ["network", "delete"]:
+            return b""
+        if args[1:3] == ["network", "list"]:
+            return json.dumps({"name": home.name}).encode() if self.fail == "network-retained" else b""
+        if args[1] == "create":
+            instance = args[args.index("--name") + 1]
+            if self.fail == "create-timeout-absent":
+                raise driver.ProcessTimeout("create timed out")
+            if self.fail == "create-fail-absent":
+                raise driver.DriverError("create failed")
+            (home / instance).mkdir()
+            (home / "_config").mkdir(exist_ok=True)
+            (home / "_config" / "user.pub").write_text(public_key(1))
+            if self.fail == "create-timeout":
+                raise driver.ProcessTimeout("create timed out")
+            if self.fail == "create":
+                raise driver.DriverError("create failed")
+            return b""
+        if args[1] == "start":
+            instance = args[-1]
+            state = home / ".s" / instance
+            if self.fail == "start-timeout":
+                raise driver.ProcessTimeout("start timed out")
+            if self.fail in ("start", "start-delete"):
+                raise driver.DriverError("start failed")
+            (home / instance / "cidata.iso").write_bytes(b"synthetic ISO")
+            pin = ("lima-" + instance + " " + public_key(7) + "\n").encode()
+            (home / instance / "ssh.known_hosts").write_bytes(pin)
+            (state / "known_hosts").write_bytes(pin)
+            (state / "verified").write_bytes(b"verified\n")
+            (state / "iso.sha256").write_text(lima_seed.digest(home / instance / "cidata.iso"))
+            self.statuses[instance] = "Running"
+            return b""
+        if args[1] == "stop":
+            self.statuses[args[-1]] = "Stopped"
+            return b""
+        if args[1] == "delete":
+            if self.fail in ("delete", "start-delete"):
+                raise driver.DriverError("delete failed")
+            shutil.rmtree(home / args[-1])
+            return b""
+        if args[1] == "list":
+            names = [entry.name for entry in home.iterdir() if driver.INSTANCE.fullmatch(entry.name) and entry.is_dir()]
+            names += self.foreign
+            return b"\n".join(json.dumps({
+                "name": name, "dir": str(home / name), "vmType": "vz", "arch": "aarch64",
+                "status": self.statuses.get(name, "Running"), "sshLocalPort": 2222, "sshAddress": "127.0.0.1",
+            }).encode() for name in names)
+        if args[0] == "/usr/bin/ssh":
+            if "cloud-init" in args:
+                return b'{"status":"done","errors":[],"recoverable_errors":{}}'
+            third = 160 + driver.SLOTS.index(home.name)
+            ip = "10.0.0.8" if self.bad_ip else "192.168.{}.8".format(third)
+            return json.dumps([{"addr_info": [{"local": ip, "scope": "global"}]}]).encode()
+        raise AssertionError("Unexpected fake process")
+
+
+class FakeEnrollment:
+    port = 2345
+
+    def __init__(self, state, instance):
+        self.state = state
+
+    def close(self):
+        pass
+
+
+class LimaDriverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[3] / ".local" / "artifacts"
+        root.mkdir(parents=True, exist_ok=True)
+        cls.scratch = root / ("lima487-tests-" + secrets.token_hex(6))
+        cls.scratch.mkdir(mode=0o700)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.scratch)
+
+    def setUp(self):
+        # A short path is unnecessary for these mocked runs; patch only the socket check.
+        self.root = self.scratch / secrets.token_hex(6)
+        (self.root / ".git").mkdir(parents=True)
+        (self.root / ".local" / "artifacts").mkdir(parents=True)
+        self.runner = FakeRunner()
+        self.stack = context = contextlib_stack()
+        context.enter_context(mock.patch.object(driver.platform, "system", return_value="Darwin"))
+        context.enter_context(mock.patch.object(driver.platform, "machine", return_value="arm64"))
+        context.enter_context(mock.patch.object(driver.platform, "mac_ver", return_value=("13.0", ("", "", ""), "")))
+        context.enter_context(mock.patch.object(driver, "_host_tools_available", return_value=True))
+        context.enter_context(mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)))
+        context.enter_context(mock.patch.object(driver, "check_socket_paths"))
+        self.addCleanup(context.close)
+
+    def new(self):
+        return driver.LimaRun.new(self.root, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+
+    def harness_context(self, slot="7"):
+        artifacts = self.root / ".local" / "artifacts"
+        home = artifacts / slot
+        home.mkdir(mode=0o700)
+        run_dir = artifacts / "vps-sim" / "abc123"
+        run_dir.mkdir(parents=True, mode=0o700)
+        info = home.stat()
+        home_record = {"path": str(home), "dev": info.st_dev, "ino": info.st_ino}
+        manifest = {"schema": 1, "run_id": "abc123", "checkout": str(self.root),
+                    "network": "n", "lima_home": home_record, "limactl": "/fake/limactl",
+                    "resources": [dict(home_record, kind="directory", role="lima-home", state="present")]}
+        (run_dir / "manifest.json").write_text(json.dumps(manifest))
+        (run_dir / "manifest.json").chmod(0o600)
+        records = []
+
+        def record(resource):
+            operation = ["network", "create"] if resource["kind"] == "lima-network" else ["create"]
+            self.assertFalse(any(args[1:1 + len(operation)] == operation for args, _ in self.runner.calls))
+            records.append(resource)
+
+        context = RunContext(
+            run_id="abc123", checkout=str(self.root), run_dir=str(run_dir), lima_home=str(home), network="n",
+            env={"LIMA_HOME": str(home), "PATH": "/opt/openssl/bin:/usr/bin:/bin",
+                 "SSH_AUTH_SOCK": "/unwanted-agent"},
+            python=sys.executable, log=lambda _: None, record=record,
+        )
+        return context, records
+
+    def test_create_inspect_delete_and_owned_cleanup(self):
+        run = self.new()
+        raw = b"#!/bin/sh\nexit 0\n"
+        info = run.create("seed-1", user_data=raw, ssh_public_keys=[public_key(9)])
+        self.assertEqual(info["name"], "seed-1")
+        self.assertTrue(info["ipv4"].startswith("192.168."))
+        state = run.home / ".s" / info["id"]
+        self.assertTrue((state / "user-data").read_bytes() == raw)
+        self.assertEqual(run.inspect(info["id"])["ipv4"], info["ipv4"])
+        for args, env in self.runner.calls:
+            self.assertFalse(raw.decode() in " ".join(args))
+            self.assertFalse(raw.decode() in " ".join(env.values()))
+            if "LIMA_HOME" in env:
+                if Path(env["LIMA_HOME"]).name.startswith(".lima-version-"):
+                    self.assertEqual(Path(env["LIMA_HOME"]).parent, run.home.parent)
+                else:
+                    self.assertEqual(env["LIMA_HOME"], str(run.home))
+                self.assertNotIn("SSH_AUTH_SOCK", env)
+        run.delete(info["id"])
+        self.assertFalse(state.exists())
+        home = run.home
+        run.close()
+        self.assertFalse(home.exists())
+
+    def test_unsafe_names_and_unsupported_features_do_not_mutate(self):
+        run = self.new()
+        calls = len(self.runner.calls)
+        for name in ("../escape", "-x", "default/../a", "UPPER", ""):
+            with self.subTest(name=name), self.assertRaises(driver.DriverError):
+                run.create(name)
+        for feature in ({"snapshot": "123"}, {"volumes": []}, {"retained_ip": "x"}):
+            with self.subTest(feature=feature), self.assertRaises(driver.UnsupportedFeature):
+                run.create("safe", **feature)
+        with self.assertRaises(driver.UnsupportedFeature):
+            run.create("safe", user_data="Content-Type: multipart/mixed")
+        self.assertEqual(len(self.runner.calls), calls)
+        run.close()
+
+    def test_foreign_instance_and_run_ownership_refuse_destructive_operations(self):
+        run = self.new()
+        info = run.create("safe", ssh_public_keys=[public_key(9)])
+        calls = len(self.runner.calls)
+        for instance in ("../x", "default", "z0000"):
+            with self.subTest(instance=instance), self.assertRaises(driver.OwnershipError):
+                run.delete(instance)
+        self.assertEqual(len(self.runner.calls), calls)
+        self.runner.foreign.append("foreign")
+        with self.assertRaises(driver.OwnershipError):
+            run.close()
+        self.assertTrue((run.home / info["id"]).is_dir())
+        self.runner.foreign.clear()
+        owner = run.home / ".owner.json"
+        original = owner.read_bytes()
+        owner.write_text('{"run_id":"foreign"}')
+        with self.assertRaises(driver.OwnershipError):
+            run.delete(info["id"])
+        owner.write_bytes(original)
+        run.close()
+
+    def test_symlinked_ownership_metadata_is_not_followed(self):
+        run = self.new()
+        owner = run.home / ".owner.json"
+        backup = run.home / ".owner-backup"
+        owner.rename(backup)
+        owner.symlink_to(backup)
+        with self.assertRaises(driver.OwnershipError):
+            run.close()
+        self.assertTrue(backup.exists())
+        owner.unlink()
+        backup.rename(owner)
+        run.close()
+
+    def test_failed_create_cleans_only_recorded_instance(self):
+        run = self.new()
+        self.runner.fail = "create"
+        with self.assertRaisesRegex(driver.DriverError, "owned instance was removed"):
+            run.create("safe", user_data="#cloud-config\nruncmd: []\n")
+        self.assertEqual(list((run.home / ".s").iterdir()), [])
+        deletions = [args[-1] for args, _ in self.runner.calls if args[1:3] == ["delete", "--force"]]
+        self.assertEqual(len(deletions), 1)
+        self.assertRegex(deletions[0], r"^[a-z][0-9a-f]{4}$")
+        self.runner.fail = None
+        run.close()
+
+    def test_failed_delete_preserves_ownership_for_reconciliation(self):
+        run = self.new()
+        info = run.create("safe")
+        self.runner.fail = "delete"
+        with self.assertRaises(driver.DriverError):
+            run.delete(info["id"])
+        self.assertTrue((run.home / ".s" / info["id"] / "instance.json").exists())
+        self.assertTrue((run.home / info["id"]).exists())
+        self.runner.fail = None
+        run.close()
+
+    def test_wrong_address_is_not_returned_and_owned_vm_is_cleaned(self):
+        run = self.new()
+        self.runner.bad_ip = True
+        with self.assertRaises(driver.DriverError):
+            run.create("safe")
+        self.assertEqual(list((run.home / ".s").iterdir()), [])
+        run.close()
+
+    def test_live_owned_pid_blocks_cleanup_without_killing_it(self):
+        run = self.new()
+        network = run.home / "_networks" / run.network
+        network.mkdir(parents=True)
+        pidfile = network / ("usernet_" + run.network + ".pid")
+        pidfile.write_text(str(os.getpid()))
+        with self.assertRaises(driver.CleanupRequired):
+            run.close()
+        self.assertTrue(run.home.exists())
+        self.assertFalse(any(args[1:3] == ["network", "delete"] for args, _ in self.runner.calls))
+        pidfile.unlink()
+        run.close()
+
+    def test_network_still_listed_after_delete_preserves_the_run(self):
+        run = self.new()
+        self.runner.fail = "network-retained"
+        with self.assertRaises(driver.CleanupRequired):
+            run.close()
+        self.assertTrue(run.home.exists())
+        self.runner.fail = None
+        run.close()
+
+    def test_virtualization_is_checked_before_home_creation(self):
+        artifacts = self.root / ".local" / "artifacts"
+        with mock.patch.object(driver.platform, "mac_ver", return_value=("12.7", ("", "", ""), "")):
+            with self.assertRaises(driver.UnsupportedFeature):
+                self.new()
+        self.assertEqual(list(artifacts.iterdir()), [])
+        self.runner.fail = "no-hypervisor"
+        with self.assertRaises(driver.UnsupportedFeature):
+            self.new()
+        self.assertEqual(list(artifacts.iterdir()), [])
+
+    def test_git_ignore_and_disk_are_checked_before_home_creation(self):
+        self.runner.fail = "ignore"
+        with self.assertRaises(driver.DriverError):
+            self.new()
+        self.assertEqual(list((self.root / ".local" / "artifacts").iterdir()), [])
+        self.runner.fail = None
+        with mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=12 * driver.GIB)):
+            with self.assertRaises(driver.DriverError):
+                self.new()
+        self.assertEqual(list((self.root / ".local" / "artifacts").iterdir()), [])
+
+    def test_version_preflight_has_an_isolated_home(self):
+        run = self.new()
+        version_env = next(env for args, env in self.runner.calls if args[-1:] == ["--version"])
+        self.assertEqual(version_env["HOME"], str(self.root / ".local" / "artifacts"))
+        self.assertEqual(Path(version_env["LIMA_HOME"]).parent, self.root / ".local" / "artifacts")
+        self.assertNotEqual(version_env["LIMA_HOME"], str(Path.home() / ".lima"))
+        run.close()
+
+    def test_lima_start_uses_private_wrapper_for_version_and_hostagent_ssh(self):
+        run = self.new()
+        run.create("safe")
+        env = next(env for args, env in self.runner.calls if args[1] == "start")
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(run.home / "_bin"))
+        self.assertEqual(env["SSH"], str(run.home / "_bin" / "ssh"))
+        self.assertTrue(os.access(run.home / "_bin" / "ssh", os.X_OK))
+        self.assertIn(" -B ", (run.home / "_bin" / "ssh").read_text())
+        run.close()
+
+    def test_validation_restart_uses_graceful_stop(self):
+        run = self.new()
+        instance = run.create("safe")["id"]
+        run.restart_for_validation(instance)
+        stop = next(args for args, _ in self.runner.calls if args[1] == "stop")
+        self.assertEqual(stop[1:], ["stop", instance])
+        run.close()
+
+    def test_harness_factory_records_network_and_instance_before_creation(self):
+        context, records = self.harness_context()
+        adapter = driver.create_run_driver(
+            context, runner=self.runner, enroller_factory=FakeEnrollment,
+        )
+        request = vm_contract.VmCreateRequest(
+            7, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        info = adapter.create(request)
+        self.assertEqual(info, adapter.inspect(7))
+        self.assertEqual([item["kind"] for item in records], ["lima-network", "lima-instance"])
+        self.assertEqual(records[0]["name"], "n")
+        self.assertRegex(records[1]["name"], r"^n[0-9a-f]{4}$")
+        for args, env in self.runner.calls:
+            if env.get("LIMA_HOME") == context.lima_home:
+                self.assertNotIn("SSH_AUTH_SOCK", env)
+                self.assertIn("/opt/openssl/bin", env["PATH"])
+        adapter.delete(7)
+        with self.assertRaises(driver.UnsupportedFeature):
+            adapter.run.close()
+        self.assertTrue(Path(context.lima_home).exists())
+
+    def test_harness_factory_refuses_foreign_home_before_recording(self):
+        context, records = self.harness_context()
+        (Path(context.lima_home) / "foreign").mkdir()
+        with self.assertRaises(RunError):
+            driver.create_run_driver(context, runner=self.runner, enroller_factory=FakeEnrollment)
+        self.assertEqual(records, [])
+        self.assertTrue((Path(context.lima_home) / "foreign").exists())
+
+    def test_harness_factory_checks_virtualization_before_recording(self):
+        context, records = self.harness_context()
+        self.runner.fail = "no-hypervisor"
+        with self.assertRaises(RunError):
+            driver.create_run_driver(context, runner=self.runner, enroller_factory=FakeEnrollment)
+        self.assertEqual(records, [])
+        self.assertEqual(list(Path(context.lima_home).iterdir()), [])
+
+    def test_harness_network_failure_remains_recorded_for_teardown(self):
+        context, records = self.harness_context()
+        self.runner.fail = "network"
+        with self.assertRaises(RunError):
+            driver.create_run_driver(context, runner=self.runner, enroller_factory=FakeEnrollment)
+        self.assertEqual(records, [{"kind": "lima-network", "name": "n"}])
+        self.assertTrue(Path(context.lima_home).exists())
+
+    def test_network_timeout_preserves_the_isolated_home(self):
+        self.runner.fail = "network-timeout"
+        with self.assertRaises(driver.CleanupRequired):
+            self.new()
+        home, = (self.root / ".local" / "artifacts").iterdir()
+        owner = json.loads((home / ".owner.json").read_text())
+        self.runner.fail = None
+        recovered = driver.LimaRun.resume(self.root, home.name, owner["run_id"], runner=self.runner,
+                                          limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        recovered.close()
+
+    def test_interrupted_setup_reports_and_preserves_the_isolated_home(self):
+        self.runner.fail = "network-interrupted"
+        with self.assertRaises(driver.CleanupRequired) as error:
+            self.new()
+        home, = (self.root / ".local" / "artifacts").iterdir()
+        self.assertIn(str(home), str(error.exception))
+        owner = json.loads((home / ".owner.json").read_text())
+        self.runner.fail = None
+        recovered = driver.LimaRun.resume(self.root, home.name, owner["run_id"], runner=self.runner,
+                                          limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        recovered.close()
+
+    def test_setup_failure_does_not_remove_a_replaced_home(self):
+        self.runner.fail = "network-replaced-home"
+        with self.assertRaises(driver.CleanupRequired):
+            self.new()
+        artifacts = self.root / ".local" / "artifacts"
+        original, = artifacts.glob("*-old")
+        replacement = artifacts / original.name[:-4]
+        self.assertEqual("do not remove", (replacement / "foreign").read_text())
+        (replacement / "foreign").unlink()
+        replacement.rmdir()
+        original.rename(replacement)
+        owner = json.loads((replacement / ".owner.json").read_text())
+        self.runner.fail = None
+        recovered = driver.LimaRun.resume(self.root, replacement.name, owner["run_id"], runner=self.runner,
+                                          limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        recovered.close()
+
+    def test_invalid_key_or_resource_is_rejected(self):
+        run = self.new()
+        rsa_prefix = b"\0\0\0\x07ssh-rsa"
+        truncated_rsa = "ssh-rsa " + base64.b64encode(rsa_prefix + b"\0").decode()
+        for key in ("ssh-ed25519 invalid", public_key(1) + "\ncommand", truncated_rsa):
+            with self.subTest(key=key[:12]), self.assertRaises(driver.DriverError):
+                run.create("safe", ssh_public_keys=[key])
+        tabbed_key = public_key(2).replace(" ", "\t", 1)
+        self.assertEqual([tabbed_key], driver._public_keys([tabbed_key]))
+        for values in ({"cpus": 0}, {"memory_mib": 9000}, {"disk_gib": 41}, {"cpus": True}):
+            with self.subTest(values=values), self.assertRaises(driver.DriverError):
+                run.create("safe", **values)
+        run.close()
+
+    def test_emulator_contract_create_resume_inspect_and_idempotent_delete(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            37, "seed-37", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40,
+            (public_key(9),), "#!/bin/sh\nexit 0\n",
+        )
+        info = adapter.create(request)
+        self.assertEqual(info, adapter.inspect(37))
+        self.assertEqual("running", info.status)
+        resumed = driver.LimaRun.resume(
+            self.root, run.home.name, run.run_id, runner=self.runner, limactl="/fake/limactl",
+            enroller_factory=FakeEnrollment,
+        )
+        recovered = driver.LimaVmDriver(resumed)
+        self.assertEqual(info, recovered.inspect(37))
+        instance = next(iter((run.home / ".s").iterdir())).name
+        self.runner.statuses[instance] = "Stopped"
+        self.assertEqual(vm_contract.VmInfo(37, "off", None), recovered.inspect(37))
+        recovered.delete(37)
+        recovered.delete(37)
+        self.assertIsNone(recovered.inspect(37))
+        resumed.close()
+
+    def test_emulator_integration_uses_actual_driver_contract(self):
+        run = self.new()
+        simulator = HetznerSimulator(driver.LimaVmDriver(run))
+        key = simulator.create_key({"name": "synthetic", "public_key": public_key(9)})["ssh_key"]
+        response = simulator.create_server({
+            "name": "contract-check", "location": "fsn1", "server_type": "cax11", "image": 1002,
+            "ssh_keys": [key["id"]], "user_data": "#cloud-config\nruncmd: []\n",
+        })
+        server = response["server"]
+        self.assertEqual("running", server["status"])
+        self.assertTrue(server["public_net"]["ipv4"]["ip"].startswith("192.168."))
+        self.assertEqual(server["id"], simulator.get_server(server["id"])["server"]["id"])
+        simulator.delete_server(server["id"])
+        self.assertIsNone(simulator.driver.inspect(server["id"]))
+        run.close()
+
+    def test_contract_reports_definite_and_ambiguous_create_outcomes(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.runner.fail = "create"
+        with self.assertRaises(vm_contract.DriverError) as definite:
+            adapter.create(request)
+        self.assertFalse(definite.exception.outcome_unknown)
+        self.assertIsNone(adapter.inspect(4))
+        self.runner.fail = "start-delete"
+        with self.assertRaises(vm_contract.DriverError) as uncertain:
+            adapter.create(request)
+        self.assertTrue(uncertain.exception.outcome_unknown)
+        self.assertEqual(4, json.loads(next((run.home / ".s").iterdir()).joinpath("instance.json").read_text())["server_id"])
+        self.runner.fail = None
+        adapter.delete(4)
+        self.assertIsNone(adapter.inspect(4))
+        run.close()
+
+    def test_create_timeout_preserves_uncertain_state_even_without_a_directory(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.runner.fail = "create-fail-absent"
+        with self.assertRaises(vm_contract.DriverError) as definite:
+            adapter.create(request)
+        self.assertFalse(definite.exception.outcome_unknown)
+        self.assertIsNone(adapter.inspect(4))
+
+        self.runner.fail = "create-timeout-absent"
+        with self.assertRaises(vm_contract.DriverError) as uncertain:
+            adapter.create(request)
+        self.assertTrue(uncertain.exception.outcome_unknown)
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.inspect(4)
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.delete(4)
+        state, = (run.home / ".s").iterdir()
+        self.assertEqual("creating", json.loads((state / "instance.json").read_text())["phase"])
+        self.runner.fail = None
+        (run.home / state.name).mkdir()
+        adapter.delete(4)
+        run.close()
+
+    def test_process_timeout_is_distinct_from_a_completed_failure(self):
+        with mock.patch.object(driver.subprocess, "run",
+                               side_effect=driver.subprocess.TimeoutExpired("limactl", 1)):
+            with self.assertRaises(driver.ProcessTimeout):
+                driver.ProcessRunner().run(["/fake/limactl", "create"], env={})
+
+    def test_start_timeout_does_not_delete_a_possibly_running_vm(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.runner.fail = "start-timeout"
+        with self.assertRaises(vm_contract.DriverError) as error:
+            adapter.create(request)
+        self.assertTrue(error.exception.outcome_unknown)
+        self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
+        self.runner.fail = None
+        adapter.delete(4)
+        run.close()
+
+    def test_duplicate_server_id_is_ambiguous_and_keeps_original_vm(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        original = adapter.create(request)
+        with self.assertRaises(vm_contract.DriverError) as error:
+            adapter.create(request)
+        self.assertTrue(error.exception.outcome_unknown)
+        self.assertEqual(original, adapter.inspect(4))
+        adapter.delete(4)
+        run.close()
+
+    def test_contract_rejects_non_arm_without_starting_a_vm(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            9, "safe", "cx23", "fsn1", "ubuntu-24.04", "x86", 2, 4096, 40, (), None,
+        )
+        with self.assertRaises(vm_contract.DriverError) as error:
+            adapter.create(request)
+        self.assertFalse(error.exception.outcome_unknown)
+        self.assertIsNone(adapter.inspect(9))
+        run.close()
+
+    def test_server_ids_are_scoped_to_run_even_when_identical(self):
+        first, second = self.new(), self.new()
+        a, b = driver.LimaVmDriver(first), driver.LimaVmDriver(second)
+        request = vm_contract.VmCreateRequest(
+            1, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        a.create(request)
+        b.create(request)
+        a.delete(1)
+        self.assertIsNone(a.inspect(1))
+        self.assertEqual("running", b.inspect(1).status)
+        first.close()
+        second.close()
+
+    def test_duplicate_guest_ipv4_removes_only_new_instance(self):
+        run = self.new()
+        first = run.create("first")
+        with self.assertRaises(driver.DriverError):
+            run.create("second")
+        self.assertEqual(first["ipv4"], run.inspect(first["id"])["ipv4"])
+        self.assertEqual(1, len(list((run.home / ".s").iterdir())))
+        run.close()
+
+    def test_unlisted_foreign_directory_blocks_absence_and_cleanup(self):
+        run = self.new()
+        foreign = run.home / "unlisted"
+        foreign.mkdir()
+        with self.assertRaises(vm_contract.DriverError):
+            driver.LimaVmDriver(run).inspect(9)
+        with self.assertRaises(driver.OwnershipError):
+            run.close()
+        foreign.rmdir()
+        run.close()
+
+    def test_enrollment_cleanup_failure_keeps_vm_for_reconciliation(self):
+        class UnclosedEnrollment(FakeEnrollment):
+            def close(self):
+                raise driver.CleanupRequired("listener did not close")
+
+        run = driver.LimaRun.new(self.root, runner=self.runner, limactl="/fake/limactl",
+                                 enroller_factory=UnclosedEnrollment)
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            8, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        with self.assertRaises(vm_contract.DriverError) as error:
+            adapter.create(request)
+        self.assertTrue(error.exception.outcome_unknown)
+        self.assertEqual(1, len(list((run.home / ".s").iterdir())))
+        adapter.delete(8)
+        run.close()
+
+
+class LimaSmokeTests(unittest.TestCase):
+    def test_harness_setup_failure_reports_and_retains_allocated_home(self):
+        manifest = {"run_id": "abc123", "lima_home": {"path": "/owned-home"}, "network": "n"}
+        store = mock.Mock()
+        store.create.return_value = manifest
+        output = io.StringIO()
+        argv = ["lima_smoke.py", "--owner", "/checkout", "--run", "--harness", "--scenario", "peer"]
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(lima_smoke.subprocess, "check_output", side_effect=["abc\n", ""]), \
+             mock.patch.object(lima_smoke.shutil, "which", return_value=None), \
+             mock.patch("harness.checkout.resolve_checkout"), \
+             mock.patch("harness.runs.RunStore", return_value=store), \
+             mock.patch("harness.cli._context"), \
+             mock.patch.object(driver, "create_run_driver", side_effect=RunError("setup failed")), \
+             mock.patch.dict(os.environ), contextlib.redirect_stdout(output):
+            result = lima_smoke.main()
+        report = json.loads(output.getvalue())
+        self.assertEqual(result, 1)
+        self.assertEqual((report["harness_run_id"], report["home"]), ("abc123", "/owned-home"))
+        self.assertEqual(report["cleanup"], "retained; reconcile before teardown")
+        store.teardown.assert_not_called()
+
+    def test_harness_smoke_retains_the_manifest_on_unresolved_create(self):
+        run = mock.Mock(home=Path("/owned-home"), network="n")
+        adapter = mock.Mock(run=run)
+        adapter.create.side_effect = vm_contract.DriverError("create_unresolved", outcome_unknown=True)
+        manifest = {"run_id": "abc123", "lima_home": {"path": str(run.home)}, "network": "n"}
+        store = mock.Mock()
+        store.create.return_value = manifest
+        output = io.StringIO()
+        argv = ["lima_smoke.py", "--owner", "/checkout", "--run", "--harness", "--scenario", "peer"]
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(lima_smoke.subprocess, "check_output", side_effect=["abc\n", ""]), \
+             mock.patch.object(lima_smoke.shutil, "which", return_value=None), \
+             mock.patch.object(lima_smoke.shutil, "disk_usage", return_value=mock.Mock(free=100)), \
+             mock.patch("harness.checkout.resolve_checkout"), \
+             mock.patch("harness.runs.RunStore", return_value=store), \
+             mock.patch("harness.cli._context"), \
+             mock.patch.object(driver, "create_run_driver", return_value=adapter), \
+             mock.patch.dict(os.environ), contextlib.redirect_stdout(output):
+            result = lima_smoke.main()
+        report = json.loads(output.getvalue())
+        self.assertEqual(result, 1)
+        self.assertEqual(report["harness_run_id"], "abc123")
+        self.assertEqual(report["cleanup"], "retained; reconcile before teardown")
+        store.teardown.assert_not_called()
+        run.close.assert_not_called()
+
+    def test_interrupted_standalone_smoke_retains_the_run(self):
+        run = mock.Mock(home=Path("/owned-home"), network="n")
+        run.create.side_effect = KeyboardInterrupt()
+        output = io.StringIO()
+        argv = ["lima_smoke.py", "--owner", "/checkout", "--run", "--scenario", "peer"]
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(lima_smoke.subprocess, "check_output", side_effect=["abc\n", ""]), \
+             mock.patch.object(lima_smoke.shutil, "which", return_value=None), \
+             mock.patch.object(lima_smoke.shutil, "disk_usage", return_value=mock.Mock(free=100)), \
+             mock.patch.object(driver.LimaRun, "new", return_value=run), \
+             contextlib.redirect_stdout(output):
+            result = lima_smoke.main()
+        self.assertEqual(result, 130)
+        self.assertEqual(json.loads(output.getvalue())["cleanup"], "retained; reconcile before teardown")
+        run.close.assert_not_called()
+
+
+class LimaSeedTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[3] / ".local" / "artifacts"
+        root.mkdir(parents=True, exist_ok=True)
+        cls.scratch = root / ("lima487-seed-tests-" + secrets.token_hex(6))
+        cls.scratch.mkdir(mode=0o700)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.scratch)
+
+    def setUp(self):
+        self.base = self.scratch / secrets.token_hex(6)
+        self.state = self.base / "state"
+        self.instance = self.base / "instance"
+        self.state.mkdir(parents=True)
+        self.instance.mkdir()
+        self.run_id = "a" * 32
+        self.instance_id = "a1234"
+        self.secret = bytes(range(32))
+        (self.state / "instance.json").write_text(json.dumps({"run_id": self.run_id, "instance": self.instance_id}))
+        (self.state / "enrollment").write_bytes(self.secret)
+        (self.instance / "ssh.known_hosts").write_text("")
+
+    def test_proof_authenticates_the_actual_key_before_pinning(self):
+        key = public_key(1)
+        message = {"key": key, "proof": lima_seed.proof(self.secret, self.run_id, self.instance_id, key)}
+        wrong = dict(message, proof="0" * 64)
+        with self.assertRaises(lima_seed.SeedError):
+            lima_seed.accept_proof(self.state, self.instance, wrong)
+        self.assertFalse((self.state / "verified").exists())
+        lima_seed.accept_proof(self.state, self.instance, message)
+        self.assertEqual(lima_seed.known_key(self.instance / "ssh.known_hosts"), key)
+        self.assertEqual(lima_seed.known_key(self.state / "known_hosts"), key)
+        lima_seed.wait_for_authenticated_pin(self.base, "instance", self.state, timeout=1)
+
+    def test_valid_proof_does_not_override_a_different_tentative_pin(self):
+        key = public_key(1)
+        message = {"key": key, "proof": lima_seed.proof(self.secret, self.run_id, self.instance_id, key)}
+        (self.instance / "ssh.known_hosts").write_text("lima-test " + public_key(2) + "\n")
+        with self.assertRaises(lima_seed.SeedError):
+            lima_seed.accept_proof(self.state, self.instance, message)
+        self.assertFalse((self.state / "verified").exists())
+
+    def test_malformed_key_is_rejected_without_stopping_enrollment(self):
+        with self.assertRaises(lima_seed.SeedError):
+            lima_seed.accept_proof(self.state, self.instance, {"key": [], "proof": "0" * 64})
+        self.assertFalse((self.state / "verified").exists())
+
+    def test_wrapper_pins_authenticated_key_before_lima_options(self):
+        env = {"LIMA_HOME": str(self.base), "SELFRUN_LIMA_INSTANCE": self.instance_id,
+               "SELFRUN_LIMA_PORT": "1234"}
+        argv = ["wrapper", "-o", "StrictHostKeyChecking=no", "127.0.0.1"]
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(lima_seed, "wait_for_authenticated_pin") as wait, \
+             mock.patch.object(lima_ssh_wrapper.os, "execv") as execute:
+            lima_ssh_wrapper.main()
+        wait.assert_called_once()
+        executed = execute.call_args.args[1]
+        self.assertLess(executed.index("StrictHostKeyChecking=yes"), executed.index("StrictHostKeyChecking=no"))
+        self.assertIn("UserKnownHostsFile=" + str(self.base / ".s" / self.instance_id / "known_hosts"), executed)
+        self.assertIn("IdentityAgent=none", executed)
+
+    def test_proof_is_bound_to_run_instance_and_key(self):
+        first = lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(1))
+        self.assertNotEqual(first, lima_seed.proof(self.secret, "b" * 32, self.instance_id, public_key(1)))
+        self.assertNotEqual(first, lima_seed.proof(self.secret, self.run_id, "a5678", public_key(1)))
+        self.assertNotEqual(first, lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(2)))
+
+    def test_macos_socket_limit_is_in_bytes_and_includes_reserved_ssh_suffix(self):
+        home = Path("/" + "a" * 71)
+        with self.assertRaises(driver.DriverError):
+            driver.check_socket_paths(home, "a", "a0000")
+        home = Path("/" + "a" * 70)
+        driver.check_socket_paths(home, "a", "a0000")
+        with self.assertRaises(driver.DriverError):
+            driver.check_socket_paths(Path("/" + "é" * 36), "a", "a0000")
+
+
+def contextlib_stack():
+    import contextlib
+    return contextlib.ExitStack()
+
+
+if __name__ == "__main__":
+    unittest.main()

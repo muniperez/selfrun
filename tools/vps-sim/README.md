@@ -1,11 +1,11 @@
 # Hetzner API simulator: fake-driver foundation
 
 This is a local, synthetic test double, not Hetzner or a provider qualification.
-It uses Python 3.9+ and the standard library only. The included driver creates
-no VM, process, network connection, or disk. Returned `198.18.0.0/15` addresses
-are synthetic benchmarking addresses: the fake does not allocate or verify
-them, so do not connect to them. Catalog prices, availability, and sizes are
-fixtures, not real quotations.
+It uses Python 3.9+ and the standard library only. The standalone entry point's
+fake driver creates no VM, process, network connection, or disk. Returned
+`198.18.0.0/15` addresses are synthetic benchmarking addresses: the fake does not
+allocate or verify them, so do not connect to them. Catalog prices,
+availability, and sizes are fixtures, not real quotations.
 
 ```sh
 python3 -B tools/vps-sim/hetzner.py --host 127.0.0.1 --port 0
@@ -21,16 +21,17 @@ The fixed token is public and is **not** a security boundary: do not expose this
 HTTP service to an untrusted machine. The listener never contacts a provider.
 
 Request/access logs and driver exception text are suppressed. Credentials are
-not retained as simulator state. SSH public keys and arbitrary cloud-init user
-data are held in memory only, never written to files or logs. Each in-memory
-copy is discarded with its associated fake VM or key, or when the process
-exits. SSH-key API responses include the registered public key because seed
-needs to compare it.
+not retained as simulator state. With the fake driver, SSH public keys and
+cloud-init user data are held in memory only, never written to files or logs.
+Each in-memory copy is discarded with its associated fake VM or key, or when
+the process exits. The Lima driver materializes private bootstrap data as
+described in [LIMA.md](LIMA.md). SSH-key API responses include the registered
+public key because seed needs to compare it.
 Use synthetic test material only; do not send real credentials or keys.
 Do not capture request headers or bodies in external proxies or test reports.
 
-Seed's endpoint override is tracked separately by #468 and is not included
-in this slice. Once integrated, build with `-p:EnableVpsSimulator=true` and set
+Seed's endpoint override from #468 is compiled out by default. To use it,
+build with `-p:EnableVpsSimulator=true` and set
 `SELFRUN_VPS_SIM_HETZNER_API` to the runner's literal-loopback `/v1/` URL. A
 runner on another machine needs its own local port forward; a direct remote
 HTTP URL is refused. Signed/default CLI builds do not accept that override.
@@ -69,8 +70,9 @@ omitted by the worker; this differs from a real provider's networking defaults.
 Explicit IPv6, disabling IPv4, retaining/assigning a primary IP, creating a
 stopped VM, volumes, networks, snapshots, power actions, other image operations,
 async action transitions, and HTTP fault injection are **unsupported** (501),
-not simulated successes. DNS, TLS, a Mac/Lima driver, and actual guest boot and
-SSH are outside this slice. #469 tracks the remaining API work.
+not simulated successes. The standalone fake CLI has no DNS, TLS, or real
+guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) is
+separate; it does not complete the harness. #469 tracks remaining API work.
 
 ## VM driver boundary
 
@@ -124,7 +126,9 @@ persist protected ownership/recovery metadata, and never adopt or delete a VM
 from another run. Derive host-resource names and paths from safe, run-scoped
 identifiers, not from untrusted API names or shell interpolation. This
 in-memory API does not provide that persistence; do not attach a real VM
-driver until its lifecycle/recovery harness exists. Stopping the standalone
+driver without a separate lifecycle/recovery harness. The experimental Lima
+driver can use the manifest-owned #472 context, but full harness startup is
+still blocked as described in [LIMA.md](LIMA.md). Stopping the standalone
 fake process closes its listener and discards its state; closing an embedded
 listener does not delete VMs or clear a retained driver instance. After starting
 its `serve_forever()` thread, an embedding test calls `shutdown()`,
@@ -155,7 +159,7 @@ dotnet restore modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
 ```
 
 The .NET tests invoke the real worker client and the real seed provider against
-the loopback server. Until #468 is integrated, a test-only message handler
-forwards seed requests to loopback after checking their original HTTPS origin;
-it never performs an external provider request. Both seed catalog availability
-branches and owned resource cleanup are exercised.
+the loopback server. A test-only message handler forwards seed requests to
+loopback after checking their original HTTPS origin; it never performs an
+external provider request. Both seed catalog availability branches and owned
+resource cleanup are exercised.

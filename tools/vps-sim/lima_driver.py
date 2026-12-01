@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Experimental, run-owned macOS Lima fresh-VM driver."""
+
+import base64
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+
+import driver as vm_contract
+import lima_seed
+
+
+IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+IMAGE_SHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+SOCKET_LIMIT = 104
+GIB = 1024 ** 3
+NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+INSTANCE = re.compile(r"[a-z][0-9a-f]{4}\Z")
+RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
+HARNESS_RUN_ID = re.compile(r"[0-9a-f]{6}\Z")
+SLOTS = "abcdefghijklmnopqrstuvwxyz0123456789"
+DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+
+
+class DriverError(RuntimeError):
+    pass
+
+
+class ProcessTimeout(DriverError):
+    pass
+
+
+class OwnershipError(DriverError):
+    pass
+
+
+class UnsupportedFeature(DriverError):
+    pass
+
+
+class CleanupRequired(DriverError):
+    pass
+
+
+class AlreadyExists(DriverError):
+    pass
+
+
+class ProcessRunner:
+    def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
+        operation = Path(str(argv[0])).name
+        if operation == "limactl" and len(argv) > 1:
+            operation += " " + str(argv[1])
+        try:
+            result = subprocess.run(
+                [str(arg) for arg in argv], env=env, cwd=cwd, input=input_bytes,
+                stdin=subprocess.DEVNULL if input_bytes is None else None,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ProcessTimeout("{} timed out".format(operation)) from exc
+        except OSError as exc:
+            raise DriverError("{} could not be started".format(operation)) from exc
+        if result.returncode not in allowed:
+            raise DriverError("{} failed (exit {})".format(operation, result.returncode))
+        return result.stdout
+
+
+def _read_json(path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OwnershipError("Ownership metadata is not private and owned by this user")
+            return json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise OwnershipError("Missing or invalid ownership metadata") from exc
+
+
+def _write_new(path, data):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _write_json(path, value):
+    _write_new(path, json.dumps(value, sort_keys=True).encode("utf-8"))
+
+
+def _private_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OwnershipError("Run directory is not private and owned by this user")
+
+
+def _initialize_home(home, owner, python):
+    _write_json(home / ".owner.json", owner)
+    for name in (".s", "_home", "_tmp", "_cache", "_bin"):
+        (home / name).mkdir(mode=0o700)
+    wrapper = Path(__file__).with_name("lima_ssh_wrapper.py").resolve()
+    launcher = "#!/bin/sh\nexec {} -B {} \"$@\"\n".format(
+        shlex.quote(python), shlex.quote(str(wrapper)))
+    _write_new(home / "_bin" / "ssh", launcher.encode("utf-8"))
+    (home / "_bin" / "ssh").chmod(0o700)
+    _write_new(home / ".lock", b"")
+
+
+def _socket_paths(home, network, instance):
+    inst = home / instance
+    names = (
+        "ssh.sock.1234567890123456", "ssh.sock", "ha.sock", "ga.sock",
+        "qmp.sock", "serial.sock", "serialp.sock", "serialv.sock",
+        "virtiofsd-0.sock", "vz-block-device.0.sock", "swtpm/swtpm.sock",
+    )
+    paths = [inst / name for name in names]
+    paths.extend(home / "_networks" / network / (network + "_" + suffix + ".sock")
+                 for suffix in ("qemu", "ep", "fd"))
+    paths.append(home / "_networks" / network / "leases.json")
+    return paths
+
+
+def check_socket_paths(home, network, instance):
+    if any(len(os.fsencode(str(path))) >= SOCKET_LIMIT for path in _socket_paths(home, network, instance)):
+        raise DriverError("The isolated Lima home or resource names exceed the macOS socket path limit")
+
+
+def _public_keys(keys):
+    if not isinstance(keys, (list, tuple)) or len(keys) > 16:
+        raise DriverError("Invalid SSH public-key list")
+    result = []
+    for key in keys:
+        if (not isinstance(key, str) or len(key) > 8192
+                or any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in key)):
+            raise DriverError("Invalid SSH public key")
+        fields = key.split()
+        if len(fields) < 2 or fields[0] not in (
+            "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+        ):
+            raise DriverError("Unsupported SSH public key")
+        try:
+            wire = base64.b64decode(fields[1], validate=True)
+
+            def read_field(position):
+                if position + 4 > len(wire):
+                    raise ValueError()
+                length = int.from_bytes(wire[position:position + 4], "big")
+                position += 4
+                if length > len(wire) - position:
+                    raise ValueError()
+                return wire[position:position + length], position + length
+
+            algorithm, offset = read_field(0)
+            first, offset = read_field(offset)
+            if algorithm != fields[0].encode("ascii"):
+                raise ValueError()
+            if algorithm == b"ssh-ed25519":
+                valid = len(first) == 32
+            else:
+                second, offset = read_field(offset)
+                if algorithm == b"ssh-rsa":
+                    valid = bool(first and second) and not (first[0] & 128 or second[0] & 128)
+                else:
+                    curve = fields[0][len("ecdsa-sha2-"):]
+                    point_length = {"nistp256": 65, "nistp384": 97, "nistp521": 133}[curve]
+                    valid = first == curve.encode("ascii") and len(second) == point_length and second[0] == 4
+            if not valid or offset != len(wire):
+                raise ValueError()
+        except (ValueError, lima_seed.SeedError) as exc:
+            raise DriverError("Invalid SSH public key") from exc
+        result.append(key)
+    return result
+
+
+def _user_data(value):
+    if value is None:
+        return b""
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    if not isinstance(value, bytes) or len(value) > 32 * 1024 or b"\0" in value:
+        raise DriverError("Invalid or oversized user-data")
+    if value and not (value.startswith(b"#!") or value.startswith(b"#cloud-config")):
+        raise UnsupportedFeature("Only raw scripts and #cloud-config user-data are supported")
+    return value
+
+
+def _resources(cpus, memory_mib, disk_gib):
+    values = (cpus, memory_mib, disk_gib)
+    if any(type(value) is not int for value in values):
+        raise DriverError("Resources must use whole numbers")
+    if not (1 <= cpus <= 4 and 2048 <= memory_mib <= 8192 and 8 <= disk_gib <= 40):
+        raise UnsupportedFeature("Requested resources exceed the fresh-VM bounds")
+
+
+def _host_tools_available():
+    return all(Path(path).is_file() for path in (
+        "/usr/bin/ssh", "/usr/bin/bsdtar", "/usr/bin/hdiutil", "/usr/sbin/sysctl",
+    ))
+
+
+def _check_platform():
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise UnsupportedFeature("Only Apple Silicon macOS is supported")
+    major = platform.mac_ver()[0].split(".", 1)[0]
+    if not major.isdecimal() or int(major) < 13:
+        raise UnsupportedFeature("Lima vz requires macOS 13 or later")
+
+
+def _check_hypervisor(runner, env):
+    support = runner.run(["/usr/sbin/sysctl", "-n", "kern.hv_support"], env=env, timeout=10)
+    if support.strip() != b"1":
+        raise UnsupportedFeature("Lima vz requires macOS Hypervisor support")
+
+
+def _parse_inventory(raw):
+    try:
+        text = raw.decode("utf-8").strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            result = json.loads(text)
+        else:
+            result = [json.loads(line) for line in text.splitlines()]
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise ValueError()
+        return result
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise DriverError("Invalid Lima inventory") from exc
+
+
+class _EnrollmentServer:
+    def __init__(self, state, instance_dir):
+        self.state = state
+        self.instance_dir = instance_dir
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(8)
+        self.socket.settimeout(0.5)
+        self.port = self.socket.getsockname()[1]
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stop_event.is_set():
+            try:
+                connection, _ = self.socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with connection:
+                connection.settimeout(2)
+                try:
+                    data = bytearray()
+                    while b"\n" not in data and len(data) <= 8192:
+                        chunk = connection.recv(1024)
+                        if not chunk:
+                            break
+                        data.extend(chunk)
+                    if len(data) > 8192 or not data.endswith(b"\n"):
+                        continue
+                    message = json.loads(data.decode("ascii"))
+                    lima_seed.accept_proof(self.state, self.instance_dir, message)
+                    connection.sendall(b"ok\n")
+                except lima_seed.SeedError as exc:
+                    if "tentative host key" in str(exc):
+                        try:
+                            lima_seed.atomic_write(self.state / "enrollment-failed", b"failed\n")
+                        except OSError:
+                            pass
+                except (OSError, ValueError, UnicodeError, TypeError):
+                    continue
+
+    def close(self):
+        self.stop_event.set()
+        self.socket.close()
+        self.thread.join(timeout=3)
+        if self.thread.is_alive():
+            raise CleanupRequired("Enrollment listener did not stop")
+
+
+class LimaRun:
+    """A single exclusive LIMA_HOME. Server names are not filesystem paths."""
+
+    def __init__(self, root, home, run_id, limactl, runner, enroller_factory, *,
+                 network=None, owner=None, record=None, path=DEFAULT_PATH):
+        self.root = root
+        self.home = home
+        self.run_id = run_id
+        self.network = network or home.name
+        self.subnet = ipaddress.ip_network("192.168.{}.0/24".format(160 + SLOTS.index(home.name)))
+        self.limactl = limactl
+        self.runner = runner
+        self.enroller_factory = enroller_factory
+        self.owner = owner or {"version": 1, "run_id": run_id, "network": self.network}
+        self.record = record
+        self.path = path
+        info = home.lstat()
+        self.identity = (info.st_dev, info.st_ino)
+        self._thread_lock = threading.RLock()
+        self._closed = False
+
+    @classmethod
+    def new(cls, product_root, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
+        runner = runner or ProcessRunner()
+        root = Path(product_root).absolute()
+        if root.resolve() != root or not (root / ".git").is_dir() or (root / ".git").is_symlink():
+            raise DriverError("Use the owning main product checkout, not a worktree or symlink")
+        _check_platform()
+        limactl = limactl or shutil.which("limactl")
+        if not limactl or not _host_tools_available():
+            raise DriverError("Stock Lima and macOS SSH/ISO tools are required")
+        artifacts = root / ".local" / "artifacts"
+        if artifacts.resolve() != artifacts or not artifacts.is_dir():
+            raise DriverError("The ignored artifacts directory must exist and must not be a symlink")
+        env = {
+            "PATH": DEFAULT_PATH,
+            "HOME": str(artifacts),
+            "TMPDIR": str(artifacts),
+            "XDG_CACHE_HOME": str(artifacts),
+            "LIMA_HOME": str(artifacts / (".lima-version-" + secrets.token_hex(16))),
+        }
+        runner.run(["git", "-C", str(root), "check-ignore", "-q", "--", ".local/artifacts/a"], env=env)
+        _check_hypervisor(runner, env)
+        version = runner.run([limactl, "--version"], env=env).decode("ascii", "replace").strip()
+        if version != "limactl version 2.3.0":
+            raise UnsupportedFeature("This experimental seed adapter requires stock Lima 2.3.0")
+        if shutil.disk_usage(str(artifacts)).free < 13 * GIB:
+            raise DriverError("Insufficient free disk for the minimum fresh VM and reserve")
+        check_socket_paths(artifacts / "a", "a", "a0000")
+        choices = list("abcdefghijklmnopqrstuvwxyz")
+        secrets.SystemRandom().shuffle(choices)
+        home = None
+        for letter in choices:
+            candidate = artifacts / letter
+            runner.run(["git", "-C", str(root), "check-ignore", "-q", "--",
+                        ".local/artifacts/" + letter], env=env)
+            try:
+                candidate.mkdir(mode=0o700)
+                home = candidate
+                break
+            except FileExistsError:
+                continue
+        if home is None:
+            raise DriverError("No unused short Lima home is available")
+        info = home.lstat()
+        identity = (info.st_dev, info.st_ino)
+        run_id = secrets.token_hex(16)
+        try:
+            _private_directory(home)
+            owner = {"version": 1, "run_id": run_id, "network": home.name}
+            _initialize_home(home, owner, sys.executable)
+            run = cls(root, home, run_id, str(limactl), runner, enroller_factory)
+            run._lima(["network", "create", run.network, "--mode", "user-v2",
+                       "--gateway", str(run.subnet.network_address + 1) + "/24"])
+            return run
+        except ProcessTimeout as exc:
+            raise CleanupRequired("Run setup timed out; reconcile the isolated home " + str(home)) from exc
+        except KeyboardInterrupt as exc:
+            raise CleanupRequired("Run setup interrupted; reconcile the isolated home " + str(home)) from exc
+        except Exception as exc:
+            # No VM or network daemon is started by network create.
+            try:
+                info = home.lstat()
+                same_home = stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == identity
+            except OSError:
+                same_home = False
+            if same_home and not (home / "_networks").exists():
+                shutil.rmtree(home)
+            else:
+                raise CleanupRequired("Run setup failed; reconcile the isolated home " + str(home)) from exc
+            raise
+
+    @classmethod
+    def from_context(cls, context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
+        """Attach only to a newly allocated, manifest-owned harness home."""
+        runner = runner or ProcessRunner()
+        root = Path(context.checkout).absolute()
+        artifacts = root / ".local" / "artifacts"
+        home = Path(context.lima_home).absolute()
+        run_dir = Path(context.run_dir).absolute()
+        if (root.resolve() != root or not (root / ".git").is_dir() or (root / ".git").is_symlink()
+                or artifacts.resolve() != artifacts or not artifacts.is_dir()
+                or not isinstance(context.run_id, str) or not HARNESS_RUN_ID.fullmatch(context.run_id)
+                or run_dir != artifacts / "vps-sim" / context.run_id
+                or run_dir.resolve() != run_dir
+                or home.parent != artifacts or len(home.name) != 1 or home.name not in SLOTS
+                or context.network != "n" or context.env.get("LIMA_HOME") != str(home)
+                or not callable(context.record)):
+            raise OwnershipError("Invalid harness run context")
+        _private_directory(run_dir)
+        _private_directory(home)
+        info = home.lstat()
+        manifest = _read_json(run_dir / "manifest.json")
+        if not isinstance(manifest, dict):
+            raise OwnershipError("Invalid harness manifest")
+        home_record = manifest.get("lima_home") or {}
+        resources = manifest.get("resources")
+        if (manifest.get("schema") != 1 or manifest.get("run_id") != context.run_id
+                or manifest.get("checkout") != str(root) or manifest.get("network") != context.network
+                or not isinstance(resources, list) or not isinstance(home_record, dict)
+                or home_record != {"path": str(home), "dev": info.st_dev, "ino": info.st_ino}
+                or not any(isinstance(item, dict) and item.get("kind") == "directory"
+                           and item.get("role") == "lima-home" and item.get("path") == str(home)
+                           and item.get("dev") == info.st_dev and item.get("ino") == info.st_ino
+                           and item.get("state") == "present" for item in resources)):
+            raise OwnershipError("Harness manifest does not own this Lima home")
+        if any(home.iterdir()):
+            raise OwnershipError("Harness Lima home must be unused")
+        _check_platform()
+        if not _host_tools_available():
+            raise DriverError("macOS SSH/ISO tools are required")
+        path_entries = [part for part in context.env.get("PATH", "").split(os.pathsep) if os.path.isabs(part)]
+        path = os.pathsep.join(path_entries + DEFAULT_PATH.split(os.pathsep))
+        limactl = limactl or manifest.get("limactl") or shutil.which("limactl", path=path)
+        if not limactl or not os.path.isabs(str(limactl)):
+            raise DriverError("Stock Lima is required")
+        env = {"PATH": path, "HOME": str(home), "TMPDIR": str(home),
+               "XDG_CACHE_HOME": str(home), "LIMA_HOME": str(home)}
+        runner.run(["git", "-C", str(root), "check-ignore", "-q", "--",
+                    str(home.relative_to(root))], env=env)
+        _check_hypervisor(runner, env)
+        version = runner.run([str(limactl), "--version"], env=env).decode("ascii", "replace").strip()
+        if version != "limactl version 2.3.0":
+            raise UnsupportedFeature("This experimental seed adapter requires stock Lima 2.3.0")
+        if shutil.disk_usage(str(home)).free < 13 * GIB:
+            raise DriverError("Insufficient free disk for the minimum fresh VM and reserve")
+        check_socket_paths(home, context.network, context.network + "0000")
+        run_id = secrets.token_hex(16)
+        owner = {"version": 1, "run_id": run_id, "network": context.network,
+                 "manager": "harness", "harness_run_id": context.run_id}
+        _initialize_home(home, owner, context.python or sys.executable)
+        run = cls(root, home, run_id, str(limactl), runner, enroller_factory,
+                  network=context.network, owner=owner, record=context.record, path=path)
+        context.record({"kind": "lima-network", "name": run.network})
+        run._lima(["network", "create", run.network, "--mode", "user-v2",
+                   "--gateway", str(run.subnet.network_address + 1) + "/24"])
+        return run
+
+    @classmethod
+    def resume(cls, product_root, home_name, run_id, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
+        root = Path(product_root).absolute()
+        if (root.resolve() != root or not (root / ".git").is_dir() or (root / ".git").is_symlink()
+                or not re.fullmatch(r"[a-z]", home_name)):
+            raise OwnershipError("Invalid owning checkout or short home")
+        if not RUN_ID.fullmatch(run_id):
+            raise OwnershipError("Invalid run ownership token")
+        artifacts = root / ".local" / "artifacts"
+        if artifacts.resolve() != artifacts or not artifacts.is_dir():
+            raise OwnershipError("Unsafe artifacts directory")
+        home = artifacts / home_name
+        _private_directory(home)
+        check_socket_paths(home, home_name, home_name + "0000")
+        run = cls(root, home, run_id, str(limactl or shutil.which("limactl")), runner or ProcessRunner(), enroller_factory)
+        run._check_owner()
+        return run
+
+    def _check_owner(self):
+        if self._closed:
+            raise OwnershipError("Run is closed")
+        _private_directory(self.home)
+        info = self.home.lstat()
+        if (info.st_dev, info.st_ino) != self.identity or self.home.parent != self.root / ".local" / "artifacts":
+            raise OwnershipError("Run directory identity changed")
+        if _read_json(self.home / ".owner.json") != self.owner:
+            raise OwnershipError("Run ownership does not match")
+        if any((self.home / name).is_symlink() for name in (".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks")):
+            raise OwnershipError("Run state contains an unsafe symlink")
+        _private_directory(self.home / ".s")
+
+    @contextlib.contextmanager
+    def _locked(self):
+        with self._thread_lock:
+            self._check_owner()
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self.home / ".lock"), flags)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._check_owner()
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    def _env(self, *, wrapper_instance=None, port=None):
+        env = {
+            "PATH": self.path,
+            "HOME": str(self.home / "_home"),
+            "TMPDIR": str(self.home / "_tmp"),
+            "XDG_CACHE_HOME": str(self.home / "_cache"),
+            "LIMA_HOME": str(self.home),
+        }
+        if wrapper_instance is not None:
+            wrapper = self.home / "_bin" / "ssh"
+            env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
+            env["SSH"] = shlex.quote(str(wrapper))
+            env["SELFRUN_LIMA_INSTANCE"] = wrapper_instance
+            env["SELFRUN_LIMA_PORT"] = str(port)
+        else:
+            env["SSH"] = "/usr/bin/ssh"
+        return env
+
+    def _lima(self, args, *, timeout=60, wrapper_instance=None, port=None):
+        return self.runner.run([self.limactl] + args, env=self._env(wrapper_instance=wrapper_instance, port=port),
+                               cwd=str(self.home), timeout=timeout)
+
+    def _state(self, instance):
+        if not isinstance(instance, str) or not INSTANCE.fullmatch(instance) or instance[0] != self.network:
+            raise OwnershipError("Unsafe or foreign instance name")
+        state = self.home / ".s" / instance
+        try:
+            _private_directory(state)
+        except OSError as exc:
+            raise OwnershipError("Instance is not owned by this run") from exc
+        meta = _read_json(state / "instance.json")
+        if meta.get("run_id") != self.run_id or meta.get("instance") != instance:
+            raise OwnershipError("Instance ownership does not match")
+        instance_dir = self.home / instance
+        if instance_dir.is_symlink() or (instance_dir.exists() and not instance_dir.is_dir()):
+            raise OwnershipError("Unsafe instance directory")
+        return state, meta
+
+    def _inventory(self):
+        return _parse_inventory(self._lima(["list", "--json"]))
+
+    def _instance_inventory(self, instance):
+        matches = [item for item in self._inventory() if item.get("name") == instance]
+        if len(matches) != 1:
+            raise DriverError("Instance is missing or ambiguous in Lima inventory")
+        item = matches[0]
+        if item.get("dir") != str(self.home / instance) or item.get("vmType") != "vz" or item.get("arch") != "aarch64":
+            raise OwnershipError("Lima inventory does not match the owned instance")
+        return item
+
+    def _allocate_instance(self):
+        for _ in range(256):
+            instance = self.network + secrets.token_hex(2)
+            state = self.home / ".s" / instance
+            if os.path.lexists(self.home / instance):
+                continue
+            try:
+                state.mkdir(mode=0o700)
+                return instance, state
+            except FileExistsError:
+                continue
+        raise DriverError("Could not allocate a unique instance name")
+
+    def _states(self):
+        return [(entry.name, *self._state(entry.name)) for entry in (self.home / ".s").iterdir()]
+
+    def _instance_entries(self):
+        return {entry.name for entry in self.home.iterdir() if not entry.name.startswith(("_", "."))}
+
+    def create(self, name, *, user_data=None, ssh_public_keys=(), cpus=2, memory_mib=2048, disk_gib=8,
+               server_id=None, **features):
+        if features:
+            raise UnsupportedFeature("Snapshots, volumes, retained IPs and other lifecycle options are unsupported")
+        if not isinstance(name, str) or not NAME.fullmatch(name):
+            raise DriverError("Unsafe server name")
+        if server_id is not None and (type(server_id) is not int or server_id < 1):
+            raise DriverError("Invalid server ID")
+        data, keys = _user_data(user_data), _public_keys(ssh_public_keys)
+        _resources(cpus, memory_mib, disk_gib)
+        with self._locked():
+            states = self._states()
+            if server_id is not None and any(meta.get("server_id") == server_id for _, _, meta in states):
+                raise AlreadyExists("Server ID is already owned by this run")
+            if len(states) >= 4:
+                raise UnsupportedFeature("A run is limited to four fresh VMs")
+            if shutil.disk_usage(str(self.home)).free < (disk_gib + 5) * GIB:
+                raise DriverError("Insufficient free disk for the requested VM and reserve")
+            check_socket_paths(self.home, self.network, self.network + "0000")
+            instance, state = self._allocate_instance()
+            meta = {"version": 1, "run_id": self.run_id, "instance": instance, "name": name,
+                    "server_id": server_id, "phase": "allocating"}
+            create_finished = False
+            try:
+                _write_json(state / "instance.json", meta)
+                _write_new(state / "user-data", data)
+                _write_json(state / "ssh-keys.json", keys)
+                _write_new(state / "enrollment", secrets.token_bytes(32))
+                config = {
+                    "vmType": "vz", "arch": "aarch64", "cpus": cpus,
+                    "memory": "{}MiB".format(memory_mib), "disk": "{}GiB".format(disk_gib),
+                    "vmOpts": {"vz": {"diskImageFormat": "raw"}},
+                    "images": [{"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}],
+                    "plain": True, "mounts": [], "containerd": {"system": False, "user": False},
+                    "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
+                            "forwardX11": False, "forwardX11Trusted": False},
+                    "propagateProxyEnv": False,
+                    "user": {"name": lima_seed.USER, "comment": "Selfrun simulator",
+                             "uid": lima_seed.UID, "home": "/home/" + lima_seed.USER,
+                             "shell": "/bin/bash", "passwordlessSudo": False},
+                    "networks": [{"lima": self.network}],
+                }
+                _write_json(state / "lima.yaml", config)
+                if self.record is not None:
+                    self.record({"kind": "lima-instance", "name": instance})
+                meta["phase"] = "creating"
+                lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+                try:
+                    self._lima(["create", "--tty=false", "--name", instance, str(state / "lima.yaml")], timeout=300)
+                    create_finished = True
+                except ProcessTimeout:
+                    raise
+                except DriverError:
+                    create_finished = True
+                    raise
+                meta["phase"] = "starting"
+                lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+                self._start(instance, state)
+                info = self._inspect(instance)
+                for other, _, _ in states:
+                    other_info = self._instance_inventory(other)
+                    if other_info.get("status") == "Running" and self._inspect(other)["ipv4"] == info["ipv4"]:
+                        raise DriverError("Two active instances have the same guest IPv4")
+                    if other_info.get("status") not in ("Running", "Stopped"):
+                        raise DriverError("Another instance has an unresolved state")
+                meta["phase"] = "running"
+                lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+                return info
+            except ProcessTimeout as exc:
+                raise CleanupRequired("VM creation timed out; preserve its owned state for reconciliation") from exc
+            except CleanupRequired:
+                raise
+            except Exception as exc:
+                try:
+                    self._delete(instance, allow_missing=True, allow_creating_missing=create_finished)
+                except Exception as cleanup:
+                    raise CleanupRequired("VM creation failed and owned cleanup requires reconciliation") from cleanup
+                raise DriverError("VM creation failed; the owned instance was removed") from exc
+
+    def _start(self, instance, state):
+        enrollment = self.enroller_factory(state, self.home / instance)
+        try:
+            try:
+                self._lima(["start", "--tty=false", "--timeout", "180s", instance], timeout=210,
+                           wrapper_instance=instance, port=enrollment.port)
+            except ProcessTimeout:
+                raise
+            except DriverError as exc:
+                hook_failure = state / "hook-failure"
+                if hook_failure.is_file():
+                    # The wrapper writes only its fixed error category, never guest data.
+                    raise DriverError("Lima seed hook failed: " + hook_failure.read_text()[:100]) from exc
+                raise
+        finally:
+            enrollment.close()
+        if not (state / "verified").is_file() or not (state / "iso.sha256").is_file():
+            raise DriverError("NoCloud preparation or authenticated host-key enrollment was not verified")
+        if lima_seed.digest(self.home / instance / "cidata.iso") != (state / "iso.sha256").read_text().strip():
+            raise DriverError("The running NoCloud seed was not prepared by this driver")
+        lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
+
+    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180):
+        state, _ = self._state(instance)
+        lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
+        item = self._instance_inventory(instance)
+        port = item.get("sshLocalPort")
+        if item.get("status") != "Running" or type(port) is not int or not 1 <= port <= 65535:
+            raise DriverError("Instance is not running with a valid SSH forward")
+        if item.get("sshAddress", "127.0.0.1") not in ("", "127.0.0.1"):
+            raise DriverError("Lima SSH forward is not loopback")
+        key = identity or self.home / "_config" / "user"
+        argv = [
+            "/usr/bin/ssh", "-F", "/dev/null", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + str(state / "known_hosts"),
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlias=lima-" + instance,
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ForwardAgent=no",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
+            "-i", str(key), "-p", str(port), user + "@127.0.0.1",
+        ] + list(command)
+        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed)
+
+    def _inspect(self, instance):
+        state, meta = self._state(instance)
+        output = self._ssh(instance, ["cloud-init", "status", "--wait", "--format", "json"], allowed=(0, 2))
+        try:
+            status = json.loads(output)
+            if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
+                raise ValueError()
+            addresses = json.loads(self._ssh(instance, ["ip", "-j", "-4", "addr", "show"]))
+            found = []
+            for interface in addresses:
+                for address in interface.get("addr_info", []):
+                    ip = ipaddress.ip_address(address.get("local", ""))
+                    if ip.version == 4 and ip in self.subnet and address.get("scope") == "global":
+                        found.append(str(ip))
+            if len(found) != 1:
+                raise ValueError()
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise DriverError("Cloud-init did not finish cleanly or guest IPv4 is ambiguous") from exc
+        return {"id": instance, "name": meta["name"], "ipv4": found[0], "status": "running",
+                "ssh_host_key": lima_seed.known_key(state / "known_hosts")}
+
+    def inspect(self, instance):
+        with self._locked():
+            return self._inspect(instance)
+
+    def _delete(self, instance, *, allow_missing=False, allow_creating_missing=False):
+        state, meta = self._state(instance)
+        instance_dir = self.home / instance
+        if instance_dir.exists():
+            self._instance_inventory(instance)
+            self._lima(["delete", "--force", instance], timeout=120)
+            if instance_dir.exists() or any(item.get("name") == instance for item in self._inventory()):
+                raise CleanupRequired("Owned instance remains after deletion")
+        else:
+            phase = meta.get("phase")
+            if not allow_missing or (phase != "allocating" and not (allow_creating_missing and phase == "creating")):
+                raise OwnershipError("Owned instance directory is missing; reconcile manually")
+            if any(item.get("name") == instance for item in self._inventory()):
+                raise CleanupRequired("Lima still reports the missing instance")
+        shutil.rmtree(state)
+
+    def delete(self, instance):
+        with self._locked():
+            self._delete(instance)
+
+    def restart_for_validation(self, instance):
+        """Stop/start only for first-boot validation, not a provider reboot API."""
+        with self._locked():
+            state, _ = self._state(instance)
+            self._lima(["stop", instance], timeout=120)
+            self._start(instance, state)
+            return self._inspect(instance)
+
+    def close(self):
+        if self.record is not None:
+            raise UnsupportedFeature("A harness-owned run must be removed with vps-sim down")
+        with self._locked():
+            owned = set()
+            for entry in (self.home / ".s").iterdir():
+                self._state(entry.name)
+                owned.add(entry.name)
+            inventory = self._inventory()
+            names = {item.get("name") for item in inventory}
+            if not names.issubset(owned) or not self._instance_entries().issubset(owned):
+                raise OwnershipError("Foreign instances found; refusing run cleanup")
+            for instance in sorted(owned):
+                self._delete(instance, allow_missing=True)
+            if self._inventory() or self._instance_entries():
+                raise CleanupRequired("Lima inventory is not empty")
+            networks = self.home / "_networks"
+            if networks.exists() and any(path.name != self.network for path in networks.iterdir()):
+                raise OwnershipError("Foreign network state found; refusing run cleanup")
+            for pid_file in self.home.rglob("*.pid"):
+                try:
+                    pid = int(pid_file.read_text().strip())
+                    if pid > 0:
+                        os.kill(pid, 0)
+                        raise CleanupRequired("An owned Lima PID is still live")
+                except ProcessLookupError:
+                    pass
+                except (ValueError, PermissionError) as exc:
+                    raise CleanupRequired("Cannot verify Lima process cleanup") from exc
+            self._lima(["network", "delete", "--force", self.network])
+            if any(item.get("name") == self.network for item in _parse_inventory(
+                    self._lima(["network", "list", "--json"]))):
+                raise CleanupRequired("Owned Lima network remains after deletion")
+            self._check_owner()
+            shutil.rmtree(self.home)
+            self._closed = True
+
+
+class LimaVmDriver:
+    """Adapter for the emulator's VmDriver protocol; one instance per owned run."""
+
+    def __init__(self, run):
+        self.run = run
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _valid_id(server_id):
+        return type(server_id) is int and server_id > 0
+
+    def _find(self, server_id):
+        states = self.run._states()
+        matches = [(name, state, meta) for name, state, meta in states if meta.get("server_id") == server_id]
+        if len(matches) > 1:
+            raise OwnershipError("Server ID has multiple owned instances")
+        inventory = self.run._inventory()
+        owned = {name for name, _, _ in states}
+        directories = self.run._instance_entries()
+        if not {item.get("name") for item in inventory}.issubset(owned) or not directories.issubset(owned):
+            raise OwnershipError("An unowned instance prevents absence verification")
+        return (matches[0] if matches else None), inventory
+
+    def create(self, request):
+        if not isinstance(request, vm_contract.VmCreateRequest) or not self._valid_id(request.server_id):
+            raise vm_contract.DriverError("invalid_request")
+        if (not all(isinstance(value, str) and value for value in
+                    (request.name, request.server_type, request.location, request.image, request.architecture))
+                or not isinstance(request.ssh_public_keys, tuple)
+                or (request.user_data is not None and not isinstance(request.user_data, str))):
+            raise vm_contract.DriverError("invalid_request")
+        if request.architecture != "arm" or request.image != "ubuntu-24.04":
+            raise vm_contract.DriverError("unsupported")
+        with self._lock:
+            try:
+                info = self.run.create(
+                    request.name, server_id=request.server_id, user_data=request.user_data,
+                    ssh_public_keys=request.ssh_public_keys, cpus=request.cpus,
+                    memory_mib=request.memory_mib, disk_gib=request.disk_gib,
+                )
+            except AlreadyExists as exc:
+                raise vm_contract.DriverError("already_exists", outcome_unknown=True) from exc
+            except CleanupRequired as exc:
+                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+            except OwnershipError as exc:
+                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+            except UnsupportedFeature as exc:
+                raise vm_contract.DriverError("unsupported") from exc
+            except (DriverError, UnicodeError) as exc:
+                raise vm_contract.DriverError("create_failed") from exc
+            except Exception as exc:
+                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+            expected = vm_contract.VmInfo(request.server_id, "running", info["ipv4"])
+            try:
+                if self.inspect(request.server_id) != expected:
+                    raise DriverError("Created VM is not immediately inspectable")
+            except Exception as exc:
+                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+            return expected
+
+    def inspect(self, server_id):
+        if not self._valid_id(server_id):
+            raise vm_contract.DriverError("invalid_request")
+        with self._lock:
+            try:
+                with self.run._locked():
+                    match, inventory = self._find(server_id)
+                    if match is None:
+                        return None
+                    instance, _, meta = match
+                    items = [item for item in inventory if item.get("name") == instance]
+                    if not items:
+                        if not (self.run.home / instance).exists() and meta.get("phase") == "allocating":
+                            return None
+                        raise DriverError("Cannot determine whether the VM exists")
+                    if len(items) != 1:
+                        raise DriverError("Ambiguous Lima instance")
+                    status = self.run._instance_inventory(instance).get("status")
+                    if status == "Running":
+                        info = self.run._inspect(instance)
+                        return vm_contract.VmInfo(server_id, "running", info["ipv4"])
+                    if status == "Stopped":
+                        return vm_contract.VmInfo(server_id, "off", None)
+                    if status in ("Uninitialized", "Installing"):
+                        return vm_contract.VmInfo(server_id, "initializing", None)
+                    raise DriverError("Lima instance status is unresolved")
+            except Exception as exc:
+                raise vm_contract.DriverError("inspect_failed", outcome_unknown=True) from exc
+
+    def delete(self, server_id):
+        if not self._valid_id(server_id):
+            raise vm_contract.DriverError("invalid_request")
+        with self._lock:
+            try:
+                with self.run._locked():
+                    match, _ = self._find(server_id)
+                    if match is None:
+                        return
+                    instance, _, _ = match
+                    self.run._delete(instance, allow_missing=True)
+            except Exception as exc:
+                raise vm_contract.DriverError("delete_failed", outcome_unknown=True) from exc
+
+
+def create_run_driver(context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
+    """Create the #472 harness driver; the harness owns run teardown."""
+    from harness.runs import RunError
+    try:
+        run = LimaRun.from_context(context, runner=runner, limactl=limactl, enroller_factory=enroller_factory)
+    except DriverError as exc:
+        raise RunError("Lima driver setup failed: " + str(exc)) from exc
+    except RunError:
+        raise
+    except Exception as exc:
+        raise RunError("Lima driver setup failed; reconcile the recorded run") from exc
+    return LimaVmDriver(run)
