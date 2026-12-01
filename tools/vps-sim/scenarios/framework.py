@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from harness.sanitize import redact
 
 PASSED, FAILED, BLOCKED, SKIPPED, NOT_RUN = "passed", "failed", "blocked", "skipped", "not-run"
 EVIDENCE_SCHEMA = 1
+_HEARTBEAT_INTERVAL = 60.0
 
 
 class StepFailed(Exception):
@@ -184,6 +186,32 @@ def write_evidence(path: str, payload: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+class _StepHeartbeat:
+    def __init__(self, name: str, log: Callable[[str], None]):
+        self._name = re.sub(r"[\x00-\x1f\x7f]", " ", redact(name))[:200]
+        self._log = log
+        self._stop = threading.Event()
+        self._started = time.monotonic()
+        self._thread = threading.Thread(target=self._run, name="scenario-step-heartbeat")
+
+    def _run(self) -> None:
+        while not self._stop.wait(_HEARTBEAT_INTERVAL):
+            elapsed = int(time.monotonic() - self._started)
+            try:
+                self._log("step {}: still running after {}s".format(self._name, elapsed))
+            except Exception:
+                # Progress reporting must not change the result of the step.
+                pass
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_args):
+        self._stop.set()
+        self._thread.join()
+
+
 def run_scenario(scenario: Scenario, state: Any, *, log: Callable[[str], None],
                  evidence_path: Optional[str] = None, meta: Optional[Dict[str, Any]] = None,
                  clock: Callable[[], float] = time.monotonic, stop_on_failure: bool = False,
@@ -223,7 +251,8 @@ def run_scenario(scenario: Scenario, state: Any, *, log: Callable[[str], None],
             log("step {}: start".format(step.name))
             t0 = clock()
             try:
-                evidence = step.run(state) or {}
+                with _StepHeartbeat(step.name, log):
+                    evidence = step.run(state) or {}
                 record = StepRecord(step.name, PASSED, evidence=sanitize(evidence))
             except Blocked as error:
                 record = StepRecord(step.name, BLOCKED, detail=_message(error), issues=error.issues)
