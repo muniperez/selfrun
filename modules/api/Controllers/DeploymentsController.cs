@@ -558,7 +558,8 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpGet("{deploymentNumber}/events")]
-    public async Task<IResult> GetDeploymentEvents([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken)
+    public async Task<IResult> GetDeploymentEvents([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken,
+        [FromQuery] DateTimeOffset? since = null, [FromQuery] int? limit = null, [FromQuery] string? afterId = null)
     {
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments.AsNoTracking().Include(x => x.App),
             organizationId, deploymentNumber, OrganizationAction.ReadDeployments, cancellationToken);
@@ -568,9 +569,7 @@ public sealed class DeploymentsController : ControllerBase
         }
 
         var deployment = lookup.Deployment!;
-        var eventRows = await db.DeploymentEvents
-            .Where(x => x.DeploymentId == deployment.Id)
-            .ToDateTimeOffsetOrderedListAsync(db, x => x.CreatedAt, x => x.CreatedAt, descending: false, take: null, cancellationToken);
+        var eventRows = await DeploymentDetailReader.ReadEventsAsync(db, deployment.Id, since, afterId, limit, cancellationToken);
         var events = eventRows
             .Select(x => new DeploymentEventResponse(x.Id, ControlPlaneValidation.ToWireValue(x.Level), x.Message, x.MetadataJson, x.CreatedAt, deployment.App.ApplicationId, deployment.AppId))
             .ToList();
@@ -595,7 +594,8 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpGet("{deploymentNumber}/logs")]
-    public async Task<IResult> GetDeploymentLogs([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken)
+    public async Task<IResult> GetDeploymentLogs([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken,
+        [FromQuery] DateTimeOffset? since = null, [FromQuery] DateTimeOffset? runtimeSince = null, [FromQuery] int? limit = null, [FromQuery] string? afterId = null, [FromQuery] bool includeRuntimeFlag = false)
     {
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments.AsNoTracking(),
             organizationId, deploymentNumber, OrganizationAction.ReadDeployments, cancellationToken);
@@ -605,28 +605,23 @@ public sealed class DeploymentsController : ControllerBase
         }
 
         var deployment = lookup.Deployment!;
-        var logRows = await db.DeploymentLogs
-            .Where(x => x.DeploymentId == deployment.Id)
-            .ToDateTimeOffsetOrderedListAsync(db, x => x.CreatedAt, x => x.CreatedAt, descending: false, take: null, cancellationToken);
-        var logs = logRows
-            .Select(x => new DeploymentLogResponse(x.Id, x.Source, x.Content, x.CreatedAt))
-            .ToList();
+        var incremental = since is not null || runtimeSince is not null;
+        var logRows = await DeploymentDetailReader.ReadLogsAsync(db, deployment.Id,
+            since ?? (incremental ? DateTimeOffset.MinValue : null), afterId, limit, cancellationToken);
+        var runtimeRows = since is not null && afterId is not null && runtimeSince is null
+            ? [] // Deployment continuation pages do not need to replay the runtime slice again.
+            : await DeploymentDetailReader.ReadRuntimeLogsAsync(db, deployment, runtimeSince, limit, cancellationToken);
+        var logs = logRows.Select(x => (Log: new DeploymentLogResponse(x.Id, x.Source, x.Content, x.CreatedAt), Runtime: false))
+            .Concat(runtimeRows.Select(x => (Log: new DeploymentLogResponse(
+                x.Id,
+                string.IsNullOrWhiteSpace(x.Service) ? x.Source : $"{x.Source}/{x.Service}",
+                x.Content,
+                x.ObservedAt), Runtime: true)))
+            .OrderBy(x => x.Log.CreatedAt)
+            .ThenBy(x => x.Log.Id, StringComparer.Ordinal);
 
-        var runtimeRows = await db.RuntimeLogRecords
-            .AsNoTracking()
-            .Where(x => x.AppId == deployment.AppId && x.ObservedAt >= deployment.CreatedAt.AddMinutes(-5))
-            .ToDateTimeOffsetOrderedListAsync(db, x => x.ObservedAt, x => x.ObservedAt, descending: false, take: 500, cancellationToken);
-        logs.AddRange(runtimeRows.Select(x => new DeploymentLogResponse(
-            x.Id,
-            string.IsNullOrWhiteSpace(x.Service) ? x.Source : $"{x.Source}/{x.Service}",
-            x.Content,
-            x.ObservedAt)));
-
-        logs = logs
-            .OrderBy(x => x.CreatedAt)
-            .ThenBy(x => x.Id, StringComparer.Ordinal)
-            .ToList();
-
-        return Results.Ok(logs);
+        return incremental || includeRuntimeFlag
+            ? Results.Ok(logs.Select(x => new { x.Log.Id, x.Log.Source, x.Log.Content, x.Log.CreatedAt, x.Runtime }))
+            : Results.Ok(logs.Select(x => x.Log));
     }
 }

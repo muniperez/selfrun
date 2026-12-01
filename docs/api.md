@@ -64,6 +64,32 @@ those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
 
+## Deployment detail
+
+`GET /api/deployments/{number}/events` and `/logs` accept an inclusive ISO 8601
+`since` timestamp for deployment events and build logs. Incremental deployment
+streams return at most 1,000 rows, in timestamp and ID order. To continue a
+full page, set `since` and `afterId` to the last row's timestamp and ID; use
+that exclusive position only within the current poll. Deduplicate rows by ID
+across polls, including rows that share the same timestamp.
+
+Logs also include runtime output observed from five minutes before deployment
+creation until two minutes after completion (or two minutes after the current
+time for active deployments). A regular read includes the newest 500 runtime
+rows in that window. `runtimeSince` reads the newest 2,000 at or after the
+given timestamp minus two minutes, still within the deployment window. Replay
+can recover delayed samples within that overlap, subject to the row cap.
+Incremental log rows carry a `runtime` boolean so clients can track the two
+streams separately. A log continuation with `afterId` and no `runtimeSince`
+returns only the deployment stream. `limit` can lower each incremental cap.
+
+Without either timestamp the response is an array with the original fields and
+the full deployment event or build log history. Logs can opt into the `runtime`
+boolean on a full read with `includeRuntimeFlag=true`. The dashboard keeps the
+newest 500 runtime rows separately from deployment history, replaces that tail
+when the incremental runtime cap is hit, and refreshes it with one full read
+after seeing a terminal status.
+
 ## Runtime log ingestion
 
 `POST /api/runtime/ingest/logs` scopes records to the runtime server identified by
