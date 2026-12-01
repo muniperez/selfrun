@@ -31,7 +31,9 @@ namespace Selfrun.Tests;
 public sealed partial class ApplicationEnvironmentIntegrationTests(ITestOutputHelper output) : IAsyncLifetime
 {
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
-    private readonly SleepOperationReadProbe _sleepOperationReadProbe = new();
+    // A singleton (materialization) interceptor is part of EF's service-provider cache key, so share one
+    // instance; tests in this class run sequentially and BeginRead resets its state.
+    private static readonly SleepOperationReadProbe _sleepOperationReadProbe = new();
     private readonly ITestOutputHelper _output = output;
     private readonly PowerSummaryCommands _powerSummaryCommands = new();
     private ApiFactory? _factory;

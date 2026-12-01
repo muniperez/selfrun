@@ -48,7 +48,8 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
                     var (response, sample) = await IngestAsync(options, seed.Token, records, samples);
                     CheckResponse(response, accepted, rejected, caddy, api);
                     Assert.Equal(1, sample.PruneCalls);
-                    Assert.InRange(sample.Commands, 1, 8);
+                    // The first ingest also stamps the runtime token's coalesced LastUsedAt.
+                    Assert.InRange(sample.Commands, 1, run == 0 && name == "fresh" ? 9 : 8);
                     if (run > 0)
                     {
                         output.WriteLine(FormattableString.Invariant(
@@ -217,7 +218,9 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
         DbContextOptions<SelfrunDbContext> options, string token, RuntimeLogIngestRecord[] records, BatchObserver observer,
         TimeProvider? clock = null)
     {
-        await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>(options).AddInterceptors(observer).Options);
+        // Per-call materialization interceptors would otherwise each add an entry to EF's shared provider cache.
+        await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>(options)
+            .AddInterceptors(observer).EnableServiceProviderCaching(false).Options);
         var controller = new RuntimeController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
         controller.Request.Headers.Authorization = $"Bearer {token}";
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

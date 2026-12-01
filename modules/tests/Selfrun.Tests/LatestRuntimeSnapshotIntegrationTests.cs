@@ -35,7 +35,7 @@ public sealed partial class ApplicationEnvironmentMigrationPostgresTests
         {
             var count = new SnapshotMaterializationCounter();
             await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>(options)
-                .AddInterceptors(count).Options);
+                .AddInterceptors(count).EnableServiceProviderCaching(false).Options);
             await db.Database.EnsureCreatedAsync();
             var now = new DateTimeOffset(2026, 12, 1, 15, 0, 0, TimeSpan.Zero);
             var observed = now.AddTicks(1_234_560);
