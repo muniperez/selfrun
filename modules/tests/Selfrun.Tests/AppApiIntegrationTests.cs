@@ -2362,12 +2362,13 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal([today + ".1", today + ".2"], listed!.Select(x => x.Number).Order(StringComparer.Ordinal));
         var detail = (await client.GetFromJsonAsync<DeploymentResponse>(pending.StatusUrl))!;
         Assert.Equal((pending.Id, pending.Number), (detail.Id, detail.Number));
-        // The logs route is not exercised here: its runtime-log DateTimeOffset filter is PostgreSQL-only.
-        foreach (var action in new[] { "/events", "/activities" })
+        foreach (var action in new[] { "/events", "/activities", "/logs" })
         {
             using var routed = await client.GetAsync(DeploymentPath(first.OrganizationId, pending.Number, action));
-            Assert.True(routed.IsSuccessStatusCode, action + ": " + await routed.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, routed.StatusCode);
         }
+        Assert.Empty((await client.GetFromJsonAsync<DeploymentActivityResponse[]>(
+            DeploymentPath(first.OrganizationId, pending.Number, "/activities")))!);
 
         Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/deployments/{pending.Number}")).StatusCode);
         foreach (var malformed in new[] { pending.Id, today + ".01", today + ".0", "+" + today + ".1", today + ".1 ", "99999999.1" })

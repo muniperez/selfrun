@@ -1,6 +1,5 @@
 import { apiRequest } from "./apiClient";
 import type {
-  DeploymentActivityResponse,
   DeploymentCancellationResponse,
   DeploymentEventResponse,
   DeploymentLogResponse,
@@ -40,14 +39,20 @@ export function refreshDeployment(ref: DeploymentRef) {
   return apiRequest<DeploymentResponse>(deploymentPath(ref, "/refresh"), { method: "POST" });
 }
 
-export function listDeploymentEvents(ref: DeploymentRef, signal?: AbortSignal) {
-  return apiRequest<DeploymentEventResponse[]>(deploymentPath(ref, "/events"), { signal });
+type DeploymentRead = { since?: string; afterId?: string };
+
+function detailReadPath(ref: DeploymentRef, suffix: string, query: DeploymentRead & { runtimeSince?: string }) {
+  const search = new URLSearchParams();
+  if (query.since) search.set("since", query.since);
+  if (query.afterId) search.set("afterId", query.afterId);
+  if (query.runtimeSince) search.set("runtimeSince", query.runtimeSince);
+  return deploymentPath(ref, suffix) + (search.size ? `&${search}` : "");
 }
 
-export function listDeploymentActivities(ref: DeploymentRef, signal?: AbortSignal) {
-  return apiRequest<DeploymentActivityResponse[]>(deploymentPath(ref, "/activities"), { signal });
+export function listDeploymentEvents(ref: DeploymentRef, signal?: AbortSignal, query: DeploymentRead = {}) {
+  return apiRequest<DeploymentEventResponse[]>(detailReadPath(ref, "/events", query), { signal });
 }
 
-export function listDeploymentLogs(ref: DeploymentRef, signal?: AbortSignal) {
-  return apiRequest<DeploymentLogResponse[]>(deploymentPath(ref, "/logs"), { signal });
+export function listDeploymentLogs(ref: DeploymentRef, signal?: AbortSignal, query: DeploymentRead & { runtimeSince?: string } = {}) {
+  return apiRequest<(DeploymentLogResponse & { runtime?: boolean })[]>(detailReadPath(ref, "/logs", query), { signal });
 }
