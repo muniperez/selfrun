@@ -130,6 +130,8 @@ cloud-init behavior, provider-specific network, volume, snapshot and IP
 semantics, public DNS and certificates, billing, and release qualification.
 Local tests become a required default only after their reliability and runtime
 have been established.
+The current policy, scenario status, required evidence and Mac quickstart are
+in [Test tiers and local end-to-end tests](../local-e2e.md).
 
 ## Acceptance
 

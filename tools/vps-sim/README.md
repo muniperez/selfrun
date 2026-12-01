@@ -1,5 +1,8 @@
 # Hetzner API simulator: fake-driver foundation
 
+For the test-tier policy and the Mac quickstart, see
+[Test tiers and local end-to-end tests](../../docs/local-e2e.md).
+
 This is a local, synthetic test double, not Hetzner or a provider qualification.
 It uses Python 3.9+ and the standard library only. The standalone entry point's
 fake driver creates no VM, process, network connection, or disk. Returned
