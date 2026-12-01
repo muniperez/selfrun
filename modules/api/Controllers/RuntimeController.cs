@@ -788,13 +788,7 @@ public sealed class RuntimeController : ControllerBase
             return null;
         }
 
-        var snapshots = await db.RuntimeStatusSnapshots
-            .AsNoTracking()
-            .Where(x => x.RuntimeServerId == server.Id)
-            .ToListAsync(cancellationToken);
-        var snapshot = snapshots
-            .OrderByDescending(x => x.ObservedAt)
-            .FirstOrDefault();
+        var snapshot = await new RuntimeSnapshotReader(db).LatestObservedAsync(server.Id, cancellationToken);
         var stored = snapshot is null
             ? null
             : JsonSerializer.Deserialize<StoredRuntimeStatus>(snapshot.StatusJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));

@@ -946,22 +946,7 @@ public sealed class ApplicationsController : ControllerBase
         var asleepEnvIds = runtimeRows.Where(x => x.PowerState == EnvironmentPowerStates.Asleep)
             .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
         var servers = runtimeRows.Where(x => x.Server is not null).Select(x => x.Server!).ToList();
-        var serverIds = servers.Select(x => x.Id).ToArray();
-        var snapshots = serverIds.Length == 0
-            ? []
-            : db.Database.IsNpgsql()
-                ? await db.RuntimeStatusSnapshots.FromSqlInterpolated($"SELECT DISTINCT ON (runtime_server_id) * FROM runtime_status_snapshots WHERE runtime_server_id = ANY ({serverIds}) ORDER BY runtime_server_id, observed_at DESC, id DESC")
-                    .AsNoTracking().ToListAsync(ct)
-                : await db.RuntimeStatusSnapshots.FromSqlInterpolated($"""
-                    SELECT s.* FROM runtime_status_snapshots s
-                    WHERE s.runtime_server_id IN (SELECT value FROM json_each({JsonSerializer.Serialize(serverIds)}))
-                      AND s.id = (SELECT s2.id FROM runtime_status_snapshots s2
-                        WHERE s2.runtime_server_id = s.runtime_server_id
-                        ORDER BY datetime(s2.observed_at) DESC,
-                          CASE WHEN instr(s2.observed_at, '.') > 0
-                            THEN CAST('0.' || substr(s2.observed_at, instr(s2.observed_at, '.') + 1) AS REAL) ELSE 0 END DESC,
-                          s2.id DESC LIMIT 1)
-                    """).AsNoTracking().ToListAsync(ct);
+        var snapshots = await new RuntimeSnapshotReader(db).LatestObservedByServerAsync(servers.Select(x => x.Id).ToArray(), ct);
 
         var newestServers = servers.GroupBy(x => x.AppId, StringComparer.Ordinal)
             .ToDictionary(x => x.Key, x => x.OrderByDescending(s => s.LastSeenAt ?? s.CreatedAt).First(), StringComparer.Ordinal);
