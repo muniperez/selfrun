@@ -48,8 +48,7 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
                     var (response, sample) = await IngestAsync(options, seed.Token, records, samples);
                     CheckResponse(response, accepted, rejected, caddy, api);
                     Assert.Equal(1, sample.PruneCalls);
-                    // The first ingest also stamps the runtime token's coalesced LastUsedAt.
-                    Assert.InRange(sample.Commands, 1, run == 0 && name == "fresh" ? 9 : 8);
+                    Assert.InRange(sample.Commands, 1, 8);
                     if (run > 0)
                     {
                         output.WriteLine(FormattableString.Invariant(
@@ -379,7 +378,9 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
         public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (_current.Value is { } sample) sample.Commands++;
+            // The runtime token's coalesced LastUsedAt write depends on wall-clock spacing between calls.
+            if (_current.Value is { } sample && !command.CommandText.StartsWith("UPDATE runtime_tokens", StringComparison.Ordinal))
+                sample.Commands++;
             if (BeforePrune is not null && command.CommandText.StartsWith("DELETE FROM runtime_log_records", StringComparison.Ordinal) &&
                 command.CommandText.Contains("observed_at <", StringComparison.Ordinal))
                 await BeforePrune(cancellationToken);
