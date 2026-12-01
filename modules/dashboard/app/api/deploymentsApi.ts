@@ -40,19 +40,23 @@ export function refreshDeployment(ref: DeploymentRef) {
 }
 
 type DeploymentRead = { since?: string; afterId?: string };
+type DeploymentLogRead = DeploymentRead & { runtimeSince?: string; includeRuntimeFlag?: boolean };
+export type DeploymentLogRow = DeploymentLogResponse & { runtime?: boolean };
 
-function detailReadPath(ref: DeploymentRef, suffix: string, query: DeploymentRead & { runtimeSince?: string }) {
+function detailReadPath(ref: DeploymentRef, suffix: string, query: DeploymentLogRead) {
   const search = new URLSearchParams();
   if (query.since) search.set("since", query.since);
   if (query.afterId) search.set("afterId", query.afterId);
   if (query.runtimeSince) search.set("runtimeSince", query.runtimeSince);
-  return deploymentPath(ref, suffix) + (search.size ? `&${search}` : "");
+  if (query.includeRuntimeFlag) search.set("includeRuntimeFlag", "true");
+  const encoded = search.toString();
+  return deploymentPath(ref, suffix) + (encoded ? `&${encoded}` : "");
 }
 
 export function listDeploymentEvents(ref: DeploymentRef, signal?: AbortSignal, query: DeploymentRead = {}) {
   return apiRequest<DeploymentEventResponse[]>(detailReadPath(ref, "/events", query), { signal });
 }
 
-export function listDeploymentLogs(ref: DeploymentRef, signal?: AbortSignal, query: DeploymentRead & { runtimeSince?: string } = {}) {
-  return apiRequest<(DeploymentLogResponse & { runtime?: boolean })[]>(detailReadPath(ref, "/logs", query), { signal });
+export function listDeploymentLogs(ref: DeploymentRef, signal?: AbortSignal, query: DeploymentLogRead = {}) {
+  return apiRequest<DeploymentLogRow[]>(detailReadPath(ref, "/logs", query), { signal });
 }

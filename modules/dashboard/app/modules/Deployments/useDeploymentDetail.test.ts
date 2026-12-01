@@ -219,12 +219,12 @@ it("merges inclusive polls with independent positions and drains once after term
   let resolveStatus!: (value: DeploymentResponse) => void;
   vi.mocked(getDeployment).mockImplementationOnce(() => new Promise((resolve) => { resolveStatus = resolve; }));
   vi.mocked(listDeploymentEvents).mockResolvedValueOnce([event, { ...event, id: "event-terminal" }]);
-  vi.mocked(listDeploymentLogs).mockResolvedValueOnce([log, { ...log, id: "log-terminal", createdAt: runtimeAt }]);
+  vi.mocked(listDeploymentLogs).mockResolvedValueOnce([log, late, { ...log, id: "log-terminal", createdAt: runtimeAt }, runtime]);
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(listDeploymentLogs).toHaveBeenCalledTimes(2);
   await act(async () => resolveStatus({ ...deployment, status: "succeeded" }));
   expect(listDeploymentEvents).toHaveBeenLastCalledWith(ref, expect.any(AbortSignal));
-  expect(listDeploymentLogs).toHaveBeenLastCalledWith(ref, expect.any(AbortSignal));
+  expect(listDeploymentLogs).toHaveBeenLastCalledWith(ref, expect.any(AbortSignal), { includeRuntimeFlag: true });
   expect(result.current.snapshot?.events.map((row) => row.id)).toEqual(["event-late", "event-terminal", "event-z"]);
   expect(result.current.snapshot?.logs.map((row) => row.id)).toEqual(["log-A", "log-z", "runtime-late", "log-terminal", "runtime"]);
   await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
@@ -243,6 +243,58 @@ it("walks capped same-timestamp pages without replaying runtime on continuation"
   expect(listDeploymentLogs).toHaveBeenLastCalledWith(ref, expect.any(AbortSignal), {
     since: at, afterId: "log-0999", runtimeSince: undefined,
   });
+});
+
+function fixtureLogs(prefix: string, from: number, through: number, runtime: boolean) {
+  return Array.from({ length: through - from }, (_, index) => ({
+    id: `${prefix}-${String(from + index).padStart(4, "0")}`,
+    source: runtime ? "service:web" : "build",
+    content: prefix,
+    createdAt: "2026-11-10T12:00:00Z",
+    runtime,
+  }));
+}
+
+it("replaces a possibly gapped runtime tail when a poll hits the server cap", async () => {
+  vi.useFakeTimers();
+  const old = { ...fixtureLogs("old", 0, 1, true)[0], createdAt: "2026-11-10T12:00:01Z" };
+  const build = fixtureLogs("build", 0, 1, false)[0];
+  const fresh = fixtureLogs("fresh", 0, 2000, true);
+  vi.mocked(listDeploymentLogs).mockResolvedValueOnce([build, old]).mockResolvedValueOnce(fresh);
+  const { result } = renderHook(() => useDeploymentDetail(ref));
+  await act(async () => {});
+  expect(result.current.snapshot?.logs).toEqual([build, old]);
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(result.current.snapshot?.logs).toEqual([build, ...fresh.slice(-500)]);
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(listDeploymentLogs).toHaveBeenLastCalledWith(ref, expect.any(AbortSignal), {
+    since: build.createdAt, runtimeSince: fresh[0].createdAt,
+  });
+});
+
+it("keeps the newest 500 replayed runtime rows independently of deployment history and replaces them on drain", async () => {
+  vi.useFakeTimers();
+  const build = fixtureLogs("build", 0, 600, false);
+  const runtime = fixtureLogs("runtime", 0, 600, true);
+  const drain = fixtureLogs("terminal", 0, 500, true);
+  const events = build.map((row) => ({ id: row.id, level: "info" as const, message: row.content, createdAt: row.createdAt }));
+  vi.mocked(listDeploymentEvents).mockResolvedValueOnce(events);
+  vi.mocked(listDeploymentLogs).mockResolvedValueOnce([...build, ...runtime.slice(0, 300)])
+    .mockResolvedValueOnce(runtime.slice(250))
+    .mockResolvedValueOnce([build[0], ...drain]);
+  const { result } = renderHook(() => useDeploymentDetail(ref));
+  await act(async () => {});
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(result.current.snapshot?.logs).toEqual([...build, ...runtime.slice(-500)]);
+  expect(result.current.snapshot?.events).toEqual(events);
+
+  vi.mocked(getDeployment).mockResolvedValue({ ...deployment, status: "succeeded" });
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(result.current.snapshot?.logs).toEqual([...build, ...drain]);
+  expect(result.current.snapshot?.events).toEqual(events);
 });
 
 it("pauses while hidden and resumes without overlapping pending detail requests", async () => {

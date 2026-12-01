@@ -84,8 +84,11 @@ streams separately. A log continuation with `afterId` and no `runtimeSince`
 returns only the deployment stream. `limit` can lower each incremental cap.
 
 Without either timestamp the response is an array with the original fields and
-the full deployment event or build log history. The dashboard makes one full
-read after seeing a terminal status to catch final rows.
+the full deployment event or build log history. Logs can opt into the `runtime`
+boolean on a full read with `includeRuntimeFlag=true`. The dashboard keeps the
+newest 500 runtime rows separately from deployment history, replaces that tail
+when the incremental runtime cap is hit, and refreshes it with one full read
+after seeing a terminal status.
 
 ## Runtime log ingestion
 

@@ -6,10 +6,11 @@ import {
   listDeploymentEvents,
   listDeploymentLogs,
   refreshDeployment,
+  type DeploymentLogRow,
   type DeploymentRef,
 } from "@/api/deploymentsApi";
 import { usePolling, waitForPollingBatch } from "@/core/hooks/usePolling";
-import type { DeploymentEventResponse, DeploymentLogResponse, DeploymentResponse } from "@/models/controlPlane";
+import type { DeploymentEventResponse, DeploymentResponse } from "@/models/controlPlane";
 import { isActiveDeployment } from "./deploymentDetailPresentation";
 import { deploymentKey } from "./deploymentRoutes";
 
@@ -19,13 +20,15 @@ type Positions = { events?: string; logs?: string; runtime?: string };
 type Snapshot = {
   deployment: DeploymentResponse;
   events: DeploymentEventResponse[];
-  logs: DeploymentLogResponse[];
+  logs: DeploymentLogRow[];
   observedAt: number;
   positions: Positions;
 };
 
 const start = "0001-01-01T00:00:00Z";
 const pageSize = 1000;
+const runtimeReadLimit = 2000;
+const runtimeTailSize = 500;
 
 function compareTime(a: string, b: string) {
   if (a === b) return 0;
@@ -80,18 +83,25 @@ async function readDetail(ref: DeploymentRef, signal: AbortSignal, previous?: Sn
         runtimeSince: cursor.afterId ? undefined : positions.runtime ?? start,
       }), { since: positions.logs ?? start }, signal, (log) => !log.runtime),
     ] as const
-    : [listDeploymentEvents(ref, signal), listDeploymentLogs(ref, signal)] as const);
+    : [listDeploymentEvents(ref, signal), listDeploymentLogs(ref, signal, { includeRuntimeFlag: true })] as const);
+
+  const deploymentRows = logs.filter((log) => !log.runtime);
+  const runtimeRows = logs.filter((log) => log.runtime);
+  const held = previous?.logs ?? [];
+  // A full slice may have skipped rows. Like the terminal read, it replaces the previous runtime tail.
+  const replaysTail = active && runtimeRows.length < runtimeReadLimit;
+  const runtimeTail = merge(replaysTail ? held.filter((log) => log.runtime) : [], runtimeRows).slice(-runtimeTailSize);
 
   return {
     deployment,
     events: merge(previous?.events ?? [], events),
-    logs: merge(previous?.logs ?? [], logs),
+    logs: merge(merge(held.filter((log) => !log.runtime), deploymentRows), runtimeTail),
     observedAt: Date.now(),
     positions: active ? {
       events: latest(events, positions.events),
-      logs: latest(logs.filter((log) => !log.runtime), positions.logs),
-      runtime: latest(logs.filter((log) => log.runtime), positions.runtime),
-    } : positions,
+      logs: latest(deploymentRows, positions.logs),
+      runtime: latest(runtimeTail, replaysTail ? positions.runtime : undefined),
+    } : { ...positions, runtime: latest(runtimeTail) },
   };
 }
 

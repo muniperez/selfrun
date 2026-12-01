@@ -65,6 +65,11 @@ public sealed class DeploymentDetailReadTests(ITestOutputHelper output)
             Assert.False(full[0].TryGetProperty("runtime", out _));
             Assert.Equal("runtime-1510", Id(full[1005]));
             Assert.Equal("log-4999", Id(full[5499]));
+
+            var drain = Body(await controller.GetDeploymentLogs(
+                deployment.Number, "org", db, auth, default, includeRuntimeFlag: true));
+            Assert.Equal(full.EnumerateArray().Select(Id), drain.EnumerateArray().Select(Id));
+            Assert.Equal(500, drain.EnumerateArray().Count(x => x.GetProperty("runtime").GetBoolean()));
             Assert.Empty(db.ChangeTracker.Entries());
 
             // Compare response bytes for a settled, 5k-line deploy stream (runtime volume is fixture dependent).

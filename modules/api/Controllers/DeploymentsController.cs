@@ -595,7 +595,7 @@ public sealed class DeploymentsController : ControllerBase
 
     [HttpGet("{deploymentNumber}/logs")]
     public async Task<IResult> GetDeploymentLogs([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken,
-        [FromQuery] DateTimeOffset? since = null, [FromQuery] DateTimeOffset? runtimeSince = null, [FromQuery] int? limit = null, [FromQuery] string? afterId = null)
+        [FromQuery] DateTimeOffset? since = null, [FromQuery] DateTimeOffset? runtimeSince = null, [FromQuery] int? limit = null, [FromQuery] string? afterId = null, [FromQuery] bool includeRuntimeFlag = false)
     {
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments.AsNoTracking(),
             organizationId, deploymentNumber, OrganizationAction.ReadDeployments, cancellationToken);
@@ -620,7 +620,7 @@ public sealed class DeploymentsController : ControllerBase
             .OrderBy(x => x.Log.CreatedAt)
             .ThenBy(x => x.Log.Id, StringComparer.Ordinal);
 
-        return incremental
+        return incremental || includeRuntimeFlag
             ? Results.Ok(logs.Select(x => new { x.Log.Id, x.Log.Source, x.Log.Content, x.Log.CreatedAt, x.Runtime }))
             : Results.Ok(logs.Select(x => x.Log));
     }
