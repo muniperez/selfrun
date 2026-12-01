@@ -2,8 +2,12 @@
 """Docker-free regressions for packaged smoke readiness and build diagnostics."""
 from contextlib import redirect_stdout
 import io
+import os
+from pathlib import Path
+import shlex
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -47,6 +51,64 @@ class BuildDiagnosticsTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 100, stdout="", stderr="APT failed")
         with patch.object(component.subprocess, "run", return_value=result):
             self.assertIs(component.compose("build", "api", check=False), result)
+
+
+class RuntimeArchiveTests(unittest.TestCase):
+    def run_runtime_layer(self, architecture, update_exit=0):
+        source = (
+            "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n"
+            "Suites: noble noble-updates noble-backports\nComponents: main universe\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
+            "Types: deb\nURIs: http://security.ubuntu.com/ubuntu\n"
+            "Suites: noble-security\nComponents: main universe\n"
+            "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+        if architecture == "arm64":
+            source = source.replace("archive.ubuntu.com/ubuntu", "ports.ubuntu.com/ubuntu-ports")
+            source = source.replace("security.ubuntu.com/ubuntu", "ports.ubuntu.com/ubuntu-ports")
+        dockerfile = (component.ROOT / "modules/api/Dockerfile").read_text()
+        command = dockerfile.split(" AS runtime\n", 1)[1].split("RUN ", 1)[1].split("\n\n", 1)[0]
+        command = command.replace("\\\n", " ")
+        with tempfile.TemporaryDirectory(dir=component.ARTIFACTS) as directory:
+            root = Path(directory)
+            sources = root / "ubuntu.sources"
+            sources.write_text(source)
+            log = root / "apt.log"
+            for name, body in {
+                "dpkg": 'printf "%s\\n" "$TEST_ARCH"\n',
+                "apt-get": ('printf "%s\\n" "$*" >> "$TEST_APT_LOG"\n'
+                            'case "$*" in *update) exit "$TEST_UPDATE_EXIT";; esac\n'),
+                "rm": "exit 0\n",
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\n" + body)
+                tool.chmod(0o755)
+            command = command.replace("/etc/apt/sources.list.d/ubuntu.sources", shlex.quote(str(sources)))
+            if sys.platform == "darwin":
+                command = command.replace("sed -i ", "sed -i '' ")
+            result = subprocess.run(
+                ["/bin/sh", "-c", command], text=True, capture_output=True,
+                env={"PATH": str(root) + os.pathsep + os.defpath, "TEST_ARCH": architecture,
+                     "TEST_APT_LOG": str(log), "TEST_UPDATE_EXIT": str(update_exit)})
+            return result, source, sources.read_text(), log.read_text() if log.exists() else ""
+
+    def test_amd64_uses_signed_ubuntu_mirror_without_changing_suites(self):
+        result, original, sources, apt = self.run_runtime_layer("amd64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = original.replace("http://archive.ubuntu.com/ubuntu", "https://azure.archive.ubuntu.com/ubuntu")
+        expected = expected.replace("http://security.ubuntu.com/ubuntu", "https://azure.archive.ubuntu.com/ubuntu")
+        self.assertEqual(sources, expected)
+        self.assertIn("install -y --no-install-recommends libgssapi-krb5-2 curl", apt)
+
+    def test_arm64_retains_official_ports_sources(self):
+        result, original, sources, _ = self.run_runtime_layer("arm64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sources, original)
+
+    def test_failed_strict_update_prevents_package_installation(self):
+        result, _, _, apt = self.run_runtime_layer("amd64", update_exit=100)
+        self.assertEqual(result.returncode, 100)
+        self.assertIn("APT::Update::Error-Mode=any", apt)
+        self.assertNotIn("install", apt)
 
 
 class ComponentReadinessTests(unittest.TestCase):
