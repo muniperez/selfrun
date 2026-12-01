@@ -27,8 +27,24 @@ from hetzner import ApiError, HetznerSimulator
 from harness.components import RunContext
 from harness.runs import RunError
 
-TEST_CA_PEM = (b"-----BEGIN CERTIFICATE-----\n" + b"\n".join([b"A" * 64] * 4)
-               + b"\n-----END CERTIFICATE-----\n")
+# Synthetic self-signed public certificate (CN "Selfrun VPS simulator synthetic test root");
+# its private key was discarded at generation and is not needed.
+TEST_CA_PEM = b"""\
+-----BEGIN CERTIFICATE-----
+MIIBvTCCAWOgAwIBAgIUN20tSvoljsTox3HJglQCTeEAf5QwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpU2VsZnJ1biBWUFMgc2ltdWxhdG9yIHN5bnRoZXRpYyB0ZXN0
+IHJvb3QwHhcNMjYxMjAxMTk0MTQ0WhcNMzYxMTI4MTk0MTQ0WjA0MTIwMAYDVQQD
+DClTZWxmcnVuIFZQUyBzaW11bGF0b3Igc3ludGhldGljIHRlc3Qgcm9vdDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABCF1TOuF2UGsM8kPI63xAAZICuw1FjMV12qv
+D8EcdzPqHrTPJXR2oQpcXJwUxrWfFM7xFpgy39TsEDSQU9WltPujUzBRMB0GA1Ud
+DgQWBBRcPSvVaNOgEzoX90nncXlo8Whu9TAfBgNVHSMEGDAWgBRcPSvVaNOgEzoX
+90nncXlo8Whu9TAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIEqh
+JWdPtYK5mm5E/V1cG//B0v1UPuOMsBKPIAX6H6AJAiEAogLioO3gPpIPZidsEzAo
+x48jSuVxwbkbQHL1vbBuigg=
+-----END CERTIFICATE-----
+"""
+MALFORMED_CA_PEM = (b"-----BEGIN CERTIFICATE-----\n" + b"\n".join([b"A" * 64] * 4)
+                    + b"\n-----END CERTIFICATE-----\n")
 
 
 def public_key(byte):
@@ -279,7 +295,8 @@ class LimaDriverTests(unittest.TestCase):
         first = run.create("before", ssh_public_keys=[public_key(9)])
         self.assertFalse((run.home / ".s" / first["id"] / "test-ca.pem").exists())
         run.delete(first["id"])
-        for bad in (b"not a cert", "text", TEST_CA_PEM + TEST_CA_PEM, TEST_CA_PEM.replace(b"AAAA", b"A'A;")):
+        for bad in (b"not a cert", "text", TEST_CA_PEM + TEST_CA_PEM, TEST_CA_PEM.replace(b"MIIB", b"M'I;"),
+                    MALFORMED_CA_PEM, TEST_CA_PEM.replace(b"MIIBvTCC", b"MIIBvTCD")):
             with self.subTest(bad=bad[:12]), self.assertRaises(lima_seed.SeedError):
                 run.set_test_ca(bad)
         self.assertIsNone(run.test_ca)

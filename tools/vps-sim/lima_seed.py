@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 import time
 from email.mime.multipart import MIMEMultipart
@@ -33,6 +34,15 @@ _TEST_CA_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]{64,12
 def test_ca_pem(value):
     """Validate one PEM certificate for the run's test issuing root; anything else is refused."""
     if not isinstance(value, bytes) or not _TEST_CA_PEM.fullmatch(value):
+        raise SeedError("Invalid test CA certificate")
+    # update-ca-certificates silently skips unparseable files; refuse them here instead.
+    # A fresh client context loads no system roots, so only this certificate is parsed.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        context.load_verify_locations(cadata=value.decode("ascii"))
+    except (ssl.SSLError, ValueError) as exc:
+        raise SeedError("Invalid test CA certificate") from exc
+    if context.cert_store_stats()["x509"] != 1:
         raise SeedError("Invalid test CA certificate")
     return value if value.endswith(b"\n") else value + b"\n"
 
