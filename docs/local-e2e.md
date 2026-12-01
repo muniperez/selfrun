@@ -5,8 +5,9 @@ Selfrun changes are checked in three tiers. The local end-to-end tier
 It uses an emulated Hetzner API and disposable local Ubuntu VMs, so it needs no
 provider account. It is still in development under
 [#467](https://github.com/muniperez/selfrun/issues/467). Experimental product
-scenarios are implemented but have not yet passed end to end; local-e2e is
-not a required check. A local-e2e pass is never provider qualification.
+scenarios are implemented but their reliability is not established;
+local-e2e is not a required check. A local-e2e pass is never provider
+qualification.
 
 ## Choose a tier
 
@@ -21,19 +22,22 @@ not a required check. A local-e2e pass is never provider qualification.
 | Scenario | Status |
 | --- | --- |
 | Fresh VM lifecycle: raw cloud-init user data, first boot, reboot, stop/start, authenticated SSH, run isolation and cleanup | Available as an opt-in smoke ([LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup)). |
-| Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Application-proxy test ACME is implemented experimentally, but application certificates have not passed the full scenario. |
-| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); no complete live pass. |
-| Rollback, migration, upgrade, backup and restore | Pending, [#474](https://github.com/muniperez/selfrun/issues/474). The local-source maintenance path from [#483](https://github.com/muniperez/selfrun/issues/483) has not been run on a VM. |
+| Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Experimental application-proxy test ACME passed as part of one combined run below. |
+| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed once within a combined `sleep-wake` run, not yet established as reliable. |
+| Redeploy and rollback | Experimental optional `redeploy-rollback` and `sleep-wake-lifecycle` scenarios are implemented but not live-validated ([#536](https://github.com/muniperez/selfrun/issues/536)). |
+| Migration, upgrade, backup and restore | Pending live validation. Local-source maintenance overlay support passed offline tests ([#542](https://github.com/muniperez/selfrun/issues/542)); backup and restore remain unverified ([#540](https://github.com/muniperez/selfrun/issues/540)). |
 | Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); no complete live pass. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
 
-Live Mac run `d6c906` at revision `78953c9` passed seed installation,
-control-plane health and owner setup. The app guest verified HTTPS to the API
-and app with normal TLS, and the runtime agent registered, confirming the
-guest issuing-root trust path. Deployment then failed worker health
-verification with `PartialChain`: the worker container lacked the issuing
-root. Neither complete seed/deploy nor product sleep/wake has passed live;
-persistence and sleep/wake steps were not reached. See
-[#474](https://github.com/muniperez/selfrun/issues/474) for sanitized evidence.
+Live Mac run `3d6331` at revision `6e029318564799228ef54414b0a45a711e6d685f`
+passed all seed/deploy steps once within `sleep-wake`, including app health and
+data checks over normally verified TLS. Sleep policy and sleep passed, with a
+snapshot and retained unassigned IP. Wake stalled after a restored VM's SSH
+identity mismatch ([#544](https://github.com/muniperez/selfrun/issues/544));
+post-wake persistence was not reached. Run-owned resources were cleaned up.
+This single partial combined run does not establish reliability or qualify a
+provider; full sleep/wake has not passed live. See
+[#474](https://github.com/muniperez/selfrun/issues/474) and
+[#475](https://github.com/muniperez/selfrun/issues/475) for sanitized evidence.
 
 ### Live provider required
 
@@ -144,7 +148,8 @@ Full `up` starts a foreground runner and test DNS/ACME; it requires
 `--runner-cli` with a Linux ARM64 simulator-enabled CLI. `run seed-deploy`
 and `run sleep-wake` create their own runs and build or accept a runner CLI:
 see the [scenario instructions](../tools/vps-sim/scenarios/README.md).
-These are experimental, resource-intensive VM runs, not established passes.
+These are experimental, resource-intensive VM runs, not established reliable
+checks.
 `run smoke` (which requires `--run-id`), `shell` and `proxy` remain
 unimplemented and exit 3 when their prerequisites are present.
 

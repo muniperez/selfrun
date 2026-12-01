@@ -66,8 +66,9 @@ console through real HTTP-01 validation.
 The simulator-only worker path configures the test ACME directory and its
 directory CA in app-server cloud-init; the deployment script preserves the
 test Caddy global options. This is separate from the control-plane bundle.
-Live run `d6c906` verified HTTPS to the app from the app guest with normal
-TLS, but the complete product scenario did not pass. See
+Live run `3d6331` at `6e02931` passed the seed/deploy steps, including app
+health and data checks over normal TLS, but the combined sleep/wake scenario
+did not pass. See
 [local-e2e status](../../../docs/local-e2e.md#local-e2e-scenarios).
 
 ## Harness seam on the Lima network
@@ -133,9 +134,9 @@ the link.
 Guest system trust for the issuing root is not handled by this seam. The
 scenario's `test-ca-trust` step installs it on `r` and the seed target and,
 through `LimaRun.set_test_ca`, configures provider VMs created afterwards.
-Live run `d6c906` at `78953c9` confirmed this later-guest trust path and
-runtime-agent registration. Worker health verification subsequently failed
-with `PartialChain` because the worker container lacked the issuing root.
+Live run `3d6331` at `6e02931` passed worker health verification with the
+experimental worker-container issuing-root trust fixture. The combined
+sleep/wake scenario did not pass.
 
 ## Not verified here
 
