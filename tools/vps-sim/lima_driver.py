@@ -1104,8 +1104,17 @@ class LimaRun:
         finally:
             self._transient.pop(instance, None)
 
+    # A VM left in one of these phases may still be running guest work (e.g. user-data after
+    # an unreported final host key); only internal cleanup of a definite failure may remove it.
+    GUEST_ACTIVE_PHASES = ("starting", "powering", "stopping")
+
+    def _refuse_guest_active(self, instance):
+        if self._state(instance)[1].get("phase") in self.GUEST_ACTIVE_PHASES:
+            raise CleanupRequired("The instance has an unresolved boot or power outcome; reconcile it first")
+
     def delete(self, instance):
         with self._locked():
+            self._refuse_guest_active(instance)
             self._delete(instance)
 
     def restart_for_validation(self, instance):
@@ -1135,6 +1144,8 @@ class LimaRun:
             names = {item.get("name") for item in inventory}
             if not names.issubset(owned) or not self._instance_entries().issubset(owned):
                 raise OwnershipError("Foreign instances found; refusing run cleanup")
+            for instance in sorted(owned):
+                self._refuse_guest_active(instance)
             for instance in sorted(owned):
                 self._delete(instance, allow_missing=True)
             if self._inventory() or self._instance_entries():
@@ -1289,6 +1300,7 @@ class LimaVmDriver:
                     if match is None:
                         return
                     instance, _, _ = match
+                    self.run._refuse_guest_active(instance)
                     self.run._delete(instance, allow_missing=True)
             except Exception as exc:
                 raise vm_contract.DriverError("delete_failed", outcome_unknown=True) from exc

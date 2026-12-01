@@ -472,6 +472,11 @@ class LimaDriverTests(unittest.TestCase):
                 self.assertEqual("starting", json.loads((state / "instance.json").read_text())["phase"])
                 self.assertTrue((run.home / state.name).is_dir())
                 self.runner.fail = None
+                with self.assertRaises(driver.CleanupRequired):
+                    run.delete(state.name)
+                with self.assertRaises(driver.CleanupRequired):
+                    run.close()
+                self.reconcile_safely(run, adapter, 8)
                 adapter.delete(8)
                 run.close()
 
@@ -930,9 +935,7 @@ class LimaDriverTests(unittest.TestCase):
         self.assertTrue(error.exception.outcome_unknown)
         self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
         self.runner.fail = None
-        with self.assertRaises(vm_contract.DriverError):
-            adapter.delete(4)
-        (run.home / ".operation.json").unlink()
+        self.reconcile_safely(run, adapter, 4)
         adapter.delete(4)
         run.close()
 
@@ -961,6 +964,20 @@ class LimaDriverTests(unittest.TestCase):
         adapter.delete(4)
         run.close()
 
+    def reconcile_safely(self, run, adapter, server_id):
+        """Model an operator who verified the guest settled; only then may cleanup proceed."""
+        with self.assertRaises(vm_contract.DriverError) as refused:
+            adapter.delete(server_id)
+        self.assertTrue(refused.exception.outcome_unknown)
+        self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
+        marker = run.home / ".operation.json"
+        if marker.exists():
+            marker.unlink()
+        for state in (run.home / ".s").iterdir():
+            meta = json.loads((state / "instance.json").read_text())
+            meta["phase"] = "running"
+            (state / "instance.json").write_text(json.dumps(meta))
+
     def _powered_server(self):
         run = self.new()
         adapter = driver.LimaVmDriver(run)
@@ -988,8 +1005,8 @@ class LimaDriverTests(unittest.TestCase):
                 self.runner.fail = None
                 with self.assertRaises(vm_contract.DriverError):
                     adapter.power(4, "poweron")
-                # Model a manual reconciliation before scoped cleanup.
-                (run.home / ".operation.json").unlink()
+                self.runner.calls.clear()
+                self.reconcile_safely(run, adapter, 4)
                 adapter.delete(4)
                 run.close()
 
@@ -1007,10 +1024,38 @@ class LimaDriverTests(unittest.TestCase):
                 self.assertTrue(error.exception.outcome_unknown)
                 self.assertEqual("powering", self._phase(state))
                 self.assertFalse((run.home / ".operation.json").exists())
-                self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
                 self.runner.fail = None
+                self.reconcile_safely(run, adapter, 4)
                 adapter.delete(4)
                 run.close()
+
+    def test_emulator_delete_cannot_remove_a_vm_with_an_unresolved_final_report(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        simulator = HetznerSimulator(adapter, create_runner=lambda job: job())
+        create = {"name": "waking", "location": "fsn1", "server_type": "cax11", "image": 1002}
+        settled = simulator.create_server(dict(create, name="settled"))["server"]["id"]
+        self.runner.fail = "no-final"
+        with mock.patch.object(driver, "FINAL_ENROLLMENT_TIMEOUT", 0.2):
+            waking = simulator.create_server(dict(create))["server"]["id"]
+            action = simulator.server_action(settled, "reboot", None)["action"]
+        self.runner.fail = None
+        self.assertEqual("error", simulator.get_action(action["id"])["action"]["status"])
+        self.runner.calls.clear()
+        for server_id in (waking, settled):
+            with self.assertRaises(ApiError) as refused:
+                simulator.delete_server(server_id)
+            self.assertEqual(503, refused.exception.status)
+            self.assertIsNotNone(adapter.inspect(server_id))
+        self.assertFalse(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
+        phases = sorted(json.loads((state / "instance.json").read_text())["phase"]
+                        for state in (run.home / ".s").iterdir())
+        self.assertEqual(["powering", "starting"], phases)
+        self.reconcile_safely(run, adapter, waking)
+        for server_id in (waking, settled):
+            simulator.delete_server(server_id)
+            self.assertIsNone(adapter.inspect(server_id))
+        run.close()
 
     def test_definite_power_outcomes_restore_the_settled_phase(self):
         run, adapter, state = self._powered_server()
@@ -1138,6 +1183,7 @@ class LimaDriverTests(unittest.TestCase):
             adapter.create(request)
         self.assertTrue(error.exception.outcome_unknown)
         self.assertEqual(1, len(list((run.home / ".s").iterdir())))
+        self.reconcile_safely(run, adapter, 8)
         adapter.delete(8)
         run.close()
 
