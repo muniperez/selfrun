@@ -204,8 +204,26 @@ public HTTPS and browser setup remain separate handoffs. Preserve the same
 source archive/hash, user key and target across retries; build failures never
 authorize replacement VPS creation. Protected build logs are under the uploaded
 source's `.local/artifacts/local-seed/`. Local assets are not compatible with
-the signed-release maintenance entrypoint; migration to a published release
-needs a separately designed and qualified transition, not reinstall/adoption.
+the signed-release maintenance entrypoint, which refuses local-source
+installations, manifests and backups; migration to a published release needs a
+separately designed and qualified transition, not reinstall/adoption.
+
+Coordinated maintenance of a local-source installation uses the explicit,
+on-host `local_source.py maintenance <operation>` path as root. It runs the
+selected source's own installer and maintenance logic with the same lock,
+inventory, identity, fencing/drain, backup-verification and rollback checks.
+Run the runner extracted from the reviewed archive. Before running it, verify
+the archive with `sha256sum --check` against the hash you reviewed. Pass that
+hash as `--sha256`. The archive must be at
+`<operation>/assets/<sha256>/source.tar.gz` beside the protected configuration.
+Assets are rebuilt from the pinned source and image IDs and must be
+byte-identical. Except for `upgrade` and `restore`, the reviewed source must
+equal the installed one. `upgrade` also needs `--previous-source-sha256`,
+restating the installed reviewed hash. It requires a strictly newer
+`X.Y.Z-local.N` from a different archive and verifies the previous source's
+retained images before fencing. `restore` requires the exact source that
+created the backup. Scheduled units, `stop` and `remove` are unavailable.
+Neither path transitions between local-source and signed authority.
 
 An explicitly reviewed `--refresh-partial-source` on local `plan`/`apply` can
 repair source defects **only while phase is `prepared`, before any OpenBao

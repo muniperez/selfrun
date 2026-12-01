@@ -181,6 +181,18 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "before OpenBao"):
             local.refresh_partial(subject, dict(selected, sourceRevision="c" * 40), "b" * 64, installer)
 
+    def test_persisted_artifact_authority_binds_selected_manifest(self):
+        local = dict(self.manifest, artifactTrust="operator-pinned-local-source", sourceArchiveSha256="a" * 64)
+        (self.assets / "server-manifest.json").write_text(json.dumps(local))
+        self.args.command = "prepare"
+        self.subject().execute()
+        self.subject().load_state()
+        # A signed release or another reviewed source never adopts the installation.
+        for selected in (self.manifest, dict(local, sourceArchiveSha256="b" * 64)):
+            with self.subTest(selected=selected.get("sourceArchiveSha256")):
+                with self.assertRaisesRegex(installer.InstallError, "Persisted artifact authority mismatch"):
+                    self.subject().load_state(manifest=selected)
+
     def test_explicit_deferred_dns_initializes_but_does_not_claim_https_ready(self):
         self.host.dns_ready = False
         subject = self.subject()

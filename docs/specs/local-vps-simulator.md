@@ -83,6 +83,38 @@ provider or prove that a real provider implements the simulated behavior.
   reviewed source, approval, and resume identity. Ordinary local-source and
   signed installers still reject private addresses.
 
+### Local-source maintenance
+
+Issue [#483](https://github.com/muniperez/selfrun/issues/483) adds an explicit
+`local_source.py maintenance` path. It lets locally built candidates exercise
+the real coordinated backup, verify, restore, upgrade and rollback logic in
+`server_maintenance.py`. Its trust boundary is:
+
+- Signed and local-source artifacts carry distinct authority.
+  `artifactTrust` and `sourceArchiveSha256` appear only on local-source
+  manifests, bundles and installations. The stock installer, reached through
+  `install-server.sh`, refuses any installation, selected release or backup
+  that carries them. It cannot select local-source mode.
+- The installer binds persisted authority to the selected manifest. Upgrades
+  refuse cross-authority transitions and keep the previous authority for
+  rollback. Restores require the backup's exact source authority.
+- Every hash is operator-stated and is never read from an archive and trusted.
+  The candidate is extracted only after its SHA256 matches, from a root-owned
+  content-addressed path. An upgrade restates the installed hash, which must
+  match persisted state and the previous bundle. Assets are re-derived from
+  pinned source and image IDs.
+- Local-source versions use `X.Y.Z-local.N`. An upgrade requires a strictly
+  newer version from a different archive.
+
+Remaining gaps:
+
+- Signed releases published before this change lack the refusal.
+- The path has unit and fake-runtime coverage only; it has not been run on a VM.
+- CLI orchestration is not implemented.
+- Rollback guidance after a migration failure still describes a signed previous
+  release. The local-source equivalent is a restore with the previous reviewed
+  source.
+
 ## Test tiers
 
 Local end-to-end tests cover feasible seed, deploy, rollback, migration,

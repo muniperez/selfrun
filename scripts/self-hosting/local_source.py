@@ -404,6 +404,136 @@ def install(args):
     return 0 if result["state"] in shared.SUCCESS_STATES else 2
 
 
+# ------------------------------------------------------------------ local-source maintenance
+# Runs the reviewed source's own server_install/server_maintenance logic under the
+# operator-pinned local-source authority. It never reads or emits signed-release assets.
+
+LOCAL_MAINTENANCE = (
+    "status", "backup", "verify-backup", "remove-backup", "upgrade", "restore", "restore-confirm",
+    "transfer", "release", "backup-recovery", "verify-recovery", "rehearse-recovery",
+    "retention-plan", "remove-recovery")
+LOCAL_VERSION = r"\d+\.\d+\.\d+-local\.\d+"
+
+
+def _maintenance_source(archive, expected, operation_root):
+    require(re.fullmatch(r"[0-9a-f]{64}", expected or ""), "Review an explicit source SHA256.")
+    require(archive.is_absolute() and archive == archive.resolve()
+            and archive.parent == operation_root / "assets" / expected,
+            "Use the canonical content-addressed <operation>/assets/<sha256>/ reviewed source archive.")
+    for path in (archive, *archive.parents):
+        info = path.lstat()
+        require(not path.is_symlink() and info.st_uid == 0 and not info.st_mode & 0o022,
+                "Source inputs must have protected root-owned ancestors.")
+    metadata = extract_source(archive, expected, archive.parent / "source")
+    require(re.fullmatch(LOCAL_VERSION, metadata["serverVersion"]),
+            "Local-source maintenance requires an X.Y.Z-local.N source version.")
+    return metadata
+
+
+def _maintenance_previous(operation, installed, selected, previous, operation_root):
+    """Bind the installed and selected reviewed hashes; return upgrade's previous local assets."""
+    require(installed is None or installed.get("artifactTrust") == TRUST,
+            "Only a local-source installation uses this path.")
+    if operation != "upgrade":
+        require(previous is None, "--previous-source-sha256 is only for upgrade.")
+        require(operation == "restore" or installed is None or installed.get("sourceArchiveSha256") == selected,
+                "Run maintenance with the installed reviewed source; change it only through upgrade or restore.")
+        return None
+    # The installed hash is never taken on trust: the operator restates the reviewed value.
+    require(installed is not None and previous is not None
+            and re.fullmatch(r"[0-9a-f]{64}", previous)
+            and previous == installed.get("sourceArchiveSha256") and previous != selected,
+            "Upgrade requires --previous-source-sha256 equal to the installed reviewed source.")
+    return operation_root / "assets" / previous / "local-assets"
+
+
+def _local_maintenance_installer(shared, args, host, native, output):
+    class LocalMaintenanceInstaller(shared.Installer):
+        artifact_trust = TRUST
+
+        def load_state(self, manifest=None):
+            selected = self.manifest if manifest is None else manifest
+            require(selected.get("artifactTrust") == TRUST
+                    and re.fullmatch(r"[0-9a-f]{64}", selected.get("sourceArchiveSha256", "")),
+                    "Selected bundle is not an operator-pinned local-source artifact.")
+            super().load_state(manifest)
+            if self.state is not None:
+                require(self.state.get("artifactTrust") == TRUST
+                        and self.state.get("sourceArchiveSha256") == selected["sourceArchiveSha256"],
+                        "Installed artifact authority differs from the reviewed local source.")
+                # Rollback must find the installed source's exact images before anything is fenced.
+                verify_images(selected["images"], native, selected["sourceRevision"])
+
+        def pull_verified_images(self):
+            verify_images(self.manifest["images"], native, self.manifest["sourceRevision"])
+            for reference in self.manifest["dependencies"].values():
+                shared.run(["docker", "--config", str(output / "anonymous"), "pull", "--platform", native, reference])
+
+    return LocalMaintenanceInstaller(args, host)
+
+
+def maintain(args):
+    require(os.geteuid() == 0, "Dedicated-host maintenance requires root.")
+    require(args.maintenance_operation in LOCAL_MAINTENANCE,
+            "Not available for local-source maintenance.")
+    require(all(path.is_absolute() and path == path.resolve() for path in (args.config, args.recovery_dir)),
+            "Use canonical absolute configuration and recovery paths.")
+    operation_root = args.config.parent
+    metadata = _maintenance_source(args.source_archive, args.sha256, operation_root)
+    require(args.tag == "server-v" + metadata["serverVersion"], "Selected version differs from local source.")
+    source = args.source_archive.parent / "source"
+    shared = module("local_server_install", source / "packaging/server/bundle/server_install.py")
+    release = module("local_release", source / "scripts/server-release/release.py")
+    native = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(platform.machine())
+    require(native is not None, "Unsupported build host.")
+    output = source / ".local/artifacts/local-seed"
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = Path("/opt/selfrun")
+    operation = args.maintenance_operation
+    forwarded = {key: getattr(args, key) for key in (
+        "config", "recovery_dir", "public_address", "backup_dir", "archive", "recipients_file", "identity_file",
+        "output_dir", "keep", "confirm_backup_id", "at", "drain_timeout", "confirm_replace_live",
+        "confirm_operation_id", "keep_fenced")}
+    shared_args = argparse.Namespace(
+        command="maintenance", maintenance_operation=operation, tag=args.tag, root=root,
+        assets_dir=args.source_archive.parent / "local-assets", previous_assets_dir=None,
+        token_output_name=None, **forwarded)
+    host = _local_host(shared)
+    with shared.installation_lock(root):
+        installed = None
+        if root.exists():
+            shared.protected(root / "installation.json")
+            installed = read_json(root / "installation.json")
+        shared_args.previous_assets_dir = _maintenance_previous(
+            operation, installed, args.sha256, args.previous_source_sha256, operation_root)
+        anonymous = output / "anonymous"
+        anonymous.mkdir(mode=0o700, exist_ok=True)
+        require(not any(anonymous.iterdir()), "Anonymous Docker configuration must remain empty.")
+        if operation in shared.RELEASE_SCOPED_MAINTENANCE:
+            build_swap(operation_root, shared)
+            images = build_images(source, output, metadata, native, release)
+        else:
+            require((output / "images.json").exists(), "Installed source images are missing; never rebuild them here.")
+            images = read_json(output / "images.json")
+            verify_images(images, native, metadata["sourceRevision"])
+        # Re-derived from the pinned source and image IDs; existing assets must be byte-identical.
+        manifest = package_native(source, shared_args.assets_dir, metadata, images, args.sha256, native, release)
+        installer = _local_maintenance_installer(shared, shared_args, host, native, output)
+        require(installer.manifest["bundle"] == manifest["bundle"]
+                and installer.manifest["sourceArchiveSha256"] == args.sha256,
+                "Local assets differ from the reviewed source.")
+        try:
+            result = installer.execute()
+        except (shared.InstallError, OSError, ValueError, KeyError, TypeError, tarfile.TarError,
+                subprocess.TimeoutExpired) as error:
+            if installer.state:
+                installer.save(lastFailure="Maintenance failed; preserve state and inspect protected diagnostics.")
+            detail = str(error) if isinstance(error, (shared.InstallError, ValueError)) else "Invalid protected input."
+            raise shared.InstallError(f"Failed: {detail} Original operation, volumes and credentials retained.") from error
+    print(json.dumps({**result, "artifactTrust": TRUST, "sourceArchiveSha256": args.sha256}, sort_keys=True))
+    return 0 if result["state"] in shared.SUCCESS_STATES else 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -419,11 +549,31 @@ def main():
     deploy.add_argument("--recovery-dir", type=Path, required=True)
     deploy.add_argument("--public-address", action="append", required=True)
     deploy.add_argument("--previous-source-sha256")
+    maintenance = commands.add_parser("maintenance", description="Coordinated maintenance of a local-source installation.")
+    maintenance.add_argument("maintenance_operation", choices=LOCAL_MAINTENANCE)
+    maintenance.add_argument("--source-archive", type=Path, required=True)
+    maintenance.add_argument("--sha256", required=True)
+    maintenance.add_argument("--tag", required=True)
+    maintenance.add_argument("--config", type=Path, required=True)
+    maintenance.add_argument("--recovery-dir", type=Path, required=True)
+    maintenance.add_argument("--public-address", action="append", required=True)
+    maintenance.add_argument("--previous-source-sha256")
+    for name in ("--backup-dir", "--archive", "--recipients-file", "--identity-file", "--output-dir"):
+        maintenance.add_argument(name, type=Path)
+    maintenance.add_argument("--keep", type=int)
+    maintenance.add_argument("--confirm-backup-id")
+    maintenance.add_argument("--at")
+    maintenance.add_argument("--drain-timeout", type=int, default=1800)
+    maintenance.add_argument("--confirm-replace-live")
+    maintenance.add_argument("--confirm-operation-id")
+    maintenance.add_argument("--keep-fenced", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "package":
         package_source(args.root.resolve(), args.output.absolute(), args.version)
         return 0
+    if args.command == "maintenance":
+        return maintain(args)
     return install(args)
 
 

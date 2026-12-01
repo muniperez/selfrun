@@ -553,6 +553,8 @@ class Installer:
                         "identitySchemaVersion", "applicationMigration"):
                 require(state[key] == manifest[key], "Persisted release metadata mismatch.")
             require(state["bundleSha256"] == manifest["bundle"]["sha256"], "Persisted archive identity mismatch.")
+            require(all(state.get(key) == manifest.get(key) for key in ("artifactTrust", "sourceArchiveSha256")),
+                    "Persisted artifact authority mismatch.")
             self.installed = manifest
             require(type(state["credentialsComplete"]) is bool
                     and state["phase"] in ("initializing", "prepared", "initialized", "awaiting_dns_tls", "awaiting_operator", "ready"),

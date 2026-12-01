@@ -28,10 +28,10 @@ class LocalSourceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
 
-    def archive(self, extra=None):
+    def archive(self, extra=None, version="0.0.1-local.1"):
         path = self.base / "source.tar.gz"
         descriptor = {"schemaVersion": 1, "kind": local.TRUST, "sourceRevision": "a" * 40,
-                      "serverVersion": "0.0.1-local.1", "cliCompatibility": {}}
+                      "serverVersion": version, "cliCompatibility": {}}
         with tarfile.open(path, "w:gz") as archive:
             data = json.dumps(descriptor).encode()
             member = tarfile.TarInfo("selfrun-local-source.json")
@@ -249,6 +249,96 @@ class LocalSourceTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error:
                 local.main()
         self.assertEqual(2, error.exception.code)
+
+    def reviewed(self, version="0.0.1-local.1", directory=None):
+        path = self.archive(version=version)
+        expected = local.digest(path)
+        target = self.base / "operation/assets" / (directory or expected)
+        target.mkdir(parents=True)
+        return path.rename(target / "source.tar.gz"), expected
+
+    @contextlib.contextmanager
+    def root_owned(self, writable=None):
+        # Fixture-only: model the dedicated host's root-owned, non-writable input ancestors.
+        original = Path.lstat
+
+        def lstat(path):
+            fields = list(original(path))
+            fields[4] = 0
+            fields[0] = fields[0] & ~0o022 | (0o020 if path == writable else 0)
+            return os.stat_result(fields)
+
+        with mock.patch.object(Path, "lstat", lstat):
+            yield
+
+    def test_maintenance_source_requires_the_reviewed_content_addressed_local_archive(self):
+        archive, expected = self.reviewed()
+        operation = self.base / "operation"
+        with self.root_owned():
+            self.assertEqual("0.0.1-local.1", local._maintenance_source(archive, expected, operation)["serverVersion"])
+            self.assertTrue((archive.parent / "source/selfrun-local-source.json").is_file())
+            for value, message in (("A" * 64, "explicit source SHA256"), (None, "explicit source SHA256"),
+                                   ("b" * 64, "content-addressed")):
+                with self.subTest(sha256=value), self.assertRaisesRegex(ValueError, message):
+                    local._maintenance_source(archive, value, operation)
+        with self.root_owned(writable=archive.parent), self.assertRaisesRegex(ValueError, "root-owned"):
+            local._maintenance_source(archive, expected, operation)
+
+    def test_maintenance_source_never_trusts_an_unreviewed_hash_or_release_version(self):
+        archive, _ = self.reviewed(directory="b" * 64)
+        operation = self.base / "operation"
+        with self.root_owned(), self.assertRaisesRegex(ValueError, "SHA256"):
+            local._maintenance_source(archive, "b" * 64, operation)
+        self.assertFalse((archive.parent / "source").exists())
+        archive.unlink()
+        archive.parent.rmdir()
+        archive, expected = self.reviewed(version="0.0.1")
+        with self.root_owned(), self.assertRaisesRegex(ValueError, "X.Y.Z-local.N"):
+            local._maintenance_source(archive, expected, operation)
+
+    def test_maintenance_hash_binding_requires_restated_installed_source_for_upgrade(self):
+        operation, old, new = self.base / "operation", "a" * 64, "b" * 64
+        installed = {"artifactTrust": local.TRUST, "sourceArchiveSha256": old}
+        self.assertEqual(operation / "assets" / old / "local-assets",
+                         local._maintenance_previous("upgrade", installed, new, old, operation))
+        for previous, state in ((None, installed), (new, installed), ("c" * 64, installed),
+                                (old, None), (old.upper(), installed)):
+            with self.subTest(previous=previous), self.assertRaisesRegex(ValueError, "--previous-source-sha256 equal"):
+                local._maintenance_previous("upgrade", state, new, previous, operation)
+        with self.assertRaisesRegex(ValueError, "--previous-source-sha256 equal"):
+            local._maintenance_previous("upgrade", installed, old, old, operation)
+        self.assertIsNone(local._maintenance_previous("backup", installed, old, None, operation))
+        self.assertIsNone(local._maintenance_previous("restore", installed, new, None, operation))
+        self.assertIsNone(local._maintenance_previous("restore", None, new, None, operation))
+        with self.assertRaisesRegex(ValueError, "only for upgrade"):
+            local._maintenance_previous("restore", installed, new, old, operation)
+        with self.assertRaisesRegex(ValueError, "installed reviewed source"):
+            local._maintenance_previous("backup", installed, new, None, operation)
+        with self.assertRaisesRegex(ValueError, "Only a local-source installation"):
+            local._maintenance_previous("status", {"releaseTag": "server-v0.1.0"}, old, None, operation)
+
+    def test_maintenance_installer_refuses_signed_or_differently_sourced_bundles(self):
+        shared, host, subject = self.preflight_fixture()
+        with mock.patch.object(shared, "protected"):
+            maintained = local._local_maintenance_installer(shared, subject.args, host, "linux/arm64", self.base)
+        self.assertEqual(local.TRUST, maintained.artifact_trust)
+        maintained.load_state()
+        signed = {key: value for key, value in maintained.manifest.items()
+                  if key not in ("artifactTrust", "sourceArchiveSha256")}
+        for manifest in (signed, dict(signed, artifactTrust=local.TRUST, sourceArchiveSha256="bad")):
+            with self.assertRaisesRegex(ValueError, "not an operator-pinned local-source artifact"):
+                maintained.load_state(manifest=manifest)
+
+    def test_maintenance_entrypoint_offers_no_schedule_stop_or_remove(self):
+        for operation in ("schedule-backup", "schedule-recovery-backup", "stop", "remove"):
+            arguments = ["local_source.py", "maintenance", operation, "--source-archive", "/unused/source.tar.gz",
+                         "--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
+                         "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
+                         "--public-address", "192.0.2.10"]
+            with self.subTest(operation=operation), mock.patch.object(sys, "argv", arguments), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                local.main()
+            self.assertEqual(2, error.exception.code)
 
     def test_local_package_pins_content_ids_and_refuses_changed_replay(self):
         release = local.module("local_release_fixture", ROOT / "scripts/server-release/release.py")
