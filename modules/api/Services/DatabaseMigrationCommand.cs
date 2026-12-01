@@ -56,7 +56,14 @@ public static class DatabaseMigrationCommand
         await db.Database.OpenConnectionAsync(cancellationToken);
         try
         {
-            await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_lock(5577006791947779410)", cancellationToken);
+            // A blocking advisory-lock query holds a transaction snapshot while
+            // it waits. That can deadlock with CREATE INDEX CONCURRENTLY.
+            while (!await db.Database.SqlQueryRaw<bool>(
+                       """SELECT pg_try_advisory_lock(5577006791947779410) AS "Value" """)
+                       .SingleAsync(cancellationToken))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken);
+            }
             try
             {
                 await RejectUnrecognizedStateAsync(db, cancellationToken);

@@ -67,7 +67,8 @@ connection string, both SQLite paths use `Data Source=selfrun-dev.db`.
 Both paths create the current schema and seed rows atomically in an empty
 database. Repeating initialization, or opening a database created by
 `EnsureCreated` with the same current model, preserves existing rows and does
-not rerun seeds.
+not rerun seeds. The initializer also installs the SQLite expression indexes
+used by runtime status, environment power history, and deployment reads.
 
 Supported populated upgrade prerequisites are the exact SQLite runtime
 schemas emitted by the Selfrun API binaries at source revisions
@@ -109,6 +110,10 @@ populated databases or falsify their migration history to bypass rejection.
 
 PostgreSQL remains the hosted database and continues to use its existing
 migrations, drift checks and standalone migration state safeguards.
+The worker compacts runtime status snapshots at startup and hourly. For each
+runtime server it keeps the newest observation and the newest receipt (one row
+if they match), including for offline servers. Existing history is pruned in
+batches of at most 5,000 rows, not inside the database migration.
 
 Server containers expose only the dashboard/API behind Caddy on TCP 80/443.
 PostgreSQL, OpenBao and Kratos administration stay on the private Compose

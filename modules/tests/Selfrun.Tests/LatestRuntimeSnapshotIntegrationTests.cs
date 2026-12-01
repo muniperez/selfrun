@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
@@ -15,6 +16,63 @@ namespace Selfrun.Tests;
 
 public sealed partial class ApplicationEnvironmentMigrationPostgresTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SnapshotRetentionBatchesBacklogAndKeepsBothWinnersDuringIngest(bool postgres)
+    {
+        if (postgres)
+        {
+            await WithPostgres(CheckAsync);
+        }
+        else
+        {
+            var connectionString = $"Data Source=retention-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
+            await using var anchor = new SqliteConnection(connectionString);
+            await anchor.OpenAsync();
+            await CheckAsync(new DbContextOptionsBuilder<SelfrunDbContext>().UseSqlite(connectionString).Options);
+        }
+
+        async Task CheckAsync(DbContextOptions<SelfrunDbContext> options)
+        {
+            var now = new DateTimeOffset(2026, 12, 1, 15, 0, 0, TimeSpan.Zero);
+            var observed = now.AddTicks(1_234_560);
+            var offset = postgres ? TimeSpan.Zero : TimeSpan.FromHours(-5);
+            await using (var seed = new SelfrunDbContext(options))
+            {
+                if (postgres) await seed.Database.EnsureCreatedAsync();
+                else await SqliteDatabaseInitializer.InitializeAsync(seed);
+                seed.RuntimeStatusSnapshots.AddRange(Enumerable.Range(1, 5_002).Select(i =>
+                    Snapshot($"backlog_{i:D5}", "active", now.AddSeconds(-i), now.AddSeconds(-i), "unhealthy")));
+                seed.RuntimeStatusSnapshots.AddRange(
+                    Snapshot("observed_z", "active", observed.ToOffset(offset), now, "healthy"),
+                    Snapshot("observed_a", "active", observed, now, "unhealthy"),
+                    Snapshot("received_a", "active", now, now.AddSeconds(1), "unhealthy"),
+                    Snapshot("offline", "silent", now.AddMonths(-2), now.AddMonths(-2), "healthy"));
+                await seed.SaveChangesAsync();
+            }
+
+            var batch = new AfterFirstDelete(async () =>
+            {
+                await using var ingest = new SelfrunDbContext(options);
+                ingest.RuntimeStatusSnapshots.AddRange(
+                    Snapshot("received_z", "active", now.AddMinutes(-1), now.AddSeconds(1).ToOffset(offset), "healthy"),
+                    Snapshot("out_of_order", "active", observed.AddTicks(-10), now, "unhealthy"));
+                await ingest.SaveChangesAsync();
+            });
+            var materializations = new SnapshotMaterializationCounter();
+            await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>(options)
+                .AddInterceptors(batch, materializations).EnableServiceProviderCaching(false).Options);
+            Assert.Equal(5_005, await RuntimeSnapshotRetention.PruneAsync(db, default));
+            Assert.Equal([5_000, 5, 0], batch.Deleted);
+            Assert.Equal(0, materializations.Materialized);
+            Assert.Empty(db.ChangeTracker.Entries<RuntimeStatusSnapshot>());
+            Assert.Equal(["observed_z", "offline", "received_z"],
+                (await db.RuntimeStatusSnapshots.Select(s => s.Id).ToListAsync()).Order(StringComparer.Ordinal));
+            Assert.Equal(0, await RuntimeSnapshotRetention.PruneAsync(db, default));
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -142,6 +200,22 @@ public sealed partial class ApplicationEnvironmentMigrationPostgresTests
         {
             if (instance is RuntimeStatusSnapshot) Materialized++;
             return instance;
+        }
+    }
+
+    private sealed class AfterFirstDelete(Func<Task> ingest) : DbCommandInterceptor
+    {
+        public List<int> Deleted { get; } = [];
+
+        public override async ValueTask<int> NonQueryExecutedAsync(
+            DbCommand command, CommandExecutedEventData eventData, int result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("DELETE FROM runtime_status_snapshots", StringComparison.Ordinal))
+            {
+                Deleted.Add(result);
+                if (Deleted.Count == 1) await ingest();
+            }
+            return result;
         }
     }
 }
