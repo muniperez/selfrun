@@ -14,13 +14,18 @@ function deploymentPath(ref: DeploymentRef, suffix = "") {
   return `/api/deployments/${encodeURIComponent(ref.number)}${suffix}?${search.toString()}`;
 }
 
-export function listDeployments(params: { organizationId: string; appId?: string }, signal?: AbortSignal) {
-  const search = new URLSearchParams({ organizationId: params.organizationId, all: "true" });
+export type DeploymentPage = { deployments: DeploymentResponse[]; nextCursor: string | null };
+
+export function listDeployments(params: { organizationId: string; appId?: string; before?: string }, signal?: AbortSignal) {
+  const search = new URLSearchParams({ organizationId: params.organizationId });
   if (params.appId) {
     search.set("appId", params.appId);
   }
+  if (params.before) {
+    search.set("before", params.before);
+  }
 
-  return apiRequest<DeploymentResponse[]>(`/api/deployments?${search.toString()}`, { signal });
+  return apiRequest<DeploymentPage>(`/api/deployments/page?${search.toString()}`, { signal });
 }
 
 export function getDeployment(ref: DeploymentRef, signal?: AbortSignal) {
