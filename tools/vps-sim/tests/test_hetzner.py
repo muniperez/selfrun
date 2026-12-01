@@ -22,6 +22,7 @@ from urllib.parse import urlencode, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from driver import DriverError, FakeVmDriver, VmCreateRequest, VmInfo
+import hetzner
 from hetzner import LoopbackServer, TOKEN
 
 
@@ -748,9 +749,12 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
         finally:
             connection.close()
 
-    def action(self, path, body=None):
+    def action(self, path, body=None, settle=True):
+        """POST an action; background actions answer `running`, then settle on the next read."""
         status, result = self.request("POST", path, body)
         self.assertEqual(201, status, result)
+        if settle and result["action"]["status"] == "running":
+            result["action"] = self.poll(result["action"]["id"])
         return result
 
     def poll(self, action_id):
@@ -882,7 +886,7 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
                      "polls": 2},
                     {"method": "POST", "path": "/v1/servers/*/actions/poweron", "kind": "action_error",
                      "code": "server_error"})
-        created = self.action("/v1/servers/1/actions/create_image", {"type": "snapshot"})
+        created = self.action("/v1/servers/1/actions/create_image", {"type": "snapshot"}, settle=False)
         image_id = created["image"]["id"]
         self.assertEqual(("running", "creating"), (created["action"]["status"], created["image"]["status"]))
         self.assert_error("DELETE", "/v1/images/{}".format(image_id), 409, "conflict")
@@ -910,6 +914,45 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
         release.set()
         self.settle()
         self.assertEqual("success", self.action("/v1/servers/1/actions/poweroff")["action"]["status"])
+
+    def test_power_and_snapshot_actions_run_in_the_background(self):
+        self.server_create("background")
+        started, release = threading.Event(), threading.Event()
+
+        class SlowPower(FakeVmDriver):
+            def power(self, server_id, operation):
+                started.set()
+                release.wait(5)
+                return super().power(server_id, operation)
+
+        driver = SlowPower()
+        driver.__dict__.update(self.driver.__dict__)
+        self.server.simulator.driver = driver
+        self.server.simulator.create_runner = hetzner._start_thread
+        status, result = self.request("POST", "/v1/servers/1/actions/shutdown")
+        self.assertEqual((201, "running", 0), (status, result["action"]["status"], result["action"]["progress"]))
+        self.assertTrue(started.wait(5))
+        server = self.request("GET", "/v1/servers/1")[1]["server"]
+        self.assertEqual(("stopping", "198.18.0.1"), (server["status"], server["public_net"]["ipv4"]["ip"]))
+        self.assert_error("POST", "/v1/servers/1/actions/poweron", 423, "locked")
+        self.assert_error("DELETE", "/v1/servers/1", 423, "locked")
+        self.assertEqual("running", self.poll(result["action"]["id"])["status"])
+        release.set()
+        self.server.simulator.wait_for_creates(5)
+        self.assertEqual("success", self.poll(result["action"]["id"])["status"])
+        self.assertEqual("off", self.request("GET", "/v1/servers/1")[1]["server"]["status"])
+
+        class FailingSnapshot(FakeVmDriver):
+            def snapshot_create(self, server_id, snapshot_id):
+                raise DriverError("requires_off")
+
+        failing = FailingSnapshot()
+        failing.__dict__.update(driver.__dict__)
+        self.server.simulator.driver = failing
+        created = self.action("/v1/servers/1/actions/create_image", {"type": "snapshot"})
+        self.assertEqual(("error", "unsupported_operation"),
+                         (created["action"]["status"], created["action"]["error"]["code"]))
+        self.assert_error("GET", "/v1/images/{}".format(created["image"]["id"]), 404, "not_found")
 
 
 if __name__ == "__main__":

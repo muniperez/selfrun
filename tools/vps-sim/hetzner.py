@@ -267,10 +267,12 @@ class ServerRecord:
     # "creating" until the asynchronous driver create settles, then "ready";
     # "unresolved" when the create outcome is unknown and the VM must be reconciled.
     state: str = "ready"
+    # Status reported while a power or snapshot action runs in the background.
+    busy_status: Optional[str] = None
 
 
 def _start_thread(job):
-    thread = threading.Thread(target=job, name="vps-sim-create", daemon=False)
+    thread = threading.Thread(target=job, name="vps-sim-action", daemon=False)
     thread.start()
     return thread
 
@@ -377,8 +379,8 @@ def _path_matches(pattern, path):
 class HetznerSimulator:
     def __init__(self, driver: VmDriver, create_runner=None):
         self.driver = driver
-        # Runs the driver create after POST /servers has answered. The default uses a thread like
-        # real Hetzner's asynchronous create action; tests pass an inline runner for determinism.
+        # Runs driver create, power and snapshot work after the request has answered. The default
+        # uses a thread like real Hetzner's asynchronous actions; tests pass an inline runner.
         self.create_runner = create_runner or _start_thread
         self._create_threads = []
         self._lock = threading.RLock()
@@ -463,12 +465,13 @@ class HetznerSimulator:
         except Exception:
             raise driver_failed()
         info = self._checked_info(record.id, info)
-        primary = self._primary_ips.get(record.primary_ip_id)
-        if info.ipv4 is not None and primary is not None:
-            if not primary.ip and primary.assignee_id == record.id:
-                primary.ip = info.ipv4  # Resolves an outcome-unknown create.
-            elif info.ipv4 != primary.ip:
-                raise driver_failed()
+        with self._lock:
+            primary = self._primary_ips.get(record.primary_ip_id)
+            if info.ipv4 is not None and primary is not None:
+                if not primary.ip and primary.assignee_id == record.id:
+                    primary.ip = info.ipv4  # Resolves an outcome-unknown create.
+                elif info.ipv4 != primary.ip:
+                    raise driver_failed()
         return info
 
     def _observe(self, record):
@@ -483,10 +486,13 @@ class HetznerSimulator:
         return self._inspect(record)
 
     def _server(self, record, info=None):
-        info = info if info is not None else self._observe(record)
+        status = record.busy_status
+        if status is None:
+            info = info if info is not None else self._observe(record)
+            status = info.status
         primary = self._primary_ips[record.primary_ip_id]
         return {
-            "id": record.id, "name": record.name, "status": info.status,
+            "id": record.id, "name": record.name, "status": status,
             "labels": dict(record.labels), "location": dict(record.location),
             "datacenter": {"location": dict(record.location)},
             "server_type": dict(record.server_type), "image": dict(record.image),
@@ -495,24 +501,55 @@ class HetznerSimulator:
             "private_net": [], "volumes": [],
         }
 
-    def _action(self, command, resources, *, fault=None, run=None):
-        """Create an action; `run` performs the mutation now or when a slow action completes."""
+    def _action(self, command, resources, *, fault=None, run=None, record=None, busy_status=None):
+        """Create an action; `run` performs the mutation now or when a slow action completes.
+
+        With `record`, an unfaulted `run` executes in the background like a real provider
+        action: the server answers `busy_status` and other actions are locked until it settles."""
         action_id = self._next_action
         self._next_action += 1
         action = {"id": action_id, "command": command, "status": "success", "progress": 100,
                   "started": self._now(), "finished": None, "resources": resources, "error": None}
         kind = fault["kind"] if fault else None
+        self._actions[action_id] = action
         if kind == "action_error":
             self._finish(action, error=fault["code"])
         elif kind == "action_running":
             action.update(status="running", progress=0)
             self._pending[action_id] = [fault["polls"], run]
+        elif record is not None and run is not None:
+            action.update(status="running", progress=0)
+            record.busy_status = busy_status
+            response = dict(action)
+            self._run_background(record, action, run)
+            return response
         else:
-            if run is not None:
-                run()
+            try:
+                if run is not None:
+                    run()
+            except ApiError:
+                del self._actions[action_id]
+                raise
             self._finish(action)
-        self._actions[action_id] = action
         return dict(action)
+
+    def _run_background(self, record, action, run):
+        def job():
+            error = None
+            try:
+                run()
+            except ApiError as exc:
+                error = exc.code
+            except Exception:
+                error = "action_failed"
+            with self._lock:
+                record.busy_status = None
+                self._finish(action, error=error)
+
+        started = self.create_runner(job)
+        if isinstance(started, threading.Thread):
+            self._create_threads = [thread for thread in self._create_threads
+                                    if thread.is_alive()] + [started]
 
     def _finish(self, action, error=None):
         action["finished"] = self._now()
@@ -749,6 +786,7 @@ class HetznerSimulator:
                 record.state = "unresolved"
 
     def wait_for_creates(self, timeout=None):
+        """Join background create, power and snapshot actions."""
         for thread in list(self._create_threads):
             thread.join(timeout)
 
@@ -764,7 +802,7 @@ class HetznerSimulator:
             record = self._servers.get(server_id)
             if record is None:
                 raise missing()
-            if record.state == "creating":
+            if record.state == "creating" or record.busy_status is not None:
                 raise locked()
             try:
                 self.driver.delete(server_id)
@@ -792,7 +830,7 @@ class HetznerSimulator:
             record = self._servers.get(server_id)
             if record is None:
                 raise missing()
-            if record.state == "creating":
+            if record.state == "creating" or record.busy_status is not None:
                 raise locked()
             resources = [{"id": server_id, "type": "server"}]
             if command == "create_image":
@@ -811,7 +849,9 @@ class HetznerSimulator:
                     raise driver_failed()
                 self._inspect(record)
 
-            return {"action": self._action(command, resources, fault=fault, run=run)}
+            busy = "stopping" if expected == "off" else "starting"
+            return {"action": self._action(command, resources, fault=fault, run=run, record=record,
+                                           busy_status=busy)}
 
     def _create_image(self, record, payload, resources, fault):
         _object(payload, set(), {"type", "description", "labels"})
@@ -832,15 +872,23 @@ class HetznerSimulator:
         self._next_image += 1
 
         def run():
-            info = self._call_driver(create, record.id, image.id)
-            if not isinstance(info, SnapshotInfo) or info.snapshot_id != image.id:
-                raise driver_failed()
-            image.status, image.image_size = "available", round(float(info.size_gib), 2)
+            try:
+                info = self._call_driver(create, record.id, image.id)
+                if not isinstance(info, SnapshotInfo) or info.snapshot_id != image.id:
+                    raise driver_failed()
+            except ApiError:
+                with self._lock:
+                    self._images.pop(image.id, None)
+                raise
+            with self._lock:
+                image.status, image.image_size = "available", round(float(info.size_gib), 2)
 
         if fault is None or fault["kind"] != "action_error":
             self._images[image.id] = image
+        status = self._observe(record).status if fault is None else None
         try:
-            action = self._action("create_image", resources, fault=fault, run=run)
+            action = self._action("create_image", resources, fault=fault, run=run, record=record,
+                                  busy_status=status)
         except ApiError:
             self._images.pop(image.id, None)
             raise

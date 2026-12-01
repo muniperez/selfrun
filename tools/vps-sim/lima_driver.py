@@ -60,6 +60,18 @@ class AlreadyExists(DriverError):
     pass
 
 
+class RequiresOff(DriverError):
+    pass
+
+
+class AddressUnavailable(DriverError):
+    pass
+
+
+class SnapshotUnavailable(DriverError):
+    pass
+
+
 class ProcessRunner:
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         operation = Path(str(argv[0])).name
@@ -565,7 +577,16 @@ class LimaRun:
             raise OwnershipError("Lima inventory does not match the owned instance")
         return item
 
-    def _allocate_instance(self):
+    def _allocate_instance(self, preferred=None):
+        if preferred is not None:
+            state = self.home / ".s" / preferred
+            if os.path.lexists(self.home / preferred):
+                raise AddressUnavailable("The retained address's instance name is in use")
+            try:
+                state.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise AddressUnavailable("The retained address's instance name is in use") from exc
+            return preferred, state
         for _ in range(256):
             instance = self.network + secrets.token_hex(2)
             state = self.home / ".s" / instance
@@ -585,9 +606,9 @@ class LimaRun:
         return {entry.name for entry in self.home.iterdir() if not entry.name.startswith(("_", "."))}
 
     def create(self, name, *, user_data=None, ssh_public_keys=(), cpus=2, memory_mib=2048, disk_gib=8,
-               server_id=None, **features):
+               server_id=None, snapshot_id=None, ipv4=None, **features):
         if features:
-            raise UnsupportedFeature("Snapshots, volumes, retained IPs and other lifecycle options are unsupported")
+            raise UnsupportedFeature("Volumes and other lifecycle options are unsupported")
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise DriverError("Unsafe server name")
         if server_id is not None and (type(server_id) is not int or server_id < 1):
@@ -603,9 +624,10 @@ class LimaRun:
             if shutil.disk_usage(str(self.home)).free < (disk_gib + 5) * GIB:
                 raise DriverError("Insufficient free disk for the requested VM and reserve")
             check_socket_paths(self.home, self.network, self.network + "0000")
-            instance, state = self._allocate_instance()
+            image, preferred = self._lifecycle_inputs(states, snapshot_id, ipv4, disk_gib)
+            instance, state = self._allocate_instance(preferred)
             meta = {"version": 1, "run_id": self.run_id, "instance": instance, "name": name,
-                    "server_id": server_id, "phase": "allocating"}
+                    "server_id": server_id, "phase": "allocating", "disk_gib": disk_gib}
             create_finished = False
             try:
                 _write_json(state / "instance.json", meta)
@@ -618,7 +640,7 @@ class LimaRun:
                     "vmType": "vz", "arch": "aarch64", "cpus": cpus,
                     "memory": "{}MiB".format(memory_mib), "disk": "{}GiB".format(disk_gib),
                     "vmOpts": {"vz": {"diskImageFormat": "raw"}},
-                    "images": [{"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}],
+                    "images": [image],
                     "plain": True, "mounts": [], "containerd": {"system": False, "user": False},
                     "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
                             "forwardX11": False, "forwardX11Trusted": False},
@@ -651,6 +673,10 @@ class LimaRun:
                         raise DriverError("Two active instances have the same guest IPv4")
                     if other_info.get("status") not in ("Running", "Stopped"):
                         raise DriverError("Another instance has an unresolved state")
+                if ipv4 is not None and info["ipv4"] != ipv4:
+                    raise AddressUnavailable("Lima did not reassign the retained IPv4 to its MAC")
+                self._remember_address(info["ipv4"], instance)
+                meta["ipv4"] = info["ipv4"]
                 meta["phase"] = "running"
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 return info
@@ -663,7 +689,145 @@ class LimaRun:
                     self._delete(instance, allow_missing=True, allow_creating_missing=create_finished)
                 except Exception as cleanup:
                     raise CleanupRequired("VM creation failed and owned cleanup requires reconciliation") from cleanup
+                if isinstance(exc, AddressUnavailable):
+                    raise
                 raise DriverError("VM creation failed; the owned instance was removed") from exc
+
+    def _private_subdirectory(self, name):
+        path = self.home / name
+        if path.is_symlink():
+            raise OwnershipError("Run state contains an unsafe symlink")
+        path.mkdir(mode=0o700, exist_ok=True)
+        _private_directory(path)
+        return path
+
+    def _snapshot_paths(self, snapshot_id):
+        if type(snapshot_id) is not int or snapshot_id < 1:
+            raise DriverError("Invalid snapshot ID")
+        directory = self._private_subdirectory("_snapshots")
+        return directory / "{}.raw".format(snapshot_id), directory / "{}.json".format(snapshot_id)
+
+    def _address_path(self, ipv4):
+        try:
+            address = ipaddress.IPv4Address(ipv4)
+        except (ipaddress.AddressValueError, TypeError, ValueError) as exc:
+            raise AddressUnavailable("Invalid IPv4") from exc
+        if address not in self.subnet:
+            raise AddressUnavailable("IPv4 is outside the run subnet")
+        return self._private_subdirectory("_addresses") / (str(address) + ".json")
+
+    def _remember_address(self, ipv4, instance):
+        """Record which instance name holds an IPv4 so a retained address can be recreated.
+
+        Lima derives the user-v2 NIC MAC from the instance (it ignores `macAddress` there),
+        and the network's persisted DHCP leases follow the MAC. Another holder means
+        Lima already re-leased the address, so the old retention is void."""
+        path = self._address_path(ipv4)
+        if path.exists():
+            if _read_json(path).get("instance") == instance:
+                return
+            path.unlink()
+        _write_json(path, {"version": 1, "instance": instance})
+
+    def _lifecycle_inputs(self, states, snapshot_id, ipv4, disk_gib):
+        """Resolve the root image and, for a retained IPv4, the instance name that leased it."""
+        image = {"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
+        if snapshot_id is not None:
+            disk, record = self._snapshot_paths(snapshot_id)
+            if not disk.is_file() or disk.is_symlink() or not record.is_file():
+                raise SnapshotUnavailable("Snapshot is not owned by this run")
+            size = _read_json(record).get("disk_gib")
+            if type(size) is not int or size > disk_gib:
+                raise SnapshotUnavailable("Snapshot disk exceeds the requested disk")
+            image = {"location": str(disk), "arch": "aarch64"}
+        if ipv4 is None:
+            return image, None
+        path = self._address_path(ipv4)
+        if not path.is_file():
+            raise AddressUnavailable("IPv4 was not handed out by this run")
+        instance = _read_json(path).get("instance")
+        if not isinstance(instance, str) or not INSTANCE.fullmatch(instance) or instance[0] != self.network:
+            raise AddressUnavailable("Retained IPv4 has no valid instance")
+        if any(name == instance for name, _, _ in states):
+            raise AddressUnavailable("Retained IPv4 is still in use")
+        return image, instance
+
+    def power(self, instance, operation):
+        """Provider power actions; returns guest info when running, else None."""
+        with self._locked():
+            return self._power(instance, operation)
+
+    def _power(self, instance, operation):
+        if operation not in ("shutdown", "poweroff", "poweron", "reboot"):
+            raise UnsupportedFeature("Unsupported power operation")
+        state, meta = self._state(instance)
+        status = self._instance_inventory(instance).get("status")
+        if status not in ("Running", "Stopped"):
+            raise DriverError("Lima instance status is unresolved")
+        if operation in ("shutdown", "poweroff", "reboot") and status == "Running":
+            if operation == "reboot" or operation == "shutdown":
+                self._lima(["stop", instance], timeout=180)
+            else:
+                self._lima(["stop", "--force", instance], timeout=120)
+            if self._instance_inventory(instance).get("status") != "Stopped":
+                raise DriverError("Lima instance did not stop")
+        elif operation == "reboot":
+            raise DriverError("Only a running VM can be rebooted")
+        if operation in ("shutdown", "poweroff"):
+            return None
+        if self._instance_inventory(instance).get("status") != "Running":
+            self._start(instance, state)
+        info = self._inspect(instance)
+        if meta.get("ipv4") not in (None, info["ipv4"]):
+            raise DriverError("Lima assigned a different IPv4 after power on")
+        return info
+
+    def snapshot_create(self, instance, snapshot_id):
+        """Clone the stopped root disk under the run home; returns allocated GiB."""
+        with self._locked():
+            return self._snapshot_create(instance, snapshot_id)
+
+    def _snapshot_create(self, instance, snapshot_id):
+        _, meta = self._state(instance)
+        if self._instance_inventory(instance).get("status") != "Stopped":
+            raise RequiresOff("Lima snapshots require a stopped VM")
+        source = self.home / instance / "disk"
+        if source.is_symlink() or not source.is_file():
+            raise DriverError("Lima root disk is missing")
+        disk, record = self._snapshot_paths(snapshot_id)
+        partial = disk.with_suffix(".partial")
+        if os.path.lexists(disk) or os.path.lexists(record) or os.path.lexists(partial):
+            raise AlreadyExists("Snapshot ID is already used")
+        try:
+            # APFS clonefile: instant and copy-on-write, so the source VM is unaffected.
+            self.runner.run(["/bin/cp", "-c", str(source), str(partial)], env=self._env(),
+                            cwd=str(self.home), timeout=600)
+            os.chmod(partial, 0o600)
+            os.rename(partial, disk)
+            _write_json(record, {"version": 1, "source": instance, "disk_gib": meta.get("disk_gib")})
+        except BaseException:
+            for path in (partial, disk, record):
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+            raise
+        return disk.stat().st_blocks * 512 / GIB
+
+    def snapshot_delete(self, snapshot_id):
+        with self._locked():
+            disk, record = self._snapshot_paths(snapshot_id)
+            for path in (disk, record):
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+
+    def release_ipv4(self, ipv4):
+        with self._locked():
+            path = self._address_path(ipv4)
+            if not path.exists():
+                return
+            instance = _read_json(path).get("instance")
+            if any(name == instance for name, _, _ in self._states()):
+                raise DriverError("IPv4 is still assigned to an owned instance")
+            path.unlink()
 
     def _start(self, instance, state):
         enrollment = self.enroller_factory(state, self.home / instance)
@@ -843,7 +1007,12 @@ class LimaVmDriver:
                     request.name, server_id=request.server_id, user_data=request.user_data,
                     ssh_public_keys=request.ssh_public_keys, cpus=request.cpus,
                     memory_mib=request.memory_mib, disk_gib=request.disk_gib,
+                    snapshot_id=request.snapshot_id, ipv4=request.ipv4,
                 )
+            except AddressUnavailable as exc:
+                raise vm_contract.DriverError("address_unavailable") from exc
+            except SnapshotUnavailable as exc:
+                raise vm_contract.DriverError("snapshot_unavailable") from exc
             except AlreadyExists as exc:
                 raise vm_contract.DriverError("already_exists", outcome_unknown=True) from exc
             except CleanupRequired as exc:
@@ -906,6 +1075,64 @@ class LimaVmDriver:
                     self.run._delete(instance, allow_missing=True)
             except Exception as exc:
                 raise vm_contract.DriverError("delete_failed", outcome_unknown=True) from exc
+
+
+    def _owned_instance(self, server_id):
+        match, _ = self._find(server_id)
+        if match is None:
+            raise vm_contract.DriverError("not_found")
+        return match[0]
+
+    def power(self, server_id, operation):
+        if not self._valid_id(server_id):
+            raise vm_contract.DriverError("invalid_request")
+        with self._lock:
+            try:
+                with self.run._locked():
+                    instance = self._owned_instance(server_id)
+                    info = self.run._power(instance, operation)
+            except vm_contract.DriverError:
+                raise
+            except UnsupportedFeature as exc:
+                raise vm_contract.DriverError("unsupported") from exc
+            except Exception as exc:
+                raise vm_contract.DriverError("power_failed", outcome_unknown=True) from exc
+            if info is None:
+                return vm_contract.VmInfo(server_id, "off", None)
+            return vm_contract.VmInfo(server_id, "running", info["ipv4"])
+
+    def snapshot_create(self, server_id, snapshot_id):
+        if not self._valid_id(server_id) or not self._valid_id(snapshot_id):
+            raise vm_contract.DriverError("invalid_request")
+        with self._lock:
+            try:
+                with self.run._locked():
+                    size = self.run._snapshot_create(self._owned_instance(server_id), snapshot_id)
+            except vm_contract.DriverError:
+                raise
+            except RequiresOff as exc:
+                raise vm_contract.DriverError("requires_off") from exc
+            except AlreadyExists as exc:
+                raise vm_contract.DriverError("invalid_request") from exc
+            except Exception as exc:
+                raise vm_contract.DriverError("snapshot_failed") from exc
+            return vm_contract.SnapshotInfo(snapshot_id, size)
+
+    def snapshot_delete(self, snapshot_id):
+        if not self._valid_id(snapshot_id):
+            raise vm_contract.DriverError("invalid_request")
+        with self._lock:
+            try:
+                self.run.snapshot_delete(snapshot_id)
+            except Exception as exc:
+                raise vm_contract.DriverError("snapshot_delete_failed", outcome_unknown=True) from exc
+
+    def release_ipv4(self, ipv4):
+        with self._lock:
+            try:
+                self.run.release_ipv4(ipv4)
+            except Exception as exc:
+                raise vm_contract.DriverError("address_in_use") from exc
 
 
 def create_run_driver(context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):

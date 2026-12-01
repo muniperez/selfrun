@@ -9,6 +9,7 @@ import secrets
 import shutil
 import sys
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,6 +35,8 @@ class FakeRunner:
         self.foreign = []
         self.bad_ip = False
         self.statuses = {}
+        # With leases set, guest IPv4s follow the instance name, which Lima hashes into the MAC.
+        self.leases = None
 
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         args = [str(x) for x in argv]
@@ -71,6 +74,10 @@ class FakeRunner:
             if self.fail == "create-fail-absent":
                 raise driver.DriverError("create failed")
             (home / instance).mkdir()
+            config = json.loads(Path(args[-1]).read_text())
+            source = config["images"][0]["location"]
+            (home / instance / "disk").write_bytes(
+                Path(source).read_bytes() if source.startswith("/") else b"fresh root disk")
             (home / "_config").mkdir(exist_ok=True)
             (home / "_config" / "user.pub").write_text(public_key(1))
             if self.fail == "create-timeout":
@@ -96,6 +103,9 @@ class FakeRunner:
         if args[1] == "stop":
             self.statuses[args[-1]] = "Stopped"
             return b""
+        if args[:2] == ["/bin/cp", "-c"]:
+            shutil.copyfile(args[2], args[3])
+            return b""
         if args[1] == "delete":
             if self.fail in ("delete", "start-delete"):
                 raise driver.DriverError("delete failed")
@@ -113,6 +123,9 @@ class FakeRunner:
                 return b'{"status":"done","errors":[],"recoverable_errors":{}}'
             third = 160 + driver.SLOTS.index(home.name)
             ip = "10.0.0.8" if self.bad_ip else "192.168.{}.8".format(third)
+            if self.leases is not None:
+                instance = next(arg for arg in args if arg.startswith("HostKeyAlias=lima-"))[18:]
+                ip = "192.168.{}.{}".format(third, self.leases.setdefault(instance, 10 + len(self.leases)))
             return json.dumps([{"addr_info": [{"local": ip, "scope": "global"}]}]).encode()
         raise AssertionError("Unexpected fake process")
 
@@ -514,6 +527,90 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual(server["id"], simulator.get_server(server["id"])["server"]["id"])
         simulator.delete_server(server["id"])
         self.assertIsNone(simulator.driver.inspect(server["id"]))
+        run.close()
+
+    def test_emulator_sleep_and_wake_stop_snapshot_and_restore_on_the_retained_address(self):
+        run = self.new()
+        self.runner.leases = {}
+        simulator = HetznerSimulator(driver.LimaVmDriver(run), create_runner=lambda job: job())
+        create = {"name": "sleeper", "location": "fsn1", "server_type": "cax11", "image": 1002}
+        server = simulator.create_server(dict(create))["server"]
+        simulator.create_server(dict(create, name="neighbour"))
+        address = simulator.get_server(server["id"])["server"]["public_net"]["ipv4"]
+        instance = json.loads(next(path for path in (run.home / ".s").glob("*/instance.json")
+                                   if json.loads(path.read_text())["server_id"] == server["id"]).read_text())
+        (run.home / instance["instance"] / "disk").write_bytes(b"slept root disk")
+
+        def act(command, payload=None):
+            action = simulator.server_action(server["id"], command, payload)
+            return simulator.get_action(action["action"]["id"])["action"], action
+
+        self.assertEqual("success", act("poweroff")[0]["status"])
+        self.assertIn(["/fake/limactl", "stop", "--force", instance["instance"]],
+                      [call for call, _ in self.runner.calls])
+        self.assertEqual(("off", address["ip"]), (simulator.get_server(server["id"])["server"]["status"],
+                                                   simulator.get_primary_ip(address["id"])["primary_ip"]["ip"]))
+        settled, created = act("create_image", {"type": "snapshot", "labels": {"env": "e1"}})
+        image_id = created["image"]["id"]
+        self.assertEqual("success", settled["status"])
+        self.assertEqual(b"slept root disk", (run.home / "_snapshots" / "{}.raw".format(image_id)).read_bytes())
+        self.assertEqual("available", simulator.get_image(image_id)["image"]["status"])
+        self.assertEqual("success", act("poweron")[0]["status"])
+        self.assertEqual("running", simulator.get_server(server["id"])["server"]["status"])
+        failed, _ = act("create_image", {"type": "snapshot"})
+        self.assertEqual(("error", "unsupported_operation"), (failed["status"], failed["error"]["code"]))
+        self.assertEqual("success", act("reboot")[0]["status"])
+        self.assertEqual("success", act("shutdown")[0]["status"])
+
+        simulator.update_primary_ip(address["id"], {"auto_delete": False})
+        simulator.delete_server(server["id"])
+        self.assertTrue((run.home / "_addresses" / (address["ip"] + ".json")).is_file())
+        restored = simulator.create_server(dict(
+            create, name="sleeper-wake", image=str(image_id),
+            public_net={"enable_ipv4": True, "enable_ipv6": False, "ipv4": address["id"]}))["server"]
+        restored = simulator.get_server(restored["id"])["server"]
+        self.assertEqual(("running", address["ip"]), (restored["status"], restored["public_net"]["ipv4"]["ip"]))
+        wake = json.loads(next(path for path in (run.home / ".s").glob("*/instance.json")
+                               if json.loads(path.read_text())["server_id"] == restored["id"]).read_text())
+        self.assertEqual(instance["instance"], wake["instance"])
+        self.assertEqual(b"slept root disk", (run.home / wake["instance"] / "disk").read_bytes())
+
+        simulator.delete_image(image_id)
+        self.assertFalse(any((run.home / "_snapshots").iterdir()))
+        simulator.delete_server(restored["id"])
+        simulator.delete_primary_ip(address["id"])
+        self.assertFalse((run.home / "_addresses" / (address["ip"] + ".json")).exists())
+        simulator.delete_server(2)
+        run.close()
+
+    def test_lifecycle_refuses_foreign_snapshots_and_unheld_addresses(self):
+        run = self.new()
+        self.runner.leases = {}
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            5, "five", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (public_key(9),), None)
+        self.assertEqual("running", adapter.create(request).status)
+        calls = len(self.runner.calls)
+        for change, code in (({"snapshot_id": 9}, "snapshot_unavailable"),
+                             ({"ipv4": "192.168.1.9"}, "address_unavailable"),
+                             ({"ipv4": str(run.subnet.network_address + 77)}, "address_unavailable")):
+            with self.subTest(change=change), self.assertRaises(vm_contract.DriverError) as raised:
+                adapter.create(replace(request, server_id=6, **change))
+            self.assertEqual(code, raised.exception.code)
+        held = adapter.inspect(5).ipv4
+        with self.assertRaises(vm_contract.DriverError) as raised:
+            adapter.create(replace(request, server_id=6, ipv4=held))
+        self.assertEqual("address_unavailable", raised.exception.code)
+        with self.assertRaises(vm_contract.DriverError) as raised:
+            adapter.snapshot_create(5, 3)
+        self.assertEqual("requires_off", raised.exception.code)
+        with self.assertRaises(vm_contract.DriverError) as raised:
+            adapter.release_ipv4(held)
+        self.assertEqual("address_in_use", raised.exception.code)
+        mutations = [call for call, _ in self.runner.calls[calls:]
+                     if call[0] != "/usr/bin/ssh" and call[1] not in ("list",)]
+        self.assertEqual([], mutations)
+        adapter.delete(5)
         run.close()
 
     def test_contract_reports_definite_and_ambiguous_create_outcomes(self):

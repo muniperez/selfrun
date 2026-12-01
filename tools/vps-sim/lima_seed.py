@@ -117,6 +117,11 @@ def accept_proof(state, instance_dir, message):
     atomic_write(state / "verified", b"verified\n")
 
 
+def create_tag(secret):
+    """Non-secret identifier of one create's enrollment secret."""
+    return hashlib.sha256(b"selfrun-vps-sim-create\n" + secret).hexdigest()[:16]
+
+
 def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None):
     if len(secret) != 32 or not 1 <= port <= 65535:
         raise SeedError("Invalid private enrollment setup")
@@ -124,7 +129,8 @@ def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None):
     enrollment = """\
 import hashlib, hmac, json, pathlib, socket, time
 
-done = pathlib.Path("/var/lib/selfrun-vps-sim/enrolled")
+# Scoped to this create so a disk restored from a snapshot enrolls its new host key.
+done = pathlib.Path("/var/lib/selfrun-vps-sim/enrolled-" + {tag!r})
 if not done.exists():
     key = " ".join(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
     message = "\\n".join(({protocol!r}, {run_id!r}, {instance!r}, key)).encode("ascii")
@@ -141,7 +147,8 @@ if not done.exists():
             time.sleep(1)
     else:
         raise SystemExit(1)
-""".format(protocol=PROTOCOL, run_id=run_id, instance=instance, secret=secret.hex(), port=port)
+""".format(protocol=PROTOCOL, run_id=run_id, instance=instance, secret=secret.hex(), port=port,
+           tag=create_tag(secret))
     boot_script = """\
 #!/bin/sh
 set -eu
@@ -271,7 +278,9 @@ def prepare_iso(home, instance, state, port, env):
                 raise SeedError("Unexpected Lima seed layout")
         (extracted / "user-data").write_bytes(user_data)
         nocloud = {
-            "instance-id": "selfrun-" + metadata["run_id"] + "-" + instance,
+            # A per-create suffix: a server restored under a reused instance name is a new
+            # cloud-init instance, like a new Hetzner server created from a snapshot.
+            "instance-id": "selfrun-" + metadata["run_id"] + "-" + instance + "-" + create_tag(secret),
             "local-hostname": "lima-" + instance,
             "public-keys": public_keys,
         }
