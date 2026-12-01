@@ -157,7 +157,7 @@ public sealed partial class ApplicationEnvironmentMigrationPostgresTests
         });
     }
 
-    private static async Task WithPostgres(Func<DbContextOptions<SelfrunDbContext>, Task> test)
+    internal static async Task WithPostgres(Func<DbContextOptions<SelfrunDbContext>, Task> test)
     {
         var container = "mc-app-environments-" + Guid.NewGuid().ToString("N");
         try
