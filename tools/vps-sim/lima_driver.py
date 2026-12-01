@@ -881,6 +881,7 @@ class LimaRun:
     def _power(self, instance, operation):
         if operation not in ("shutdown", "poweroff", "poweron", "reboot"):
             raise UnsupportedFeature("Unsupported power operation")
+        self._refuse_guest_active(instance)
         state, meta = self._state(instance)
         status = self._instance_inventory(instance).get("status")
         if status not in ("Running", "Stopped"):
@@ -932,6 +933,7 @@ class LimaRun:
             return self._snapshot_create(instance, snapshot_id)
 
     def _snapshot_create(self, instance, snapshot_id):
+        self._refuse_guest_active(instance)
         _, meta = self._state(instance)
         source = self.home / instance / "disk"
         if source.is_symlink() or not source.is_file():
@@ -1105,7 +1107,8 @@ class LimaRun:
             self._transient.pop(instance, None)
 
     # A VM left in one of these phases may still be running guest work (e.g. user-data after
-    # an unreported final host key); only internal cleanup of a definite failure may remove it.
+    # an unreported final host key); external delete, power and snapshot requests are refused
+    # and only internal cleanup of a definite failure may remove it.
     GUEST_ACTIVE_PHASES = ("starting", "powering", "stopping")
 
     def _refuse_guest_active(self, instance):

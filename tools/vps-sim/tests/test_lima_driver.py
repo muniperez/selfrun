@@ -1029,7 +1029,7 @@ class LimaDriverTests(unittest.TestCase):
                 adapter.delete(4)
                 run.close()
 
-    def test_emulator_delete_cannot_remove_a_vm_with_an_unresolved_final_report(self):
+    def test_unresolved_final_report_blocks_external_delete_power_and_snapshot(self):
         run = self.new()
         adapter = driver.LimaVmDriver(run)
         simulator = HetznerSimulator(adapter, create_runner=lambda job: job())
@@ -1051,6 +1051,20 @@ class LimaDriverTests(unittest.TestCase):
         phases = sorted(json.loads((state / "instance.json").read_text())["phase"]
                         for state in (run.home / ".s").iterdir())
         self.assertEqual(["powering", "starting"], phases)
+        for server_id in (waking, settled):
+            for operation in ("poweroff", "shutdown", "reboot", "poweron"):
+                with self.assertRaises(vm_contract.DriverError) as refused:
+                    adapter.power(server_id, operation)
+                self.assertTrue(refused.exception.outcome_unknown)
+            with self.assertRaises(vm_contract.DriverError) as refused:
+                adapter.snapshot_create(server_id, 70 + server_id)
+            self.assertTrue(refused.exception.outcome_unknown)
+            with self.assertRaises(driver.CleanupRequired):
+                run.power(next(i for i, _, m in run._states() if m.get("server_id") == server_id), "poweroff")
+        self.assertFalse(any(args[1] in ("stop", "start") or args[0] == "/bin/cp" for args, _ in self.runner.calls))
+        self.assertFalse((run.home / "_snapshots").exists() and any((run.home / "_snapshots").iterdir()))
+        self.assertEqual(["powering", "starting"], sorted(
+            json.loads((state / "instance.json").read_text())["phase"] for state in (run.home / ".s").iterdir()))
         self.reconcile_safely(run, adapter, waking)
         for server_id in (waking, settled):
             simulator.delete_server(server_id)

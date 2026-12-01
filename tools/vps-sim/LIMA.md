@@ -67,7 +67,7 @@ listener open until the report arrives. A missing report after 10 minutes, or
 an unverifiable pin, is an unresolved outcome: the guest may still be running
 user-data, so the VM is kept in its `starting` or `powering` phase. Until an
 operator verifies the guest has settled, harness teardown, driver `delete`
-and `close`, and emulator `DELETE` all refuse any VM in `starting`,
+and `close`, power and snapshot actions, and emulator `DELETE` all refuse any VM in `starting`,
 `powering` or `stopping`. Only the driver's own cleanup of a definite create
 failure may remove such a VM.
 
