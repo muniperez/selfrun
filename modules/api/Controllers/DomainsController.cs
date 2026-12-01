@@ -129,6 +129,8 @@ public sealed class DomainsController : ControllerBase
         [FromServices] DeploymentServiceSetService serviceSets,
         [FromServices] DomainBindingService domains,
         [FromServices] CustomDomainRegistrationService registrations,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
+        [FromServices] DeploymentPreparationService preparations,
         CancellationToken cancellationToken,
         [FromQuery] string? applicationId = null,
         [FromQuery] string? environmentId = null)
@@ -149,6 +151,17 @@ public sealed class DomainsController : ControllerBase
         if (!await authorization.CanAccessAppAsync(principal.ToActorIdentity(), app.Id, OrganizationAction.WriteApps, cancellationToken))
         {
             return EndpointResults.Forbidden();
+        }
+        if (request.Hostname is not null)
+        {
+            try
+            {
+                await sleepPolicy.EnsureAwakeAsync(app.Id, cancellationToken);
+            }
+            catch (EnvironmentSleepException ex)
+            {
+                return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+            }
         }
 
         var activeServices = await serviceSets.BuildActiveServicesAsync(db, targetAppId, cancellationToken);
@@ -183,13 +196,61 @@ public sealed class DomainsController : ControllerBase
             ])));
         }
 
-        try
+        if (result.Binding!.Kind == DomainBindingService.KindCustomDomain)
         {
-            await db.SaveChangesAsync(cancellationToken);
+            try
+            {
+                var bindingEntry = db.Entry(result.Binding);
+                var bindingState = bindingEntry.State;
+                // Retained-address saves must not flush the new domain before its locked transaction.
+                bindingEntry.State = EntityState.Detached;
+                try
+                {
+                    await sleepPolicy.PrepareRetainedAddressForCustomDomainAsync(app, cancellationToken);
+                }
+                finally
+                {
+                    bindingEntry.State = bindingState;
+                }
+
+                await preparations.LockedAsync(app.Id, async () =>
+                {
+                    await db.Entry(app).ReloadAsync(cancellationToken);
+                    await sleepPolicy.EnsureAwakeAsync(app.Id, cancellationToken);
+                    await domains.EnsureCustomBindingOwnershipAsync(app, result.Binding, cancellationToken);
+                    await sleepPolicy.ApplyRetainedAddressForCustomDomainAsync(app.Id, cancellationToken);
+                    var retained = await db.EnvironmentRetainedAddresses.AsNoTracking()
+                        .SingleOrDefaultAsync(x => x.EnvironmentId == app.Id &&
+                            x.State != EnvironmentRetainedAddressStates.Released, cancellationToken);
+                    if (retained is not null)
+                        result.Binding.TargetIp = retained.Ipv4;
+                    await db.SaveChangesAsync(cancellationToken);
+                    return true;
+                }, cancellationToken);
+            }
+            catch (EnvironmentSleepException ex)
+            {
+                return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+            }
+            catch (DomainBindingConflictException ex)
+            {
+                return EndpointResults.Conflict(ex.Code, ex.Message);
+            }
+            catch (DbUpdateException)
+            {
+                return EndpointResults.Conflict("domain_hostname_taken", "Domain is already assigned.");
+            }
         }
-        catch (DbUpdateException)
+        else
         {
-            return EndpointResults.Conflict("domain_hostname_taken", "Domain is already assigned.");
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                return EndpointResults.Conflict("domain_hostname_taken", "Domain is already assigned.");
+            }
         }
         await audit.AppendAsync(app.OrganizationId, app.Id, AuditEventService.ActorFor(principal.ToActorIdentity()), "domain.created", result.Binding!.Id, cancellationToken);
         return Results.Created($"/api/domains/{result.Binding!.Id}?appId={Uri.EscapeDataString(targetAppId)}", DomainBindingService.ToResponse(result.Binding));
@@ -201,6 +262,7 @@ public sealed class DomainsController : ControllerBase
         [FromServices] SelfrunDbContext db,
         [FromServices] ControlPlaneAuthorization authorization,
         [FromServices] CustomDomainVerificationService verification,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
         CancellationToken cancellationToken,
         [FromQuery] string? applicationId = null,
         [FromQuery] string? environmentId = null)
@@ -221,6 +283,14 @@ public sealed class DomainsController : ControllerBase
         {
             return EndpointResults.NotFound("domain_not_found", "Domain binding was not found.");
         }
+        try
+        {
+            await sleepPolicy.EnsureAwakeAsync(targetAppId, cancellationToken);
+        }
+        catch (EnvironmentSleepException ex)
+        {
+            return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+        }
         await verification.VerifyAsync(binding, cancellationToken);
         return Results.Ok(DomainBindingService.ToResponse(binding));
     }
@@ -234,6 +304,10 @@ public sealed class DomainsController : ControllerBase
         [FromServices] AuditEventService audit,
         [FromServices] ControlPlaneAuthorization authorization,
         [FromServices] TimeProvider timeProvider,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
+        [FromServices] DeploymentPreparationService preparations,
+        [FromServices] ManagedDomainDnsCleanupService dnsCleanup,
+        [FromServices] ILogger<DomainsController> logger,
         CancellationToken cancellationToken,
         [FromQuery] string? applicationId = null,
         [FromQuery] string? environmentId = null)
@@ -255,31 +329,63 @@ public sealed class DomainsController : ControllerBase
         {
             return EndpointResults.Forbidden();
         }
-
-        if (request.Disabled is not null)
+        if (request.Disabled is false)
         {
-            binding.Status = request.Disabled.Value ? DomainBindingService.StatusDisabled
-                : binding.Kind == DomainBindingService.KindCustomDomain ? DomainBindingService.StatusPendingDns : DomainBindingService.StatusPendingApply;
-            if (!request.Disabled.Value && binding.Kind == DomainBindingService.KindCustomDomain)
+            try
             {
-                binding.DnsStatus = DomainBindingService.DnsPending;
-                binding.LastCheckedAt = null;
+                await sleepPolicy.EnsureAwakeAsync(binding.AppId, cancellationToken);
             }
+            catch (EnvironmentSleepException ex)
+            {
+                return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+            }
+        }
+
+        if (request.Disabled is true)
+        {
+            return await preparations.LockedAsync<IResult>(binding.AppId, async () =>
+            {
+                await db.Entry(binding).ReloadAsync(cancellationToken);
+                if (db.Entry(binding).State == EntityState.Detached)
+                    return EndpointResults.NotFound("domain_not_found", "Domain binding was not found.");
+
+                if (!await TryRemoveManagedDnsRecordsAsync(binding, dnsCleanup, logger, cancellationToken))
+                {
+                    return EndpointResults.Problem("managed_dns_cleanup_failed",
+                        "Managed DNS records could not be removed. The binding is unchanged; retry before sleeping the environment.",
+                        StatusCodes.Status503ServiceUnavailable);
+                }
+
+                binding.Status = DomainBindingService.StatusDisabled;
+                binding.ApplyStatus = DomainBindingService.ApplyPending;
+                binding.DnsStatus = DomainBindingService.DnsPending;
+                binding.TargetIp = null;
+                binding.LastCheckedAt = null;
+                binding.UpdatedAt = timeProvider.GetUtcNow();
+
+                if (request.IsPrimary is true)
+                    await SetPrimaryBindingAsync(db, binding, targetAppId, timeProvider.GetUtcNow(), cancellationToken);
+
+                await audit.AppendAsync(binding.OrganizationId, binding.AppId,
+                    AuditEventService.ActorFor(principal.ToActorIdentity()), "domain.updated", binding.Id, cancellationToken);
+                return Results.Ok(DomainBindingService.ToResponse(binding));
+            }, cancellationToken);
+        }
+
+        if (request.Disabled is false)
+        {
+            binding.Status = binding.Kind == DomainBindingService.KindCustomDomain
+                ? DomainBindingService.StatusPendingDns : DomainBindingService.StatusPendingApply;
+            binding.DnsStatus = DomainBindingService.DnsPending;
+            binding.TargetIp = null;
+            binding.LastCheckedAt = null;
             binding.ApplyStatus = DomainBindingService.ApplyPending;
             binding.UpdatedAt = timeProvider.GetUtcNow();
         }
 
         if (request.IsPrimary is true)
         {
-            var siblings = await db.Domains
-                .Where(x => x.AppId == targetAppId && x.ServiceName == binding.ServiceName)
-                .ToListAsync(cancellationToken);
-            var now = timeProvider.GetUtcNow();
-            foreach (var sibling in siblings)
-            {
-                sibling.IsPrimary = sibling.Id == binding.Id;
-                sibling.UpdatedAt = now;
-            }
+            await SetPrimaryBindingAsync(db, binding, targetAppId, timeProvider.GetUtcNow(), cancellationToken);
         }
 
         await audit.AppendAsync(binding.OrganizationId, binding.AppId, AuditEventService.ActorFor(principal.ToActorIdentity()), "domain.updated", binding.Id, cancellationToken);
@@ -293,6 +399,9 @@ public sealed class DomainsController : ControllerBase
         [FromServices] SelfrunDbContext db,
         [FromServices] AuditEventService audit,
         [FromServices] ControlPlaneAuthorization authorization,
+        [FromServices] DeploymentPreparationService preparations,
+        [FromServices] ManagedDomainDnsCleanupService dnsCleanup,
+        [FromServices] ILogger<DomainsController> logger,
         CancellationToken cancellationToken,
         [FromQuery] string? applicationId = null,
         [FromQuery] string? environmentId = null)
@@ -315,9 +424,59 @@ public sealed class DomainsController : ControllerBase
             return EndpointResults.Forbidden();
         }
 
-        db.Domains.Remove(binding);
-        await audit.AppendAsync(binding.OrganizationId, binding.AppId, AuditEventService.ActorFor(principal.ToActorIdentity()), "domain.deleted", binding.Id, cancellationToken);
-        return Results.NoContent();
+        return await preparations.LockedAsync<IResult>(binding.AppId, async () =>
+        {
+            await db.Entry(binding).ReloadAsync(cancellationToken);
+            if (db.Entry(binding).State == EntityState.Detached)
+                return EndpointResults.NotFound("domain_not_found", "Domain binding was not found.");
+
+            if (!await TryRemoveManagedDnsRecordsAsync(binding, dnsCleanup, logger, cancellationToken))
+            {
+                return EndpointResults.Problem("managed_dns_cleanup_failed",
+                    "Managed DNS records could not be removed. The binding is unchanged; retry before sleeping the environment.",
+                    StatusCodes.Status503ServiceUnavailable);
+            }
+
+            db.Domains.Remove(binding);
+            await audit.AppendAsync(binding.OrganizationId, binding.AppId,
+                AuditEventService.ActorFor(principal.ToActorIdentity()), "domain.deleted", binding.Id, cancellationToken);
+            return Results.NoContent();
+        }, cancellationToken);
+    }
+
+    private static async Task<bool> TryRemoveManagedDnsRecordsAsync(
+        Domain binding,
+        ManagedDomainDnsCleanupService dnsCleanup,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await dnsCleanup.RemoveIfOwnedAsync(binding, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning("Managed DNS cleanup failed for binding {BindingId}; retrying is required. Failure type: {FailureType}",
+                binding.Id, ex.GetType().Name);
+            return false;
+        }
+    }
+
+    private static async Task SetPrimaryBindingAsync(
+        SelfrunDbContext db,
+        Domain binding,
+        string appId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var siblings = await db.Domains
+            .Where(x => x.AppId == appId && x.ServiceName == binding.ServiceName)
+            .ToListAsync(cancellationToken);
+        foreach (var sibling in siblings)
+        {
+            sibling.IsPrimary = sibling.Id == binding.Id;
+            sibling.UpdatedAt = now;
+        }
     }
 
     private static async Task<(Dictionary<string, RuntimeServiceStatusDto> Services, DateTimeOffset? ObservedAt)> LatestStatusByServiceAsync(SelfrunDbContext db, string appId, CancellationToken cancellationToken)

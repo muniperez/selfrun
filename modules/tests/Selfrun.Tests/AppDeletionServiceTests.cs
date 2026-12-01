@@ -167,6 +167,80 @@ public sealed class AppDeletionServiceTests
         }
     }
 
+    [Theory]
+    [InlineData(EnvironmentPowerOperationStatuses.Queued, false)]
+    [InlineData(EnvironmentPowerOperationStatuses.Running, false)]
+    [InlineData(EnvironmentPowerOperationStatuses.Cancelling, false)]
+    [InlineData(EnvironmentPowerOperationStatuses.Queued, true)]
+    [InlineData(EnvironmentPowerOperationStatuses.Running, true)]
+    [InlineData(EnvironmentPowerOperationStatuses.Cancelling, true)]
+    public async Task ActivePowerOperationBlocksApplicationAndEnvironmentDeletion(
+        string status, bool environmentOnly)
+    {
+        await using var harness = new SqliteTestHarness();
+        await harness.InitializeAsync();
+        await using var db = harness.CreateDbContext();
+        db.Organizations.Add(new Organization { Id = "org", Name = "Org", Slug = "org" });
+        var application = new SelfrunApplication
+        {
+            Id = "application",
+            OrganizationId = "org",
+            Name = "Demo",
+            Slug = "demo",
+            NormalizedSlug = "demo",
+            DefaultEnvironmentId = "environment"
+        };
+        var environment = new SelfrunApp
+        {
+            Id = "environment",
+            ApplicationId = application.Id,
+            EnvironmentName = "production",
+            OrganizationId = "org",
+            Name = "Demo",
+            Slug = "demo"
+        };
+        db.Applications.Add(application);
+        db.Apps.Add(environment);
+        db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = "power-operation",
+            OrganizationId = "org",
+            EnvironmentId = environment.Id,
+            Kind = "wake",
+            Trigger = "manual_dashboard",
+            Status = status,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var ids = new IdGenerator();
+        var authorization = new ControlPlaneAuthorization(db);
+        var audit = new AuditEventService(db, ids, TimeProvider.System);
+        var store = new Store();
+        var telemetry = new TelemetryService(db, ids, TimeProvider.System, new TelemetryTokenService(),
+            new DeploymentServiceSetService(), authorization, audit, new Hosting());
+        var artifacts = new DeploymentArtifactStorageService(
+            Options.Create(new DeploymentArtifactStorageOptions()), TimeProvider.System);
+        var service = new AppDeletionService(db, authorization,
+            new AppServiceSecretService(db, store, ids, TimeProvider.System), telemetry, audit, artifacts,
+            Options.Create(new ProviderCatalogOptions()));
+        var principal = new ControlPlanePrincipal("api_key", null, "key", "org",
+            new HashSet<string> { ApiKeyScopes.AppsWrite, ApiKeyScopes.DeploymentsCreate });
+
+        var result = environmentOnly
+            ? await service.RequestEnvironmentDeletionAsync(principal, application.Id, environment.Id, "production", default)
+            : await service.RequestApplicationDeletionAsync(principal, application.Id, "demo", default);
+
+        Assert.Equal(409, result?.Status);
+        Assert.Equal("environment_power_busy", result?.Code);
+        Assert.Null((await db.Apps.SingleAsync()).DeletionStatus);
+        Assert.Null((await db.Applications.SingleAsync()).DeletionStatus);
+        Assert.Empty(await db.AuditEvents.ToListAsync());
+        Assert.Equal(0, store.Deletes);
+        Assert.Equal(status, (await db.EnvironmentPowerOperations.SingleAsync()).Status);
+    }
+
     private sealed class Store : ISecretStore
     {
         public int Deletes { get; private set; }

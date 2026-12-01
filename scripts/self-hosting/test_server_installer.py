@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -792,6 +793,224 @@ class InstallerTests(unittest.TestCase):
             command.assert_not_called()
         self.assertEqual(b"concurrent-owner-asset", path.read_bytes())
         self.assertEqual(b"downloaded-by-this-invocation", (self.assets / "checksums.txt.partial").read_bytes())
+
+
+class ManagedDnsTests(unittest.TestCase):
+    setUp = InstallerTests.setUp
+    write = staticmethod(InstallerTests.write)
+    fixture_chain = InstallerTests.fixture_chain
+    subject = InstallerTests.subject
+
+    def configure(self, **options):
+        config = json.loads(self.config.read_text())
+        config.pop("cloudflare", None)
+        config.update(options)
+        self.config.write_text(json.dumps(config))
+
+    def package(self):
+        archive = self.assets / self.manifest["bundle"]["name"]
+        with tarfile.open(archive, "w:gz") as target:
+            for name, data in self.payload.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                target.addfile(member, io.BytesIO(data))
+        self.manifest["bundle"]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.manifest["files"] = {name: hashlib.sha256(data).hexdigest() for name, data in self.payload.items()}
+        (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
+
+    def enable(self):
+        path = self.base / "cloudflare-token"
+        token = b"synthetic-cloudflare-token"
+        self.write(path, token + b"\r\n")
+        self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(path)})
+        self.payload[installer.CLOUDFLARE_FILE] = (BUNDLE / installer.CLOUDFLARE_FILE).read_bytes()
+        self.package()
+        return path, token
+
+    def test_default_and_explicit_false_need_no_new_credentials_or_overlay(self):
+        for option in ({}, {"manageDnsRecords": False}):
+            with self.subTest(option=option):
+                self.args.root = self.base / ("default" if not option else "disabled")
+                self.configure(**option)
+                subject = self.subject()
+                subject.execute()
+                command, env = subject.compose_invocation("config")
+                self.assertIsNone(subject.cloudflare_token)
+                self.assertFalse((subject.root / "secrets/cloudflare-api-token").exists())
+                self.assertNotIn("SELFRUN_CLOUDFLARE_ZONE_ID", env)
+                self.assertNotIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), command)
+                self.subject().load_state()
+
+    def test_opted_in_token_is_protected_redacted_and_preserved_on_resume(self):
+        path, token = self.enable()
+        subject = self.subject()
+        result = subject.execute()
+        secret = subject.root / "secrets/cloudflare-api-token"
+        original_state = subject.state_path.read_bytes()
+        self.assertEqual(token, secret.read_bytes())
+        self.assertEqual(0o600, secret.stat().st_mode & 0o777)
+        command, env = subject.compose_invocation("up", "-d", "api", "worker")
+        self.assertIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), command)
+        self.assertEqual("a" * 32, env["SELFRUN_CLOUDFLARE_ZONE_ID"])
+        self.assertNotIn(token.decode(), json.dumps([command, env, subject.state, result]))
+        self.assertEqual(str(path), subject.state["configuration"]["cloudflare"]["apiTokenFile"])
+        resumed = self.subject()
+        resumed.execute()
+        resumed.load_state(manifest=self.manifest)
+        self.assertEqual(token, secret.read_bytes())
+        self.assertEqual(original_state, resumed.state_path.read_bytes())
+        overlay = subject.root / "bundle" / installer.CLOUDFLARE_FILE
+        overlay.write_bytes(overlay.read_bytes() + b"\n# modified\n")
+        with self.assertRaisesRegex(installer.InstallError, "Installed bundle content"):
+            resumed.compose_invocation("config")
+
+    def test_invalid_or_inactive_configuration_fails_before_host_mutation(self):
+        valid = {"zoneId": "a" * 32, "apiTokenFile": str(self.base / "missing-token")}
+        for options in (
+            {"manageDnsRecords": True},
+            {"manageDnsRecords": True, "cloudflare": {}},
+            {"manageDnsRecords": False, "cloudflare": valid},
+            {"cloudflare": valid},
+            *({"manageDnsRecords": True, "cloudflare": valid | change} for change in (
+                {"zoneId": ""}, {"zoneId": "not-a-zone"}, {"zoneId": 123},
+                {"apiTokenFile": "relative"}, {"apiTokenFile": None},
+                {"apiToken": "synthetic-token-must-not-be-accepted"},
+            )),
+            {"manageDnsRecords": True, "cloudflare": valid},
+        ):
+            with self.subTest(options=options), \
+                 mock.patch.object(self.host, "tools", side_effect=AssertionError("No host calls")):
+                # Reset manageDnsRecords too, so omitted means default-off on every case.
+                self.configure(manageDnsRecords=False)
+                self.configure(**options)
+                with self.assertRaises(installer.InstallError):
+                    self.subject().execute()
+                self.assertFalse(self.args.root.exists())
+
+    def test_invalid_token_permissions_and_paths_are_rejected_without_disclosure(self):
+        path, token = self.enable()
+        for content in (b"", b"\r\n", token + b"\nINJECTED=true", token + b"$EXPANSION",
+                        b"a" * 259, b"\xff"):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                with self.assertRaises(installer.InstallError) as raised:
+                    self.subject()
+                self.assertNotIn(token.decode(), str(raised.exception))
+                self.assertIsNone(raised.exception.__cause__)
+        path.write_bytes(token)
+        path.chmod(0o644)
+        with self.assertRaises(installer.InstallError):
+            self.subject()
+        path.chmod(0o600)
+        link = self.base / "token-link"
+        link.symlink_to(path)
+        for target in (link, self.args.root / "token", self.recovery / "token", self.assets / "token"):
+            with self.subTest(target=target):
+                self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(target)})
+                with self.assertRaises(installer.InstallError):
+                    self.subject()
+        self.assertFalse(self.args.root.exists())
+
+    def test_enabled_requires_verified_overlay_before_mutation(self):
+        self.enable()
+        del self.manifest["files"][installer.CLOUDFLARE_FILE]
+        (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
+        with self.assertRaisesRegex(installer.InstallError, "does not support packaged Cloudflare"):
+            self.subject()
+        self.assertFalse(self.args.root.exists())
+
+    def test_resume_rejects_moved_changed_or_missing_credentials_without_replacing_them(self):
+        path, token = self.enable()
+        subject = self.subject()
+        subject.execute()
+        secret = subject.root / "secrets/cloudflare-api-token"
+        other = self.base / "moved-token"
+        self.write(other, token)
+        self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(other)})
+        with self.assertRaisesRegex(installer.InstallError, "original configuration"):
+            self.subject().execute()
+        self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(path)})
+        path.write_bytes(b"synthetic-changed-token")
+        with mock.patch.object(self.host, "tools", side_effect=AssertionError("No host calls")):
+            for manifest in (None, self.manifest):
+                with self.assertRaisesRegex(installer.InstallError, "Cloudflare credential differs"):
+                    self.subject().load_state(manifest=manifest)
+        self.assertEqual(token, secret.read_bytes())
+        path.write_bytes(token)
+        path.unlink()
+        with self.assertRaisesRegex(installer.InstallError, "Invalid protected Cloudflare token input"):
+            self.subject().execute()
+        self.assertEqual(token, secret.read_bytes())
+        self.write(path, token)
+        secret.write_bytes(b"synthetic-changed-mounted-token")
+        with self.assertRaisesRegex(installer.InstallError, "Cloudflare credential differs"):
+            subject.compose_invocation("up", "-d", "api", "worker")
+        secret.write_bytes(token)
+        secret.unlink()
+        with self.assertRaisesRegex(installer.InstallError, "Established credential missing"):
+            self.subject().execute()
+        self.assertFalse(secret.exists())
+
+    def test_recovery_inventory_and_writer_preserve_imported_token_and_original_input_path(self):
+        path, token = self.enable()
+        subject = self.subject()
+        subject.execute()
+        spec = importlib.util.spec_from_file_location("dns_maintenance", BUNDLE / "server_maintenance.py")
+        maintenance = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(maintenance)
+        operation = maintenance.Maintenance(subject, vars(installer))
+        with tarfile.open(fileobj=io.BytesIO(operation.installation_bytes())) as archive:
+            installation = {item.name: archive.extractfile(item).read() for item in archive}
+        self.assertEqual(token, installation["secrets/cloudflare-api-token"])
+        state = json.loads(installation["installation.json"])
+        self.assertEqual(str(path), state["configuration"]["cloudflare"]["apiTokenFile"])
+        secret = subject.root / "secrets/cloudflare-api-token"
+        secret.write_bytes(b"synthetic-changed-after-backup")
+        operation.write_installation(state, installation, "synthetic-restore")
+        self.assertEqual(token, secret.read_bytes())
+        self.assertEqual(0o600, secret.stat().st_mode & 0o777)
+        self.assertEqual(token + b"\r\n", path.read_bytes())
+        self.subject().load_state()
+
+    def test_compose_renders_same_protected_zone_and_token_for_api_and_worker_only(self):
+        if shutil.which("docker") is None or subprocess.run(
+                ["docker", "compose", "version"], capture_output=True).returncode:
+            self.skipTest("docker compose CLI unavailable")
+        self.payload["compose.yml"] = (BUNDLE / "compose.yml").read_bytes()
+        self.payload["images.env"] = b""
+        self.manifest["images"] = {name: f"example.test/{name}@sha256:" + "a" * 64
+                                   for name in ("api", "dashboard", "worker")}
+        self.manifest["dependencies"] = {name: f"example.test/{name}@sha256:" + "b" * 64
+                                         for name in ("postgres", "openbao", "kratos", "caddy")}
+        self.package()
+        base = self.subject()
+        base.execute()
+        command, env = base.compose_invocation("config", "--format", "json")
+        plain = json.loads(subprocess.run(command, env=env, capture_output=True, check=True).stdout)
+        for name in ("api", "worker"):
+            self.assertEqual("false", plain["services"][name]["environment"]["ManagedDomains__ManageDnsRecords"])
+            self.assertNotIn("Cloudflare__ApiTokenFile", plain["services"][name]["environment"])
+        self.args.root = self.base / "managed-installation"
+        _, token = self.enable()
+        managed = self.subject()
+        managed.execute()
+        command, env = managed.compose_invocation("config", "--format", "json")
+        output = subprocess.run(command, env=env, capture_output=True, check=True).stdout
+        self.assertNotIn(token, output)
+        rendered = json.loads(output)
+        self.assertEqual(str(managed.root / "secrets/cloudflare-api-token"),
+                         rendered["secrets"]["cloudflare-api-token"]["file"])
+        for name, service in rendered["services"].items():
+            environment = service.get("environment", {})
+            if name in ("api", "worker"):
+                self.assertEqual("true", environment["ManagedDomains__ManageDnsRecords"])
+                self.assertEqual("a" * 32, environment["Cloudflare__ZoneId"])
+                self.assertEqual("/run/secrets/cloudflare-api-token", environment["Cloudflare__ApiTokenFile"])
+                self.assertIn("cloudflare-api-token", [entry["source"] for entry in service["secrets"]])
+                self.assertNotIn("Cloudflare__ApiToken", environment)
+            else:
+                self.assertNotIn("Cloudflare__ApiTokenFile", environment)
+            self.assertEqual(plain["services"][name]["image"], service["image"])
 
 
 if __name__ == "__main__":

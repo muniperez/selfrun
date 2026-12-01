@@ -5,6 +5,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Data;
+using Selfrun.Common.Models;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Services;
 
@@ -12,6 +13,8 @@ namespace Selfrun.Worker.Pipeline;
 
 public sealed class DomainDnsReconciler(
     SelfrunDbContext db, ICloudflareDnsClient dns, TimeProvider timeProvider, ILogger<DomainDnsReconciler> logger,
+    DeploymentPreparationService preparations,
+    ManagedDomainDnsOwnershipService dnsOwnership,
     IOptions<ManagedDomainOptions>? managedDomains = null)
 {
     public async Task ReconcileAsync(CancellationToken cancellationToken)
@@ -19,70 +22,106 @@ public sealed class DomainDnsReconciler(
         var candidates = await db.Domains
             .Where(d => d.Kind == DomainBindingService.KindSelfrunSubdomain &&
                 d.Status != DomainBindingService.StatusDisabled && d.App.DeletionStatus == null &&
+                (!db.EnvironmentSleepSettings.Any(settings => settings.EnvironmentId == d.AppId) ||
+                 db.EnvironmentSleepSettings.Any(settings => settings.EnvironmentId == d.AppId &&
+                     settings.PowerState == EnvironmentPowerStates.Awake)) &&
                 (d.TargetIp == null || d.DnsStatus != DomainBindingService.DnsVerified))
             .OrderBy(d => d.Id).Take(100).ToListAsync(cancellationToken);
         foreach (var domain in candidates)
         {
-            var options = managedDomains?.Value ?? new();
-            if (!options.Contains(domain.Hostname))
+            await ReconcileCandidateAsync(domain, cancellationToken);
+        }
+    }
+
+    public async Task ReconcileCandidateAsync(Domain domain, CancellationToken cancellationToken)
+    {
+        var options = managedDomains?.Value ?? new();
+        var bindingId = domain.Id;
+        var appId = domain.AppId;
+        var organizationId = domain.OrganizationId;
+        var hostname = domain.Hostname;
+        var serviceName = domain.ServiceName;
+        var kind = domain.Kind;
+        if (!options.Contains(hostname))
+            return;
+
+        try
+        {
+            await preparations.LockedAsync(appId, async () =>
             {
-                continue;
-            }
-            if (await db.Deployments.AnyAsync(d => d.AppId == domain.AppId && d.OwnershipToken != null, cancellationToken))
-            {
-                continue;
-            }
-            var servers = await db.ServerInstances.AsNoTracking()
-                .Where(s => s.AppId == domain.AppId && s.OrganizationId == domain.OrganizationId)
-                .ToListAsync(cancellationToken);
-            if (servers.Count != 1 || string.IsNullOrWhiteSpace(servers[0].ProviderServerId) || !IPAddress.TryParse(servers[0].IpAddress, out _))
-            {
-                continue;
-            }
-            var server = servers[0];
-            if (await db.ServerInstances.AnyAsync(s => s.ProviderAccountId == server.ProviderAccountId && s.Provider.ToLower() == server.Provider.ToLower() && s.ProviderServerId == server.ProviderServerId &&
-                (s.AppId != domain.AppId || s.OrganizationId != domain.OrganizationId), cancellationToken) ||
-                await db.RuntimeServers.AnyAsync(s => s.ProviderAccountId == server.ProviderAccountId && s.Provider.ToLower() == server.Provider.ToLower() && s.ProviderServerId == server.ProviderServerId &&
-                (s.AppId != domain.AppId || s.OrganizationId != domain.OrganizationId), cancellationToken))
-            {
-                continue;
-            }
-            var services = await new DeploymentServiceSetService().BuildActiveServicesAsync(db, domain.AppId, cancellationToken);
-            if (!services.Any(s => s.Name == domain.ServiceName && s.Public))
-            {
-                continue;
-            }
-            var hostname = domain.Hostname;
-            var serviceName = domain.ServiceName;
-            try
-            {
-                if (options.ManageDnsRecords)
-                {
-                    await dns.UpsertDnsRecordAsync(domain.Hostname, server.IpAddress!, cancellationToken);
-                }
-                await dns.WaitForPropagationAsync(domain.Hostname, server.IpAddress!, TimeSpan.FromSeconds(30), cancellationToken);
                 await db.Entry(domain).ReloadAsync(cancellationToken);
-                if (db.Entry(domain).State == EntityState.Detached || domain.Hostname != hostname || domain.ServiceName != serviceName || domain.Status == DomainBindingService.StatusDisabled)
+                if (db.Entry(domain).State == EntityState.Detached ||
+                    domain.Id != bindingId ||
+                    domain.AppId != appId ||
+                    domain.OrganizationId != organizationId ||
+                    domain.Hostname != hostname ||
+                    domain.ServiceName != serviceName ||
+                    domain.Kind != kind ||
+                    domain.Kind != DomainBindingService.KindSelfrunSubdomain ||
+                    domain.Status == DomainBindingService.StatusDisabled ||
+                    await db.Apps.AnyAsync(app => app.Id == appId && app.DeletionStatus != null, cancellationToken) ||
+                    await db.EnvironmentSleepSettings.AnyAsync(settings =>
+                        settings.EnvironmentId == appId && settings.PowerState != EnvironmentPowerStates.Awake,
+                        cancellationToken) ||
+                    await db.Deployments.AnyAsync(d => d.AppId == appId && d.OwnershipToken != null, cancellationToken))
                 {
-                    continue;
+                    return true;
                 }
-                if (await db.Deployments.AnyAsync(d => d.AppId == domain.AppId && d.OwnershipToken != null, cancellationToken) ||
-                    !await db.ServerInstances.AnyAsync(s => s.Id == server.Id && s.AppId == domain.AppId &&
-                        s.OrganizationId == domain.OrganizationId && s.ProviderAccountId == server.ProviderAccountId && s.ProviderServerId == server.ProviderServerId && s.IpAddress == server.IpAddress, cancellationToken))
+
+                var servers = await db.ServerInstances.AsNoTracking()
+                    .Where(s => s.AppId == appId && s.OrganizationId == organizationId &&
+                        s.Status != ServerInstance.RetiredStatus)
+                    .ToListAsync(cancellationToken);
+                if (servers.Count != 1 || string.IsNullOrWhiteSpace(servers[0].ProviderServerId) ||
+                    !IPAddress.TryParse(servers[0].IpAddress, out _))
                 {
-                    continue;
+                    return true;
                 }
+                var server = servers[0];
+                if (await db.ServerInstances.AnyAsync(s => s.ProviderAccountId == server.ProviderAccountId &&
+                        s.Provider.ToLower() == server.Provider.ToLower() && s.ProviderServerId == server.ProviderServerId &&
+                        (s.AppId != appId || s.OrganizationId != organizationId), cancellationToken) ||
+                    await db.RuntimeServers.AnyAsync(s => s.ProviderAccountId == server.ProviderAccountId &&
+                        s.Provider.ToLower() == server.Provider.ToLower() && s.ProviderServerId == server.ProviderServerId &&
+                        (s.AppId != appId || s.OrganizationId != organizationId), cancellationToken))
+                {
+                    return true;
+                }
+                var services = await new DeploymentServiceSetService().BuildActiveServicesAsync(db, appId, cancellationToken);
+                if (!services.Any(s => s.Name == serviceName && s.Public))
+                    return true;
+
+                var currentBinding = await dnsOwnership.FindCurrentOwnedBindingAsync(
+                    bindingId, appId, organizationId, hostname, cancellationToken);
+                if (currentBinding is null || currentBinding.Status == DomainBindingService.StatusDisabled)
+                    return true;
+
+                if (options.ManageDnsRecords)
+                    await dns.UpsertDnsRecordAsync(hostname, server.IpAddress!, cancellationToken);
+                await dns.WaitForPropagationAsync(hostname, server.IpAddress!, TimeSpan.FromSeconds(30), cancellationToken);
+                await db.Entry(domain).ReloadAsync(cancellationToken);
+                if (db.Entry(domain).State == EntityState.Detached ||
+                    domain.AppId != appId || domain.OrganizationId != organizationId ||
+                    domain.Hostname != hostname || domain.ServiceName != serviceName ||
+                    domain.Status == DomainBindingService.StatusDisabled ||
+                    await db.Deployments.AnyAsync(d => d.AppId == appId && d.OwnershipToken != null, cancellationToken) ||
+                    !await db.ServerInstances.AnyAsync(s => s.Id == server.Id && s.AppId == appId &&
+                        s.OrganizationId == organizationId && s.ProviderAccountId == server.ProviderAccountId &&
+                        s.ProviderServerId == server.ProviderServerId && s.IpAddress == server.IpAddress, cancellationToken))
+                {
+                    return true;
+                }
+
                 domain.TargetIp = server.IpAddress;
                 domain.DnsStatus = DomainBindingService.DnsVerified;
                 domain.UpdatedAt = timeProvider.GetUtcNow();
-                await db.SaveChangesAsync(cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // Provider response bodies and credentials do not belong in customer diagnostics.
-                logger.LogWarning("DNS reconciliation failed for binding {BindingId}; retrying on the next pass. Failure type: {FailureType}",
-                    domain.Id, ex.GetType().Name);
-            }
+                return true;
+            }, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning("DNS reconciliation failed for binding {BindingId}; retrying on the next pass. Failure type: {FailureType}",
+                domain.Id, ex.GetType().Name);
         }
     }
 }

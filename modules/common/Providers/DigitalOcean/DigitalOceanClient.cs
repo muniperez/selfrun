@@ -7,12 +7,13 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Providers.Common;
+using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 using System.Net.Http;
 
 namespace Selfrun.Common.Providers.DigitalOcean;
 
-public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyClient
+public sealed partial class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyClient
 {
     private readonly HttpClient _httpClient;
     private readonly DigitalOceanOptions _options;
@@ -99,7 +100,10 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
         return MapDropletInfo(droplet);
     }
 
-    public async Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default)
+    public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) =>
+        CreateServerAsync(request, snapshotId: null, cancellationToken);
+
+    private async Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, long? snapshotId, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Name);
@@ -117,7 +121,7 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
             Name = request.Name,
             Region = request.Region,
             Size = request.Plan,
-            Image = string.IsNullOrWhiteSpace(request.Image) ? "ubuntu-24-04-x64" : request.Image,
+            Image = snapshotId is long imageId ? imageId : (string.IsNullOrWhiteSpace(request.Image) ? "ubuntu-24-04-x64" : request.Image),
             UserData = request.UserDataCloudInit,
             Tags = tags.Distinct().ToList()
         };
@@ -131,6 +135,8 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
         }
 
         using var httpRequest = CreateRequest(HttpMethod.Post, "droplets");
+        if (snapshotId is not null || request.RetainedAddressId is not null)
+            httpRequest.Options.Set(ProviderHttpOptions.NoRetry, true);
         httpRequest.Content = JsonContent.Create(payload);
 
         using var response = await SendAsync(httpRequest, cancellationToken);
@@ -164,7 +170,28 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
             }
         }
 
-        return MapDropletInfo(droplet);
+        string? retainedAddressIp = null;
+        if (request.RetainedAddressId is not null)
+        {
+            try
+            {
+                await AssignRetainedAddressAsync(request.RetainedAddressId, droplet.Id.ToString(), cancellationToken);
+                retainedAddressIp = (await GetRetainedAddressAsync(request.RetainedAddressId, cancellationToken))?.Ipv4Address
+                    ?? throw new ProviderApiException($"DigitalOcean Reserved IP {request.RetainedAddressId} disappeared after assignment.", provider: Provider);
+            }
+            catch (ProviderApiException ex)
+            {
+                throw new ProviderApiException(
+                    $"DigitalOcean Droplet {droplet.Id} was created, but Reserved IP assignment failed. Reconcile the existing Droplet before retrying.",
+                    provider: Provider,
+                    innerException: ex,
+                    category: Extensibility.ProviderErrorCategory.PartialAllocationAmbiguous,
+                    providerWireType: "digital-ocean",
+                    isAmbiguousOutcome: true);
+            }
+        }
+
+        return MapDropletInfo(droplet, retainedAddressIp);
     }
 
     public async Task AssignToProjectAsync(string dropletId, string projectId, CancellationToken cancellationToken = default)
@@ -207,6 +234,10 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
         {
             return new ProviderServerStatus(serverId, "not_found", null, null, false, RawStatus: "empty");
         }
+        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var expectedId) ||
+            expectedId <= 0 || droplet.Id != expectedId)
+            throw new ProviderApiException(
+                $"DigitalOcean API returned Droplet {droplet.Id} for requested Droplet {serverId}.", provider: Provider);
 
         var status = droplet.Status ?? "unknown";
         var isRunning = string.Equals(status, "active", StringComparison.OrdinalIgnoreCase);
@@ -271,15 +302,15 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
         }
     }
 
-    private static ProviderServerInfo MapDropletInfo(DigitalOceanDropletDto droplet)
+    private static ProviderServerInfo MapDropletInfo(DigitalOceanDropletDto droplet, string? ipv4Override = null)
     {
         var id = droplet.Id.ToString();
         var name = droplet.Name ?? string.Empty;
-        var publicV4 = droplet.Networks?.V4?.FirstOrDefault(n => string.Equals(n.Type, "public", StringComparison.OrdinalIgnoreCase))?.IpAddress ?? string.Empty;
+        var publicV4 = ipv4Override ?? droplet.Networks?.V4?.FirstOrDefault(n => string.Equals(n.Type, "public", StringComparison.OrdinalIgnoreCase))?.IpAddress ?? string.Empty;
         var publicV6 = droplet.Networks?.V6?.FirstOrDefault(n => string.Equals(n.Type, "public", StringComparison.OrdinalIgnoreCase))?.IpAddress;
         var status = droplet.Status ?? "unknown";
 
-        return new ProviderServerInfo(id, name, publicV4, status, publicV6);
+        return new ProviderServerInfo(id, name, publicV4, status, publicV6, Tags: droplet.Tags);
     }
 
     private sealed class DigitalOceanCreateDropletPayload
@@ -294,7 +325,7 @@ public sealed class DigitalOceanClient : IVpsProviderClient, IVpsProviderSshKeyC
         public string Size { get; set; } = string.Empty;
 
         [JsonPropertyName("image")]
-        public string Image { get; set; } = string.Empty;
+        public object Image { get; set; } = string.Empty;
 
         [JsonPropertyName("user_data")]
         public string UserData { get; set; } = string.Empty;

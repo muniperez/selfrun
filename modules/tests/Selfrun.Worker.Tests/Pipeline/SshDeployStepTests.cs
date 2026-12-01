@@ -1,9 +1,12 @@
 using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
@@ -558,6 +561,208 @@ public sealed class SshDeployStepTests : IClassFixture<WorkerSqliteTestHarness>
         finally
         {
             tempDir.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task Successful_ssh_platform_observation_refresh_preserves_verified_wake_publication()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("ssh-wake-lineage");
+        var now = DateTimeOffset.UtcNow;
+        var observedAt = now.AddHours(-1);
+        const string accountId = "ssh-wake-account";
+        const string sourceServerId = "ssh-wake-source";
+        const string sourceProviderServerId = "ssh-wake-source-provider";
+        const string restoredServerId = "ssh-wake-restored";
+        const string restoredProviderServerId = "ssh-wake-restored-provider";
+        const string snapshotId = "ssh-wake-snapshot";
+        const string deploymentId = "ssh-wake-deployment";
+        const string ownershipToken = "ssh-wake-owner";
+        const string platform = "linux/amd64";
+        var lineage = new ImageBuildTargetSnapshotLineage(
+            1, sourceServerId, sourceProviderServerId, sourceServerId, sourceProviderServerId,
+            accountId, "hetzner", "fsn1", "cx23", platform, observedAt,
+            restoredServerId, restoredProviderServerId);
+
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.ProviderAccounts.Add(new ProviderAccount
+            {
+                Id = accountId,
+                OrganizationId = org.Id,
+                Name = "Synthetic wake account",
+                ProviderType = Selfrun.Common.Providers.CloudProvider.Hetzner,
+                CredentialPath = "synthetic/path",
+                CredentialGeneration = "test"
+            });
+            db.ServerInstances.AddRange(
+                new ServerInstance
+                {
+                    Id = sourceServerId,
+                    OrganizationId = org.Id,
+                    AppId = app.Id,
+                    Provider = "hetzner",
+                    ProviderAccountId = accountId,
+                    ProviderServerId = sourceProviderServerId,
+                    Region = "fsn1",
+                    Sku = "cx23",
+                    Status = ServerInstance.RetiredStatus,
+                    BootstrapStatus = "ready",
+                    BuildPlatform = platform,
+                    BuildPlatformObservedAt = observedAt,
+                    CreatedAt = observedAt,
+                    UpdatedAt = observedAt
+                },
+                new ServerInstance
+                {
+                    Id = restoredServerId,
+                    OrganizationId = org.Id,
+                    AppId = app.Id,
+                    Provider = "hetzner",
+                    ProviderAccountId = accountId,
+                    ProviderServerId = restoredProviderServerId,
+                    Region = "fsn1",
+                    Sku = "cx23",
+                    Status = "active",
+                    BootstrapStatus = "ready",
+                    BuildPlatform = platform,
+                    BuildPlatformObservedAt = observedAt,
+                    CreatedAt = now,
+                    UpdatedAt = now
+                });
+            db.RuntimeServers.Add(new RuntimeServer
+            {
+                Id = "ssh-wake-runtime",
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                Provider = "hetzner",
+                ProviderAccountId = accountId,
+                ProviderServerId = restoredProviderServerId,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+            {
+                Id = snapshotId,
+                EnvironmentId = app.Id,
+                OrganizationId = org.Id,
+                Kind = "sleep",
+                Trigger = "manual_cli",
+                Status = EnvironmentPowerOperationStatuses.Completed,
+                Step = "completed",
+                CreatedAt = observedAt,
+                UpdatedAt = observedAt,
+                CompletedAt = observedAt
+            });
+            db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+            {
+                Id = snapshotId,
+                EnvironmentId = app.Id,
+                OrganizationId = org.Id,
+                Provider = "hetzner",
+                ProviderAccountId = accountId,
+                ProviderImageId = "synthetic-snapshot-image",
+                Region = "fsn1",
+                Sku = "cx23",
+                ServerName = "ssh-wake-lineage",
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                Status = EnvironmentSnapshotStatuses.Current,
+                PlacementJson = JsonSerializer.Serialize(new
+                {
+                    volumeIds = Array.Empty<string>(),
+                    sshKeyReferences = Array.Empty<string>(),
+                    buildTarget = lineage
+                }, new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+                CreatedAt = observedAt
+            });
+            db.Deployments.Add(new Deployment
+            {
+                Id = deploymentId,
+                OwnershipToken = ownershipToken,
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                Status = DeploymentStatus.Deploying,
+                Database = DatabaseMode.None,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var registryOptions = Options.Create(new RegistryOptions());
+        ImageBuildTarget beforeTarget;
+        await using (var db = _harness.CreateDbContext())
+        {
+            beforeTarget = await new ImageBuildTargetService(
+                db, registryOptions, Options.Create(new ProviderPlanOptions())).ResolveAsync(app, default);
+        }
+        var ids = new IdGenerator();
+        var lifecycle = new ImagePublicationLifecycleService(ids, TimeProvider.System);
+        var request = new CreateImagePublicationRequest(
+            "web", new string('b', 64), beforeTarget, Guid.NewGuid().ToString("D"));
+        var publication = lifecycle.Create(app, request, beforeTarget);
+        publication.Status = ImagePublicationStatus.Ready;
+        publication.ManifestDigest = "sha256:" + new string('c', 64);
+        publication.SizeBytes = 1;
+
+        var mockSsh = new MockSshDeploymentClient(exec: _ => Task.FromResult(new SshDeploymentResult(
+            0, true, "abc1234",
+            ["__SELFRUN_DEPLOY_COMPLETE__=abc1234", "__SELFRUN_BUILD_PLATFORM__=" + platform])));
+        var tempDir = Directory.CreateTempSubdirectory("selfrun-test-wake-lineage-");
+        try
+        {
+            var scriptDir = Path.Combine(tempDir.FullName, "scripts", "github-actions", "selfrun-deploy");
+            Directory.CreateDirectory(scriptDir);
+            await File.WriteAllTextAsync(Path.Combine(scriptDir, "remote-deploy.sh"), "#!/bin/bash\necho deploy");
+            var step = new SshDeployStep(
+                _harness.CreateScopeFactory(),
+                new MockArtifactRetriever([]),
+                mockSsh,
+                Options.Create(new SshDeploymentOptions { PrivateKeyContent = "MOCK_PRIVATE_KEY" }),
+                Options.Create(new DeploymentPipelineOptions()),
+                new TestHostEnvironment { ContentRootPath = tempDir.FullName },
+                TimeProvider.System);
+
+            await step.ExecuteAsync(new PipelineStepContext
+            {
+                DeploymentId = deploymentId,
+                OwnershipToken = ownershipToken,
+                OrganizationId = org.Id,
+                AppId = app.Id,
+                ServerInstanceId = restoredServerId,
+                ServerIp = "192.0.2.77"
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            tempDir.Delete(true);
+        }
+
+        await using (var db = _harness.CreateDbContext())
+        {
+            var restored = await db.ServerInstances.SingleAsync(x => x.Id == restoredServerId);
+            Assert.Equal(platform, restored.BuildPlatform);
+            Assert.True(restored.BuildPlatformObservedAt.HasValue &&
+                restored.BuildPlatformObservedAt.Value > observedAt);
+            var afterTarget = await new ImageBuildTargetService(
+                db, registryOptions, Options.Create(new ProviderPlanOptions())).ResolveAsync(app, default);
+            Assert.Equal(beforeTarget, afterTarget);
+            Assert.True(lifecycle.ValidateBinding(publication, app, "web", afterTarget).IsValid);
+
+            restored.BuildPlatform = "linux/arm64";
+            await db.SaveChangesAsync();
+            var changedPlatformTarget = await new ImageBuildTargetService(
+                db, registryOptions, Options.Create(new ProviderPlanOptions())).ResolveAsync(app, default);
+            Assert.False(lifecycle.ValidateBinding(publication, app, "web", changedPlatformTarget).IsValid);
+
+            restored.BuildPlatform = platform;
+            restored.ProviderServerId = "unrelated-provider-replacement";
+            var runtime = await db.RuntimeServers.SingleAsync(x => x.AppId == app.Id);
+            runtime.ProviderServerId = restored.ProviderServerId;
+            await db.SaveChangesAsync();
+            var changedIdentityTarget = await new ImageBuildTargetService(
+                db, registryOptions, Options.Create(new ProviderPlanOptions())).ResolveAsync(app, default);
+            Assert.False(lifecycle.ValidateBinding(publication, app, "web", changedIdentityTarget).IsValid);
         }
     }
 

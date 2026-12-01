@@ -10,10 +10,13 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
+from sqlite_upgrade import rehearse as rehearse_sqlite
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -269,6 +272,7 @@ def main():
             source.extractall(path / "legacy", filter="data")
         legacy_api = build_api(path / "legacy", path / "legacy-api", installed)
         target_api = build_api(ROOT, path / "target-api", MANIFEST["target"])
+        rehearse_sqlite(legacy_api, target_api, path, installed["connectionStringKey"])
         with Postgres(path, pg_bin) as pg:
             rehearse(pg, legacy_api, target_api)
 

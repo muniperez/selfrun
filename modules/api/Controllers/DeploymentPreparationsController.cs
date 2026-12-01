@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Selfrun.Api.Auth;
+using Selfrun.Api.Services;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
@@ -19,7 +20,8 @@ public sealed class DeploymentPreparationsController : ControllerBase
     [HttpPost]
     public async Task<IResult> Start([FromBody] StartDeploymentPreparationRequest request,
         [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization,
-        [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, CancellationToken ct)
+        [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken ct)
     {
         var ownershipError = await VerifyTargetOwnershipAsync(db, request.AppId, request.ApplicationId, request.EnvironmentId, ct);
         if (ownershipError is not null)
@@ -38,6 +40,8 @@ public sealed class DeploymentPreparationsController : ControllerBase
                 if (app.DeletionStatus is not null || await db.Applications.AnyAsync(x => x.Id == app.ApplicationId && x.DeletionStatus != null, ct)) { return EndpointResults.Conflict("app_deleting", "The app is being deleted."); }
                 var id = "dep_" + key.ToString("N");
                 var existing = await db.Deployments.SingleOrDefaultAsync(x => x.Id == id, ct);
+                Deployment deployment;
+                bool replayed;
                 if (existing is not null)
                 {
                     if (existing.AppId != app.Id || !preparations.Matches(existing, request.ServiceNames))
@@ -46,15 +50,23 @@ public sealed class DeploymentPreparationsController : ControllerBase
                     { return EndpointResults.Conflict("preparation_conflict", "Preparation key is already bound to another plan."); }
                     if (existing.Status != DeploymentStatus.WaitingForBuild || preparations.IsExpired(existing))
                     { return EndpointResults.Conflict("preparation_closed", "Preparation has ended; use a new key."); }
-                    return new PreparationResult(existing, app.ApplicationId, Replayed: true);
+                    deployment = existing;
+                    replayed = true;
                 }
-                if (await preparations.HasActiveAsync(app.Id, null, ct))
-                { return EndpointResults.Conflict("deployment_active", "This app already has an active deployment or local build."); }
-                if (request.Plan is not null) await catalog.BindAsync(app, request.Plan, ct);
-                var deployment = preparations.Start(app, id, request.ServiceNames);
-                await catalog.ReserveAsync(app, deployment, ct);
-                db.Deployments.Add(deployment);
-                return new PreparationResult(deployment, app.ApplicationId, Replayed: false);
+                else
+                {
+                    if (await preparations.HasActiveAsync(app.Id, null, ct))
+                    { return EndpointResults.Conflict("deployment_active", "This app already has an active deployment or local build."); }
+                    if (request.Plan is not null) await catalog.BindAsync(app, request.Plan, ct);
+                    deployment = preparations.Start(app, id, request.ServiceNames);
+                    await catalog.ReserveAsync(app, deployment, ct);
+                    db.Deployments.Add(deployment);
+                    replayed = false;
+                }
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, app.Id, deployment.CreatedAt, ct);
+                await sleepPolicy.EnsureWakeForDeploymentAsync(
+                    app, RequirePrincipal(HttpContext).ToActorIdentity(), deployment.Id, ct);
+                return new PreparationResult(deployment, app.ApplicationId, Replayed: replayed);
             }, ct);
             // Numbers are allocated with the insert; replays return the persisted number and CreatedAt.
             return result is PreparationResult prepared ? prepared.ToResult() : result;
@@ -64,6 +76,8 @@ public sealed class DeploymentPreparationsController : ControllerBase
         { return EndpointResults.Problem(ex.Code, ex.Message, StatusCodes.Status400BadRequest); }
         catch (SecretStoreUnavailableException)
         { return EndpointResults.Problem("secret_store_unavailable", "Provider credentials are temporarily unavailable.", StatusCodes.Status503ServiceUnavailable); }
+        catch (EnvironmentSleepException ex)
+        { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }
     }
 
     [HttpPost("{id}")]
@@ -90,10 +104,18 @@ public sealed class DeploymentPreparationsController : ControllerBase
             if (preparations.IsExpired(deployment))
             {
                 preparations.Finish(deployment, "expired");
+                await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt ?? DateTimeOffset.UtcNow, ct);
                 return EndpointResults.Conflict("preparation_expired", "The local build heartbeat expired; run deploy again.");
             }
             if (request.Status == "heartbeat") { preparations.Heartbeat(deployment); }
-            else { preparations.Finish(deployment, request.Status, request.Stage); }
+            else
+            {
+                preparations.Finish(deployment, request.Status, request.Stage);
+                if (DeploymentMutation.IsTerminal(deployment.Status))
+                {
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CompletedAt ?? DateTimeOffset.UtcNow, ct);
+                }
+            }
             return Results.NoContent();
         }, ct);
     }

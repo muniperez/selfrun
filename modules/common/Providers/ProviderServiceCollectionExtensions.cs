@@ -34,6 +34,7 @@ public static class ProviderServiceCollectionExtensions
         services.Configure<LinodeOptions>(configuration.GetSection(LinodeOptions.SectionName));
         services.Configure<ScalewayOptions>(configuration.GetSection(ScalewayOptions.SectionName));
         services.Configure<CloudflareOptions>(configuration.GetSection(CloudflareOptions.SectionName));
+        services.PostConfigure<CloudflareOptions>(CloudflareTokenFile.Configure);
 
         services.TryAddTransient<ResilientHttpRetryHandler>();
         services.TryAddSingleton<IDnsResolver, SystemDnsResolver>();

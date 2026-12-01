@@ -87,6 +87,11 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                           AND active.id <> d.id
                           AND (active.ownership_token IS NOT NULL
                                OR lower(active.status) IN ('waitingforbuild', 'waiting_for_build', 'dispatching', 'provisioning', 'deploying', 'verifying')))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM environment_power_operations wake
+                        WHERE wake.environment_id = d.app_id
+                          AND wake.kind = 'wake'
+                          AND wake.status IN ('queued', 'running', 'cancelling'))
                     ORDER BY d.created_at ASC, d.id ASC
                     FOR UPDATE OF d, a SKIP LOCKED
                     LIMIT 1")
@@ -108,6 +113,11 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     .ToListAsync(cancellationToken);
 
                 deployment = queuedDeployments
+                    .Where(candidate => !dbContext.EnvironmentPowerOperations.Any(wake =>
+                        wake.EnvironmentId == candidate.AppId && wake.Kind == "wake" &&
+                        (wake.Status == EnvironmentPowerOperationStatuses.Queued ||
+                         wake.Status == EnvironmentPowerOperationStatuses.Running ||
+                         wake.Status == EnvironmentPowerOperationStatuses.Cancelling)))
                     .Where(candidate => !dbContext.Deployments.Any(active =>
                         active.AppId == candidate.AppId && active.Id != candidate.Id &&
                         (active.OwnershipToken != null ||
@@ -353,6 +363,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
             deployment.CompletedAt = now;
             deployment.UpdatedAt = now;
             deployment.WorkerId = null;
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, token);
             deployment.OwnershipToken = null;
             deployment.OwnershipAcquiredAt = null;
             Pipeline.Steps.PipelineDb.AddEvent(db, id, EventLevel.Info,
@@ -463,6 +474,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     deployment.FailureMessage = failureMessage;
                     deployment.CompletedAt = now;
                     deployment.UpdatedAt = now;
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
                     if (releaseOwnership)
                     {
                         deployment.WorkerId = null;
@@ -559,6 +571,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                         ownedStale.FailureCode = "worker_lost";
                         ownedStale.FailureMessage = "Deployment stopped updating after the worker deadline; the remote lease grace elapsed and ownership was released.";
                         ownedStale.CompletedAt = now;
+                        await DeploymentMutation.RecordEnvironmentActivityAsync(db, ownedStale.AppId, now, cancellationToken);
                     }
                     ownedStale.WorkerId = null;
                     ownedStale.OwnershipToken = null;
@@ -616,6 +629,7 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     deployment.FailureMessage = "The CLI stopped reporting local build progress. Run deploy again.";
                     deployment.CompletedAt = now;
                     deployment.UpdatedAt = now;
+                    await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, now, ct);
                     await db.SaveChangesAsync(ct);
                 }
             }

@@ -6,4 +6,5 @@ public record ProviderServerInfo(
     string Ipv4Address,
     string Status,
     string? Ipv6Address = null,
-    IReadOnlyDictionary<string, string>? Labels = null);
+    IReadOnlyDictionary<string, string>? Labels = null,
+    IReadOnlyList<string>? Tags = null);

@@ -10,10 +10,206 @@ internal static class SqliteHistoricalUpgrade
 {
     // Based on the SQLite runtime model at feb8073 with Selfrun identifiers.
     private const string SourceFingerprint = "F9550969B6E4E82FF4819CE56F5DC0B5228B7585C29EE444469F7804D31DC76F";
+    // Exact sqlite_schema emitted by the previous API binary at coordinator base 85f1932.
+    private const string CoordinatorBaseRuntimeFingerprint = "EDEE097C20DE84231749CAE7F9587489F1261B689154345CF5377319EB4DCAF1";
+    // Exact sqlite_schema emitted by the #432 API binary at coordinator base 14bee23.
+    private const string CoordinatorRetryScheduleRuntimeFingerprint = "D3F01D6AF16D25896AC7C854EEC48C454E747AFE28B6CA6B87351064E7A192F8";
+    // Exact sqlite_schema emitted by the #431 API binary at f78e4bc, based on #432.
+    private const string CoordinatorRetainedAddressRecoveryRuntimeFingerprint = "1C05A4C56A3F0285B12EA8A7245733D28253CAA3FB9D5B2D06266AED15155DD1";
+    // Exact SQLite schemas emitted by the tagged workspace-bearing release and integrated predecessors.
+    private const string ReleasedRuntimeFingerprint = "F7400C688D72C482635EFBA98322B66C86557F875B96B789537317F8F89C65DC";
+    private const string ReleasedWorkspaceFingerprint = "A4641789575D4026DCE7B3F723AE83934BA2767A06B7D05C8A1C405CFD61C9F2";
 
-    internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) =>
+    internal static bool IsSupported(IReadOnlyList<SchemaObject> schema) => Fingerprint(schema) == SourceFingerprint;
+
+    internal static bool IsCoordinatorBaseRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorBaseRuntimeFingerprint;
+
+    internal static bool IsCoordinatorRetryScheduleRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorRetryScheduleRuntimeFingerprint;
+
+    internal static bool IsCoordinatorRetainedAddressRecoveryRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == CoordinatorRetainedAddressRecoveryRuntimeFingerprint;
+
+    internal static bool IsPreRestoreRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        IsCoordinatorRetryScheduleRuntimeSchema(schema) ||
+        IsCoordinatorRetainedAddressRecoveryRuntimeSchema(schema);
+
+    internal static bool IsReleasedRuntimeSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == ReleasedRuntimeFingerprint;
+
+    internal static bool IsReleasedWorkspaceSchema(IReadOnlyList<SchemaObject> schema) =>
+        Fingerprint(schema) == ReleasedWorkspaceFingerprint;
+
+    internal static bool IsReleasedWorkspaceObject(SchemaObject entry) =>
+        entry.TableName.StartsWith("development_workspace", StringComparison.Ordinal);
+
+    private static string Fingerprint(IReadOnlyList<SchemaObject> schema) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
-            schema.Select(entry => $"{entry.Type}\0{entry.Name}\0{entry.Sql}"))))) == SourceFingerprint;
+            schema.Select(entry => $"{entry.Type}\0{entry.Name}\0{entry.Sql}")))));
+
+    internal static bool IsEnvironmentPowerTable(string table) => table is
+        "environment_sleep_settings" or "environment_power_operations" or "environment_snapshots" or "environment_retained_addresses";
+
+    internal static async Task EnsureWorkspacesRetiredAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT EXISTS (SELECT 1 FROM development_workspaces
+                WHERE volume_status <> 'deleted' OR provider_volume_id IS NOT NULL OR volume_attached_vm_id IS NOT NULL)
+              OR EXISTS (SELECT 1 FROM development_workspace_vms
+                WHERE phase <> 'deleted' OR desired_state <> 'stopped' OR compute_reserved <> 0 OR start_after_stop <> 0
+                  OR gateway_ready <> 0 OR provider_server_id IS NOT NULL OR provider_ip_id IS NOT NULL
+                  OR provider_firewall_id IS NOT NULL OR runtime_credential_ref IS NOT NULL)
+              OR EXISTS (SELECT 1 FROM development_workspace_operations WHERE status IN ('pending', 'running'))
+              OR EXISTS (SELECT 1 FROM development_workspace_gateway_routes)
+              OR EXISTS (SELECT 1 FROM development_workspace_gateway_sessions)
+              OR EXISTS (SELECT 1 FROM development_workspace_task_leases)
+            """;
+        if (Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken)) != 0)
+            throw new InvalidOperationException(
+                "The Selfrun database contains workspaces that have not been retired. Permanently delete all workspaces with the workspace-bearing release before upgrading.");
+    }
+
+    internal static async Task UpgradeReleasedAsync(
+        SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        await AddEnvironmentPowerAsync(connection, transaction, reference, target, cancellationToken);
+        await RebuildAsync(connection, transaction, reference, target, "server_instances",
+            new Dictionary<string, string>
+            {
+                ["host_key_fingerprint"] = "NULL",
+                ["host_key_verified_at"] = "NULL",
+                ["host_key_enrollment_secret"] = "NULL"
+            }, [], cancellationToken);
+        await RecreateIndexesAsync(connection, transaction, target, "server_instances", cancellationToken);
+        foreach (var table in new[] { "grafana_launch_codes", "grafana_proxy_sessions", "grafana_user_bindings" })
+        {
+            await RebuildAsync(connection, transaction, reference, target, table,
+                new Dictionary<string, string> { ["selfrun_user_id"] = "minicloud_user_id" },
+                ["minicloud_user_id"], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, table, cancellationToken);
+        }
+    }
+
+    internal static async Task AddEnvironmentPowerAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        foreach (var entry in target.Where(entry => IsEnvironmentPowerTable(entry.TableName)).OrderBy(entry => entry.Type != "table"))
+            await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
+        await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
+        if (!(await ColumnsAsync(connection, transaction, "apps", cancellationToken))
+            .Contains("deletion_next_attempt_at", StringComparer.Ordinal))
+        {
+            await RebuildAsync(connection, transaction, reference, target, "apps",
+                new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+        }
+    }
+
+    internal static async Task AddRetryAndRetainedAddressRecoveryAsync(
+        SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        var sourceAddressColumns = await ColumnsAsync(connection, transaction, "environment_retained_addresses", cancellationToken);
+        var targetAddressColumns = await ColumnsAsync(reference, null, "environment_retained_addresses", cancellationToken);
+        var retainedAddressAdditions = new Dictionary<string, string>();
+        foreach (var column in new[] { "allocation_intent_id", "last_error_code", "last_error_message" })
+        {
+            var sourceHasColumn = sourceAddressColumns.Contains(column, StringComparer.Ordinal);
+            var targetHasColumn = targetAddressColumns.Contains(column, StringComparer.Ordinal);
+            if (sourceHasColumn && !targetHasColumn)
+                throw new InvalidOperationException(
+                    $"SQLite schema includes retained-address column {column} newer than this API; refusing to downgrade existing data.");
+            if (targetHasColumn && !sourceHasColumn)
+                retainedAddressAdditions[column] = "NULL";
+        }
+        if (retainedAddressAdditions.Count > 0)
+        {
+            await RebuildAsync(connection, transaction, reference, target, "environment_retained_addresses",
+                retainedAddressAdditions, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "environment_retained_addresses", cancellationToken);
+        }
+
+        var sourceAppColumns = await ColumnsAsync(connection, transaction, "apps", cancellationToken);
+        var targetAppColumns = await ColumnsAsync(reference, null, "apps", cancellationToken);
+        var hasSourceRetry = sourceAppColumns.Contains("deletion_next_attempt_at", StringComparer.Ordinal);
+        var hasTargetRetry = targetAppColumns.Contains("deletion_next_attempt_at", StringComparer.Ordinal);
+        if (hasSourceRetry && !hasTargetRetry)
+            throw new InvalidOperationException("SQLite schema includes app deletion retry scheduling newer than this API; refusing to downgrade existing data.");
+        if (hasTargetRetry && !hasSourceRetry)
+        {
+            await RebuildAsync(connection, transaction, reference, target, "apps",
+                new Dictionary<string, string> { ["deletion_next_attempt_at"] = "NULL" }, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
+        }
+
+        var sourceOperationColumns = await ColumnsAsync(connection, transaction, "environment_power_operations", cancellationToken);
+        var targetOperationColumns = await ColumnsAsync(reference, null, "environment_power_operations", cancellationToken);
+        var operationAdditions = new Dictionary<string, string>();
+        foreach (var column in new[]
+                 {
+                     "restore_dispatch_state",
+                     "restore_dispatched_at",
+                     "restore_provider_server_id",
+                     "restore_reconcile_after"
+                 })
+        {
+            var sourceHasColumn = sourceOperationColumns.Contains(column, StringComparer.Ordinal);
+            var targetHasColumn = targetOperationColumns.Contains(column, StringComparer.Ordinal);
+            if (sourceHasColumn && !targetHasColumn)
+                throw new InvalidOperationException(
+                    $"SQLite schema includes restore-operation column {column} newer than this API; refusing to downgrade existing data.");
+            if (targetHasColumn && !sourceHasColumn)
+                operationAdditions[column] = "NULL";
+        }
+        if (operationAdditions.Count > 0)
+        {
+            await RebuildAsync(connection, transaction, reference, target, "environment_power_operations",
+                operationAdditions, [], cancellationToken);
+            await RecreateIndexesAsync(connection, transaction, target, "environment_power_operations", cancellationToken);
+        }
+    }
+
+    private static async Task RecreateIndexesAsync(SqliteConnection connection, SqliteTransaction transaction,
+        IReadOnlyList<SchemaObject> target, string table, CancellationToken cancellationToken)
+    {
+        foreach (var index in target.Where(entry => entry.Type == "index" &&
+                     entry.Sql!.Contains($"ON \"{table}\"", StringComparison.Ordinal)))
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+    }
+
+    internal static async Task AddRetainedAddressRecoveryAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target,
+        CancellationToken cancellationToken)
+    {
+        await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        const string table = "environment_retained_addresses";
+        await RebuildAsync(connection, transaction, reference, target, table,
+            new Dictionary<string, string>
+            {
+                ["allocation_intent_id"] = "NULL",
+                ["last_error_code"] = "NULL",
+                ["last_error_message"] = "NULL"
+            }, [], cancellationToken);
+        foreach (var index in target.Where(entry => entry.Type == "index" && entry.TableName == table))
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+    }
+
+    private static Task BackfillEnvironmentSleepSettingsAsync(SqliteConnection connection, SqliteTransaction transaction,
+        CancellationToken cancellationToken) =>
+        ExecuteAsync(connection, transaction, """
+            INSERT INTO environment_sleep_settings (environment_id, revision, state_changed_at)
+            SELECT id, 0, updated_at FROM apps;
+            """, cancellationToken);
 
     internal static async Task<bool> ValidateHistoryAsync(
         SqliteConnection connection, SqliteTransaction transaction, IEnumerable<string> migrations, CancellationToken cancellationToken)
@@ -64,7 +260,8 @@ internal static class SqliteHistoricalUpgrade
                 ["ssh_registration_state"] = "'not_registered'",
                 ["ssh_revision"] = "0",
                 ["ssh_selected_by"] = "NULL",
-                ["ssh_selected_at"] = "NULL"
+                ["ssh_selected_at"] = "NULL",
+                ["deletion_next_attempt_at"] = "NULL"
             }, [], cancellationToken);
         await RebuildAsync(connection, transaction, reference, target, "deployments",
             new Dictionary<string, string>
@@ -92,6 +289,7 @@ internal static class SqliteHistoricalUpgrade
                 ["host_key_enrollment_secret"] = "NULL"
             }, [], cancellationToken);
         await ExecuteAsync(connection, transaction, """DROP TABLE "__sqlite_upgrade_numbers";""", cancellationToken);
+        await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
 
         foreach (var index in target.Where(entry => entry.Type == "index"))
         {

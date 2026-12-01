@@ -5,6 +5,7 @@ using Selfrun.Api.Auth;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
 using Selfrun.Common.Services;
+using Selfrun.Api.Services;
 using static Selfrun.Api.Controllers.EndpointResults;
 
 namespace Selfrun.Api.Controllers;
@@ -15,7 +16,8 @@ public sealed class AssetsController : ControllerBase
     [HttpPost]
     public async Task<IResult> Publish(PublishAssetRequest request, [FromServices] SelfrunDbContext db,
         [FromServices] ControlPlaneAuthorization authorization, [FromServices] AssetReleaseService releases,
-        [FromServices] DeploymentPreparationService preparations, CancellationToken ct)
+        [FromServices] DeploymentPreparationService preparations, [FromServices] EnvironmentSleepPolicyService sleepPolicy,
+        CancellationToken ct)
     {
         var ownershipError = await VerifyTargetOwnershipAsync(db, request.AppId, request.ApplicationId, request.EnvironmentId, ct);
         if (ownershipError is not null) { return ownershipError; }
@@ -33,6 +35,7 @@ public sealed class AssetsController : ControllerBase
                 if (await preparations.HasActiveAsync(app.Id, null, ct))
                     return EndpointResults.Conflict("deployment_active", "This app already has an active deployment or local build.");
                 var (release, deployment) = await releases.PublishAsync(app, request, ct);
+                await sleepPolicy.EnsureWakeForDeploymentAsync(app, RequirePrincipal(HttpContext).ToActorIdentity(), deployment.Id, ct);
                 return Results.Created($"/api/assets/{release.Id}", AssetReleaseService.Response(release, deployment));
             }, ct);
         }

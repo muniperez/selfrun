@@ -198,8 +198,11 @@ builder.Services.AddHttpClient("pipeline-health");
 builder.Services.AddSingleton<IServerHostKeyProbe, SshNetServerHostKeyProbe>();
 builder.Services.AddScoped<ResolveProvisionServerStep>();
 builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSection(ManagedDomainOptions.SectionName));
+builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<DnsSetupStep>();
 builder.Services.AddScoped<DomainDnsReconciler>();
+builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>();
+builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();
 builder.Services.AddHostedService<DomainDnsWorker>();
 builder.Services.AddHostedService<CustomDomainDnsWorker>();
@@ -237,15 +240,22 @@ builder.Services.AddScoped<Selfrun.Worker.Deletion.AppDeletionProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Deletion.AppDeletionWorker>();
 builder.Services.AddScoped<Selfrun.Worker.Databases.DatabaseOperationProcessor>();
 builder.Services.AddScoped<DeploymentLifecycleService>();
+builder.Services.AddScoped<DeploymentPreparationService>();
+builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<IAppSecretService, AppSecretService>();
 builder.Services.AddScoped<DatabaseManagementService>();
 builder.Services.AddScoped<DatabaseNetworkService>();
 builder.Services.Configure<Selfrun.Worker.Databases.DatabasePlatformOptions>(builder.Configuration.GetSection(Selfrun.Worker.Databases.DatabasePlatformOptions.SectionName));
 builder.Services.AddHostedService<Selfrun.Worker.Databases.DatabaseOperationWorker>();
+builder.Services.Configure<Selfrun.Worker.Power.EnvironmentPowerOptions>(
+    builder.Configuration.GetSection(Selfrun.Worker.Power.EnvironmentPowerOptions.SectionName));
+builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentPowerProcessor>();
+builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentWakeProcessor>();
 
 // Maintenance authority: every claim loop validates this process's epoch/host before claiming work.
 builder.Services.AddSelfrunMaintenanceParticipant(builder.Configuration, "worker");
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.MaintenanceParticipantRegistrationService>();
+builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentPowerWorker>();
 
 // Queue Consumer Background Service
 builder.Services.AddSingleton<PostgresDeploymentQueueConsumer>();

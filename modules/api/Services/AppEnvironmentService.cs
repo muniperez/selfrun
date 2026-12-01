@@ -136,11 +136,9 @@ public sealed class AppEnvironmentService(
 
     public async Task RenameAsync(SelfrunApp environment, string name, CancellationToken ct, bool allowPreview = false)
     {
-        if ((!allowPreview && environment.BranchName is not null) || environment.DeletionStatus is not null || !IsValidName(name))
-            throw new AppEnvironmentException("environment_name_invalid", "Choose a valid name for an active environment.");
+        await ValidateRenameAsync(environment, name, ct, allowPreview);
         var trimmed = name.Trim();
         var normName = trimmed.ToLowerInvariant();
-        await EnsureNameAvailableAsync(environment.ParentAppId ?? environment.Id, environment.ApplicationId, trimmed, environment.Id, ct);
         if (environment.ParentAppId is not null)
         {
             var applicationName = environment.Application?.Name
@@ -162,6 +160,18 @@ public sealed class AppEnvironmentService(
         {
             throw new AppEnvironmentException("environment_name_taken", "Environment names must be unique within the application (ignoring case).");
         }
+    }
+
+    public async Task ValidateRenameAsync(
+        SelfrunApp environment,
+        string name,
+        CancellationToken ct,
+        bool allowPreview = false)
+    {
+        if ((!allowPreview && environment.BranchName is not null) || environment.DeletionStatus is not null || !IsValidName(name))
+            throw new AppEnvironmentException("environment_name_invalid", "Choose a valid name for an active environment.");
+        await EnsureNameAvailableAsync(environment.ParentAppId ?? environment.Id,
+            environment.ApplicationId, name.Trim(), environment.Id, ct);
     }
 
     // Serialize environment admission with application deletion. Runtime IDs remain the

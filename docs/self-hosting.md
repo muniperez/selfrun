@@ -69,25 +69,33 @@ database. Repeating initialization, or opening a database created by
 `EnsureCreated` with the same current model, preserves existing rows and does
 not rerun seeds.
 
-The supported populated upgrade prerequisite is the **complete SQLite
-`EnsureCreated` schema from source revision
-`feb807325b371d813ffb2613135a16da2426f220`**, before T30 identity/session changes.
-That revision's `modules/tests/Selfrun.Tests/SqliteTestHarness.cs` uses the
-actual SQLite runtime model with EF Core 10.0.5. The regression fixture
-`modules/tests/Selfrun.Tests/Fixtures/Sqlite-feb8073.sql` freezes its full
-provider-generated schema. This is a verified source prerequisite, not a
-published SQLite server release or a hand-created subset of tables.
+Supported populated upgrade prerequisites are the exact SQLite runtime
+schemas emitted by the Selfrun API binaries at source revisions
+`85f1932619ff0812d342f203a22ceb17830de5e3`, `14bee235cdb6a87965a052e60859d7c1b50608d4`,
+`f78e4bcf9b9300ca9570827d85429fe4e221343e`, and the tagged workspace-bearing
+release at `7502b06e5f8d378d61245075edbb7d9bc6944e52`, plus the complete
+SQLite `EnsureCreated` schema from `feb807325b371d813ffb2613135a16da2426f220`
+before T30 identity/session changes. Each runtime schema is recognized by its
+full provider-generated `sqlite_schema` fingerprint; generated partial
+combinations of columns are not accepted as historical prerequisites. The
+`feb8073` regression fixture at
+`modules/tests/Selfrun.Tests/Fixtures/Sqlite-feb8073.sql` freezes its complete
+provider-generated schema.
 
-The upgrade recognizes that exact table/index schema and runs explicit
-conversions in a single writer transaction. It preserves internal user and
-organization IDs, memberships, API/runtime credential hashes, applications,
-environments, secrets and deployment children. It adds current tables and
-seeds only newly introduced tables, initializes SSH selection as `none`, and
-backfills deployment numbers by organization and UTC day with timestamp/ID
-ordering. As required by T30, it retires `firebase_uid`, leaves new Kratos
-bindings null, and does not recreate owners or import passwords. Existing
-operators require the explicit verified [`bind-operator`](bootstrap.md)
-procedure; schema migration alone does not admit browser login.
+The `feb8073` conversion runs explicit transformations in a single writer
+transaction. It preserves internal user and organization IDs, memberships,
+API/runtime credential hashes, applications, environments, secrets and
+deployment children. It adds current tables and seeds only newly introduced
+tables, initializes SSH selection as `none`, backfills deployment numbers by
+organization and UTC day with timestamp/ID ordering, retires `firebase_uid`,
+and leaves new Kratos bindings null. It does not recreate owners or import
+passwords. Existing operators require the explicit verified
+[`bind-operator`](bootstrap.md) procedure; schema migration alone does not
+admit browser login.
+
+The tagged workspace-bearing release uses its own exact runtime fingerprint.
+Only fully retired workspaces are accepted; their tables and data are preserved
+while the Selfrun identity columns are migrated.
 
 Optional `__EFMigrationsHistory` is retained unchanged when its table schema
 matches EF's SQLite history table and its entries form a known contiguous
@@ -127,7 +135,8 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `CONSOLE_URL` | Public HTTPS dashboard origin. It is also used for CORS, the exact-origin CSRF check and Kratos return URLs. |
 | `API_HOSTNAME`, `CONSOLE_HOSTNAME` | The Caddy site hostnames for the API and dashboard. These are also reserved from app routing. |
 | `APP_DOMAIN` | The managed application domain suffix. |
-| `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. |
+| `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. Explicit installer opt-in requires the [protected Cloudflare configuration](server-installer.md#optional-managed-application-dns). |
+| `SELFRUN_CLOUDFLARE_ZONE_ID` | Set by the installer only for managed DNS; `compose.cloudflare.yml` shares the zone and mounted token file with API and worker. Never put a token in the environment. |
 | `SELFRUN_SOURCE_URL` | Optional. The public source link shown in the dashboard. |
 | `SELFRUN_GOOGLE_OIDC_ENABLED` | Defaults to `false`; the installer derives it only from explicit `googleOidc.enabled`. Shared API/Kratos switch, not a qualification assertion. |
 | `SELFRUN_EMAIL_RECOVERY_ENABLED` | Unset by default; set to `true` only when the verified installer selects `compose.email-recovery.yml` for an explicit first-install `emailRecovery.enabled` opt-in. Basic password installs need no SMTP configuration. |
@@ -154,6 +163,10 @@ independent random values:
 
 - `postgres-admin-password`, `app-db-password`, `kratos-db-password`
 - `secret-encryption-key`
+- `cloudflare-api-token`: only for explicit managed DNS, imported from the
+  protected operator `cloudflare.apiTokenFile` input. The verified Cloudflare
+  overlay mounts this file read-only into API and worker; basic installs need
+  neither the file nor the overlay.
 - `kratos.env`: credentials only. See `secrets.env.example`. The `DSN`
   password must match `kratos-db-password`, URL-encoded. Explicit Google opt-in
   also imports the single fixed Google provider JSON here, and explicit

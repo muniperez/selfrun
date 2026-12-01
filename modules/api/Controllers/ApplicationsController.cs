@@ -504,6 +504,7 @@ public sealed class ApplicationsController : ControllerBase
         [FromServices] SelfrunDbContext db,
         [FromServices] ControlPlaneAuthorization authorization,
         [FromServices] TimeProvider timeProvider,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
         CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
@@ -534,8 +535,9 @@ public sealed class ApplicationsController : ControllerBase
         var now = timeProvider.GetUtcNow();
         var observations = await BuildObservationsByEnvIdAsync(db, [env.Id], now, cancellationToken);
         var (lockedIds, sshLockedIds) = await GetEnvironmentLockIdsAsync(db, [env.Id], cancellationToken);
-        return Results.Ok(env.ToResponse(application.Id, observations.GetValueOrDefault(env.Id),
-            lockedIds.Contains(env.Id), sshLockedIds.Contains(env.Id)));
+        var response = env.ToResponse(application.Id, observations.GetValueOrDefault(env.Id),
+            lockedIds.Contains(env.Id), sshLockedIds.Contains(env.Id));
+        return Results.Ok(response with { Sleep = await sleepPolicy.BuildResponseAsync(env.Id, cancellationToken) });
     }
 
     [HttpPatch("{applicationId}/environments/{environmentId}")]
@@ -549,6 +551,7 @@ public sealed class ApplicationsController : ControllerBase
         [FromServices] ProviderCatalogService catalog,
         [FromServices] DeploymentPreparationService preparations,
         [FromServices] EnvironmentSshAccessService sshAccess,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
         [FromServices] TimeProvider timeProvider,
         [FromServices] AuditEventService audit,
         CancellationToken cancellationToken)
@@ -573,14 +576,57 @@ public sealed class ApplicationsController : ControllerBase
             return EndpointResults.Forbidden();
         }
 
+        if (env.DeletionStatus is not null || application.DeletionStatus is not null)
+            return EndpointResults.Conflict("app_deleting", "The environment or application is being deleted.");
+        if (request.SetAsDefault is true && env.EnvironmentKind != EnvironmentKinds.Persistent)
+            return Results.BadRequest(new ErrorResponse(new ErrorBody("default_environment_invalid", "Only persistent environments can be set as the default dashboard environment.", [])));
         if (request.Database is not null && !ControlPlaneValidation.TryParseEnum<DatabaseMode>(request.Database, out _))
         {
             return EndpointResults.Problem("database_invalid", "Select a supported database mode.", StatusCodes.Status400BadRequest);
         }
+        if (request.Database is not null && ControlPlaneValidation.TryParseEnum<DatabaseMode>(request.Database, out var requestedDatabase) &&
+            requestedDatabase != env.Database && await preparations.HasActiveAsync(env.Id, null, cancellationToken))
+            return EndpointResults.Conflict("deployment_active", "Finish or cancel active deployments before changing database mode.");
 
         try
         {
-            return await preparations.LockedAsync(env.Id, async () =>
+            if (request.Name is not null)
+                await environments.ValidateRenameAsync(env, request.Name, cancellationToken, allowPreview: true);
+
+            ProviderPlan? requestedPlan = null;
+            if (request.Plan is not null)
+                requestedPlan = await catalog.ValidateBindingAsync(env, request.Plan, cancellationToken);
+            var previousPlanAccountId = env.SelectedPlan?.ProviderAccountId;
+            var destinationAccountId = requestedPlan?.ProviderAccountId ?? previousPlanAccountId;
+            if (request.SshAccess is null && env.SshAccessMode != "none" &&
+                !string.Equals(previousPlanAccountId, destinationAccountId, StringComparison.Ordinal))
+                return EndpointResults.Conflict("ssh_selection_account_mismatch",
+                    "Changing provider accounts requires an explicit SSH access selection for the destination account.");
+
+            if (request.SshAccess is not null)
+            {
+                if (await HasSshAllocationLockAsync(db, env.Id, cancellationToken))
+                    return EndpointResults.Conflict("ssh_selection_locked",
+                        "SSH access cannot be changed during or after server allocation.");
+                var previous = (
+                    env.SshAccessMode, env.SshProviderAccountId, env.SshKeyId, env.SshKeyName, env.SshPublicKey,
+                    env.SshFingerprint, env.SshKeyType, env.SshRegistrationState, env.SshRevision, env.SshSelectedBy,
+                    env.SshSelectedAt, env.UpdatedAt);
+                try
+                {
+                    await sshAccess.ApplySelectionAsync(env, destinationAccountId,
+                        request.SshAccess, principal.ToActorIdentity(), isPatch: true, cancellationToken);
+                }
+                finally
+                {
+                    (env.SshAccessMode, env.SshProviderAccountId, env.SshKeyId, env.SshKeyName, env.SshPublicKey,
+                        env.SshFingerprint, env.SshKeyType, env.SshRegistrationState, env.SshRevision, env.SshSelectedBy,
+                        env.SshSelectedAt, env.UpdatedAt) = previous;
+                }
+            }
+
+            await sleepPolicy.PreparePolicyPatchAsync(env, request.Sleep, cancellationToken, requestedPlan);
+            var response = await preparations.LockedAsync(env.Id, async () =>
             {
                 await db.Entry(env).ReloadAsync(cancellationToken);
                 await db.Entry(application).ReloadAsync(cancellationToken);
@@ -592,8 +638,6 @@ public sealed class ApplicationsController : ControllerBase
                 var now = timeProvider.GetUtcNow();
                 var previousSshRevision = env.SshRevision;
                 var previousPlanAccountId = env.SelectedPlan?.ProviderAccountId;
-                if (request.SetAsDefault is true && env.EnvironmentKind != EnvironmentKinds.Persistent)
-                    return Results.BadRequest(new ErrorResponse(new ErrorBody("default_environment_invalid", "Only persistent environments can be set as the default dashboard environment.", [])));
                 var database = env.Database;
                 if (request.Database is not null && ControlPlaneValidation.TryParseEnum<DatabaseMode>(request.Database, out var requestedDatabase))
                 {
@@ -601,10 +645,10 @@ public sealed class ApplicationsController : ControllerBase
                     if (database != env.Database && await preparations.HasActiveAsync(env.Id, null, cancellationToken))
                         return EndpointResults.Conflict("deployment_active", "Finish or cancel active deployments before changing database mode.");
                 }
-                if (request.Name is not null && !AppEnvironmentService.IsValidName(request.Name))
-                    return EndpointResults.Problem("environment_name_invalid", "Choose a valid environment name.", StatusCodes.Status400BadRequest);
                 if (request.Plan is not null)
                     await catalog.BindAsync(env, request.Plan, cancellationToken);
+                if (request.Sleep is not null)
+                    await sleepPolicy.ApplyPolicyPatchAsync(env, request.Sleep, cancellationToken);
                 var destinationAccountId = env.SelectedPlan?.ProviderAccountId;
                 // LockedAsync saves tracked changes, so rejected updates must discard the plan binding above.
                 if (request.SshAccess is null && env.SshAccessMode != "none" &&
@@ -664,9 +708,17 @@ public sealed class ApplicationsController : ControllerBase
 
                 var observations = await BuildObservationsByEnvIdAsync(db, [env.Id], now, cancellationToken);
                 var (lockedIds, sshLockedIds) = await GetEnvironmentLockIdsAsync(db, [env.Id], cancellationToken);
-                return Results.Ok(env.ToResponse(application.Id, observations.GetValueOrDefault(env.Id),
-                    lockedIds.Contains(env.Id), sshLockedIds.Contains(env.Id)));
+                var result = env.ToResponse(application.Id, observations.GetValueOrDefault(env.Id),
+                    lockedIds.Contains(env.Id), sshLockedIds.Contains(env.Id));
+                if (request.Sleep is not null)
+                    result = result with { Sleep = await sleepPolicy.BuildResponseAsync(env.Id, cancellationToken) };
+                return Results.Ok(result);
             }, cancellationToken);
+            return response;
+        }
+        catch (EnvironmentSleepException ex)
+        {
+            return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
         }
         catch (AppEnvironmentException ex)
         {
@@ -686,6 +738,99 @@ public sealed class ApplicationsController : ControllerBase
         catch (SecretStoreUnavailableException)
         {
             return EndpointResults.Problem("secret_store_unavailable", "Provider credentials are temporarily unavailable.", StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    [HttpPost("{applicationId}/environments/{environmentId}/sleep")]
+    public async Task<IResult> SleepEnvironment(
+        [FromRoute] string applicationId,
+        [FromRoute] string environmentId,
+        [FromServices] SelfrunDbContext db,
+        [FromServices] ControlPlaneAuthorization authorization,
+        [FromServices] DeploymentPreparationService preparations,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
+        CancellationToken cancellationToken)
+    {
+        var principal = RequirePrincipal(HttpContext);
+        var application = await db.Applications.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == applicationId, cancellationToken);
+        if (application is null)
+            return EndpointResults.NotFound("app_not_found", "Application was not found.");
+        if (!await authorization.CanAccessApplicationAsync(principal.ToActorIdentity(), applicationId,
+                OrganizationAction.CreateDeployments, cancellationToken))
+            return EndpointResults.Forbidden();
+        var env = await db.Apps.SingleOrDefaultAsync(x => x.Id == environmentId &&
+            x.ApplicationId == applicationId && x.EnvironmentKind != EnvironmentKinds.Internal, cancellationToken);
+        if (env is null)
+            return EndpointResults.NotFound("environment_not_found", "Environment was not found in this application.");
+
+        try
+        {
+            var operation = await preparations.LockedAsync(env.Id, async () =>
+            {
+                await db.Entry(env).ReloadAsync(cancellationToken);
+                return await sleepPolicy.RequestSleepAsync(env, principal.ToActorIdentity(), cancellationToken);
+            }, cancellationToken);
+            return Results.Accepted($"/api/apps/{applicationId}/environments/{environmentId}",
+                new EnvironmentPowerOperationAcceptedResponse(EnvironmentSleepPolicyService.ToResponse(operation!)));
+        }
+        catch (EnvironmentSleepException ex)
+        {
+            return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+        }
+        catch (DbUpdateException ex) when (IsActivePowerOperationConflict(ex))
+        {
+            return EndpointResults.Conflict("environment_power_busy",
+                "A power operation is already in progress for this environment.");
+        }
+    }
+
+    [HttpPost("{applicationId}/environments/{environmentId}/wake")]
+    public async Task<IResult> WakeEnvironment(
+        [FromRoute] string applicationId,
+        [FromRoute] string environmentId,
+        [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)]
+        WakeEnvironmentRequest? request,
+        [FromServices] SelfrunDbContext db,
+        [FromServices] ControlPlaneAuthorization authorization,
+        [FromServices] DeploymentPreparationService preparations,
+        [FromServices] EnvironmentSleepPolicyService sleepPolicy,
+        CancellationToken cancellationToken)
+    {
+        var principal = RequirePrincipal(HttpContext);
+        var application = await db.Applications.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == applicationId, cancellationToken);
+        if (application is null)
+            return EndpointResults.NotFound("app_not_found", "Application was not found.");
+        if (!await authorization.CanAccessApplicationAsync(principal.ToActorIdentity(), applicationId,
+                OrganizationAction.CreateDeployments, cancellationToken))
+            return EndpointResults.Forbidden();
+        var env = await db.Apps.SingleOrDefaultAsync(x => x.Id == environmentId &&
+            x.ApplicationId == applicationId && x.EnvironmentKind != EnvironmentKinds.Internal, cancellationToken);
+        if (env is null)
+            return EndpointResults.NotFound("environment_not_found", "Environment was not found in this application.");
+
+        try
+        {
+            var operation = await preparations.LockedAsync(env.Id, async () =>
+            {
+                await db.Entry(env).ReloadAsync(cancellationToken);
+                return await sleepPolicy.RequestWakeAsync(env, principal.ToActorIdentity(),
+                    request?.KeepAwakeMinutes, cancellationToken);
+            }, cancellationToken);
+            if (operation is null)
+                return Results.Ok(await sleepPolicy.BuildResponseAsync(env.Id, cancellationToken));
+            return Results.Accepted($"/api/apps/{applicationId}/environments/{environmentId}",
+                new EnvironmentPowerOperationAcceptedResponse(EnvironmentSleepPolicyService.ToResponse(operation)));
+        }
+        catch (EnvironmentSleepException ex)
+        {
+            return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+        }
+        catch (DbUpdateException ex) when (IsActivePowerOperationConflict(ex))
+        {
+            return EndpointResults.Conflict("environment_power_busy",
+                "A power operation is already in progress for this environment.");
         }
     }
 
@@ -739,6 +884,18 @@ public sealed class ApplicationsController : ControllerBase
                x.SshRegistrationState == "registering" || x.SshRegistrationState == "unknown"))), ct);
     }
 
+    private static bool IsActivePowerOperationConflict(DbUpdateException error)
+    {
+        if (error.InnerException is Npgsql.PostgresException
+            { SqlState: "23505", ConstraintName: "ux_environment_power_operations_active_kind" })
+            return true;
+
+        return error.InnerException is Microsoft.Data.Sqlite.SqliteException
+            { SqliteExtendedErrorCode: 2067 } sqlite &&
+            sqlite.Message.Contains(
+                "environment_power_operations.environment_id", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static async Task<IReadOnlyList<ApplicationResponse>> BuildApplicationResponsesAsync(
         SelfrunDbContext db,
         IReadOnlyList<SelfrunApplication> applications,
@@ -777,9 +934,18 @@ public sealed class ApplicationsController : ControllerBase
             return result;
         }
 
-        var servers = await db.RuntimeServers.AsNoTracking()
-            .Where(x => envIds.Contains(x.AppId))
+        var runtimeRows = await (
+            from env in db.Apps.AsNoTracking()
+            where envIds.Contains(env.Id)
+            join settings in db.EnvironmentSleepSettings.AsNoTracking() on env.Id equals settings.EnvironmentId into sleepSettings
+            from settings in sleepSettings.DefaultIfEmpty()
+            join server in db.RuntimeServers.AsNoTracking() on env.Id equals server.AppId into runtimeServers
+            from server in runtimeServers.DefaultIfEmpty()
+            select new { env.Id, PowerState = settings == null ? null : settings.PowerState, Server = server })
             .ToListAsync(ct);
+        var asleepEnvIds = runtimeRows.Where(x => x.PowerState == EnvironmentPowerStates.Asleep)
+            .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+        var servers = runtimeRows.Where(x => x.Server is not null).Select(x => x.Server!).ToList();
         var serverIds = servers.Select(x => x.Id).ToArray();
         var snapshots = serverIds.Length == 0
             ? []
@@ -806,7 +972,7 @@ public sealed class ApplicationsController : ControllerBase
             if (!newestServers.TryGetValue(envId, out var server))
             {
                 result[envId] = new EnvironmentRuntimeObservationResponse(
-                    "unprovisioned",
+                    asleepEnvIds.Contains(envId) ? "unavailable" : "unprovisioned",
                     Connected: false,
                     Stale: false,
                     ObservedAt: null,
@@ -821,6 +987,19 @@ public sealed class ApplicationsController : ControllerBase
                 ? null
                 : JsonSerializer.Deserialize<StoredRuntimeStatus>(snapshot.StatusJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             var observedAt = stored?.ObservedAt ?? snapshot?.ObservedAt;
+            if (asleepEnvIds.Contains(envId))
+            {
+                result[envId] = new EnvironmentRuntimeObservationResponse(
+                    "unavailable",
+                    Connected: false,
+                    Stale: false,
+                    ObservedAt: observedAt,
+                    LastSeenAt: server.LastSeenAt,
+                    TotalServices: 0,
+                    HealthyServices: 0);
+                continue;
+            }
+
             var agentOnline = server.LastSeenAt is not null && server.LastSeenAt > now.Subtract(ObservationStaleThreshold);
             var observationFresh = observedAt is not null && observedAt > now.Subtract(ObservationStaleThreshold);
             var services = stored?.Services ?? [];

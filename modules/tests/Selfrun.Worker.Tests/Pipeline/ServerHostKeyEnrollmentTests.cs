@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Selfrun.Worker.Tests.Power;
 using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Worker.Ssh;
 
@@ -12,6 +13,7 @@ namespace Selfrun.Worker.Tests.Pipeline;
 public sealed class ServerHostKeyEnrollmentTests
 {
     private const string ServerId = "0123456789abcdef0123456789abcdef";
+    private const string RestoreOperationId = "wake-operation-012345";
 
     internal static byte[] Ed25519Blob(byte[]? publicKey = null)
     {
@@ -59,6 +61,219 @@ public sealed class ServerHostKeyEnrollmentTests
         Assert.Contains($"SERVER_ID = \"{ServerId}\"", cloudInit);
         Assert.Contains("runcmd:\n  - python3 /run/selfrun/host-enrollment.py; rm -f /run/selfrun/host-enrollment.py\n  - |\n    if [ ! -f /swapfile ]", cloudInit);
         Assert.DoesNotContain("host-enrollment", ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 AAAAKEY"));
+    }
+
+    [Fact]
+    public async Task RestoreCloudInitReplacesOnlyPriorSelfrunEnrollmentAndRotatesTheHostKey()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3") ||
+            !File.Exists("/usr/bin/ssh-keygen"))
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var staleObservation = guest.ReadObservation()!;
+        var priorPublicKey = await File.ReadAllTextAsync(guest.CurrentPublicKeyPath);
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(
+                ServerId, RestoreOperationId, guest.PriorFingerprint, secret, "/"));
+        var observation = await guest.BootFromCloudInitAsync(cloudInit);
+
+        Assert.Equal(priorPublicKey, guest.PublicKeyBeforeEnrollment);
+        Assert.False(guest.PriorHostKeyBlob.SequenceEqual(observation.KeyBlob));
+        Assert.NotEqual(guest.PriorBanner, observation.Banner);
+        Assert.NotNull(ServerHostKeyEnrollment.VerifyRestore(
+            ServerId, RestoreOperationId, secret, observation));
+        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, observation));
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
+            ServerId, RestoreOperationId, secret, staleObservation));
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
+            ServerId, "different-wake-operation", secret, observation));
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
+            "fedcba9876543210fedcba9876543210", RestoreOperationId, secret, observation));
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
+            ServerId, RestoreOperationId, ServerHostKeyEnrollment.CreateSecret(), observation));
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
+            ServerId, RestoreOperationId, secret,
+            observation with { KeyBlob = guest.PriorHostKeyBlob }));
+        var expectedProof = Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
+            secret,
+            Encoding.ASCII.GetBytes(
+                $"selfrun-server-host-v1\n{ServerId}\n{RestoreOperationId}\nssh-ed25519 {Convert.ToBase64String(observation.KeyBlob)}")))
+            .ToLowerInvariant();
+        Assert.Equal($"selfrun-server-host-v1 {expectedProof}\n", observation.Banner);
+        Assert.Equal($"Banner {guest.CurrentBannerPath}\n", await File.ReadAllTextAsync(guest.CurrentConfigPath));
+        Assert.Contains("status=$?; rm -f /run/selfrun/host-enrollment.py; cleanup=$?",
+            cloudInit);
+    }
+
+    [Fact]
+    public async Task DefaultSshSetupReplacesSnapshotKeyBeforeRestoreCanAuthenticateIt()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var priorPublicKey = await File.ReadAllTextAsync(guest.CurrentPublicKeyPath);
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(
+                ServerId, RestoreOperationId, guest.PriorFingerprint, secret, "/"))
+            .Replace("ssh_deletekeys: false\n", "", StringComparison.Ordinal);
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.NotEqual(priorPublicKey, guest.PublicKeyBeforeEnrollment);
+        Assert.Contains("does not match its retired registration", result.StandardError);
+        Assert.Equal(guest.PriorBanner, guest.ReadBanner());
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
+            ServerId, RestoreOperationId, secret, guest.ReadObservation()));
+        Assert.False(File.Exists(guest.EnrollmentScriptPathOnGuest));
+    }
+
+    [Theory]
+    [InlineData("missing-private", "does not match its retired registration")]
+    [InlineData("missing-public", "cannot be authenticated")]
+    [InlineData("missing-both", "does not match its retired registration")]
+    [InlineData("malformed-public", "snapshot host key is malformed")]
+    public async Task RestoreCloudInitRefusesMissingOrMalformedSnapshotKeys(string damage, string error)
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        if (damage is "missing-private" or "missing-both")
+            File.Delete(guest.CurrentPrivateKeyPath);
+        if (damage is "missing-public" or "missing-both")
+            File.Delete(guest.CurrentPublicKeyPath);
+        if (damage == "malformed-public")
+            await File.WriteAllTextAsync(guest.CurrentPublicKeyPath, "ssh-ed25519 not-base64!\n");
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(
+                ServerId, RestoreOperationId, guest.PriorFingerprint, secret, "/"));
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains(error, result.StandardError);
+        Assert.Equal(guest.PriorBanner, guest.ReadBanner());
+        Assert.Equal($"Banner {guest.CurrentBannerPath}\n", await File.ReadAllTextAsync(guest.CurrentConfigPath));
+        Assert.DoesNotContain(Convert.ToHexString(secret), result.StandardError, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(guest.EnrollmentScriptPathOnGuest));
+    }
+
+    [Fact]
+    public async Task OrdinaryProvisionGeneratesItsInitialHostKeyBeforePublishingProof()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        File.Delete(guest.CurrentBannerPath);
+        File.Delete(guest.CurrentConfigPath);
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildCloudInit(
+            "myorg", "myapp", "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.CloudInitScript(ServerId, secret));
+
+        var observation = await guest.BootFromCloudInitAsync(cloudInit);
+
+        Assert.False(guest.PriorHostKeyBlob.SequenceEqual(observation.KeyBlob));
+        Assert.Equal(await File.ReadAllTextAsync(guest.CurrentPublicKeyPath), guest.PublicKeyBeforeEnrollment);
+        Assert.NotNull(ServerHostKeyEnrollment.Verify(ServerId, secret, observation));
+        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(ServerId, RestoreOperationId, secret, observation));
+    }
+
+    [Fact]
+    public async Task RestoreCloudInitPropagatesEnrollmentFailureAfterRemovingItsTemporaryScript()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3") ||
+            !File.Exists("/usr/bin/ssh-keygen"))
+            return;
+        using var guest = new SyntheticRestoreGuest { FailHostKeyGeneration = true };
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(
+                ServerId, RestoreOperationId, guest.PriorFingerprint, secret, "/"));
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.DoesNotContain(Convert.ToHexString(secret), result.StandardError, StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(guest.EnrollmentScriptPathOnGuest));
+        Assert.Null(guest.ReadObservation());
+    }
+
+    [Fact]
+    public async Task RestoreCloudInitRefusesMismatchedPriorEnrollmentConfiguration()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3") ||
+            !File.Exists("/usr/bin/ssh-keygen"))
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var staleObservation = guest.ReadObservation()!;
+        await File.WriteAllTextAsync(guest.CurrentConfigPath, "Banner /etc/ssh/not-selfrun\n");
+        var mismatchedConfig = await File.ReadAllTextAsync(guest.CurrentConfigPath);
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(
+                ServerId, RestoreOperationId, guest.PriorFingerprint, secret, "/"));
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("Prior SSH enrollment files do not match", result.StandardError);
+        Assert.Equal(guest.PriorBanner, guest.ReadBanner());
+        Assert.Equal(mismatchedConfig, await File.ReadAllTextAsync(guest.CurrentConfigPath));
+        Assert.True(staleObservation.KeyBlob.SequenceEqual(guest.ReadObservation()!.KeyBlob));
+        Assert.DoesNotContain(Convert.ToHexString(secret), result.StandardError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RestoreCloudInitRefusesHostKeyThatDoesNotMatchRetiredRegistration()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3") ||
+            !File.Exists("/usr/bin/ssh-keygen"))
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var mismatchedPublicKey = $"ssh-ed25519 {Convert.ToBase64String(Ed25519Blob())} wrong@image\n";
+        await File.WriteAllTextAsync(guest.CurrentPublicKeyPath, mismatchedPublicKey);
+        var staleBanner = guest.ReadBanner();
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.RestoreCloudInitScriptForTest(
+                ServerId, RestoreOperationId, guest.PriorFingerprint, secret, "/"));
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("does not match its retired registration", result.StandardError);
+        Assert.Equal(staleBanner, guest.ReadBanner());
+        Assert.Equal(mismatchedPublicKey, await File.ReadAllTextAsync(guest.CurrentPublicKeyPath));
+        Assert.DoesNotContain(Convert.ToHexString(secret), result.StandardError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task OrdinaryEnrollmentRefusesSnapshotResidueWithoutChangingIt()
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3"))
+            return;
+        using var guest = new SyntheticRestoreGuest();
+        var priorObservation = guest.ReadObservation();
+        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
+            "ssh-ed25519 AAAAKEY",
+            ServerHostKeyEnrollment.CloudInitScript(ServerId, ServerHostKeyEnrollment.CreateSecret()));
+
+        var result = await guest.ExecuteCloudInitAsync(cloudInit);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("Existing SSH banner retained", result.StandardError);
+        Assert.Equal(guest.PriorBanner, await File.ReadAllTextAsync(guest.CurrentBannerPath));
+        Assert.True(priorObservation!.KeyBlob.SequenceEqual(guest.ReadObservation()!.KeyBlob));
     }
 
     [Fact]

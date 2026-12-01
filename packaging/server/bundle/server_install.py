@@ -160,7 +160,7 @@ def configuration(path):
     value = read_json(path)
     required = {"apiUrl", "consoleUrl", "apiHostname", "consoleHostname", "appDomain"}
     require(isinstance(value, dict) and required <= value.keys()
-            and value.keys() <= required | {"manageDnsRecords", "sourceUrl", "recovery", "googleOidc", "portalSessions", "passkeys", "emailRecovery"},
+            and value.keys() <= required | {"manageDnsRecords", "cloudflare", "sourceUrl", "recovery", "googleOidc", "portalSessions", "passkeys", "emailRecovery"},
             "Unknown/missing configuration fields.")
     for key in ("apiHostname", "consoleHostname", "appDomain"):
         hostname(value[key])
@@ -171,6 +171,16 @@ def configuration(path):
     for key, host in (("apiUrl", "apiHostname"), ("consoleUrl", "consoleHostname")):
         require(value[key] == "https://" + value[host], "Public URLs must be exact HTTPS origins without paths/ports.")
     require(type(value.get("manageDnsRecords", False)) is bool, "manageDnsRecords must be boolean.")
+    if value.get("manageDnsRecords", False):
+        cloudflare = value.get("cloudflare")
+        require(isinstance(cloudflare, dict) and cloudflare.keys() == {"zoneId", "apiTokenFile"}
+                and isinstance(cloudflare["zoneId"], str)
+                and re.fullmatch(r"[a-fA-F0-9]{32}", cloudflare["zoneId"])
+                and isinstance(cloudflare["apiTokenFile"], str) and cloudflare["apiTokenFile"]
+                and Path(cloudflare["apiTokenFile"]).is_absolute(),
+                "Managed DNS requires cloudflare.zoneId (32 hexadecimal characters) and an absolute protected apiTokenFile.")
+    else:
+        require("cloudflare" not in value, "Cloudflare configuration requires explicit manageDnsRecords=true.")
     if "googleOidc" in value:
         google = value["googleOidc"]
         require(isinstance(google, dict) and "enabled" in google
@@ -263,6 +273,28 @@ def passkeys(config):
     require(rp_id == console_host or console_host.endswith("." + rp_id),
             "passkeys.rpId must equal consoleHostname or be a dot-separated parent domain suffix of consoleHostname.")
     return {"enabled": policy["enabled"], "rpDisplayName": display_name, "rpId": rp_id}
+
+
+CLOUDFLARE_FILE = "compose.cloudflare.yml"
+
+
+def cloudflare_token(config, root, recovery_dir, assets_dir):
+    if not config.get("manageDnsRecords", False):
+        return None
+    path = Path(config["cloudflare"]["apiTokenFile"])
+    require(path == path.resolve() and not any(path.is_relative_to(directory)
+            for directory in (root, recovery_dir, assets_dir)),
+            "Keep Cloudflare input at a canonical protected path outside installation, recovery and release assets.")
+    try:
+        protected(path.parent, True)
+        protected(path)
+        require(path.stat().st_size <= 258, "Cloudflare token input exceeds 258 bytes.")
+        token = path.read_bytes().rstrip(b"\r\n")
+        require(re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", token),
+                "Invalid Cloudflare token input; expected one URL-safe token line.")
+    except (OSError, InstallError):
+        raise InstallError("Invalid protected Cloudflare token input; check file, permissions and single-line token. Values are not logged.") from None
+    return token
 
 
 def google_provider(config, root, recovery_dir, assets_dir):
@@ -493,10 +525,13 @@ class Installer:
                 and not args.config.is_relative_to(args.recovery_dir), "Keep operator input outside installation/recovery output.")
         self.google_provider = google_provider(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.smtp_courier = smtp_courier(self.config, self.root, args.recovery_dir, args.assets_dir)
+        self.cloudflare_token = cloudflare_token(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.manifest = read_json(args.assets_dir / "server-manifest.json")
         require(self.manifest["releaseTag"] == args.tag, "Selected release differs from manifest.")
         require(not self.smtp_courier or set(EMAIL_RECOVERY_FILES) <= self.manifest["files"].keys(),
                 "Selected signed release does not support packaged email recovery.")
+        require(self.cloudflare_token is None or CLOUDFLARE_FILE in self.manifest["files"],
+                "Selected signed release does not support packaged Cloudflare DNS.")
         self.manifest["bundleBytes"] = (args.assets_dir / self.manifest["bundle"]["name"]).stat().st_size
         # The release whose bundle is installed; differs from the selected release only during upgrade.
         self.installed = self.manifest
@@ -540,10 +575,13 @@ class Installer:
                     "kratos.env", "deploy-ssh-public-key", "ssh/deploy-key", "ssh/host-pins",
                     "openbao-ca.crt", "openbao-server.crt", "openbao-server.key", "bootstrap/input/request.json",
                 )
+                if self.cloudflare_token is not None:
+                    required += ("cloudflare-api-token",)
                 require(all((self.root / "secrets" / name).is_file() for name in required)
                         and (recovery / "openbao-ca.key").is_file(),
                         "Established credential missing; restore it, never regenerate.")
                 self.validate_kratos_credentials()
+                self.validate_cloudflare_credentials()
                 request = read_json(self.root / "secrets/bootstrap/input/request.json")
                 require(request == {key: state[key] for key in ("installationId", "operationId")},
                         "Protected bootstrap input differs from the original operation.")
@@ -689,6 +727,9 @@ class Installer:
                if self.google_provider is not None else "")
             + "".join(key + "=" + value + "\n" for key, value in self.smtp_courier.items())).encode())
         self.validate_kratos_credentials()
+        if self.cloudflare_token is not None:
+            self.ensure_secret(directory / "cloudflare-api-token", lambda: self.cloudflare_token)
+            self.validate_cloudflare_credentials()
         key = directory / "ssh/deploy-key"
         if not key.exists():
             require(not self.state["credentialsComplete"], "Established SSH key missing; restore it.")
@@ -768,6 +809,8 @@ class Installer:
             "SELFRUN_HOST_ID": self.host_id(),
             "SELFRUN_GOOGLE_OIDC_ENABLED": str(self.google_provider is not None).lower(),
         })
+        if self.cloudflare_token is not None:
+            env["SELFRUN_CLOUDFLARE_ZONE_ID"] = self.config["cloudflare"]["zoneId"]
         if self.smtp_courier:
             env["SELFRUN_EMAIL_RECOVERY_ENABLED"] = "true"
         sessions = portal_sessions(self.config)
@@ -815,10 +858,20 @@ class Installer:
                 and all(kratos[key] == value for key, value in self.smtp_courier.items()),
                 "Incomplete/inconsistent Kratos credentials; preserve and reconcile.")
 
+    def validate_cloudflare_credentials(self):
+        if self.cloudflare_token is None:
+            return
+        path = self.root / "secrets/cloudflare-api-token"
+        require(path.is_file(), "Established Cloudflare credential missing; restore it, never regenerate.")
+        protected(path)
+        require(path.read_bytes() == self.cloudflare_token,
+                "Cloudflare credential differs from original input; preserve and reconcile.")
+
     def compose_invocation(self, *arguments, root_token=None):
         self.verify_installed_bundle()
         if self.state["credentialsComplete"]:
             self.validate_kratos_credentials()
+            self.validate_cloudflare_credentials()
         bundle = self.root / "bundle"
         env = self.environment()
         if root_token:
@@ -832,6 +885,10 @@ class Installer:
             require(set(EMAIL_RECOVERY_FILES) <= self.installed["files"].keys(),
                     "Installed signed release does not support packaged email recovery.")
             command += ["-f", str(bundle / "compose.email-recovery.yml")]
+        if self.cloudflare_token is not None:
+            require(CLOUDFLARE_FILE in self.installed["files"],
+                    "Installed signed release does not support packaged Cloudflare DNS.")
+            command += ["-f", str(bundle / CLOUDFLARE_FILE)]
         return [*command, "--profile", "maintenance", *arguments], env
 
     def compose(self, *arguments, input=None, allowed=(0,), root_token=None):

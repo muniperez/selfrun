@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Providers.Common;
+using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 using System.Net.Http;
 
@@ -97,19 +98,45 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         return MapServerInfo(server);
     }
 
-    public async Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default)
+    public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) =>
+        CreateServerAsync(request, snapshotId: null, cancellationToken);
+
+    private async Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, string? snapshotId, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Name);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Plan);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Region);
 
+        var retainedAddress = request.RetainedAddressId is null
+            ? null
+            : await GetRetainedAddressAsync(request.RetainedAddressId, cancellationToken)
+                ?? throw new ProviderApiException($"Hetzner Primary IP {request.RetainedAddressId} was not found.", provider: Provider);
+        if (retainedAddress is not null && string.IsNullOrWhiteSpace(retainedAddress.Region))
+            throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has no location.", provider: Provider);
+        long? retainedAddressNumericId = null;
+        if (retainedAddress is not null)
+        {
+            if (!long.TryParse(retainedAddress.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedId) ||
+                parsedId <= 0)
+                throw new ProviderApiException($"Hetzner Primary IP {retainedAddress.Id} has an invalid ID.", provider: Provider);
+            retainedAddressNumericId = parsedId;
+        }
+
         var payload = new HetznerCreateServerPayload
         {
             Name = request.Name,
             ServerType = request.Plan,
-            Location = request.Region,
-            Image = string.IsNullOrWhiteSpace(request.Image) ? "ubuntu-24.04" : request.Image,
+            Location = retainedAddress?.Region ?? request.Region,
+            PublicNet = retainedAddress is null
+                ? null
+                : new HetznerCreateServerPublicNet
+                {
+                    EnableIpv4 = true,
+                    EnableIpv6 = false,
+                    Ipv4 = retainedAddressNumericId
+                },
+            Image = snapshotId ?? (string.IsNullOrWhiteSpace(request.Image) ? "ubuntu-24.04" : request.Image),
             UserData = request.UserDataCloudInit,
             StartAfterCreate = true,
             Labels = request.Labels != null ? new Dictionary<string, string>(request.Labels) : new Dictionary<string, string>()
@@ -124,6 +151,8 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         }
 
         using var httpRequest = CreateRequest(HttpMethod.Post, "servers");
+        if (snapshotId is not null || request.RetainedAddressId is not null)
+            httpRequest.Options.Set(ProviderHttpOptions.NoRetry, true);
         httpRequest.Content = JsonContent.Create(payload);
 
         using var response = await SendAsync(httpRequest, cancellationToken);
@@ -159,6 +188,7 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         {
             return new ProviderServerStatus(serverId, "not_found", null, null, false, RawStatus: "empty");
         }
+        EnsureServerMatchesRequestedId(serverId, server);
 
         var status = server.Status ?? "unknown";
         var isRunning = string.Equals(status, "running", StringComparison.OrdinalIgnoreCase);
@@ -166,6 +196,14 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         var ipv6 = server.PublicNet?.Ipv6?.Ip;
 
         return new ProviderServerStatus(serverId, status, ipv4, ipv6, isRunning, RawStatus: status);
+    }
+
+    private void EnsureServerMatchesRequestedId(string serverId, HetznerServerDto server)
+    {
+        if (!long.TryParse(serverId, NumberStyles.None, CultureInfo.InvariantCulture, out var expectedId) ||
+            expectedId <= 0 || server.Id != expectedId)
+            throw new ProviderApiException(
+                $"Hetzner API returned server {server.Id} for requested server {serverId}.", provider: Provider);
     }
 
     public async Task DeleteServerAsync(string serverId, CancellationToken cancellationToken = default)
@@ -242,7 +280,12 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         public string ServerType { get; set; } = string.Empty;
 
         [JsonPropertyName("location")]
-        public string Location { get; set; } = string.Empty;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Location { get; set; }
+
+        [JsonPropertyName("public_net")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public HetznerCreateServerPublicNet? PublicNet { get; set; }
 
         [JsonPropertyName("image")]
         public string Image { get; set; } = string.Empty;
@@ -259,6 +302,19 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         [JsonPropertyName("ssh_keys")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public long[]? SshKeys { get; set; }
+    }
+
+    private sealed class HetznerCreateServerPublicNet
+    {
+        [JsonPropertyName("enable_ipv4")]
+        public bool EnableIpv4 { get; set; }
+
+        [JsonPropertyName("enable_ipv6")]
+        public bool EnableIpv6 { get; set; }
+
+        [JsonPropertyName("ipv4")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public long? Ipv4 { get; set; }
     }
 
     private sealed class HetznerCreateSshKeyPayload
@@ -356,6 +412,9 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
 
     private sealed class HetznerIpDto
     {
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
         [JsonPropertyName("ip")]
         public string? Ip { get; set; }
     }

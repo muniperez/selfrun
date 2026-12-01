@@ -127,6 +127,44 @@ No automatic pruning/cleanup occurs. Missing/mismatched DNS returns
 exist before issuance; it is checked with system certificate validation,
 without redirects, during activation/status. There is no insecure admin mode.
 
+## Optional managed application DNS
+
+Manual DNS remains the default (`manageDnsRecords` omitted or `false`), without
+Cloudflare credentials. For an explicitly opted-in new installation, add:
+
+```json
+"manageDnsRecords": true,
+"cloudflare": {
+  "zoneId": "0123456789abcdef0123456789abcdef",
+  "apiTokenFile": "/etc/selfrun-operator/cloudflare-api-token"
+}
+```
+
+Replace the example zone ID with the Cloudflare zone containing `appDomain`.
+Privately write the token as one ASCII letters/digits/`-`/`_` line (1–256
+characters; optional trailing newline) to that exact file. Use a canonical
+absolute, nonsymlink root-owned `0600`/`0400` file in a root-owned `0700`
+directory, outside installation, recovery and assets, with protected ancestors.
+Grant **Zone / DNS / Edit** only for that zone; no account-wide or global API key
+is needed. The operator must verify the zone covers the reserved application
+suffix; offline preflight validates shape and file protection, not Cloudflare
+authorization. This integration does not automate control-plane DNS or verified
+custom domains.
+
+The installer copies the token to `$root/secrets/cloudflare-api-token` (`0600`).
+The verified `compose.cloudflare.yml` overlay mounts it read-only into API
+(sleep admission) and worker (DNS operations), using the same zone and shared
+`Cloudflare:ApiTokenFile` binding. Token bytes are not environment values,
+arguments, public configuration or installation metadata.
+
+Keep the original configuration, token file **path and contents** unchanged for
+staged commands, resume, upgrades and recovery. Configuration retains the
+original operator path, not the imported path. Encrypted coordinated backups
+include the imported credential; restore the external input independently at
+its original path before invoking recovery. Missing or changed established
+credentials fail closed, never regenerate. This is not an in-place
+enable/disable/rotation workflow or live DNS qualification.
+
 ## Automatic sequence
 
 Repeat the template with `install` in place of `preflight`. Under the persistent

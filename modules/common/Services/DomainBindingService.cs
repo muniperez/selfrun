@@ -12,9 +12,11 @@ public sealed class DomainBindingService(
     SelfrunDbContext db,
     IIdGenerator ids,
     TimeProvider timeProvider,
-    IOptions<ManagedDomainOptions>? managedDomains = null)
+    IOptions<ManagedDomainOptions>? managedDomains = null,
+    ManagedDomainDnsCleanupService? dnsCleanup = null)
 {
     private readonly ManagedDomainOptions _managedDomains = managedDomains?.Value ?? new();
+    private readonly ManagedDomainDnsCleanupService? _dnsCleanup = dnsCleanup;
     public const string SelfrunSuffix = "app.muni.dev";
     public const string KindCustomDomain = "custom_domain";
     public const string StatusPendingDns = "pending_dns";
@@ -46,11 +48,44 @@ public sealed class DomainBindingService(
             .ToListAsync(cancellationToken);
         var byService = existing.Select(x => x.ServiceName).ToHashSet(StringComparer.Ordinal);
         var now = timeProvider.GetUtcNow();
-        foreach (var binding in existing.Where(x => !serviceNames.Contains(x.ServiceName) && x.Status != StatusDisabled))
+        var disabledBindings = existing.Where(x =>
+            !serviceNames.Contains(x.ServiceName) || x.Status == StatusDisabled).ToArray();
+        var attemptedCleanup = new List<ManagedDomainDnsBindingIdentity>();
+        foreach (var binding in disabledBindings.Where(x =>
+            _managedDomains.ManageDnsRecords &&
+            x.Kind == KindSelfrunSubdomain &&
+            _managedDomains.Contains(x.Hostname)))
         {
+            if (_dnsCleanup is null)
+                throw new ManagedDomainDnsCleanupException(binding.Id,
+                    new InvalidOperationException("Managed DNS client is unavailable."));
+            attemptedCleanup.Add(new ManagedDomainDnsBindingIdentity(
+                binding.Id, binding.AppId, binding.OrganizationId, binding.Hostname));
+            try
+            {
+                if (!await _dnsCleanup.RemoveIfOwnedAsync(binding, cancellationToken))
+                    throw new InvalidOperationException("Managed DNS binding ownership changed before cleanup.");
+            }
+            catch (Exception ex)
+            {
+                throw new ManagedDomainDnsCleanupException(binding.Id, ex, attemptedCleanup.ToArray());
+            }
+        }
+
+        foreach (var binding in disabledBindings)
+        {
+            var changed = binding.Status != StatusDisabled ||
+                          binding.ApplyStatus != ApplyPending ||
+                          binding.DnsStatus != DnsPending ||
+                          binding.TargetIp is not null ||
+                          binding.LastCheckedAt is not null;
             binding.Status = StatusDisabled;
             binding.ApplyStatus = ApplyPending;
-            binding.UpdatedAt = now;
+            binding.DnsStatus = DnsPending;
+            binding.TargetIp = null;
+            binding.LastCheckedAt = null;
+            if (changed)
+                binding.UpdatedAt = now;
         }
 
         var parentSlug = app.RuntimeParentSlug ?? (app.ParentAppId is null
@@ -154,6 +189,34 @@ public sealed class DomainBindingService(
             .Select(x => x.IpAddress).FirstOrDefaultAsync(cancellationToken);
         db.Domains.Add(binding);
         return DomainBindingCreateResult.Created(binding);
+    }
+
+    public async Task EnsureCustomBindingOwnershipAsync(
+        SelfrunApp app, Domain binding, CancellationToken cancellationToken)
+    {
+        if (binding.CustomDomainRegistrationId is null ||
+            binding.AppId != app.Id || binding.OrganizationId != app.OrganizationId ||
+            app.DeletionStatus is not null)
+            throw new DomainBindingConflictException("domain_ownership_changed", "Domain ownership changed; refresh and retry.");
+
+        if (db.Database.IsNpgsql())
+        {
+            await db.CustomDomainRegistrations
+                .FromSqlInterpolated($"SELECT * FROM custom_domain_registrations WHERE id = {binding.CustomDomainRegistrationId} FOR UPDATE")
+                .AsNoTracking().ToListAsync(cancellationToken);
+        }
+
+        var registration = await db.CustomDomainRegistrations.AsNoTracking()
+            .Where(x => x.Hostname == binding.Hostname || binding.Hostname.EndsWith("." + x.Hostname))
+            .OrderByDescending(x => x.Hostname.Length).FirstOrDefaultAsync(cancellationToken);
+        if (registration is null || registration.Id != binding.CustomDomainRegistrationId ||
+            registration.AppId != app.Id || registration.OrganizationId != app.OrganizationId ||
+            registration.VerificationToken != binding.VerificationToken || registration.Status != DnsVerified ||
+            registration.LastCheckedAt is null || registration.LastCheckedAt < timeProvider.GetUtcNow().AddMinutes(-5))
+            throw new DomainBindingConflictException("domain_ownership_changed", "Domain ownership changed; verify it and retry.");
+
+        if (await db.Domains.AsNoTracking().AnyAsync(x => x.Hostname == binding.Hostname, cancellationToken))
+            throw new DomainBindingConflictException("domain_hostname_taken", "Domain is already assigned.");
     }
 
     public static string? NormalizeCustomHostname(string? value)
@@ -274,6 +337,23 @@ public sealed class DomainBindingService(
 public sealed class DomainBindingConflictException(string code, string message) : Exception(message)
 {
     public string Code { get; } = code;
+}
+
+public sealed record ManagedDomainDnsBindingIdentity(
+    string Id,
+    string AppId,
+    string OrganizationId,
+    string Hostname);
+
+public sealed class ManagedDomainDnsCleanupException(
+    string bindingId,
+    Exception innerException,
+    IReadOnlyList<ManagedDomainDnsBindingIdentity>? recoveryBindings = null)
+    : Exception($"Managed DNS cleanup failed for binding {bindingId}.", innerException)
+{
+    public string BindingId { get; } = bindingId;
+    public IReadOnlyList<ManagedDomainDnsBindingIdentity> RecoveryBindings { get; } =
+        recoveryBindings ?? Array.Empty<ManagedDomainDnsBindingIdentity>();
 }
 
 public sealed record DomainBindingCreateResult(

@@ -220,6 +220,16 @@ public class HetznerClientTests
     }
 
     [Fact]
+    public async Task GetServerStatusAsync_RejectsDifferentServerIdentity()
+    {
+        _handler.QueueJsonResponse("""{"server":{"id":99,"status":"running"}}""");
+
+        await Assert.ThrowsAsync<ProviderApiException>(() => CreateClient().GetServerStatusAsync("22"));
+
+        Assert.Single(_handler.RecordedRequests);
+    }
+
+    [Fact]
     public async Task DeleteServerAsync_WhenSuccess_SendsDeleteRequest()
     {
         // Arrange

@@ -42,15 +42,14 @@ public sealed class ProviderCatalogService(SelfrunDbContext db, IIdGenerator ids
         return plan;
     }
 
-    public async Task BindAsync(SelfrunApp app, string name, CancellationToken ct)
+    public async Task<ProviderPlan> ValidateBindingAsync(SelfrunApp app, string name, CancellationToken ct)
     {
         var plan = await ResolveAsync(app.OrganizationId, name, ct, requireEnabled: false);
         if (app.PlanId == plan.Id)
         {
             if (!await db.ServerInstances.AnyAsync(x => x.AppId == app.Id, ct)) EnsureEnabled(plan);
             await CheckCredentialsAsync(plan.ProviderAccount, ct);
-            app.SelectedPlan = plan;
-            return;
+            return plan;
         }
         EnsureEnabled(plan);
         await CheckCredentialsAsync(plan.ProviderAccount, ct);
@@ -62,6 +61,12 @@ public sealed class ProviderCatalogService(SelfrunDbContext db, IIdGenerator ids
                 || x.Status == DeploymentStatus.Dispatching || x.Status == DeploymentStatus.Provisioning
                 || x.Status == DeploymentStatus.Deploying || x.Status == DeploymentStatus.Verifying), ct))
             throw new ProviderCatalogException("plan_change_requires_migration", "This environment has resources or a provisioning reservation. Changing its plan requires an explicit migration.");
+        return plan;
+    }
+
+    public async Task BindAsync(SelfrunApp app, string name, CancellationToken ct)
+    {
+        var plan = await ValidateBindingAsync(app, name, ct);
         app.PlanId = plan.Id;
         app.SelectedPlan = plan;
         app.UpdatedAt = clock.GetUtcNow();
@@ -81,7 +86,12 @@ public sealed class ProviderCatalogService(SelfrunDbContext db, IIdGenerator ids
         await LockAccountAsync(db, app.OrganizationId, accountId, ct);
         var plan = await LockedPlanAsync(app.OrganizationId, app.PlanId, ct);
         await CheckCredentialsAsync(plan.ProviderAccount, ct);
-        var server = await db.ServerInstances.SingleOrDefaultAsync(x => x.AppId == app.Id, ct);
+        var servers = await db.ServerInstances
+            .Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus)
+            .Take(2).ToListAsync(ct);
+        if (servers.Count > 1)
+            throw new ProviderCatalogException("provider_binding_inconsistent", "The environment has multiple current server registrations.");
+        var server = servers.SingleOrDefault();
         if (server is null) EnsureEnabled(plan);
         else if (server.OrganizationId != app.OrganizationId || server.ProviderAccountId != plan.ProviderAccountId
             || (server.PlanId is not null && server.PlanId != plan.Id))

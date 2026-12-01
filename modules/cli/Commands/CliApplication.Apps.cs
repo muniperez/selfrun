@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+using System.Globalization;
 using Selfrun.Cli.Config;
 using Selfrun.Common.Contracts;
+using CliEnvironmentSleepResponse = Selfrun.Cli.Api.EnvironmentSleepResponse;
 
 namespace Selfrun.Cli.Commands;
 
@@ -61,6 +63,11 @@ public sealed partial class CliApplication
         _console.WriteLine($"Slug: {app.Slug}");
         _console.WriteLine($"Database: {app.Database}");
         WriteSshAccessDetails(app.SshAccess, app.SshConnection);
+        var application = await GetApplicationContextAsync(app.ApplicationId!, cancellationToken);
+        var sleep = _apiClient.SupportsEnvironmentSleepState(application.Id, app.Id)
+            ? (await GetApplicationEnvironmentForSleepAsync(application.Id, app.Id, cancellationToken)).Sleep
+            : null;
+        WriteEnvironmentSleepDetails(sleep);
         if (app.LatestDeployment is not null)
         {
             _console.WriteLine($"Latest deployment: {app.LatestDeployment.Number} ({app.LatestDeployment.Status})");
@@ -100,6 +107,23 @@ public sealed partial class CliApplication
         }
 
         return CliExitCodes.Success;
+    }
+
+    private void WriteEnvironmentSleepDetails(CliEnvironmentSleepResponse? sleep)
+    {
+        var policy = sleep?.Policy is not { } settings
+            ? "unavailable (not reported by server)"
+            : $"{(settings.Enabled ? $"after {settings.SleepAfterMinutes} minutes idle" : "disabled")}; HTTP traffic activity: {(settings.HttpTrafficIsActivity ? "on" : "off")}";
+        _console.WriteLine($"Sleep policy: {policy}");
+        _console.WriteLine($"Power state: {sleep?.State ?? "unavailable (not reported by server)"}");
+        _console.WriteLine($"Address mode: {sleep?.AddressMode ?? "unavailable (not reported by server)"}");
+        _console.WriteLine(sleep?.RetainedAddress is { } address
+            ? $"Retained address: {address.Ipv4} ({address.State})"
+            : "Retained address: none");
+        var snapshotTime = sleep?.Snapshot is { } snapshot
+            ? snapshot.CreatedAt.ToUniversalTime().ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture)
+            : "none";
+        _console.WriteLine($"Snapshot time: {snapshotTime}");
     }
 
     private async Task<ApplicationResponse> PromptAppSelectionAsync(OrganizationSummaryDto organization, string? requestedApp, CancellationToken cancellationToken, SshAccessRequest? sshAccess = null)
