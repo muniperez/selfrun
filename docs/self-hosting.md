@@ -179,53 +179,35 @@ independent random values:
   trust this CA only for OpenBao, and public HTTPS keeps the system trust store.
 - `openbao-approle/role-id`, `openbao-approle/secret-id`: written by
   `openbao-configure`.
-- `deploy-ssh-public-key`, plus `ssh/deploy-key` and `ssh/host-pins`. The
-  worker refuses SSH to any host whose key is not pinned. See
-  [SSH host-key trust](#ssh-host-key-trust).
+- `deploy-ssh-public-key`, plus `ssh/deploy-key` and an optional
+  `ssh/host-pins` override file. See [SSH host-key trust](#ssh-host-key-trust).
 
 ### SSH host-key trust
 
-Servers that the worker provisions are enrolled automatically. The worker
-gives each new server a one-time random secret through its private cloud-init
-data. After first boot creates the server's Ed25519 host key, cloud-init
-publishes an HMAC-SHA256 proof of that key in an SSH pre-authentication
-banner. The worker reads the key and banner without offering any credential,
-verifies the proof and stores the key's `SHA256:` fingerprint on the server
-record in the database. It then clears the stored secret. A key scan without a
-valid proof never makes a host trusted.
+The worker trusts each server's SSH host key on first use. The first time it
+connects to a server record without a pin, it reads the server's Ed25519 host
+key and stores its `SHA256:` fingerprint on the record. This covers new,
+manually added, rediscovered and older servers, and needs no manual step.
+Later connections accept only that key and fail with `ssh_host_key_mismatch`
+when it changes. Trust on first use means a network attacker present during
+that first connection could be pinned, so provision servers over networks you
+trust.
 
-The worker waits for the proof within the same SSH-ready timeout as the rest
-of provisioning. If no valid proof appears, the deployment fails with
-`ssh_host_key_unverified`. Check the server's `/var/log/cloud-init-output.log`
-and retry; an interrupted enrollment resumes on the next deployment.
+SSH trust is bound to the selected server record. The record must be active,
+hold that address and not share it with another active record
+(`ssh_host_key_untrusted`). Database operations also check that the provider
+server is running at the stored address before SSH.
 
-`ssh/host-pins` is only for hosts that the worker did not enroll. These include
-manually added servers, servers created before this enrollment existed, and
-servers rediscovered by name after the worker lost its creation record. It
-also recovers a worker-created server whose first-boot enrollment never
-completed: verify the current provider address and Ed25519 key out of band,
-add its pin, then retry deployment. The resolve step skips the proof wait and
-records a warning mentioning `host-pins`; each SSH connection still enforces
-the operator pin. The fingerprint stays unset and the enrollment secret is
-retained, so removing the entry resumes proof-based enrollment on a later
-deployment. A mismatching entry never authorizes the presented key. Each
-line is `<host> SHA256:<fingerprint>`; verify the fingerprint out of band before
-adding it. SSH trust is bound to the selected server record, which must be
-active, hold that address, and not share it with another active record.
-Database operations also verify that the selected provider server is running
-at the stored address before SSH; reconcile changed addresses before retrying.
-An enrolled server trusts only its database pin: conflicting `host-pins` lines
-are ignored with a warning. Operator pins are a fallback only for records
-without an enrolled fingerprint. The worker refuses a host with neither
-(`ssh_host_key_untrusted`), even when no pins file is configured, and a host
-that presents a different key (`ssh_host_key_mismatch`).
+`ssh/host-pins` is optional. Each line is `<host> SHA256:<fingerprint>`. For
+an address without a stored pin, matching entries are used instead of trust
+on first use. If a server is rebuilt and presents a new key, add the new
+fingerprint printed in the mismatch error to `ssh/host-pins`. The worker
+replaces the stored pin only when the server presents that key; you can then
+remove the entry.
 
-For a legitimately rebuilt server, verify its new Ed25519 fingerprint out of
-band. Stop operations for that server, reconcile its provider/address
-registration, explicitly clear that selected record's `host_key_fingerprint`
-and `host_key_verified_at` in the control-plane database, and add the verified
-key to `ssh/host-pins` before retrying. Remove obsolete entries. A pins-file
-entry alone never overrides an enrolled key.
+Servers restored from a sleeping environment's snapshot still rotate their
+host key during restore and prove the new key to the worker. This prevents a
+restored server from reusing the snapshot's key.
 
 ### Dashboard sign-in sessions
 

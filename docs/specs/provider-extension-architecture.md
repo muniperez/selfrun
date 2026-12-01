@@ -188,5 +188,5 @@ Each provider issue (`#346`–`#351`) MUST follow this incremental delivery gate
 3. **Pass disposable live qualification (separate operator run, never in CI)**:
    - Use a disposable cloud account/project/subscription with least-privilege credentials.
    - Provision and destroy at least one `linux/amd64` server and (where supported by the provider) one `linux/arm64` server; for OVHcloud `#349`, qualify Public Cloud VPS and Bare Metal separately.
-   - Verify cloud-init / post-install bootstrap, SSH host-key enrollment, durable volume/private network lifecycle (if declared supported), and zero leaked resources after cleanup.
+   - Verify cloud-init / post-install bootstrap, SSH host-key pinning, durable volume/private network lifecycle (if declared supported), and zero leaked resources after cleanup.
    - Record redacted verification evidence in the provider's issue before promoting `QualificationState` to `ProviderQualificationState.Qualified` and updating user-facing docs.
