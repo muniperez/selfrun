@@ -1,7 +1,8 @@
 import { DatabaseAccessForm } from "./DatabaseAccessForm";
 import { downloadDatabaseBlob, downloadDatabaseFile } from "./downloadDatabaseFile";
 import { DatabaseBindingsPanel } from "./DatabaseBindingsPanel";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { usePolling, waitForPollingBatch } from "@/core/hooks/usePolling";
 import { Link, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -33,15 +34,15 @@ export function DatabaseDetailModule() {
   const [busy, setBusy] = useState(false);
   const [purgeConfirmation, setPurgeConfirmation] = useState("");
   const [editor, setEditor] = useState<{ kind: "policy" } | { kind: "restore"; backupId: string } | { kind: "migrate" } | { kind: "purge" } | null>(null);
-  const refresh = useCallback(async (signal?: AbortSignal) => {
+  useLayoutEffect(() => { setDatabase(null); setConnection(null); setPurgeConfirmation(""); setCancellations([]); setEditor(null); setPolicy(null); setBackups([]); setOperations([]); }, [scope]);
+  const refresh = usePolling(async (signal) => {
     if (!databaseId || !organizationId) return;
     try {
-      const [d, p, b, o, r, s, c] = await Promise.all([api.getDatabase(databaseId, signal), api.getBackupPolicy(databaseId, signal), api.listBackups(databaseId, signal), api.listDatabaseOperations(databaseId, signal), api.listRepositories(organizationId, signal), api.listDatabaseServers(organizationId, signal), api.getDatabaseCapabilities(databaseId, signal)]);
-      if (!signal?.aborted && current.current === scope) { setDatabase(d); setPolicy(p); setBackups(b); setOperations(o); setRepositories(r); setServers(s); setCapabilities(c); setError(null); }
-    } catch (e) { if (!signal?.aborted && current.current === scope) setError(errorMessage(e)); }
-  }, [databaseId, organizationId, scope]);
-  useEffect(() => { const c = new AbortController(); setDatabase(null); setConnection(null); setPurgeConfirmation(""); setCancellations([]); setEditor(null); setPolicy(null); setBackups([]); setOperations([]); void refresh(c.signal); const timer = setInterval(() => void refresh(c.signal), 10000); return () => { c.abort(); clearInterval(timer); }; }, [refresh]);
-  const run = useCallback(async (action: () => Promise<unknown>) => { setBusy(true); setError(null); try { await action(); if (current.current === scope) { setEditor(null); await refresh(); } } catch (e) { if (current.current === scope) setError(errorMessage(e)); } finally { setBusy(false); } }, [scope, refresh]);
+      const [d, p, b, o, r, s, c] = await waitForPollingBatch([api.getDatabase(databaseId, signal), api.getBackupPolicy(databaseId, signal), api.listBackups(databaseId, signal), api.listDatabaseOperations(databaseId, signal), api.listRepositories(organizationId, signal), api.listDatabaseServers(organizationId, signal), api.getDatabaseCapabilities(databaseId, signal)] as const);
+      if (!signal.aborted && current.current === scope) { setDatabase(d); setPolicy(p); setBackups(b); setOperations(o); setRepositories(r); setServers(s); setCapabilities(c); setError(null); }
+    } catch (e) { if (!signal.aborted && current.current === scope) setError(errorMessage(e)); }
+  }, { intervalMs: 10_000, enabled: Boolean(databaseId && organizationId), key: scope });
+  const run = useCallback(async (action: () => Promise<unknown>) => { setBusy(true); setError(null); try { await action(); if (current.current === scope) { setEditor(null); await refresh({ afterCurrent: true }); } } catch (e) { if (current.current === scope) setError(errorMessage(e)); } finally { setBusy(false); } }, [scope, refresh]);
   const retainedSource = database?.status === "deleted" || database?.status === "migrated";
   const canMutate = canManage && !retainedSource;
   const pending = operations.some(o => ["queued", "running", "cancelling"].includes(o.status));

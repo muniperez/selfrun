@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { usePolling, waitForPollingBatch } from "@/core/hooks/usePolling";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,16 +30,16 @@ export function DatabasesModule() {
   const [editor, setEditor] = useState<"server" | "database" | "enroll" | "repository" | null>(null);
   const [repositoryToDelete, setRepositoryToDelete] = useState<api.Repository | null>(null);
   const [repositoryConfirmation, setRepositoryConfirmation] = useState("");
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (!organizationId) { setLoading(false); return; }
+  useLayoutEffect(() => { setDatabases([]); setServers([]); setRepositories([]); setApps([]); setEditor(null); setRepositoryToDelete(null); setRepositoryConfirmation(""); setLoading(Boolean(organizationId)); }, [organizationId]);
+  const refresh = usePolling(async (signal) => {
+    if (!organizationId) return;
     try {
-      const [d, s, r, a] = await Promise.all([api.listDatabases(organizationId, signal), api.listDatabaseServers(organizationId, signal), api.listRepositories(organizationId, signal), listApplications(organizationId, signal)]);
-      if (!signal?.aborted && current.current === organizationId) { setDatabases(d); setServers(s); setRepositories(r); setApps(a.flatMap(application => application.environments.map(environment => ({ ...environment, name: `${application.name} / ${environment.name}` })))); setError(null); }
-    } catch (e) { if (!signal?.aborted && current.current === organizationId) setError(errorMessage(e)); }
-    finally { if (!signal?.aborted && current.current === organizationId) setLoading(false); }
-  }, [organizationId]);
-  useEffect(() => { const c = new AbortController(); setDatabases([]); setServers([]); setRepositories([]); setApps([]); setEditor(null); setRepositoryToDelete(null); setRepositoryConfirmation(""); setLoading(true); void refresh(c.signal); const timer = setInterval(() => void refresh(c.signal), 10000); return () => { c.abort(); clearInterval(timer); }; }, [refresh]);
-  const save = useCallback(async (action: () => Promise<unknown>) => { const org = organizationId; setBusy(true); setError(null); try { await action(); if (current.current === org) { setEditor(null); await refresh(); } } catch (e) { if (current.current === org) setError(errorMessage(e)); } finally { setBusy(false); } }, [organizationId, refresh]);
+      const [d, s, r, a] = await waitForPollingBatch([api.listDatabases(organizationId, signal), api.listDatabaseServers(organizationId, signal), api.listRepositories(organizationId, signal), listApplications(organizationId, signal)] as const);
+      if (!signal.aborted && current.current === organizationId) { setDatabases(d); setServers(s); setRepositories(r); setApps(a.flatMap(application => application.environments.map(environment => ({ ...environment, name: `${application.name} / ${environment.name}` })))); setError(null); }
+    } catch (e) { if (!signal.aborted && current.current === organizationId) setError(errorMessage(e)); }
+    finally { if (!signal.aborted && current.current === organizationId) setLoading(false); }
+  }, { intervalMs: 10_000, enabled: Boolean(organizationId), key: organizationId });
+  const save = useCallback(async (action: () => Promise<unknown>) => { const org = organizationId; setBusy(true); setError(null); try { await action(); if (current.current === org) { setEditor(null); await refresh({ afterCurrent: true }); } } catch (e) { if (current.current === org) setError(errorMessage(e)); } finally { setBusy(false); } }, [organizationId, refresh]);
   return <PageScaffold title="Databases" breadcrumbs={[{ label: "Databases" }]} actions={<><Button variant="outline" disabled={busy} onClick={() => void refresh()}>Refresh</Button>{canManage && <Button onClick={() => setEditor("database")}>Create database</Button>}</>}>
     <p className="text-sm text-muted-foreground">Manage application-hosted databases, shared servers and dedicated servers. Backups remain available in every placement.</p>
     {(error || planError) && <p role="alert" className="text-destructive">{error || planError}</p>}{loading && <p role="status">Loading databases…</p>}
