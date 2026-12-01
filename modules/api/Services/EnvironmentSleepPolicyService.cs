@@ -335,7 +335,7 @@ public sealed class EnvironmentSleepPolicyService(
                 x.Status != EnvironmentPowerOperationStatuses.Cancelled)
             .SingleOrDefaultAsync(ct);
         if (currentWake is not null)
-            return currentWake;
+            return KeepAwakeAfterWake(currentWake, settings, keepAwake);
 
         var currentSleep = await db.EnvironmentPowerOperations
             .Where(x => x.EnvironmentId == env.Id &&
@@ -366,10 +366,10 @@ public sealed class EnvironmentSleepPolicyService(
         }
 
         if (settings.PowerState == EnvironmentPowerStates.Sleeping && currentSleep is not null)
-            return AddOperation(env, "wake", actor);
+            return KeepAwakeAfterWake(AddOperation(env, "wake", actor), settings, keepAwake);
 
         if (settings.PowerState == EnvironmentPowerStates.SleepFailed && currentSleep is not null)
-            return AddOperation(env, "wake", actor);
+            return KeepAwakeAfterWake(AddOperation(env, "wake", actor), settings, keepAwake);
 
         if (settings.PowerState is EnvironmentPowerStates.Sleeping or EnvironmentPowerStates.Waking)
         {
@@ -395,9 +395,18 @@ public sealed class EnvironmentSleepPolicyService(
 
         if (settings.PowerState == EnvironmentPowerStates.WakeFailed &&
             await RequeueCommittedWakeAsync(currentEnvironment, settings, actor, ct) is { } retry)
-            return retry;
+            return KeepAwakeAfterWake(retry, settings, keepAwake);
 
-        return AddOperation(env, "wake", actor);
+        return KeepAwakeAfterWake(AddOperation(env, "wake", actor), settings, keepAwake);
+    }
+
+    // Wake completion keeps a future deadline, so the requested keep-awake window survives the wake.
+    private EnvironmentPowerOperation KeepAwakeAfterWake(
+        EnvironmentPowerOperation operation, EnvironmentSleepSettings? settings, int keepAwakeMinutes)
+    {
+        if (settings is not null)
+            settings.KeepAwakeUntil = Max(timeProvider.GetUtcNow().AddMinutes(keepAwakeMinutes), settings.KeepAwakeUntil);
+        return operation;
     }
 
     private async Task<EnvironmentPowerOperation?> RequeueCommittedWakeAsync(

@@ -109,6 +109,9 @@ operation, or `409 environment_sleep_ineligible` / `environment_power_busy`.
 minutes). It returns `202` with the wake operation, or `200` with the sleep
 state after recording keep-awake activity when the environment is already
 awake. A wake request joining a queued/running wake returns that operation.
+Every accepted wake request records the keep-awake deadline from the request
+time, extending any later existing deadline; it remains in effect after the
+wake completes, so idle sleep waits for it.
 A retry after a committed restore requeues the exact acknowledged wake operation
 when its current snapshot, registration, runtime and verified SSH pin still
 match. The worker revalidates snapshot, provider-operation and volume ownership;
@@ -118,7 +121,9 @@ rejected. A terminal failed/canceled deployment is detached, not revived; a new
 deployment may own the resumed wake.
 When sleep is already running, wake is durably queued behind it and returns
 `202`; when sleep is queued but the environment is still awake, the keep-awake
-request prevents that sleep from reaching provider power-off.
+request prevents that sleep from reaching provider power-off. If that sleep
+rolls back and leaves the original server running, the queued wake completes
+without a restore and any deployment that requested it stays queued.
 Creating or manually dispatching a deployment for an asleep environment queues
 or joins a deployment-triggered wake. The deployment remains queued until the
 restore, service-health check, and required managed-DNS propagation complete.
