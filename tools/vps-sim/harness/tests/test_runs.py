@@ -109,6 +109,19 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual(self.store.load(mine["run_id"])["state"], "down")
         self.assertTrue(os.path.isdir(mine["run_dir"]["path"]))
 
+    def test_guest_endpoint_is_released_only_after_its_instance(self):
+        run = self.store.create(FACTS)
+        home = run["lima_home"]["path"]
+        self.lima.instances[home] = {"r"}
+        self.store.record(run, {"kind": "guest-endpoint", "role": "emulator-relay", "instance": "r",
+                                "url": "http://192.168.5.3:4000/v1/"})
+        self.store.record(run, {"kind": "lima-instance", "name": "r"})
+        with self.assertRaises(runs.RunError):
+            self.store.record(run, {"kind": "guest-endpoint", "instance": "../r"})
+        result = self.store.teardown(run["run_id"])
+        self.assertTrue(result.ok, result.failures)
+        self.assertEqual(result.removed[:2], ["lima-instance r", "guest endpoint emulator-relay on r"])
+
     def test_unrecorded_instance_blocks_home_removal(self):
         run = self.store.create(FACTS)
         home = run["lima_home"]["path"]

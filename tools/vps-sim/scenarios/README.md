@@ -1,0 +1,65 @@
+# vps-sim scenarios
+
+Scenario layer for [#474](https://github.com/muniperez/selfrun/issues/474).
+A scenario is an ordered list of steps. Each step names the earlier steps it
+requires. `vps-sim run NAME` creates a fresh isolated run (doctor, run dir,
+`LIMA_HOME`, manifest), executes the steps, then closes the step resources in
+reverse and tears the run down through its manifest, also on failure or
+interrupt. `--keep` leaves the run for inspection (`vps-sim down --run-id ID`).
+
+```sh
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
+  tools/vps-sim/vps-sim --checkout /path/to/main/checkout \
+  run seed-deploy [--source CLEAN_CHECKOUT] [--runner-cli PATH] [--until STEP] [--keep]
+```
+
+Use the main checkout for `--checkout`, because worktree paths exceed the
+macOS socket path limit. `--source` selects the clean, committed tree to build
+and package. It defaults to this tool's checkout.
+
+## Step results
+
+| Status | Meaning |
+| --- | --- |
+| `passed` | Step ran and its assertions held. |
+| `failed` | Step ran and an assertion or command failed. |
+| `blocked` | An unfinished component is missing. The detail reads `blocked: depends on #NNN (what)` and propagates to dependent steps. |
+| `skipped` | A required step failed or was skipped. |
+| `not-run` | After `--until`. The overall status is then `partial`. |
+
+The overall status is `failed` if any step failed or teardown did not finish,
+then `blocked`, `partial` or `passed`. Exit codes are 0 passed or partial,
+1 failed, 3 blocked and 4 teardown incomplete.
+
+Evidence goes to `.local/artifacts/vps-sim/<run>/scenario-<name>.json`
+(`0600`) and is rewritten after every step. It holds per-step timings,
+versions, SHAs and sanitized details. Strings are redacted, and keys that look
+like secrets are dropped.
+
+## `seed-deploy`
+
+| Step | Does |
+| --- | --- |
+| `source` | Requires a clean tree. Records the revision and [capability probes](capabilities.py). |
+| `build-cli` | Runs `dotnet publish` for linux-arm64 with `-p:EnableVpsSimulator=true`, or uses `--runner-cli`. Checks the ELF is aarch64. |
+| `package-source` | Runs `local_source.py package` and checks the archive SHA256 and revision. |
+| `lima-driver`, `emulator`, `runner` | Runs the Lima driver, the host-loopback emulator and the runner VM (`2 CPU / 4 GiB / 12 GiB`). |
+| `dns-acme` | Starts the DNS/Pebble seam (#471). |
+| `upload` | Uploads the CLI, archive and descriptor, with hashes verified on the guest. |
+| `emulator-forward` | Opens an SSH `-R` reverse forward to runner loopback for the seed CLI, which requires literal loopback. The forward is recorded as a `process`. |
+| `seed-plan`, `seed-create` | Runs `selfrun seed plan/apply --new-seed` against the emulator. |
+| `host-key-handoff` | Pins the target fingerprint from the driver's `known_hosts`. |
+| `emulator-private` | Runs [`guest/relay.py`](guest/relay.py) unprivileged on `runner.ipv4:PORT`. It accepts only the run's `/24` and forwards to the loopback forward. It is recorded as a `guest-endpoint` and passed as `--test-hetzner-api` (#485). |
+| `seed-install` | Runs a continuation plan/apply with the test ACME directory and emulator routing. Needs #484, #471 and #485 seed wiring. |
+| `control-plane-health` | Checks `/api/instance` `sourceRevision` and dashboard HTTP 200 over HTTPS, trusting only the test CA. |
+| `deploy-app` | Deploys an arm64 app over HTTPS. Needs #485 and #471 application ACME. The client is the next #474 slice. |
+
+The assumed interfaces of unfinished components are listed in
+[capabilities.py](capabilities.py). Steps never emulate or bypass a missing
+component.
+
+## Tests
+
+```sh
+python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
+```

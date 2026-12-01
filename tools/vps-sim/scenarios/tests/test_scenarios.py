@@ -134,10 +134,10 @@ class SeedDeployTests(unittest.TestCase):
         state = make_state(self.root)
         with self.assertRaises(Blocked) as caught:
             seed_deploy.step_seed_install(state)
-        self.assertEqual(caught.exception.issues, ("#471", "#484"))
+        self.assertEqual(caught.exception.issues, ("#471", "#484", "#485"))
         seed = Path(self.root, "modules/cli/Seed")
         seed.mkdir(parents=True)
-        (seed / "SeedSim.cs").write_text('"--vps-simulator-ipv4" "--test-acme-directory"')
+        (seed / "SeedSim.cs").write_text('"--vps-simulator-ipv4" "--test-acme-directory" "--test-hetzner-api"')
         state.dns = SimpleNamespace()
         with self.assertRaises(Blocked) as caught:
             seed_deploy.step_seed_install(state)
@@ -148,9 +148,9 @@ class SeedDeployTests(unittest.TestCase):
         with self.assertRaises(Blocked) as caught:
             seed_deploy.step_deploy_app(make_state(self.root))
         self.assertEqual(caught.exception.issues, ("#471", "#485"))
-        compose = Path(self.root, "packaging/server/bundle")
-        compose.mkdir(parents=True)
-        (compose / "compose.yml").write_text("Hetzner__BaseUrl: x\n")
+        scripts = Path(self.root, "scripts/self-hosting")
+        scripts.mkdir(parents=True)
+        (scripts / "local_source.py").write_text('add_argument("--test-hetzner-api")\n')
         self.assertEqual([c.issue for c in capabilities.missing(self.root, ["control-plane-routing"])], [])
 
     def test_dirty_source_and_non_arm_cli_fail(self):
@@ -196,6 +196,20 @@ class SeedDeployTests(unittest.TestCase):
         state.facts.update(archive_sha256="f" * 64)
         with self.assertRaisesRegex(StepFailed, "bad"):
             seed_deploy.step_seed_plan(state)
+
+
+    def test_emulator_private_relay_is_recorded_and_feeds_install(self):
+        runner = FakeRunner({"curl": CommandResult(0, "200")})
+        state = make_state(self.root, port_picker=lambda: 41000)
+        state.runner, state.remote_port = runner, 40123
+        evidence = seed_deploy.step_emulator_private(state)
+        self.assertEqual(evidence["test_hetzner_api"], "http://192.168.170.3:41000/v1/")
+        state.context.record.assert_called_once_with({"kind": "guest-endpoint", "role": "emulator-relay",
+                                                     "instance": "nab12", "url": evidence["test_hetzner_api"]})
+        self.assertIn("relay.py 192.168.170.3 41000 40123", "\n".join(runner.scripts))
+        self.assertIn(seed_deploy.WORKDIR + "/relay.py", runner.uploads)
+        self.assertEqual([c.key for c in capabilities.missing(self.root, ["seed-test-hetzner"])],
+                         ["seed-test-hetzner"])
 
 
 class RunnerVmTests(unittest.TestCase):

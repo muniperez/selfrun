@@ -73,6 +73,7 @@ class SeedDeployState:
         self.cli_bytes: Optional[bytes] = None
         self.archive_path: Optional[str] = None
         self.remote_port: Optional[int] = None
+        self.test_hetzner_api: Optional[str] = None
         self.seed_id = secrets.token_hex(16)
         self.target: Optional[Dict[str, str]] = None
 
@@ -265,6 +266,32 @@ def step_emulator_forward(state: SeedDeployState) -> Dict[str, Any]:
     return {"runner_url": url, "http": 200}
 
 
+def step_emulator_private(state: SeedDeployState) -> Dict[str, Any]:
+    """Expose the emulator at the runner's private user-v2 address for the seeded API/worker (#485)."""
+    port = state.port_picker()
+    relay = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest", "relay.py")
+    with open(relay, "rb") as handle:
+        state.runner.upload(handle.read(), WORKDIR + "/relay.py", mode="0700")
+    url = "http://{}:{}/v1/".format(state.runner.ipv4, port)
+    # Record before start; the relay lives only inside the runner VM and stops with it.
+    state.context.record({"kind": "guest-endpoint", "role": "emulator-relay", "instance": state.runner.instance,
+                          "url": url})
+    state.runner.check("setsid nohup python3 {w}/relay.py {ip} {p} {t} >{w}/relay.log 2>&1 </dev/null & "
+                       "echo $! >{w}/relay.pid".format(w=WORKDIR, ip=state.runner.ipv4, p=port, t=state.remote_port),
+                       what="start emulator relay")
+    probe = None
+    for _ in range(30):
+        probe = state.runner.sh("curl -fsS -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {}' {}locations"
+                                .format(SIM_TOKEN, url), timeout=30)
+        if probe.returncode == 0:
+            break
+        time.sleep(1)
+    if probe is None or probe.returncode != 0 or probe.output.strip() != "200":
+        raise StepFailed("emulator is not reachable at the runner's private address")
+    state.test_hetzner_api = url
+    return {"test_hetzner_api": url, "http": 200}
+
+
 # -- seed --------------------------------------------------------------------
 
 def _config(state: SeedDeployState, *, initial: bool) -> Dict[str, Any]:
@@ -354,13 +381,14 @@ def step_host_key_handoff(state: SeedDeployState) -> Dict[str, Any]:
 
 
 def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
-    state.capabilities.require(state.source_root, ["seed-private-ip", "seed-test-acme"])
+    state.capabilities.require(state.source_root, ["seed-private-ip", "seed-test-acme", "seed-test-hetzner"])
     ca = getattr(state.dns, "directory_ca_pem", None)
     if not callable(ca) or not getattr(state.dns, "directory_url", None):
         raise Blocked(["#471"], "DNS/ACME seam lacks directory_url/directory_ca_pem")
     state.runner.upload(ca(), WORKDIR + "/seed/acme-directory-ca.pem")
     extra = ["--test-acme-directory", state.dns.directory_url,
-             "--test-acme-directory-ca", WORKDIR + "/seed/acme-directory-ca.pem"]
+             "--test-acme-directory-ca", WORKDIR + "/seed/acme-directory-ca.pem",
+             "--test-hetzner-api", state.test_hetzner_api]
     plan = _seed(state, "plan", extra)
     if plan["exit"] != 0 or not plan.get("approval"):
         raise StepFailed("continuation plan failed (exit {}): {}".format(plan["exit"], plan.get("reasons")))
@@ -421,7 +449,8 @@ STEPS = [
     Step("seed-plan", step_seed_plan, ("upload", "emulator-forward")),
     Step("seed-create", step_seed_create, ("seed-plan",)),
     Step("host-key-handoff", step_host_key_handoff, ("seed-create",)),
-    Step("seed-install", step_seed_install, ("host-key-handoff", "dns-acme")),
+    Step("emulator-private", step_emulator_private, ("emulator-forward",)),
+    Step("seed-install", step_seed_install, ("host-key-handoff", "dns-acme", "emulator-private")),
     Step("control-plane-health", step_control_plane_health, ("seed-install",)),
     Step("deploy-app", step_deploy_app, ("control-plane-health",)),
 ]

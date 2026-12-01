@@ -207,7 +207,9 @@ class RunStore:
             raise RunError("invalid process resource")
         if kind == "disk-image" and not self._disk_image_paths_ok(manifest, resource):
             raise RunError("disk image paths must be inside the run directory")
-        if kind not in ("lima-instance", "lima-network", "process", "directory", "disk-image"):
+        if kind == "guest-endpoint" and not LIMA_NAME.match(resource.get("instance", "")):
+            raise RunError("guest endpoint needs its Lima instance")
+        if kind not in ("lima-instance", "lima-network", "process", "directory", "disk-image", "guest-endpoint"):
             raise RunError("unknown resource kind")
         manifest["resources"].append(dict(resource, state="present"))
         self.save(manifest)
@@ -218,7 +220,8 @@ class RunStore:
         manifest = self.load(run_id)
         result = TeardownResult([], [])
         env = child_env(self.host.environ(), manifest)
-        order = {"process": 0, "lima-instance": 1, "lima-network": 2, "disk-image": 3, "directory": 4}
+        order = {"process": 0, "lima-instance": 1, "guest-endpoint": 2, "lima-network": 3, "disk-image": 4,
+                 "directory": 5}
         pending = [r for r in manifest["resources"] if r.get("state") != "removed"]
         for resource in sorted(pending, key=lambda r: order.get(r.get("kind"), 9)):
             if result.failures:
@@ -248,6 +251,8 @@ class RunStore:
             return "directory {}".format(resource.get("role", ""))
         if kind == "disk-image":
             return "disk image {}".format(os.path.basename(resource.get("image", "")))
+        if kind == "guest-endpoint":
+            return "guest endpoint {} on {}".format(resource.get("role"), resource.get("instance"))
         return "{} {}".format(kind, resource.get("name"))
 
     def _remove(self, manifest: Mapping, resource: Mapping, env: Mapping[str, str]) -> None:
@@ -263,6 +268,11 @@ class RunStore:
             self._remove_disk_image(manifest, resource)
         elif kind == "directory":
             self._remove_directory(manifest, resource, env)
+        elif kind == "guest-endpoint":
+            # A guest process stops with its VM; refuse to forget it while the VM may still run.
+            if any(r.get("kind") == "lima-instance" and r.get("name") == resource.get("instance")
+                   and r.get("state") != "removed" for r in manifest["resources"]):
+                raise RunError("its Lima instance is still present")
         else:
             raise RunError("unknown resource kind")
 

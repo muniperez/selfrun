@@ -10,6 +10,7 @@ tools/vps-sim/vps-sim up --isolation-only    # run dir + LIMA_HOME + manifest on
 tools/vps-sim/vps-sim list
 tools/vps-sim/vps-sim down --run-id ID [--purge]
 tools/vps-sim/vps-sim up | run smoke | shell | proxy --run-id ID   # seams, see below
+tools/vps-sim/vps-sim run seed-deploy [--until STEP] [--keep]     # see ../scenarios/README.md
 ```
 
 `--checkout PATH` (or `VPS_SIM_CHECKOUT`) selects the owning git checkout.
@@ -58,8 +59,9 @@ The default network name `user-v2` would need 107 bytes at the same home.
 - `manifest.json` records every owned resource with its state. Supported kinds
   are `directory` (the run's `LIMA_HOME`, pinned by device and inode),
   `lima-instance`, `lima-network`, `process` (PID plus a start-time/command
-  fingerprint) and `disk-image`. Components record a resource **before** they
-  create it.
+  fingerprint), `disk-image` and `guest-endpoint` (a process inside a recorded
+  Lima instance, released only after that instance is removed). Components
+  record a resource **before** they create it.
 - `down` acts only on recorded resources, in this order: processes, Lima
   instances, Lima networks, disk images, then `LIMA_HOME`. Lima commands run
   with the run's own `LIMA_HOME`. If the PID belongs to another process, it is
