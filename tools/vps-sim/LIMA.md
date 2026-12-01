@@ -31,7 +31,13 @@ The driver uses `vz` and a run-owned named `user-v2` network, with no host mount
 host-wide configuration, host sudo, host SSH-key loading, or agent forwarding.
 It obtains the actual address from the guest rather than synthesizing one,
 and rejects ambiguous or duplicate active addresses. The Mac cannot assume
-direct routing to that address. No retained-address behavior is promised.
+direct routing to that address.
+
+Lima derives the user-v2 NIC MAC from the instance name and ignores
+`macAddress` there; the network's persisted DHCP leases follow that MAC. A
+retained Primary IP is therefore recreated by reusing the original instance
+name, and the driver fails the create (`address_unavailable`) if the guest
+does not come back on the same address. Power cycles keep the address.
 
 ## Bootstrap and trust
 
@@ -118,7 +124,17 @@ the runner before DNS/ACME, and must start participants after DNS/ACME. The
 Docker fixture's internal networks are not used by Lima guests. Container DNS
 inside guests and scoped CA trust for seeded stacks remain integration work.
 
-Snapshots, volumes, retained IPs, provider power actions, Windows, full
-Selfrun enrollment, application deployment, and signed-path changes are not
-implemented. `restart_for_validation` is only a smoke helper, not a provider
-power API.
+Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
+`limactl stop --force`, and `poweron`/`reboot` start the instance through the
+same pinned enrollment path. `create_image` requires a stopped VM and
+APFS-clones (`cp -c`) its raw root `disk` to `_snapshots/<id>.raw` in the run
+home; creating from that image uses it as the Lima image location. Each
+create gets a new cloud-init instance-id and enrollment marker, so a restored
+disk re-runs per-instance cloud-init and enrolls its new host key. Snapshots
+and retained addresses live only in the run home and are removed with it.
+The emulator runs these actions in the background and reports
+`stopping`/`starting` meanwhile.
+
+Volumes, networks, Windows, full Selfrun enrollment, application deployment,
+and signed-path changes are not implemented. Running-VM snapshots are refused
+(`requires_off`, 501). `restart_for_validation` is only a smoke helper.
