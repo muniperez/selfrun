@@ -4,6 +4,7 @@
 import secrets
 import shlex
 import time
+from types import SimpleNamespace
 
 from . import seed_deploy, sleep_wake
 from .framework import Scenario, Step, StepFailed
@@ -73,13 +74,24 @@ def step_baseline(state):
 
 
 def _wait(state, number, *, new=False, cli=False):
-    deadline = time.monotonic() + 1800
+    started = time.monotonic()
+    deadline = started + 1800
     selected = None if new else str(number)
+    phase = "lifecycle-redeploy" if new else "lifecycle-rollback"
+
+    def progress(label, when):
+        logger = SimpleNamespace(log=lambda message: state.log(message.replace("deploy-app", label, 1)))
+        return seed_deploy.DeployProgress(logger, when)
+
+    tracker = progress(phase + (" awaiting new deployment" if new else ""), started)
     while time.monotonic() < deadline:
         report = _status(state, selected)
         found = report.get("number")
         if selected is None and found and str(found) != str(number):
             selected = str(found)
+            tracker = progress(phase, time.monotonic())
+        tracker.observe(report, time.monotonic())
+        state.lifecycle[phase + "_progress"] = tracker.evidence()
         status = report.get("status")
         if selected is None and (str(found) != str(number) or status != "succeeded"):
             raise StepFailed("initial deployment disappeared or changed status while awaiting redeploy")
@@ -91,7 +103,8 @@ def _wait(state, number, *, new=False, cli=False):
                     _wait_cli(state, deadline)
                 return selected
             if status in ("failed", "canceled", "cancelled"):
-                raise StepFailed("deployment {} {}: {}".format(selected, status, report.get("failureCode") or ""))
+                raise StepFailed("deployment {} {}: {}; recent events: {}".format(
+                    selected, status, report.get("failureCode") or "", tracker.recent()))
             if status not in ACTIVE:
                 raise StepFailed("unexpected deployment status {}".format(status))
         if cli:
@@ -101,16 +114,23 @@ def _wait(state, number, *, new=False, cli=False):
             if exit_code == "0" and selected is None:
                 raise StepFailed("redeploy CLI exited without a new deployment")
         time.sleep(10)
-    raise StepFailed("deployment did not complete within 30 minutes")
+    raise StepFailed("deployment did not complete within 30 minutes; recent events: {}".format(tracker.recent()))
 
 
 def _wait_cli(state, deadline):
+    started = logged_at = time.monotonic()
     while time.monotonic() < deadline:
         result = state.runner.sh("cat {} 2>/dev/null".format(EXIT), timeout=60).output.strip()
         if result:
             if result != "0":
                 raise StepFailed("redeploy CLI exited {}".format(result))
             return
+        now = time.monotonic()
+        if now - logged_at >= seed_deploy.DEPLOY_PROGRESS_SECONDS:
+            elapsed = round(now - started)
+            state.log("lifecycle-redeploy: {}waiting for CLI exit for {}s".format(
+                "possible stall: " if elapsed >= seed_deploy.DEPLOY_STALL_SECONDS else "", elapsed))
+            logged_at = now
         time.sleep(5)
     raise StepFailed("redeploy CLI did not exit")
 
@@ -135,6 +155,7 @@ def step_redeploy(state):
     state.lifecycle["second_number"] = number
     evidence = _check_https(state, state.lifecycle["second_version"])
     evidence["deployment"] = number
+    evidence["progress"] = state.lifecycle["lifecycle-redeploy_progress"]
     return evidence
 
 
@@ -146,6 +167,7 @@ def step_rollback(state):
     _wait(state, first)
     evidence = _check_https(state, state.lifecycle["first_version"])
     evidence["deployment"] = first
+    evidence["progress"] = state.lifecycle["lifecycle-rollback_progress"]
     return evidence
 
 

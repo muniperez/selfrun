@@ -86,8 +86,45 @@ token is read inside the guest shell and never printed.
 
 Evidence records the snapshot ID, the Primary IP and a short hash of the value.
 
+## Redeploy and rollback scenarios
+
+`vps-sim run redeploy-rollback` runs `seed-deploy` followed by the lifecycle
+steps. `vps-sim run sleep-wake-lifecycle` runs `sleep-wake` first, then those
+same steps after `app-after-wake`. Both are opt-in, experimental and **not
+validated by a complete live Mac run**. They need the runner, control plane
+and app server: three VMs.
+
+```sh
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
+  tools/vps-sim/vps-sim --checkout /path/to/main/checkout \
+  run sleep-wake-lifecycle --source /path/to/clean/committed/source
+```
+
+| Step | What it checks |
+| --- | --- |
+| `lifecycle-baseline` | Requires the initial deployment to have succeeded; writes and reads a new random durable value and checks the initial version over test-CA HTTPS. In the combined scenario, the sleep/wake value was already verified before this new value is written. |
+| `lifecycle-redeploy` | Changes the version marker, deploys through `selfrun deploy`, waits for a new successful deployment and CLI exit, then checks the second version and stored value over test-CA HTTPS. |
+| `lifecycle-rollback` | Redispatches the first numbered deployment through the product API, requires it to succeed, then checks the restored version and value over test-CA HTTPS. |
+
+This is a manual replay of the first deployment, **not** automatic rollback
+after a failed health check. Replay needs its original source artifact to
+remain available; the product's default artifact retention is one day.
+Missing or expired artifacts fail the scenario. Neither a successful status
+alone nor a mock is proof of a live rollback.
+
+Both deployment waits report status changes and bounded, redacted events,
+heartbeat approximately every 60 seconds and indicate a possible stall after
+five minutes without a status change or new event. A stall is diagnostic, not
+success or an automatic failure; the deployment wait times out after 30
+minutes. The CLI exit wait also reports heartbeats and possible stalls.
+
+Each `run` starts a fresh scenario. `--until` stops after a step, and `--keep`
+retains resources for inspection; neither resumes the in-memory state or
+continues the remaining steps. Run the combined scenario from the beginning
+for one continuous sleep/wake and redeploy/rollback validation.
+
 ## Tests
 
 ```sh
-python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
+python3.13 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
 ```
