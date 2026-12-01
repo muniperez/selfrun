@@ -25,7 +25,10 @@ Steps (requirements in brackets):
     installer reports `awaiting_operator` (owner setup) or `ready`.
 17. `control-plane-health` [seed-install] - API `/api/instance` revision and dashboard over test-CA HTTPS.
 18. `owner-bootstrap` [control-plane-health] - first operator setup, sign-in and CLI API token.
-19. `deploy-app` [owner-bootstrap] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
+19. `worker-test-ca-trust` [seed-install] - disposable-container fixture: the same issuing root
+    appended to the single `selfrun` worker container's trust bundle (existing trust kept), then
+    that container restarted. Container recreation drops it; rerun the step afterwards.
+20. `deploy-app` [owner-bootstrap, worker-test-ca-trust] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
 
 Provider VMs plus the runner stay within two VMs. All evidence is sanitized.
 """
@@ -492,6 +495,80 @@ def step_test_ca_trust(state: SeedDeployState) -> Dict[str, Any]:
     return {"issuer_root_sha256": root["sha256"], "hosts": ["r", "target", "later-vms"]}
 
 
+WORKER_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+WORKER_TRUST_DIR = "/etc/ssl/selfrun-vps-sim"
+# Runs as root inside the worker container: args mode (install|verify), root SHA256, bundle, state dir.
+# The bundle is rebuilt as the image's original bytes, a newline and the root, so existing trust is kept.
+WORKER_TRUST_INNER = r"""set -eu
+mode=$1 sha=$2 bundle=$3 dir=$4
+orig=$dir/original-ca-certificates.crt root=$dir/test-root.pem
+fail() { echo "$1" >&2; exit "$2"; }
+digest() { sha256sum | cut -d' ' -f1; }
+size() { echo $(($(wc -c < "$1"))); }
+if [ ! -f "$bundle" ] || [ -L "$bundle" ] || [ ! -s "$bundle" ]; then fail "worker trust bundle missing" 20; fi
+if [ "$mode" = install ]; then
+  umask 022
+  mkdir -p "$dir"
+  cat > "$root.new"
+  if [ "$(digest < "$root.new")" != "$sha" ]; then rm -f "$root.new"; fail "issuing root hash mismatch in worker" 21; fi
+  mv "$root.new" "$root"
+  [ -f "$orig" ] || cp -p "$bundle" "$orig"
+  { cat "$orig"; printf '\n'; cat "$root"; } > "$bundle.new"
+  mv "$bundle.new" "$bundle"
+fi
+if [ ! -f "$orig" ] || [ ! -f "$root" ]; then fail "worker trust fixture state missing" 22; fi
+[ "$(digest < "$root")" = "$sha" ] || fail "issuing root hash mismatch in worker" 21
+[ "$(size "$bundle")" -eq $(($(size "$orig") + 1 + $(size "$root"))) ] || fail "worker trust bundle has unexpected content" 23
+head -c "$(size "$orig")" "$bundle" | cmp -s - "$orig" || fail "worker existing trust not preserved" 23
+[ "$(tail -c "$(size "$root")" "$bundle" | digest)" = "$sha" ] || fail "issuing root missing from worker trust" 24
+"""
+# Runs as root on the target with the root PEM on stdin and its SHA256 as $1.
+WORKER_TRUST_SCRIPT = r"""set -eu
+sha=$1
+ids=$(docker ps -a --no-trunc --filter label=com.docker.compose.project=selfrun \
+  --filter label=com.docker.compose.service=worker --format '{{.ID}}')
+count=$(printf '%s\n' "$ids" | grep -c . || true)
+if [ "$count" != 1 ]; then echo "expected exactly one selfrun worker container, found $count" >&2; exit 30; fi
+id=$ids
+case "$id" in *[!0-9a-f]*) echo "unexpected worker container id" >&2; exit 31;; esac
+if [ "$(docker inspect -f '{{.State.Status}}' "$id")" != running ]; then
+  echo "worker container is not running" >&2; exit 32
+fi
+docker exec -i -u 0 "$id" sh -c __INNER__ sh install "$sha" __BUNDLE__ __DIR__
+docker restart -t 30 "$id" >/dev/null
+i=0
+until [ "$(docker inspect -f '{{.State.Status}}' "$id")" = running ]; do
+  i=$((i + 1)); if [ "$i" -ge 30 ]; then echo "worker container did not restart" >&2; exit 33; fi; sleep 1
+done
+docker exec -u 0 "$id" sh -c __INNER__ sh verify "$sha" __BUNDLE__ __DIR__ </dev/null
+echo "worker=$(printf '%.12s' "$id")"
+""".replace("__INNER__", shlex.quote(WORKER_TRUST_INNER)).replace(
+    "__BUNDLE__", WORKER_BUNDLE).replace("__DIR__", WORKER_TRUST_DIR)
+
+
+def step_worker_test_ca_trust(state: SeedDeployState) -> Dict[str, Any]:
+    """Disposable-container fixture: trust the run's Pebble issuing root in the seed's worker container.
+
+    The worker's pipeline health check uses the container's system trust, which a real VPS gets from
+    public ACME roots. Only the single `selfrun` compose worker on the pinned run-owned target is
+    changed, then restarted so .NET reloads trust; recreating the container drops the fixture."""
+    root = state.dns.verify_root()
+    with open(root["path"], "rb") as handle:
+        pem = handle.read()
+    if hashlib.sha256(pem).hexdigest() != root["sha256"]:
+        raise StepFailed("issuing root file differs from the seam's recorded SHA256")
+    command = "sh -c {} sh {}".format(shlex.quote(WORKER_TRUST_SCRIPT), shlex.quote(root["sha256"]))
+    result = _target_root(state, command, input_bytes=pem, timeout=240)
+    lines = (result.output or "").strip().splitlines()
+    if result.returncode != 0:
+        raise StepFailed("could not trust the test issuing root in the worker container (exit {}): {}".format(
+            result.returncode, lines[-1] if lines else ""))
+    match = re.fullmatch(r"worker=([0-9a-f]{12})", lines[-1] if lines else "")
+    if not match:
+        raise StepFailed("worker trust step did not report the container it changed")
+    return {"issuer_root_sha256": root["sha256"], "worker_container": match.group(1), "restarted": True}
+
+
 SEED_INSTALLED = ("ready", "awaiting_operator")
 
 
@@ -807,7 +884,8 @@ STEPS = [
     Step("seed-install", step_seed_install, ("test-ca-trust", "emulator-private")),
     Step("control-plane-health", step_control_plane_health, ("seed-install",)),
     Step("owner-bootstrap", step_owner_bootstrap, ("control-plane-health",)),
-    Step("deploy-app", step_deploy_app, ("owner-bootstrap",)),
+    Step("worker-test-ca-trust", step_worker_test_ca_trust, ("seed-install",)),
+    Step("deploy-app", step_deploy_app, ("owner-bootstrap", "worker-test-ca-trust")),
 ]
 
 

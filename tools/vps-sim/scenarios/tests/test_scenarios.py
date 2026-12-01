@@ -4,6 +4,7 @@ import io
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -200,6 +201,113 @@ class SeedDeployTests(unittest.TestCase):
         root.write_bytes(b"other")
         with self.assertRaisesRegex(StepFailed, "SHA256"):
             seed_deploy.step_test_ca_trust(state)
+
+    def run_worker_trust(self, pem, sha, ids=("a" * 64,), status="running", bundle=b"PUBLIC-A\nPUBLIC-B\n",
+                         fail=""):
+        """Runs WORKER_TRUST_SCRIPT with real sh against a fake `docker` whose exec runs locally."""
+        fake = Path(self.root, "fakebin")
+        fake.mkdir(exist_ok=True)
+        container = Path(self.root, "container")
+        certs = container / "etc" / "ssl" / "certs"
+        if not certs.exists():
+            certs.mkdir(parents=True)
+            (certs / "ca-certificates.crt").write_bytes(bundle)
+        log = Path(self.root, "docker.log")
+        (fake / "docker").write_text("""#!{py}
+import os, subprocess, sys
+a = sys.argv[1:]
+open({log!r}, "a").write(" ".join(a[:2]) + "\\n")
+if a[0] in os.environ.get("FAKE_FAIL", "").split(","):
+    sys.exit(7)
+if a[0] == "ps":
+    print(os.environ["FAKE_IDS"].replace(",", "\\n"))
+elif a[0] == "inspect":
+    print(os.environ["FAKE_STATUS"])
+elif a[0] == "exec":
+    i = a.index("sh")
+    args = [{root!r} + x if x.startswith("/etc/ssl/") else x for x in a[i:]]
+    sys.exit(subprocess.run(args).returncode)
+""".format(py=sys.executable, log=str(log), root=str(container)))
+        (fake / "docker").chmod(0o700)
+        env = dict(os.environ, PATH="{}:{}".format(fake, os.environ["PATH"]), FAKE_IDS=",".join(ids),
+                   FAKE_STATUS=status, FAKE_FAIL=fail)
+        run = subprocess.run(["sh", "-c", seed_deploy.WORKER_TRUST_SCRIPT, "sh", sha], input=pem, env=env,
+                             capture_output=True, timeout=60)
+        return run, certs / "ca-certificates.crt", log
+
+    def test_worker_trust_script_appends_root_preserves_trust_and_restarts_only_owned_worker(self):
+        pem = b"-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n"
+        sha = hashlib.sha256(pem).hexdigest()
+        run, bundle, log = self.run_worker_trust(pem, sha)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.decode().strip(), "worker=" + "a" * 12)
+        self.assertEqual(bundle.read_bytes(), b"PUBLIC-A\nPUBLIC-B\n\n" + pem)
+        self.assertEqual(log.read_text().splitlines(),
+                         ["ps -a", "inspect -f", "exec -i", "restart -t", "inspect -f", "exec -u"])
+        # Rerunning rebuilds from the image's original bundle instead of appending twice.
+        run, bundle, _ = self.run_worker_trust(pem, sha)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(bundle.read_bytes(), b"PUBLIC-A\nPUBLIC-B\n\n" + pem)
+
+    def test_worker_trust_script_fails_closed_without_unique_running_worker_or_matching_root(self):
+        pem = b"-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n"
+        sha = hashlib.sha256(pem).hexdigest()
+        cases = [({"ids": ()}, 30, "found 0"), ({"ids": ("a" * 64, "b" * 64)}, 30, "found 2"),
+                 ({"ids": ("selfrun-worker-1",)}, 31, "id"), ({"status": "exited"}, 32, "not running"),
+                 ({"sha": "0" * 64}, 21, "hash mismatch"), ({"fail": "restart"}, 7, ""),
+                 ({"fail": "exec"}, 7, "")]
+        for options, code, message in cases:
+            with self.subTest(options=options):
+                Path(self.root, "docker.log").unlink(missing_ok=True)
+                shutil.rmtree(Path(self.root, "container"), ignore_errors=True)
+                run, bundle, log = self.run_worker_trust(pem, options.pop("sha", sha), **options)
+                self.assertEqual(run.returncode, code, run.stderr)
+                self.assertIn(message, run.stderr.decode())
+                self.assertNotIn("worker=", run.stdout.decode())
+                if code != 7:
+                    self.assertEqual(bundle.read_bytes(), b"PUBLIC-A\nPUBLIC-B\n")
+                    self.assertNotIn("restart", log.read_text())
+
+    def test_worker_trust_script_refuses_missing_or_tampered_bundle(self):
+        pem = b"-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n"
+        sha = hashlib.sha256(pem).hexdigest()
+        run, _, log = self.run_worker_trust(pem, sha, bundle=b"")
+        self.assertEqual(run.returncode, 20)
+        self.assertNotIn("restart", log.read_text())
+        shutil.rmtree(Path(self.root, "container"))
+        self.run_worker_trust(pem, sha)
+        bundle = Path(self.root, "container", "etc", "ssl", "certs", "ca-certificates.crt")
+        bundle.write_bytes(b"PUBLIC-A\n\n" + pem)
+        verify = subprocess.run(["sh", "-c", seed_deploy.WORKER_TRUST_INNER, "sh", "verify", sha, str(bundle),
+                                 str(Path(self.root, "container") / seed_deploy.WORKER_TRUST_DIR.lstrip("/"))],
+                                capture_output=True, timeout=30)
+        self.assertEqual(verify.returncode, 23)
+
+    def test_worker_test_ca_trust_step_verifies_root_and_reports_container(self):
+        state = make_state(self.root)
+        pem = b"-----BEGIN CERTIFICATE-----\nroot\n"
+        root = Path(self.root, "issuer-root.pem")
+        root.write_bytes(pem)
+        sha = hashlib.sha256(pem).hexdigest()
+        state.dns = mock.Mock(verify_root=mock.Mock(return_value={"path": str(root), "sha256": sha}))
+        state.target = {"ipv4": "192.168.170.9"}
+        state.target_host_key = "ssh-ed25519 AAAAkey"
+        state.runner = FakeRunner({"root@": CommandResult(0, "worker=" + "c" * 12)})
+        result = seed_deploy.step_worker_test_ca_trust(state)
+        self.assertEqual(result["worker_container"], "c" * 12)
+        hop = state.runner.scripts[-1]
+        self.assertIn("StrictHostKeyChecking=yes", hop)
+        self.assertIn(sha, hop)
+        self.assertIn("com.docker.compose.service=worker", hop)
+        state.runner.responses["root@"] = CommandResult(30, "expected exactly one selfrun worker container, found 2")
+        with self.assertRaisesRegex(StepFailed, "exit 30.*found 2"):
+            seed_deploy.step_worker_test_ca_trust(state)
+        state.runner.responses["root@"] = CommandResult(0, "")
+        with self.assertRaisesRegex(StepFailed, "did not report"):
+            seed_deploy.step_worker_test_ca_trust(state)
+        root.write_bytes(b"other")
+        with self.assertRaisesRegex(StepFailed, "SHA256"):
+            seed_deploy.step_worker_test_ca_trust(state)
 
     def test_dns_records_publish_report_names_and_check_resolution(self):
         state = make_state(self.root)
