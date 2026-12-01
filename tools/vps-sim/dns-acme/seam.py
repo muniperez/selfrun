@@ -152,7 +152,7 @@ cat > /etc/systemd/system/{dns_unit} <<'SELFRUN_EOF'
 Description=Selfrun vps-sim test DNS (authoritative, exact A records)
 [Service]
 User=vpsacme
-Environment=DNS_RECORDS_FILE={d}/records.json DNS_BIND_ADDRESS={address}
+Environment=DNS_RECORDS_FILE={d}/records.json DNS_BIND_ADDRESS={address} DNS_ZONE={zone}
 ExecStart=/usr/bin/python3 -B {d}/dns_server.py
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -172,7 +172,7 @@ NoNewPrivileges=yes
 Restart=no
 SELFRUN_EOF
 systemctl daemon-reload
-""".format(d=GUEST_DIR, host=ACME_HOSTNAME, config=pebble_config, address=address,
+""".format(d=GUEST_DIR, zone=ZONE, host=ACME_HOSTNAME, config=pebble_config, address=address,
            dns_unit=DNS_UNIT, pebble_unit=PEBBLE_UNIT)
 
 

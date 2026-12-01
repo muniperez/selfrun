@@ -20,6 +20,10 @@ from email.mime.text import MIMEText
 PROTOCOL = "selfrun-lima-enroll-v1"
 USER = "simops"
 UID = 52161
+# Guest-local address on a dummy link where systemd-resolved also serves its
+# stub, so Docker containers (which cannot use 127.0.0.53) get the same
+# zone-scoped routing. Link-local, outside Lima and Docker address pools.
+CONTAINER_RESOLVER = "169.254.53.53"
 RESOLVER_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 
@@ -174,13 +178,44 @@ chmod 700 /var/lib/cloud/scripts/per-boot/00-selfrun-lima
         if not RESOLVER_DOMAIN.fullmatch(domain):
             raise SeedError("Invalid test resolver domain")
         # Route only the test zone to the run's test DNS; public names keep the
-        # network's resolver, so package installs still work.
+        # network's resolver, so package installs still work. Docker skips the
+        # loopback stub and would copy every upstream server, so containers
+        # get the same stub on a guest-only dummy link address via daemon.json.
         hook += """\
-install -d -m 755 /etc/systemd/resolved.conf.d
-printf '[Resolve]\\nDNS={address}\\nDomains=~{domain}\\n' > /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf
-chmod 644 /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf
+install -d -m 755 /etc/systemd/resolved.conf.d /etc/docker
+printf '[Resolve]\\nDNS={address}\\nDomains=~{domain}\\nDNSStubListenerExtra={stub}\\n' \\
+    > /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf
+cat > /etc/systemd/system/selfrun-vps-dns0.service <<'SELFRUN_DNS0_EOF'
+[Unit]
+Description=Selfrun VPS simulator container resolver address
+DefaultDependencies=no
+Before=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip link show selfrun-dns0 >/dev/null 2>&1 || ip link add selfrun-dns0 type dummy; ip address replace {stub}/32 dev selfrun-dns0; ip link set selfrun-dns0 up'
+[Install]
+WantedBy=multi-user.target
+SELFRUN_DNS0_EOF
+chmod 644 /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf /etc/systemd/system/selfrun-vps-dns0.service
+systemctl daemon-reload
+systemctl enable selfrun-vps-dns0.service >/dev/null 2>&1
+ip link show selfrun-dns0 >/dev/null 2>&1 || ip link add selfrun-dns0 type dummy
+ip address replace {stub}/32 dev selfrun-dns0
+ip link set selfrun-dns0 up
+/usr/bin/python3 - <<'SELFRUN_DOCKER_EOF'
+import json, os, pathlib
+path = pathlib.Path("/etc/docker/daemon.json")
+config = json.loads(path.read_text()) if path.exists() and path.read_text().strip() else {{}}
+config["dns"] = ["{stub}"]
+temporary = path.with_name("daemon.json.selfrun-vps-sim")
+temporary.write_text(json.dumps(config, indent=2, sort_keys=True) + "\\n")
+os.chmod(temporary, 0o644)
+os.replace(temporary, path)
+SELFRUN_DOCKER_EOF
 systemctl --no-block try-reload-or-restart systemd-resolved.service || true
-""".format(address=address, domain=domain)
+systemctl --no-block try-restart docker.service || true
+""".format(address=address, domain=domain, stub=CONTAINER_RESOLVER)
     message = MIMEMultipart()
     message.attach(MIMEText("#cloud-config\ndisable_root: false\n", "cloud-config", "utf-8"))
     message.attach(MIMEText(hook, "cloud-boothook", "utf-8"))

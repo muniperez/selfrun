@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Authoritative test DNS: exact A answers from a read-only JSON file, NXDOMAIN otherwise."""
+"""Authoritative test DNS: exact A answers from a read-only JSON file, NXDOMAIN otherwise.
+
+With a zone, names outside it get a non-authoritative REFUSED so stub resolvers
+that list this server next to a public one (Docker copies systemd-resolved's
+upstream list) try the next server instead of stopping at NXDOMAIN."""
 
 import ipaddress
 import json
@@ -11,7 +15,7 @@ import threading
 A, IN = 1, 1
 
 
-def answer(query, records):
+def answer(query, records, zone=None):
     if len(query) < 17:
         return b""
     transaction, flags, questions = struct.unpack("!3H", query[:6])
@@ -32,6 +36,8 @@ def answer(query, records):
         return b""
     record_type, record_class = struct.unpack("!HH", query[cursor:cursor + 4])
     name = ".".join(labels)
+    if zone is not None and name != zone and not name.endswith("." + zone):
+        return struct.pack("!6H", transaction, 0x8000 | (flags & 0x0100) | 5, 1, 0, 0, 0) + query[12:cursor + 4]
     values = []
     if name in records and record_class == IN and record_type == A:
         values = [ipaddress.IPv4Address(records[name]).packed]
@@ -42,11 +48,11 @@ def answer(query, records):
     return header + query[12:cursor + 4] + body
 
 
-def serve(records, address="0.0.0.0"):
+def serve(records, address="0.0.0.0", zone=None):
     class Udp(socketserver.BaseRequestHandler):
         def handle(self):
             data, sock = self.request
-            response = answer(data, records)
+            response = answer(data, records, zone)
             if response:
                 sock.sendto(response, self.client_address)
 
@@ -61,7 +67,7 @@ def serve(records, address="0.0.0.0"):
                 if not chunk:
                     return
                 data += chunk
-            response = answer(data, records)
+            response = answer(data, records, zone)
             if response:
                 self.request.sendall(struct.pack("!H", len(response)) + response)
 
@@ -79,4 +85,5 @@ def serve(records, address="0.0.0.0"):
 
 if __name__ == "__main__":
     with open(os.environ.get("DNS_RECORDS_FILE", "/fixture/records.json")) as source:
-        serve(json.load(source), os.environ.get("DNS_BIND_ADDRESS", "0.0.0.0"))
+        serve(json.load(source), os.environ.get("DNS_BIND_ADDRESS", "0.0.0.0"),
+              os.environ.get("DNS_ZONE", "").lower().rstrip(".") or None)

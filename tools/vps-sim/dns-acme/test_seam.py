@@ -163,7 +163,7 @@ class SeamTests(unittest.TestCase):
         self.assertEqual("127.0.0.1:15000", config["managementListenAddress"])
         self.assertEqual("192.168.167.4:14000", config["listenAddress"])
         self.assertNotIn("ALWAYS_VALID", script)
-        self.assertIn("DNS_BIND_ADDRESS=192.168.167.4", script)
+        self.assertIn("DNS_BIND_ADDRESS=192.168.167.4 DNS_ZONE=vps-sim.example.com", script)
         self.assertIn("-dnsserver 192.168.167.4:53", script)
         fetch = next(command for command, _ in self.runner.commands if "/roots/0" in command)
         self.assertIn("--cacert /opt/selfrun-vps-dnsacme/ca/directory.pem", fetch)

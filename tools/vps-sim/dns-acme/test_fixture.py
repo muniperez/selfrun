@@ -39,6 +39,17 @@ class DnsTests(unittest.TestCase):
         missing = dns.answer(query("api.vps-sim.example.com"), self.records)
         self.assertEqual(3, struct.unpack("!H", missing[2:4])[0] & 0x000F)
 
+    def test_names_outside_the_zone_are_refused_not_nxdomain(self):
+        zone = "vps-sim.example.com"
+        for name in ("deb.debian.org", "evilvps-sim.example.com"):
+            flags = struct.unpack("!H", dns.answer(query(name), self.records, zone)[2:4])[0]
+            self.assertEqual(5, flags & 0x000F, name)
+            self.assertFalse(flags & 0x0400)
+        missing = dns.answer(query("api.vps-sim.example.com"), self.records, zone)
+        self.assertEqual(3, struct.unpack("!H", missing[2:4])[0] & 0x000F)
+        found = dns.answer(query("console.vps-sim.example.com"), self.records, zone)
+        self.assertEqual(bytes([192, 168, 64, 10]), found[-4:])
+
     def test_malformed_or_response_packets_are_ignored(self):
         for packet in (b"", query("console.vps-sim.example.com", flags=0x8000), query("x" * 64 + ".example.com")[:20]):
             self.assertEqual(b"", dns.answer(packet, self.records))

@@ -758,7 +758,17 @@ class LimaSeedTests(unittest.TestCase):
                                        {"address": "192.168.167.5", "domain": "vps-sim.example.com"}).decode()
         hook = base64.b64decode(routed.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
         self.assertNotIn("resolved.conf.d", plain)
-        self.assertIn("DNS=192.168.167.5\\nDomains=~vps-sim.example.com\\n", hook)
+        self.assertIn("DNS=192.168.167.5\\nDomains=~vps-sim.example.com\\nDNSStubListenerExtra=169.254.53.53\\n", hook)
+        self.assertIn("ip link add selfrun-dns0 type dummy", hook)
+        self.assertIn("ip address replace 169.254.53.53/32 dev selfrun-dns0", hook)
+        self.assertIn("systemctl enable selfrun-vps-dns0.service", hook)
+        merge = hook.split("<<'SELFRUN_DOCKER_EOF'\n")[1].split("SELFRUN_DOCKER_EOF")[0]
+        daemon = self.base / "etc-docker"
+        daemon.mkdir()
+        (daemon / "daemon.json").write_text('{"log-driver": "local", "dns": ["8.8.8.8"]}')
+        exec(merge.replace('"/etc/docker/daemon.json"', repr(str(daemon / "daemon.json"))), {})
+        self.assertEqual({"log-driver": "local", "dns": ["169.254.53.53"]},
+                         json.loads((daemon / "daemon.json").read_text()))
         for bad in ({"address": "192.168.167.5", "domain": "x'; reboot"}, {"address": "::1", "domain": "a.example"}):
             with self.assertRaises((lima_seed.SeedError, ValueError)):
                 lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1), bad)

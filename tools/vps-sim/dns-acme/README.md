@@ -127,9 +127,23 @@ public roots. It also checks the root binding and that a Pebble restart
 invalidates the root. Evidence is written to the run directory as
 `dns-acme-live.json`.
 
-Gaps: Docker containers inside a guest copy the upstream resolvers, not the
-resolved stub, so container DNS is not configured for the test zone.
-Application-proxy ACME (#485) is still separate.
+Docker containers in participant guests: Docker does not use the loopback
+stub, so the boothook also creates the dummy link `selfrun-dns0` with the
+address `169.254.53.53/32`, using a `selfrun-vps-dns0.service` unit for
+reboots. It adds `DNSStubListenerExtra=169.254.53.53` and sets `"dns"` in
+`/etc/docker/daemon.json`, merging with any existing keys. The default bridge
+and compose networks (through `127.0.0.11`) then use the same zone-scoped
+stub, so Caddy, the API and the worker resolve the ACME and app names while
+public names still work. On the Lima network, `dns_server.py` also answers
+names outside the zone with a non-authoritative REFUSED (`DNS_ZONE`), so any
+resolver list that still includes the test DNS falls through to the public
+server instead of stopping at NXDOMAIN. The live Docker check of the dummy
+link is pending. An earlier attempt using a networkd `.netdev` did not create
+the link.
+
+Gaps: the guests' system trust for the issuing root is not handled here; the
+scenarios step `test-ca-trust` handles it. Application-proxy ACME (#485) is
+still separate.
 
 ## Not verified here
 
