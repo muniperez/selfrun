@@ -8,7 +8,7 @@ public sealed partial class CliApplication
 {
     private sealed record GuidedSeedInputs(SeedPortableConfig Config, string KeyFingerprint, string? Credential, bool Local,
         string? HetznerCredentialScope, SeedVerifiedRelease? ExpectedRelease = null, Action<SeedPortableReport>? BeforeCreate = null,
-        Action<SeedResource>? AfterCreate = null);
+        Action<SeedResource>? AfterCreate = null, Action<string>? AfterFirstHostPin = null);
 
     private async Task<int> RunPortableSeedAsync(string[] args, CancellationToken ct, GuidedSeedInputs? guided = null)
     {
@@ -140,7 +140,7 @@ public sealed partial class CliApplication
             }
             var observation = state.Server is null ? new SeedObservation("absent", "unknown")
                 : keyPath is null ? await SeedHost.InspectPublicTargetAsync(state, ct)
-                : await ObservePortableHostAsync(host, state, scratch, ct);
+                : await ObservePortableHostAsync(host, state, scratch, guided?.AfterFirstHostPin, ct);
             SeedPortable.Observe(report, state, observation);
             if (keyPath is null)
             {
@@ -317,10 +317,14 @@ public sealed partial class CliApplication
                 "Installed release source or artifact trust differs from the original reviewed plan. Do not reinstall.");
     }
 
-    private static async Task<SeedObservation> ObservePortableHostAsync(SeedHost host, SeedState state, string scratch, CancellationToken ct)
+    private static async Task<SeedObservation> ObservePortableHostAsync(
+        SeedHost host, SeedState state, string scratch, Action<string>? afterFirstPin, CancellationToken ct)
     {
         if (state.Server?.Address is null) return new("awaiting_ssh", "awaiting_ipv4");
+        var firstUse = state.HostFingerprint is null;
         if (!await host.TrustAsync(state, scratch, ct)) return new("awaiting_ssh", "awaiting_ssh_host_key");
+        // Persist the first observed key before inspection or planning can fail, so a resume enforces it.
+        if (firstUse) afterFirstPin?.Invoke(state.HostFingerprint!);
         return await host.InspectAsync(state, scratch, ct);
     }
 

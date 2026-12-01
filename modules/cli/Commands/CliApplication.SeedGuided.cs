@@ -129,6 +129,14 @@ public sealed partial class CliApplication
                     {
                         WriteGuided(resourcePath, created);
                         resource = created;
+                    } : null,
+                    target is null && !initial ? fingerprint =>
+                    {
+                        target = configForRun.Target! with { HostFingerprint = fingerprint };
+                        configForRun = configForRun with { Target = target };
+                        configForRun.Validate();
+                        WriteGuided(targetPath, target);
+                        _console.WriteLine($"Pinned the original server's SSH host key {fingerprint} (trust on first use).");
                     } : null));
             }
 
@@ -200,16 +208,8 @@ public sealed partial class CliApplication
             var continuation = await StepAsync("plan");
             if (continuation != 0) return ExplainGuidedExit(continuation, reportPath);
             var observed = ReadGuided<SeedPortableReport>(reportPath)!;
-            if (target is null)
-            {
-                SeedGuard.Require(observed.VerifiedHostFingerprint is not null,
-                    "The original server's SSH host key was not pinned. Rerun the same seed; do not recreate the server.");
-                target = configForRun.Target! with { HostFingerprint = observed.VerifiedHostFingerprint };
-                configForRun = configForRun with { Target = target };
-                configForRun.Validate();
-                WriteGuided(targetPath, target);
-                _console.WriteLine($"Pinned the original server's SSH host key {target.HostFingerprint} (trust on first use).");
-            }
+            SeedGuard.Require(target?.HostFingerprint is not null && observed.VerifiedHostFingerprint == target.HostFingerprint,
+                "The original server's SSH host key was not pinned. Rerun the same seed; do not recreate the server.");
             if (observed.Classification == "continue_partial")
             {
                 if (!SeedConfirm("Review the pinned-target plan above. Type 'install' to approve it (Enter to pause): ", "install"))

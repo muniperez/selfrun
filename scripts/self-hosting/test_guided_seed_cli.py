@@ -26,6 +26,7 @@ TOKEN = "fixture-token-not-for-any-real-provider"
 CHANGED_TOKEN = "different-fixture-token-not-for-any-real-provider"
 TOKENS = (TOKEN, CHANGED_TOKEN)
 ADDRESS = "127.0.0.1"
+FAILED_INSPECTION = 12
 DOMAIN = "cloud.example.com"
 APP_DOMAIN = "apps.example.com"
 PROVIDER = "api.digitalocean.com"
@@ -263,6 +264,7 @@ set -eu
 [[ "$1" != -V ]] || exit 0
 [[ " $* " == *' StrictHostKeyChecking=yes '* && " $* " == *' ForwardAgent=no '* ]]
 [[ -f "$HOME/scans" ]]
+[[ ! -f "$HOME/fail-ssh" ]] || exit 255
 printf '%s\\n' ssh >> "$HOME/ssh-calls"
 case "${@: -1}" in
     *'bash -s -- '*) cat >/dev/null; touch "$HOME/prepared";;
@@ -383,9 +385,25 @@ esac
                 fixture.droplet["id"] = 17
                 output = dialogue(cli, root, env, state, [credential, pause_install], 10)
             else:
-                output = dialogue(cli, root, env, state, [credential, (approval, "create"), pause_install], 10)
+                # The first key is saved before inspection, so a failed first SSH session cannot lose the pin.
+                (root / "fail-ssh").touch()
+                output = dialogue(cli, root, env, state, [credential, (approval, "create")], FAILED_INSPECTION)
+                assert f"Pinned the original server's SSH host key {pin}" in output
+                assert json.loads((state / "target.json").read_text())["hostFingerprint"] == pin
+                (root / "fail-ssh").unlink()
+                first_scan = (root / "scan").read_text()
+                wrong_public = (root / "wrong-host-key.pub").read_text().split()[1]
+                (root / "scan").write_text(f"{ADDRESS} ssh-ed25519 {wrong_public}\n")
+                output = dialogue(cli, root, env, state, [], 12)
+                assert "SSH host key changed" in output and "Pinned the original" not in output
+                assert json.loads((state / "target.json").read_text())["hostFingerprint"] == pin
+                (root / "scan").write_text(first_scan)
+                output = dialogue(cli, root, env, state, [pause_install], 10)
+                assert "Pinned the original" not in output
             # The first SSH connection pins the observed host key with no fingerprint handoff.
-            assert f"Pinned the original server's SSH host key {pin}" in output
+            assert lose_create_response or "Type 'install'" in output
+            if lose_create_response:
+                assert f"Pinned the original server's SSH host key {pin}" in output
             assert "ssh-keygen" not in output and "console" not in output
             assert json.loads((state / "target.json").read_text())["hostFingerprint"] == pin
             assert json.loads((state / "resource.json").read_text())["address"] == ADDRESS

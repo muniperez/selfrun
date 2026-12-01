@@ -263,7 +263,8 @@ public sealed partial class CliApplication
     {
         _console.WriteLine("selfrun seed [--state-dir PROTECTED_DIR]  Guided first install or resume in a terminal; no JSON to write.");
         _console.WriteLine("New guided installs manage SSH automatically. Preserve the protected state to resume.");
-        _console.WriteLine("Seed pins the server's first ed25519 SSH host key automatically (trust on first use); later key changes are rejected.");
+        _console.WriteLine("Seed pins the server's first ed25519 SSH host key automatically (trust on first use). Guided state and resume journals keep the pin;"
+            + " scripted plan/apply keep it only when target.hostFingerprint is supplied. A changed pinned key is rejected.");
         _console.WriteLine("Choose an exact signed server release or explicitly choose a local-source TEST install when available.");
         _console.WriteLine(SeedLocalSource.EmbeddedTag is { } tag ? $"Embedded TEST source: {tag}"
             : "No embedded TEST source in this build. See docs/stateless-seed.md for builds that carry it.");
