@@ -413,6 +413,59 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
     }
 
     [Fact]
+    public async Task ProcessDeployment_OnInternalCancellationWithoutDeploymentRequest_MarksFailedAndReleasesOwnership()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("internal_cancel");
+        var deployment = CreateDeployment("dep-internal-cancel", org.Id, app.Id, DeploymentStatus.Provisioning, DateTimeOffset.UtcNow);
+        Own(deployment, "worker-internal-cancel");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(deployment);
+            await db.SaveChangesAsync();
+        }
+
+        // E.g. an HttpClient.Timeout or other internal deadline that is not the deployment's own token.
+        var executor = new RecordingPipelineExecutor(throwException: new TaskCanceledException(
+            "The request was canceled due to the configured HttpClient.Timeout of 30 seconds elapsing.", new TimeoutException()));
+        var consumer = CreateConsumer("worker-internal-cancel", executor: executor);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            consumer.ProcessDeploymentAsync(deployment, CancellationToken.None));
+
+        await using var verify = _harness.CreateDbContext();
+        var updated = await verify.Deployments.Include(d => d.Events).SingleAsync(d => d.Id == deployment.Id);
+        Assert.Equal(DeploymentStatus.Failed, updated.Status);
+        Assert.Equal("worker_pipeline_error", updated.FailureCode);
+        Assert.NotNull(updated.CompletedAt);
+        Assert.Null(updated.OwnershipToken);
+        Assert.Null(updated.WorkerId);
+    }
+
+    [Fact]
+    public async Task ProcessDeployment_OnHostShutdown_LeavesDeploymentForStaleRecovery()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("host_shutdown");
+        var deployment = CreateDeployment("dep-host-shutdown", org.Id, app.Id, DeploymentStatus.Provisioning, DateTimeOffset.UtcNow);
+        Own(deployment, "worker-host-shutdown");
+        var token = deployment.OwnershipToken;
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(deployment);
+            await db.SaveChangesAsync();
+        }
+
+        using var stopping = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        var consumer = CreateConsumer("worker-host-shutdown", executor: new RecordingPipelineExecutor(delay: TimeSpan.FromSeconds(5)));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => consumer.ProcessDeploymentAsync(deployment, stopping.Token));
+
+        await using var verify = _harness.CreateDbContext();
+        var updated = await verify.Deployments.SingleAsync(d => d.Id == deployment.Id);
+        Assert.Equal(DeploymentStatus.Provisioning, updated.Status);
+        Assert.Equal(token, updated.OwnershipToken);
+    }
+
+    [Fact]
     public async Task ProcessDeployment_WhenRemoteQuiescenceIsUnknown_RetainsOwnership()
     {
         var (org, app) = await _harness.SeedOrgAndAppAsync("remote_quiescence");

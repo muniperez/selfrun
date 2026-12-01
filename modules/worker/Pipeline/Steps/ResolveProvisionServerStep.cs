@@ -257,7 +257,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         {
             throw new PipelineStepException(ex.Code, ex.Message);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // An internal deadline such as HttpClient.Timeout is a provider transport failure, not deployment cancellation.
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             throw new PipelineStepException(FailureCode,
                 $"VPS provisioning failed for server {serverName}. Check the selected provider account and quota.");

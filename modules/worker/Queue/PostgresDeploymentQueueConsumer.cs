@@ -269,6 +269,16 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                         $"Deployment timed out after {_options.DeploymentTimeout.TotalMinutes:F1} minutes.",
                         releaseOwnership: false, cancellationToken: CancellationToken.None);
                 }
+                else if (!cancellationToken.IsCancellationRequested && !pipelineCts.IsCancellationRequested)
+                {
+                    // No host stop, deadline, ownership loss or user request: an internal operation deadline
+                    // leaked as cancellation. Fail now instead of leaving the deployment active until stale recovery.
+                    outcome = "failed";
+                    _logger.LogError("Deployment {DeploymentId} stopped on an internal cancellation without a deployment cancellation source", deployment.Id);
+                    await MarkDeploymentFailedAsync(deployment.Id, deployment.OwnershipToken, "worker_pipeline_error",
+                        "An internal operation was canceled or timed out before the deployment completed.",
+                        releaseOwnership: true, cancellationToken: CancellationToken.None);
+                }
                 throw;
             }
         }

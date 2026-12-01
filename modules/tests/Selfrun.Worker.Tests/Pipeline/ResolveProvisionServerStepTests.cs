@@ -700,6 +700,62 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
     }
 
     [Fact]
+    public async Task ProviderHttpClientTimeoutIsAnUnresolvedProvisioningFailureNotCancellation()
+    {
+        // The provider-accounts HttpClient.Timeout surfaces as TaskCanceledException while the deployment token is live.
+        var context = await SeedCatalogAsync("catalog-http-timeout");
+        var handler = new HangingCreateHandler();
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(200) };
+        var factory = new AccountFactory(new Selfrun.Common.Providers.Hetzner.HetznerClient(http,
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic-token" }));
+        var step = CatalogStep(factory);
+        using var deployment = new CancellationTokenSource();
+
+        var failure = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Equal(ResolveProvisionServerStep.FailureCode, failure.FailureCode);
+        Assert.Equal(1, handler.Creates);
+        var retry = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Contains("unresolved", retry.Message);
+        Assert.Equal(1, handler.Creates);
+        await using var db = _harness.CreateDbContext();
+        Assert.True((await db.Deployments.SingleAsync(x => x.Id == context.DeploymentId)).ProviderCreationAttempted);
+    }
+
+    [Fact]
+    public async Task DeploymentCancellationDuringProviderRequestStillPropagatesAsCancellation()
+    {
+        var context = await SeedCatalogAsync("catalog-caller-cancel");
+        var handler = new HangingCreateHandler();
+        using var http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        var step = CatalogStep(new AccountFactory(new Selfrun.Common.Providers.Hetzner.HetznerClient(http,
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic-token" })));
+        using var deployment = new CancellationTokenSource();
+        handler.OnCreate = deployment.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Equal(1, handler.Creates);
+    }
+
+    private sealed class HangingCreateHandler : HttpMessageHandler
+    {
+        public int Creates;
+        public Action? OnCreate;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("""{"servers":[],"meta":{"pagination":{"next_page":null}}}""", System.Text.Encoding.UTF8, "application/json") };
+            }
+            Interlocked.Increment(ref Creates);
+            OnCreate?.Invoke();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            throw new InvalidOperationException("unreachable");
+        }
+    }
+
+    [Fact]
     public async Task DefiniteCatalogQuotaRejectionCanRetryOnlyTheReservedAccount()
     {
         var context = await SeedCatalogAsync("catalog-quota");
