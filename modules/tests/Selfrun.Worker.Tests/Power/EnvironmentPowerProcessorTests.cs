@@ -627,8 +627,9 @@ public sealed partial class EnvironmentPowerProcessorTests
         await PersistExpiredWakeClaimAsync(fixture, "restore_pending",
             EnvironmentRestoreDispatchStates.Acknowledged);
         File.WriteAllText(fixture.Provider.Guest.CurrentBannerPath, fixture.Provider.Guest.PriorBanner);
+        var snapshotReadsBefore = fixture.Provider.SnapshotReadCount;
 
-        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        Assert.True(await CreateWakeProcessor(fixture, readyTimeout: TimeSpan.FromMilliseconds(30)).ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
         var registration = await fixture.Db.ServerInstances.SingleAsync(x => x.Status != ServerInstance.RetiredStatus);
@@ -637,6 +638,9 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal("pending", registration.BootstrapStatus);
         Assert.Equal(EnvironmentPowerOperationStatuses.Queued,
             (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Equal("provider_restore_processing_failed",
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).ErrorCode);
+        Assert.Equal(1, fixture.Provider.SnapshotReadCount - snapshotReadsBefore);
         Assert.Null((await fixture.Provider.GetVolumeAsync("123456", default))?.ServerId);
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }

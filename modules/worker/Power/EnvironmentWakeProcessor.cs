@@ -887,7 +887,7 @@ public sealed class EnvironmentWakeProcessor(
                  (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback))))
                 return status;
             if (status is not null && status.Status != "not_found" && now >= deadline)
-                throw new RestoreReadinessTimeoutException();
+                throw new RestoreReadinessTimeoutException("The restored provider server did not become ready.");
             await Task.Delay(options.PollInterval, clock, ct);
         }
     }
@@ -1089,7 +1089,8 @@ public sealed class EnvironmentWakeProcessor(
             CryptographicOperations.ZeroMemory(secret);
         }
 
-        throw new TimeoutException("The restored server did not publish a verifiable SSH host-key enrollment proof.");
+        throw new RestoreReadinessTimeoutException(
+            "The restored server did not publish a verifiable SSH host-key enrollment proof.");
     }
 
     private async Task PersistRestoredHostKeyAsync(
@@ -1717,8 +1718,7 @@ public sealed class EnvironmentWakeProcessor(
     private static string Required(string? value, string message) =>
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidOperationException(message);
 
-    private sealed class RestoreReadinessTimeoutException()
-        : TimeoutException("The restored provider server did not become ready.");
+    private sealed class RestoreReadinessTimeoutException(string message) : TimeoutException(message);
 
     private sealed record ClaimedOperation(string Id, string OrganizationId, string EnvironmentId, string OwnerToken);
     private sealed record Placement(
