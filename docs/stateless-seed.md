@@ -234,6 +234,26 @@ content-addressed; the previous bundle and refresh audit are retained. Interrupt
 refresh markers block further mutation. This is not a ready-host upgrade,
 an automatic retry with changed source, or a signed-release trust transition.
 
+### Simulator-only test ACME authority
+
+For a disposable [local VPS simulator](specs/local-vps-simulator.md) target
+only, a root operator on the host can run `local_source.py install` with all of
+`--test-acme-directory https://HOST[:PORT]/PATH`,
+`--test-acme-directory-ca /root-owned/directory-ca.pem` and
+`--test-acme-directory-ca-sha256 REVIEWED_SHA256`. The CA file must be exactly one
+PEM CA certificate (the ACME directory's transport CA, not the issuing root)
+with protected root-owned ancestors. Before the local bundle inventory is
+hashed, the installer prepends `acme_ca`/`acme_ca_root` to the control-plane
+Caddyfile, adds the CA file and a read-only Caddy mount, and records `testAcme`
+in the manifest and installation state. Caddy then has exactly that one issuer
+and never falls back to a public CA. Resume or refresh with different or absent
+options fails. Signed releases refuse the file, the manifest field and the
+flags, and signed maintenance upgrades refuse a `testAcme` installation.
+`selfrun seed` does not pass these options. Application proxies on
+worker-provisioned servers have no equivalent option yet. Use
+[`tools/vps-sim/dns-acme`](../tools/vps-sim/dns-acme/README.md) for the test DNS
+and Pebble fixture.
+
 ## Protected configuration and user-owned key
 
 Create a caller-owned `seedId` **once** with `selfrun seed new-id`

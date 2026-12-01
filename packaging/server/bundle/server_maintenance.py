@@ -823,6 +823,8 @@ class Maintenance:
         self.p["protected"](self.i.state_path)
         raw = self.p["read_json"](self.i.state_path)
         self.need(isinstance(raw, dict) and isinstance(raw.get("releaseTag"), str), "Unknown installation metadata.")
+        self.need("testAcme" not in raw and "testAcme" not in self.i.manifest,
+                  "A test-only ACME installation is disposable and cannot be upgraded; reseed the simulator target.")
         self.need("pendingRestore" not in self.record and "restoreInProgress" not in self.record,
                   "A restore is pending confirmation; finish it before upgrading.")
         pending = self.record.get("pendingUpgrade")

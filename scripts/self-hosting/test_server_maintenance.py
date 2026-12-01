@@ -671,6 +671,16 @@ class CoordinatedMaintenanceTests(CoordinatedFixture):
         with self.assertRaisesRegex(installer.InstallError, "requires --previous-assets-dir"):
             self.run_operation("upgrade", previous_assets_dir=None, **{})
 
+    def test_signed_upgrade_never_replaces_a_test_only_acme_installation(self):
+        raw = json.loads((self.root / "installation.json").read_text())
+        raw["testAcme"] = {"directory": "https://pebble.vps-sim.example.com:14000/dir", "directoryCaSha256": "e" * 64}
+        (self.root / "installation.json").write_text(json.dumps(raw))
+        before = (self.root / "installation.json").read_bytes()
+        with self.assertRaisesRegex(installer.InstallError, "test-only ACME"):
+            self.run_operation("upgrade", **self.upgrade_target())
+        self.assertEqual(([], [], []), (self.authority.calls, self.events, self.docker_calls()))
+        self.assertEqual(before, (self.root / "installation.json").read_bytes())
+
     def test_upgrade_failure_before_migration_reverts_previous_release_then_releases(self):
         self.runtime.unseal_failures = 1
         with self.assertRaisesRegex(installer.InstallError, "synthetic unseal failure"):

@@ -277,6 +277,19 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "Missing bundle assets"):
             release.preflight(self.root, self.config, self.payload, TAG, SOURCE)
 
+    def test_signed_release_never_packages_or_verifies_test_acme(self):
+        (self.payload / release.TEST_ACME_FILE).write_text("-----BEGIN CERTIFICATE-----\n")
+        with self.assertRaisesRegex(release.ReleaseError, "test-only ACME"):
+            release.payload_files(self.payload)
+        (self.payload / release.TEST_ACME_FILE).unlink()
+        manifest = self.package()
+        release.validate_manifest(manifest, TAG)
+        for extra in ({"testAcme": {"directory": "https://pebble.vps-sim.example.com:14000/dir",
+                                    "directoryCaSha256": HASH}},
+                      {"artifactTrust": "operator-pinned-local-source", "testAcme": {}}):
+            with self.subTest(fields=sorted(extra)), self.assertRaisesRegex(release.ReleaseError, "field set"):
+                release.validate_manifest(manifest | extra, TAG)
+
     def test_preflight_rejects_payload_symlinks_stale_migrations_and_duplicate_json_keys(self):
         (self.payload / "link").symlink_to(self.config)
         with self.assertRaisesRegex(release.ReleaseError, "links"):

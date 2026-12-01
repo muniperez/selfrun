@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -360,3 +361,171 @@ class LocalSourceTests(unittest.TestCase):
         self.assertEqual(manifest, local.package_native(ROOT, output, metadata, images, "d" * 64, "linux/amd64", release))
         with self.assertRaisesRegex(ValueError, "Existing local assets differ"):
             local.package_native(ROOT, output, metadata, images, "e" * 64, "linux/amd64", release)
+
+
+class TestAcmeTests(unittest.TestCase):
+    DIRECTORY = "https://pebble.vps-sim.example.com:14000/dir"
+
+    def setUp(self):
+        artifacts = ROOT / ".local/artifacts/local-source-tests"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=artifacts)
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.release = local.module("acme_release_fixture", ROOT / "scripts/server-release/release.py")
+        self.ca = self.certificate("directory-ca", True)
+
+    def certificate(self, name, authority):
+        config = self.base / (name + ".cnf")
+        config.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=" + name
+                          + "\n[ext]\nbasicConstraints=critical,CA:" + ("TRUE" if authority else "FALSE") + "\n")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-days", "1", "-config", str(config), "-keyout", str(self.base / (name + ".key")),
+                        "-out", str(self.base / (name + ".pem"))], check=True, capture_output=True)
+        return self.base / (name + ".pem")
+
+    def options(self, directory=DIRECTORY, ca=None, sha256=None):
+        ca = self.ca if ca is None else ca
+        return argparse.Namespace(test_acme_directory=directory, test_acme_directory_ca=ca,
+                                  test_acme_directory_ca_sha256=local.digest(ca) if sha256 is None else sha256)
+
+    def package(self, output, test_acme=None):
+        metadata = {"serverVersion": "0.0.1-local.1", "sourceRevision": "a" * 40,
+                    "cliCompatibility": {"protocolVersion": 1, "minimumVersion": None,
+                                         "maximumExclusiveVersion": None, "sourceRevisions": ["a" * 40]}}
+        images = {name: "sha256:" + str(index) * 64 for index, name in enumerate(("api", "dashboard", "worker"), 1)}
+        return local.package_native(ROOT, self.base / output, metadata, images, "d" * 64,
+                                    "linux/arm64", self.release, test_acme)
+
+    @staticmethod
+    def bundle(output, manifest):
+        with tarfile.open(output / manifest["bundle"]["name"]) as archive:
+            return {member.name: archive.extractfile(member).read() for member in archive}
+
+    def test_default_local_source_keeps_default_issuers_and_ignores_unrelated_environment(self):
+        none = argparse.Namespace(test_acme_directory=None, test_acme_directory_ca=None,
+                                  test_acme_directory_ca_sha256=None)
+        with mock.patch.dict(os.environ, {"SELFRUN_TEST_ACME_DIRECTORY": self.DIRECTORY,
+                                          "ACME_CA": self.DIRECTORY, "SELFRUN_VPS_SIMULATOR": "true"}):
+            self.assertIsNone(local.test_acme_input(none))
+            manifest = self.package("default")
+        files = self.bundle(self.base / "default", manifest)
+        self.assertNotIn("testAcme", manifest)
+        self.assertNotIn(self.release.TEST_ACME_FILE, files)
+        self.assertEqual((ROOT / "packaging/server/bundle/Caddyfile").read_bytes(), files["Caddyfile"])
+        self.assertNotIn(b"acme", files["Caddyfile"] + files["compose.yml"])
+
+    def test_options_are_explicit_complete_hash_pinned_and_a_single_ca_certificate(self):
+        identity, data = local.test_acme_input(self.options())
+        self.assertEqual({"directory": self.DIRECTORY, "directoryCaSha256": local.digest(self.ca)}, identity)
+        self.assertEqual(self.ca.read_bytes(), data)
+        leaf = self.certificate("leaf", False)
+        bundle = self.base / "with-key.pem"
+        bundle.write_bytes(self.ca.read_bytes() + (self.base / "directory-ca.key").read_bytes())
+        two = self.base / "two.pem"
+        two.write_bytes(self.ca.read_bytes() + self.certificate("other-ca", True).read_bytes())
+        relative = Path(os.path.relpath(self.ca))
+        for name, options in (
+                ("partial", argparse.Namespace(test_acme_directory=self.DIRECTORY, test_acme_directory_ca=None,
+                                               test_acme_directory_ca_sha256=None)),
+                ("wrong hash", self.options(sha256="e" * 64)),
+                ("http", self.options("http://pebble.vps-sim.example.com:14000/dir")),
+                ("userinfo", self.options("https://user@pebble.vps-sim.example.com/dir")),
+                ("query", self.options(self.DIRECTORY + "?x=1")),
+                ("injection", self.options(self.DIRECTORY + "\n}\nhttp://x {")),
+                ("no path", self.options("https://pebble.vps-sim.example.com:14000")),
+                ("relative", self.options(ca=relative, sha256=local.digest(self.ca))),
+                ("leaf", self.options(ca=leaf)),
+                ("private key", self.options(ca=bundle)),
+                ("two certificates", self.options(ca=two))):
+            with self.subTest(name), self.assertRaises(ValueError):
+                local.test_acme_input(options)
+
+    def test_test_ca_is_hash_bound_into_the_local_bundle_before_inventory(self):
+        test_acme = local.test_acme_input(self.options())
+        manifest = self.package("acme", test_acme)
+        files = self.bundle(self.base / "acme", manifest)
+        name = self.release.TEST_ACME_FILE
+        self.assertEqual(test_acme[0], manifest["testAcme"])
+        self.assertEqual(test_acme[0], json.loads(files["server-release.json"])["testAcme"])
+        self.assertEqual(self.ca.read_bytes(), files[name])
+        self.assertEqual({key: hashlib.sha256(value).hexdigest() for key, value in files.items()}, manifest["files"])
+        self.assertTrue(files["Caddyfile"].startswith(
+            f"{{\n\tacme_ca {self.DIRECTORY}\n\tacme_ca_root /etc/caddy/{name}\n}}\n\n".encode()))
+        self.assertTrue(files["Caddyfile"].endswith((ROOT / "packaging/server/bundle/Caddyfile").read_bytes()))
+        self.assertEqual(1, files["compose.yml"].count(f"- ./{name}:/etc/caddy/{name}:ro\n".encode()))
+        # A resumed package with different or absent test ACME inputs never replaces the reviewed assets.
+        self.assertEqual(manifest, self.package("acme", test_acme))
+        other = local.test_acme_input(self.options(self.DIRECTORY.replace("14000", "14001")))
+        for replay in (None, other):
+            with self.subTest(replay=replay), self.assertRaisesRegex(ValueError, "Existing local assets differ"):
+                self.package("acme", replay)
+
+    def installer(self, output, manifest):
+        shared = local.module("acme_installer_fixture", ROOT / "packaging/server/bundle/server_install.py")
+        recovery = self.base / "recovery"
+        recovery.mkdir(mode=0o700, exist_ok=True)
+        config = self.base / "config.json"
+        config.write_text(json.dumps({
+            "apiUrl": "https://api.console.vps-sim.example.com", "consoleUrl": "https://console.vps-sim.example.com",
+            "apiHostname": "api.console.vps-sim.example.com", "consoleHostname": "console.vps-sim.example.com",
+            "appDomain": "apps.vps-sim.example.com"}))
+        args = argparse.Namespace(tag=manifest["releaseTag"], assets_dir=self.base / output,
+                                  root=self.base / "install", config=config, recovery_dir=recovery,
+                                  public_address=["192.168.64.10"], command="install", token_output_name=None,
+                                  defer_dns=True, sha256="d" * 64)
+        with mock.patch.object(shared, "protected"):
+            subject = local._local_installer(shared, args, local._local_host(shared), "linux/arm64",
+                                             {"sourceRevision": "a" * 40}, self.base)
+        return shared, subject
+
+    def test_tampered_test_acme_bundle_fails_installed_inventory(self):
+        manifest = self.package("acme", local.test_acme_input(self.options()))
+        shared, subject = self.installer("acme", manifest)
+        with mock.patch.object(shared, "protected"):
+            subject.initialize_state()
+            subject.extract()
+            self.assertEqual(manifest["testAcme"], subject.state["testAcme"])
+            bundle = subject.root / "bundle"
+            for name in ("Caddyfile", self.release.TEST_ACME_FILE, "compose.yml"):
+                original = (bundle / name).read_bytes()
+                with self.subTest(name=name):
+                    (bundle / name).write_bytes(original.replace(b"acme", b"acmx").replace(b"MI", b"MJ", 1))
+                    with self.assertRaisesRegex(shared.InstallError, "differs from the signed release"):
+                        subject.verify_installed_bundle()
+                    (bundle / name).write_bytes(original)
+            subject.verify_installed_bundle()
+            (bundle / self.release.TEST_ACME_FILE).unlink()
+            with self.assertRaisesRegex(shared.InstallError, "incomplete"):
+                subject.verify_installed_bundle()
+
+    def test_resume_cannot_add_remove_or_switch_the_test_authority(self):
+        manifest = self.package("acme", local.test_acme_input(self.options()))
+        default = self.package("default")
+        shared, subject = self.installer("acme", manifest)
+        with mock.patch.object(shared, "protected"):
+            subject.initialize_state()
+            subject.state = None
+            subject.load_state()
+            for changed in (default | {"bundle": manifest["bundle"]},
+                            manifest | {"testAcme": manifest["testAcme"] | {"directoryCaSha256": "e" * 64}}):
+                with self.subTest(changed=changed.get("testAcme")), \
+                        self.assertRaisesRegex(shared.InstallError, "never switch certificate authority"):
+                    subject.load_state(changed)
+
+    def test_signed_installer_refuses_test_acme_manifests_and_flags(self):
+        manifest = self.package("acme", local.test_acme_input(self.options()))
+        signed = {key: value for key, value in manifest.items() if key not in ("artifactTrust", "sourceArchiveSha256")}
+        (self.base / "acme/server-manifest.json").write_text(json.dumps(signed))
+        shared, _ = self.installer("default", self.package("default"))
+        args = argparse.Namespace(**vars(_.args))
+        args.assets_dir = self.base / "acme"
+        with mock.patch.object(shared, "protected"), \
+                self.assertRaisesRegex(shared.InstallError, "limited to operator-pinned local-source"):
+            shared.Installer(args)
+        for flag in ("--test-acme-directory", "--test-acme-directory-ca", "--test-acme-directory-ca-sha256"):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as error:
+                shared.main(["install", "--tag", "server-v1.0.0", "--assets-dir", "/unused", "--config", "/unused",
+                             "--recovery-dir", "/unused", "--public-address", "203.0.113.1", flag, "x"])
+            self.assertEqual(2, error.exception.code)

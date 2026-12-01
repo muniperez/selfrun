@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,9 @@ import tarfile
 TRUST = "operator-pinned-local-source"
 MAX_ARCHIVE = 256 * 1024**2
 MAX_EXPANDED = 512 * 1024**2
+CADDY_MOUNT = "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n"
+TEST_ACME_DIRECTORY = re.compile(
+    r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._~-]+)+")
 
 
 def require(value, message):
@@ -206,7 +210,52 @@ def build_images(root, output, metadata, native, release):
     return images
 
 
-def package_native(root, output, metadata, images, archive_digest, native, release):
+def protected_input(path, message):
+    for item in (path, *path.parents):
+        info = item.lstat()
+        require(not item.is_symlink() and info.st_uid == 0 and not info.st_mode & 0o022, message)
+
+
+def test_acme_input(args):
+    """Explicit simulator-only ACME directory; absent options keep Caddy's default public issuers."""
+    values = (args.test_acme_directory, args.test_acme_directory_ca, args.test_acme_directory_ca_sha256)
+    if all(value is None for value in values):
+        return None
+    require(None not in values, "Supply the test ACME directory, its directory CA file and that file's SHA256 together.")
+    directory, path, expected = values
+    require(TEST_ACME_DIRECTORY.fullmatch(directory), "Use a canonical HTTPS test ACME directory URL.")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected), "Pin the test ACME directory CA with a SHA256.")
+    require(path.is_absolute() and path == path.resolve() and path.is_file()
+            and 0 < path.stat().st_size <= 64 * 1024, "Use a canonical test ACME directory CA file.")
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == expected, "Test ACME directory CA differs from the explicit SHA256.")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        context.load_verify_locations(cadata=data.decode("ascii"))
+    except (ssl.SSLError, UnicodeDecodeError, ValueError) as error:
+        raise ValueError("Test ACME directory CA must be one PEM CA certificate.") from error
+    require(data.count(b"-----BEGIN ") == 1 and data.count(b"-----BEGIN CERTIFICATE-----") == 1
+            and len(context.get_ca_certs()) == 1, "Test ACME directory CA must be one PEM CA certificate.")
+    return {"directory": directory, "directoryCaSha256": expected}, data
+
+
+def apply_test_acme(files, value, test_acme, release):
+    # Added before the inventory is hashed, so the installer verifies these exact bytes.
+    identity, data = test_acme
+    name = release.TEST_ACME_FILE
+    compose = files["compose.yml"].decode()
+    require(name not in files and compose.count(CADDY_MOUNT) == 1
+            and not re.match(rb"\s*\{\s*\n", files["Caddyfile"]),
+            "Packaged Caddy configuration changed; review the test ACME overlay.")
+    files["compose.yml"] = compose.replace(
+        CADDY_MOUNT, CADDY_MOUNT + f"      - ./{name}:/etc/caddy/{name}:ro\n").encode()
+    files["Caddyfile"] = (f"{{\n\tacme_ca {identity['directory']}\n\tacme_ca_root /etc/caddy/{name}\n}}\n\n"
+                          .encode() + files["Caddyfile"])
+    files[name] = data
+    value["testAcme"] = identity
+
+
+def package_native(root, output, metadata, images, archive_digest, native, release, test_acme=None):
     value = read_json(root / "packaging/server/release.json")
     value.update(serverVersion=metadata["serverVersion"], releaseTag="server-v" + metadata["serverVersion"],
                  sourceRevision=metadata["sourceRevision"], cliCompatibility=metadata["cliCompatibility"],
@@ -219,6 +268,8 @@ def package_native(root, output, metadata, images, archive_digest, native, relea
     for key, reference in release.image_environment(value).items():
         compose = re.sub(r"\$\{" + key + r"(?::\?[^}]*)?\}", lambda _: reference, compose)
     files["compose.yml"] = compose.encode()
+    if test_acme is not None:
+        apply_test_acme(files, value, test_acme, release)
     files["images.env"] = release.environment_bytes(value)
     files["server-release.json"] = encoded(value)
     name = f"selfrun-server-{value['serverVersion']}.tar.gz"
@@ -254,6 +305,7 @@ def refresh_partial(installer, manifest, expected_previous, shared):
                   "configurationSchemaVersion", "identitySchemaVersion"):
         require(state[field] == manifest[field], "Partial refresh cannot change release/dependencies/schema contracts.")
     require(state["sourceRevision"] != manifest["sourceRevision"], "Source refresh requires a new reviewed source.")
+    require(state.get("testAcme") == manifest.get("testAcme"), "Partial refresh cannot change the test ACME authority.")
     for name in ("maintenance.json", "maintenance.json.pending", "local-source-refresh.pending"):
         require(not (installer.root / name).exists() and not (installer.root / name).is_symlink(),
                 "Maintenance/interrupted refresh requires reconciliation.")
@@ -342,10 +394,10 @@ def _local_installer(shared, args, host, native, metadata, output):
 def install(args):
     require(os.geteuid() == 0, "Dedicated-host installation requires root.")
     require(args.archive.is_absolute() and args.archive == args.archive.resolve(), "Use a canonical source archive.")
-    for path in (args.archive, *args.archive.parents):
-        info = path.lstat()
-        require(not path.is_symlink() and info.st_uid == 0 and not info.st_mode & 0o022,
-                "Source inputs must have protected root-owned ancestors.")
+    protected_input(args.archive, "Source inputs must have protected root-owned ancestors.")
+    test_acme = test_acme_input(args)
+    if test_acme is not None:
+        protected_input(args.test_acme_directory_ca, "Test ACME inputs must have protected root-owned ancestors.")
     source = args.archive.parent / "source"
     metadata = extract_source(args.archive, args.sha256, source)
     require(args.tag == "server-v" + metadata["serverVersion"], "Selected version differs from local source.")
@@ -394,7 +446,7 @@ def install(args):
         require(not any(anonymous.iterdir()), "Anonymous Docker configuration must remain empty.")
         build_swap(operation_root, shared)
         images = build_images(source, output, metadata, native, release)
-        manifest = package_native(source, local_assets, metadata, images, args.sha256, native, release)
+        manifest = package_native(source, local_assets, metadata, images, args.sha256, native, release, test_acme)
         if args.previous_source_sha256 is not None:
             previous_installer.args.assets_dir = local_assets
             refresh_partial(previous_installer, manifest, args.previous_source_sha256, shared)
@@ -549,6 +601,10 @@ def main():
     deploy.add_argument("--recovery-dir", type=Path, required=True)
     deploy.add_argument("--public-address", action="append", required=True)
     deploy.add_argument("--previous-source-sha256")
+    # Test-only: a disposable simulator's private ACME directory, never a signed-release option.
+    deploy.add_argument("--test-acme-directory")
+    deploy.add_argument("--test-acme-directory-ca", type=Path)
+    deploy.add_argument("--test-acme-directory-ca-sha256")
     maintenance = commands.add_parser("maintenance", description="Coordinated maintenance of a local-source installation.")
     maintenance.add_argument("maintenance_operation", choices=LOCAL_MAINTENANCE)
     maintenance.add_argument("--source-archive", type=Path, required=True)

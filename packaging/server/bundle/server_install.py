@@ -528,6 +528,9 @@ class Installer:
         self.cloudflare_token = cloudflare_token(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.manifest = read_json(args.assets_dir / "server-manifest.json")
         require(self.manifest["releaseTag"] == args.tag, "Selected release differs from manifest.")
+        require("testAcme" not in self.manifest
+                or self.manifest.get("artifactTrust") == "operator-pinned-local-source",
+                "Test-only ACME configuration is limited to operator-pinned local-source bundles.")
         require(not self.smtp_courier or set(EMAIL_RECOVERY_FILES) <= self.manifest["files"].keys(),
                 "Selected signed release does not support packaged email recovery.")
         require(self.cloudflare_token is None or CLOUDFLARE_FILE in self.manifest["files"],
@@ -555,6 +558,8 @@ class Installer:
             require(state["bundleSha256"] == manifest["bundle"]["sha256"], "Persisted archive identity mismatch.")
             require(all(state.get(key) == manifest.get(key) for key in ("artifactTrust", "sourceArchiveSha256")),
                     "Persisted artifact authority mismatch.")
+            require(state.get("testAcme") == manifest.get("testAcme"),
+                    "Persisted test-only ACME identity differs; never switch certificate authority on resume.")
             self.installed = manifest
             require(type(state["credentialsComplete"]) is bool
                     and state["phase"] in ("initializing", "prepared", "initialized", "awaiting_dns_tls", "awaiting_operator", "ready"),
@@ -658,6 +663,8 @@ class Installer:
         if self.manifest.get("artifactTrust") == "operator-pinned-local-source":
             self.state.update(artifactTrust=self.manifest["artifactTrust"],
                               sourceArchiveSha256=self.manifest["sourceArchiveSha256"])
+            if "testAcme" in self.manifest:
+                self.state["testAcme"] = self.manifest["testAcme"]
         atomic_json(self.state_path, self.state)
         sync_directory(self.root.parent)
 
