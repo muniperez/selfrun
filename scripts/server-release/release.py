@@ -191,6 +191,8 @@ def payload_files(payload):
     require(REQUIRED_PAYLOAD <= files.keys(), f"Missing bundle assets: {sorted(REQUIRED_PAYLOAD - files.keys())}")
     require(not {"images.env", "server-release.json"} & files.keys(), "Generated release files must not be supplied by the payload.")
     require(TEST_ACME_FILE not in files, "Signed release payloads cannot carry a test-only ACME authority.")
+    require(not any(b"Hetzner__" in data for name, data in files.items() if name.endswith(".yml")),
+            "Signed release payloads cannot route provider APIs; the Hetzner emulator overlay is local-source only.")
     for name in REQUIRED_PAYLOAD:
         require(files[name].strip(), f"Empty bundle asset: {name}")
     return files

@@ -254,6 +254,31 @@ worker-provisioned servers have no equivalent option yet. Use
 [`tools/vps-sim/dns-acme`](../tools/vps-sim/dns-acme/README.md) for the test DNS
 and Pebble fixture.
 
+### Simulator-only Hetzner emulator routing
+
+For the same disposable simulator target only, `local_source.py install
+--test-hetzner-api http://PRIVATE-IPV4:PORT/v1/` routes the packaged API and
+worker to the [fake Hetzner emulator](../tools/vps-sim/README.md). The address
+must be a canonical RFC 1918 IPv4 literal with an explicit port and exactly
+`/v1/`. Loopback, link-local, public and hostname endpoints are refused.
+Loopback inside a container is the container itself. Container-to-host access
+uses the guest's Docker bridge to a guest or Lima host-side address, which the
+harness must prove separately from the CLI's loopback forward. Before the local
+bundle inventory is hashed, the installer adds `Hetzner__BaseUrl` and
+`Hetzner__SimulatorOnly` to the API and worker shared environment, and records
+`testHetzner` in the manifest and installation state. Resume or refresh with a
+different or absent endpoint fails, and tampered bundles fail verification.
+Signed releases refuse the field, the flag and any packaged `Hetzner__`
+environment. Signed maintenance upgrades refuse a `testHetzner` installation.
+
+The emulator is plain HTTP. This trust boundary covers only the synthetic
+`vps-sim-test-only` credential on a private disposable network. With
+`SimulatorOnly`, the Hetzner client refuses any other credential before
+sending a request. It does not relax TLS verification for other endpoints.
+Without this option, ambient `Hetzner__*` variables do not reach the services
+because the installer filters the Compose environment. `selfrun seed` does not
+pass this option.
+
 ## Protected configuration and user-owned key
 
 Create a caller-owned `seedId` **once** with `selfrun seed new-id`

@@ -66,6 +66,10 @@ provider or prove that a real provider implements the simulated behavior.
   and ACME settings must not be accepted by ordinary signed release paths.
   Preserve TLS verification and SSH host-key enrollment; never replace them
   with verification bypasses.
+- The packaged API and worker reach the emulator only through the explicit
+  local-source `--test-hetzner-api` option. It accepts plain HTTP solely to a
+  hash-bound private IPv4 endpoint with the synthetic credential. See
+  [simulator-only Hetzner emulator routing](../stateless-seed.md#simulator-only-hetzner-emulator-routing).
 - A local CA is trusted only by disposable test clients and VMs, not the
   host's global trust store. Test DNS must not change host-wide DNS settings
   or public records.

@@ -529,3 +529,114 @@ class TestAcmeTests(unittest.TestCase):
                 shared.main(["install", "--tag", "server-v1.0.0", "--assets-dir", "/unused", "--config", "/unused",
                              "--recovery-dir", "/unused", "--public-address", "203.0.113.1", flag, "x"])
             self.assertEqual(2, error.exception.code)
+
+
+class TestHetznerTests(unittest.TestCase):
+    ENDPOINT = "http://192.168.5.2:18480/v1/"
+
+    def setUp(self):
+        artifacts = ROOT / ".local/artifacts/local-source-tests"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=artifacts)
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.release = local.module("hetzner_release_fixture", ROOT / "scripts/server-release/release.py")
+
+    @staticmethod
+    def options(endpoint=ENDPOINT):
+        return argparse.Namespace(test_hetzner_api=endpoint)
+
+    def package(self, output, test_hetzner=None):
+        return TestAcmeTests.package(self, output) if test_hetzner is None else local.package_native(
+            ROOT, self.base / output,
+            {"serverVersion": "0.0.1-local.1", "sourceRevision": "a" * 40,
+             "cliCompatibility": {"protocolVersion": 1, "minimumVersion": None,
+                                  "maximumExclusiveVersion": None, "sourceRevisions": ["a" * 40]}},
+            {name: "sha256:" + str(index) * 64 for index, name in enumerate(("api", "dashboard", "worker"), 1)},
+            "d" * 64, "linux/arm64", self.release, None, test_hetzner)
+
+    installer = TestAcmeTests.installer
+
+    def test_absent_option_and_ambient_environment_never_route_providers(self):
+        with mock.patch.dict(os.environ, {"Hetzner__BaseUrl": self.ENDPOINT, "SELFRUN_VPS_SIM_HETZNER_API":
+                                          "http://127.0.0.1:18480/v1/", "Hetzner__SimulatorOnly": "true"}):
+            self.assertIsNone(local.test_hetzner_input(self.options(None)))
+            manifest = self.package("default")
+        files = TestAcmeTests.bundle(self.base / "default", manifest)
+        self.assertNotIn("testHetzner", manifest)
+        self.assertNotIn(b"Hetzner", files["compose.yml"])
+
+    def test_endpoint_must_be_canonical_private_plain_http_v1(self):
+        self.assertEqual({"baseUrl": "http://10.0.2.2:1/v1/"}, local.test_hetzner_input(self.options("http://10.0.2.2:1/v1/")))
+        for endpoint in ("", "https://192.168.5.2:18480/v1/", "http://192.168.5.2/v1/", "http://192.168.5.2:18480/v1",
+                         "http://192.168.5.2:18480/v2/", "http://192.168.5.2:0/v1/", "http://192.168.5.2:65536/v1/",
+                         "http://127.0.0.1:18480/v1/", "http://169.254.169.254:80/v1/", "http://0.0.0.0:80/v1/",
+                         "http://8.8.8.8:80/v1/", "http://198.18.0.1:80/v1/", "http://192.168.005.2:80/v1/",
+                         "http://api.hetzner.cloud:80/v1/", "http://user@192.168.5.2:80/v1/",
+                         "http://192.168.5.2:80/v1/?x=1", "http://192.168.5.2:80/v1/\n  Extra: x", "HTTP://10.0.0.1:80/v1/"):
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                local.test_hetzner_input(self.options(endpoint))
+
+    def test_endpoint_is_hash_bound_into_api_and_worker_environment(self):
+        identity = local.test_hetzner_input(self.options())
+        manifest = self.package("sim", identity)
+        files = TestAcmeTests.bundle(self.base / "sim", manifest)
+        self.assertEqual(identity, manifest["testHetzner"])
+        self.assertEqual(identity, json.loads(files["server-release.json"])["testHetzner"])
+        self.assertEqual({key: hashlib.sha256(value).hexdigest() for key, value in files.items()}, manifest["files"])
+        compose = files["compose.yml"].decode()
+        self.assertEqual(1, compose.count(f"  Hetzner__BaseUrl: {self.ENDPOINT}\n"))
+        self.assertEqual(1, compose.count('  Hetzner__SimulatorOnly: "true"\n'))
+        self.assertEqual(manifest, self.package("sim", identity))
+        for replay in (None, local.test_hetzner_input(self.options("http://192.168.5.2:18481/v1/"))):
+            with self.subTest(replay=replay), self.assertRaisesRegex(ValueError, "Existing local assets differ"):
+                self.package("sim", replay)
+        rendered = subprocess.run(["python3", "-c", "import sys,json,yaml;print(json.dumps(yaml.safe_load(sys.stdin)))"],
+                                  input=compose, capture_output=True, text=True)
+        if rendered.returncode != 0:
+            self.skipTest("PyYAML is unavailable to render service environments.")
+        services = json.loads(rendered.stdout)["services"]
+        for name in ("api", "worker"):
+            self.assertEqual(self.ENDPOINT, services[name]["environment"]["Hetzner__BaseUrl"])
+            self.assertEqual("true", services[name]["environment"]["Hetzner__SimulatorOnly"])
+        for name in ("api-migrate", "api-bootstrap", "dashboard", "caddy"):
+            self.assertNotIn("Hetzner__BaseUrl", json.dumps(services[name]))
+
+    def test_tampered_bundle_and_changed_resume_fail(self):
+        manifest = self.package("sim", local.test_hetzner_input(self.options()))
+        shared, subject = self.installer("sim", manifest)
+        with mock.patch.object(shared, "protected"):
+            subject.initialize_state()
+            subject.extract()
+            self.assertEqual(manifest["testHetzner"], subject.state["testHetzner"])
+            compose = subject.root / "bundle/compose.yml"
+            original = compose.read_bytes()
+            compose.write_bytes(original.replace(b"192.168.5.2", b"192.168.5.3"))
+            with self.assertRaisesRegex(shared.InstallError, "differs from the signed release"):
+                subject.verify_installed_bundle()
+            compose.write_bytes(original)
+            subject.verify_installed_bundle()
+            subject.state = None
+            subject.load_state()
+            default = self.package("default")
+            for changed in (default | {"bundle": manifest["bundle"]},
+                            manifest | {"testHetzner": {"baseUrl": "http://192.168.5.2:18481/v1/"}}):
+                with self.subTest(changed=changed.get("testHetzner")), \
+                        self.assertRaisesRegex(shared.InstallError, "never switch provider endpoint"):
+                    subject.load_state(changed)
+
+    def test_signed_installer_refuses_manifest_field_and_flag(self):
+        manifest = self.package("sim", local.test_hetzner_input(self.options()))
+        signed = {key: value for key, value in manifest.items() if key not in ("artifactTrust", "sourceArchiveSha256")}
+        (self.base / "sim/server-manifest.json").write_text(json.dumps(signed))
+        shared, default = self.installer("default", self.package("default"))
+        args = argparse.Namespace(**vars(default.args))
+        args.assets_dir = self.base / "sim"
+        with mock.patch.object(shared, "protected"), \
+                self.assertRaisesRegex(shared.InstallError, "Hetzner emulator routing is limited to operator-pinned"):
+            shared.Installer(args)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            shared.main(["install", "--tag", "server-v1.0.0", "--assets-dir", "/unused", "--config", "/unused",
+                         "--recovery-dir", "/unused", "--public-address", "203.0.113.1",
+                         "--test-hetzner-api", self.ENDPOINT])
+        self.assertEqual(2, error.exception.code)

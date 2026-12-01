@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,10 @@ MAX_EXPANDED = 512 * 1024**2
 CADDY_MOUNT = "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n"
 TEST_ACME_DIRECTORY = re.compile(
     r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._~-]+)+")
+SHARED_ENVIRONMENT = "x-shared-environment: &shared-environment\n"
+TEST_HETZNER_API = re.compile(r"http://(?P<host>[0-9.]+):(?P<port>[1-9][0-9]{0,4})/v1/")
+# Private bridge/guest addresses only; loopback is the container itself and link-local includes metadata services.
+TEST_HETZNER_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 def require(value, message):
@@ -255,7 +260,36 @@ def apply_test_acme(files, value, test_acme, release):
     value["testAcme"] = identity
 
 
-def package_native(root, output, metadata, images, archive_digest, native, release, test_acme=None):
+def test_hetzner_input(args):
+    """Explicit simulator-only Hetzner emulator endpoint; absent keeps the public Hetzner API."""
+    endpoint = args.test_hetzner_api
+    if endpoint is None:
+        return None
+    match = TEST_HETZNER_API.fullmatch(endpoint)
+    require(match, "Use http://PRIVATE-IPV4:PORT/v1/ for the test Hetzner emulator.")
+    try:
+        address = ipaddress.IPv4Address(match["host"])
+    except ValueError as error:
+        raise ValueError("Use http://PRIVATE-IPV4:PORT/v1/ for the test Hetzner emulator.") from error
+    require(str(address) == match["host"] and any(address in network for network in TEST_HETZNER_NETWORKS)
+            and int(match["port"]) <= 65535,
+            "The test Hetzner emulator must be on a canonical RFC 1918 address with an explicit port.")
+    return {"baseUrl": endpoint}
+
+
+def apply_test_hetzner(files, value, identity):
+    # Added before the inventory is hashed; the API and worker share this environment anchor.
+    compose = files["compose.yml"].decode()
+    require(compose.count(SHARED_ENVIRONMENT) == 1 and "Hetzner__" not in compose,
+            "Packaged service environment changed; review the test Hetzner overlay.")
+    files["compose.yml"] = compose.replace(SHARED_ENVIRONMENT, SHARED_ENVIRONMENT
+                                           + f"  Hetzner__BaseUrl: {identity['baseUrl']}\n"
+                                           + '  Hetzner__SimulatorOnly: "true"\n').encode()
+    value["testHetzner"] = identity
+
+
+def package_native(root, output, metadata, images, archive_digest, native, release, test_acme=None,
+                   test_hetzner=None):
     value = read_json(root / "packaging/server/release.json")
     value.update(serverVersion=metadata["serverVersion"], releaseTag="server-v" + metadata["serverVersion"],
                  sourceRevision=metadata["sourceRevision"], cliCompatibility=metadata["cliCompatibility"],
@@ -270,6 +304,8 @@ def package_native(root, output, metadata, images, archive_digest, native, relea
     files["compose.yml"] = compose.encode()
     if test_acme is not None:
         apply_test_acme(files, value, test_acme, release)
+    if test_hetzner is not None:
+        apply_test_hetzner(files, value, test_hetzner)
     files["images.env"] = release.environment_bytes(value)
     files["server-release.json"] = encoded(value)
     name = f"selfrun-server-{value['serverVersion']}.tar.gz"
@@ -306,6 +342,8 @@ def refresh_partial(installer, manifest, expected_previous, shared):
         require(state[field] == manifest[field], "Partial refresh cannot change release/dependencies/schema contracts.")
     require(state["sourceRevision"] != manifest["sourceRevision"], "Source refresh requires a new reviewed source.")
     require(state.get("testAcme") == manifest.get("testAcme"), "Partial refresh cannot change the test ACME authority.")
+    require(state.get("testHetzner") == manifest.get("testHetzner"),
+            "Partial refresh cannot change the test Hetzner emulator.")
     for name in ("maintenance.json", "maintenance.json.pending", "local-source-refresh.pending"):
         require(not (installer.root / name).exists() and not (installer.root / name).is_symlink(),
                 "Maintenance/interrupted refresh requires reconciliation.")
@@ -398,6 +436,7 @@ def install(args):
     test_acme = test_acme_input(args)
     if test_acme is not None:
         protected_input(args.test_acme_directory_ca, "Test ACME inputs must have protected root-owned ancestors.")
+    test_hetzner = test_hetzner_input(args)
     source = args.archive.parent / "source"
     metadata = extract_source(args.archive, args.sha256, source)
     require(args.tag == "server-v" + metadata["serverVersion"], "Selected version differs from local source.")
@@ -446,7 +485,8 @@ def install(args):
         require(not any(anonymous.iterdir()), "Anonymous Docker configuration must remain empty.")
         build_swap(operation_root, shared)
         images = build_images(source, output, metadata, native, release)
-        manifest = package_native(source, local_assets, metadata, images, args.sha256, native, release, test_acme)
+        manifest = package_native(source, local_assets, metadata, images, args.sha256, native, release, test_acme,
+                                  test_hetzner)
         if args.previous_source_sha256 is not None:
             previous_installer.args.assets_dir = local_assets
             refresh_partial(previous_installer, manifest, args.previous_source_sha256, shared)
@@ -605,6 +645,8 @@ def main():
     deploy.add_argument("--test-acme-directory")
     deploy.add_argument("--test-acme-directory-ca", type=Path)
     deploy.add_argument("--test-acme-directory-ca-sha256")
+    # Test-only: route the API and worker to a disposable simulator's plain-HTTP Hetzner emulator.
+    deploy.add_argument("--test-hetzner-api")
     maintenance = commands.add_parser("maintenance", description="Coordinated maintenance of a local-source installation.")
     maintenance.add_argument("maintenance_operation", choices=LOCAL_MAINTENANCE)
     maintenance.add_argument("--source-archive", type=Path, required=True)
