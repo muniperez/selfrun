@@ -247,7 +247,7 @@ create or continue your **own** first control-plane VPS. It needs no fork,
 existing Selfrun instance, persistent runner, Docker image or external state
 service. Progress lives with the provider and on the VPS; every run starts
 from your Environment settings/secrets and the live provider/host state.
-Start at the [website connection generator](https://selfrun.dev/seed.html),
+Start at the [website connection generator](https://muniperez.github.io/selfrun/seed.html),
 then follow the steps below in **your own repository**.
 
 This is source functionality, not a release or live-provider qualification.
