@@ -266,6 +266,8 @@ elif a[0] == "exec":
                 self.assertNotIn("worker=", run.stdout.decode())
                 if code != 7:
                     self.assertEqual(bundle.read_bytes(), b"PUBLIC-A\nPUBLIC-B\n")
+                    # A fresh hash mismatch removes only what it created.
+                    self.assertFalse(Path(self.root, "container", seed_deploy.WORKER_TRUST_DIR.lstrip("/")).exists())
                     self.assertNotIn("restart", log.read_text())
 
     def test_worker_trust_script_refuses_missing_or_tampered_bundle(self):

@@ -521,7 +521,7 @@ if [ "$mode" = install ]; then
   umask 022
   mkdir "$dir"
   cat > "$root.new"
-  if [ "$(digest < "$root.new")" != "$sha" ]; then rm -rf "$dir"; fail "issuing root hash mismatch in worker" 21; fi
+  if [ "$(digest < "$root.new")" != "$sha" ]; then rm -f "$root.new"; rmdir "$dir"; fail "issuing root hash mismatch in worker" 21; fi
   mv "$root.new" "$root"
   cp -p "$bundle" "$orig"
   expected > "$bundle.new"
