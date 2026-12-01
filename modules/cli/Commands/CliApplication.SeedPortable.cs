@@ -258,9 +258,12 @@ public sealed partial class CliApplication
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
         {
-            if (guided is not null && ex is CliCommandException
-                && (string.IsNullOrEmpty(credential ?? guided.Credential)
-                    || !ex.Message.Contains((credential ?? guided.Credential)!, StringComparison.Ordinal)))
+            var suppliedCredential = credential ?? guided?.Credential;
+            if (ex is CliCommandException && (guided is not null || SeedProvider.IsSimulatorConfigurationError(ex))
+                && (string.IsNullOrEmpty(suppliedCredential)
+                    || !ex.Message.Contains(suppliedCredential, StringComparison.Ordinal))
+                && (string.IsNullOrEmpty(embeddedCredential)
+                    || !ex.Message.Contains(embeddedCredential, StringComparison.Ordinal)))
                 _console.WriteError(ex.Message);
             if (report is not null)
             {

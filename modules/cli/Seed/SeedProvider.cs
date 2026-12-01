@@ -14,13 +14,16 @@ internal sealed partial class SeedProvider : ISeedProvider
     private readonly string credential;
     private readonly HttpClient http;
     private readonly Uri origin;
+    internal bool IsSimulator { get; }
     private string Servers => provider switch { "hetzner" => "servers", "digitalocean" => "droplets", _ => "instances" };
     private string Keys => provider switch { "hetzner" => "ssh_keys", "digitalocean" => "account/keys", _ => "ssh-keys" };
     private string ServerObject => provider switch { "hetzner" => "server", "digitalocean" => "droplet", _ => "instance" };
     private string KeyArray => "ssh_keys";
     private string KeyObject => "ssh_key";
     private static string Name(string operation) => "mc-seed-" + operation;
-    public string CredentialScope(string operation) => SeedGuard.Scope(credential, operation);
+    public string CredentialScope(string operation) => IsSimulator
+        ? SeedGuard.Hash("selfrun-vps-sim-scope:" + operation + ":" + origin.AbsoluteUri + ":" + credential)
+        : SeedGuard.Scope(credential, operation);
 
     private string AccountIdentity(JsonElement account) => provider switch
     {
@@ -62,21 +65,25 @@ internal sealed partial class SeedProvider : ISeedProvider
     {
         this.provider = provider;
         this.credential = credential;
-        origin = new(provider switch
-        {
-            "hetzner" => "https://api.hetzner.cloud/v1/",
-            "digitalocean" => "https://api.digitalocean.com/v2/",
-            "vultr" => "https://api.vultr.com/v2/",
-            _ => throw new ArgumentException("Unsupported seed provider.")
-        });
-        http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, ActivityHeadersPropagator = null })
+        origin = ResolveOrigin(provider, credential, out var simulator);
+        IsSimulator = simulator;
+        http = new HttpClient(handler ?? new SocketsHttpHandler
+            { AllowAutoRedirect = false, UseCookies = false, ActivityHeadersPropagator = null, UseProxy = !simulator })
         { Timeout = TimeSpan.FromSeconds(60), MaxResponseContentBufferSize = 8 * 1024 * 1024 };
     }
 
-    private async Task<JsonElement> SendAsync(HttpMethod method, string path, object? body, CancellationToken ct, bool missingOkay = false)
+    internal async Task<JsonElement> SendAsync(HttpMethod method, string path, object? body, CancellationToken ct, bool missingOkay = false)
     {
-        var uri = new Uri(origin, path);
-        SeedGuard.Require(uri.Scheme == "https" && uri.Host == origin.Host && uri.AbsolutePath.StartsWith(origin.AbsolutePath, StringComparison.Ordinal),
+        SeedGuard.Require(Uri.TryCreate(origin, path, out var uri)
+            && uri.Scheme == origin.Scheme
+            && string.Equals(uri.Host, origin.Host, StringComparison.OrdinalIgnoreCase)
+            && uri.Port == origin.Port
+            && string.Equals(uri.GetLeftPart(UriPartial.Authority), origin.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
+            && uri.Fragment.Length == 0
+            && uri.AbsolutePath.StartsWith(origin.AbsolutePath, StringComparison.Ordinal)
+            && !uri.AbsolutePath.Contains("%2f", StringComparison.OrdinalIgnoreCase)
+            && !uri.AbsolutePath.Contains("%5c", StringComparison.OrdinalIgnoreCase)
+            && !uri.AbsolutePath.Contains("%25", StringComparison.OrdinalIgnoreCase),
             "Provider pagination left the authenticated API origin.");
         using var request = new HttpRequestMessage(method, uri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
@@ -134,7 +141,7 @@ internal sealed partial class SeedProvider : ISeedProvider
             "Select at least 2 CPUs, 2 GiB RAM and 20 GiB disk; these are refusal guards, not qualified capacity.");
         SeedGuard.Require(quote.Costs.Length > 0 && quote.Costs.All(x => x.Monthly > 0 && x.Currency.Length == 3 && (x.Hourly is null || x.Hourly > 0)),
             "Authoritative recurring pricing is missing or invalid; creation blocked.");
-        return quote with { CredentialScope = SeedGuard.Scope(credential, operation), RetrievedAt = DateTimeOffset.UtcNow };
+        return quote with { CredentialScope = CredentialScope(operation), RetrievedAt = DateTimeOffset.UtcNow };
     }
 
     public async Task<string?> FindKeyAsync(string operation, string publicKey, CancellationToken ct)
