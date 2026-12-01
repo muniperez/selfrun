@@ -9,6 +9,10 @@ API routes and identity aliases. Clients and server must be updated together.
 - `/api/apps/{applicationId}/environments` lists/creates its environments.
 - `/api/apps/{applicationId}/environments/{environmentId}` reads/updates/deletes
   one environment, with ownership and lifecycle checks.
+- `GET /api/apps/{applicationId}/environment-power-summary` returns
+  `{ environmentId, state }` entries for the app's visible environments. It
+  requires `apps:read` for API keys and does not check sleep readiness or DNS.
+  An environment with no saved sleep settings has state `awake`.
 - The environment response includes its sleep policy and power state. The same
   route accepts revision-checked `sleep.policy` updates; manual operations use
   `POST /api/apps/{applicationId}/environments/{environmentId}/sleep` and

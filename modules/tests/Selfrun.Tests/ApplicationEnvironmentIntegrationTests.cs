@@ -1,5 +1,6 @@
 extern alias WorkerAssembly;
 
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -10,6 +11,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -28,12 +30,13 @@ namespace Selfrun.Tests;
 public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
 {
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
+    private readonly PowerSummaryCommands _powerSummaryCommands = new();
     private ApiFactory? _factory;
 
     public async Task InitializeAsync()
     {
         await _connection.OpenAsync();
-        _factory = new ApiFactory(_connection);
+        _factory = new ApiFactory(_connection, _powerSummaryCommands);
         _factory.CreateClient().Dispose();
 
         await using var scope = _factory.Services.CreateAsyncScope();
@@ -64,6 +67,66 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
         var response = await client.GetAsync($"/api/apps?organizationId={org.OrganizationId}");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Empty((await response.Content.ReadFromJsonAsync<ApplicationResponse[]>())!);
+    }
+
+    [Fact]
+    public async Task EnvironmentPowerSummary_ReadsTwentyVisibleEnvironmentsInOneQuery()
+    {
+        var org = await SeedOrgWithCatalogAsync("org_power", DateTimeOffset.UtcNow);
+        var other = await SeedOrgWithCatalogAsync("org_other_power", DateTimeOffset.UtcNow);
+        using var client = CreateAuthorizedClient(org.ApiKeyToken);
+        using var otherClient = CreateAuthorizedClient(other.ApiKeyToken);
+        const string url = "/api/apps/power/environment-power-summary";
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.Applications.AddRange(Application("power"), Application("empty"), Application("sibling"),
+                Application("other", other.OrganizationId));
+            db.Apps.AddRange(Enumerable.Range(0, 20).Select(i => Environment($"env-{i}", "power", org.OrganizationId,
+                i == 1 ? EnvironmentKinds.Preview : EnvironmentKinds.Persistent)));
+            db.Apps.AddRange(Environment("internal", "power", org.OrganizationId, EnvironmentKinds.Internal),
+                Environment("unrelated", "sibling", org.OrganizationId),
+                Environment("foreign", "other", other.OrganizationId));
+            db.EnvironmentSleepSettings.AddRange(
+                new EnvironmentSleepSettings { EnvironmentId = "env-0", PowerState = EnvironmentPowerStates.Asleep },
+                new EnvironmentSleepSettings { EnvironmentId = "env-1", PowerState = EnvironmentPowerStates.Waking },
+                new EnvironmentSleepSettings { EnvironmentId = "foreign", PowerState = EnvironmentPowerStates.Asleep });
+            await db.SaveChangesAsync();
+        }
+
+        _powerSummaryCommands.Sql.Clear();
+        using var response = await client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var reads = _powerSummaryCommands.Sql.Where(sql => sql.Contains("FROM \"apps\"", StringComparison.Ordinal));
+        Assert.Contains("LEFT JOIN \"environment_sleep_settings\"", Assert.Single(reads));
+        Assert.DoesNotContain(_powerSummaryCommands.Sql, sql => new[] { "domains", "deployments", "environment_power_operations",
+            "environment_retained_addresses", "environment_snapshots" }.Any(table => sql.Contains($"\"{table}\"", StringComparison.Ordinal)));
+
+        using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var rows = payload.RootElement.EnumerateArray().ToArray();
+        Assert.All(rows, row => Assert.Equal(2, row.EnumerateObject().Count()));
+        var states = rows.ToDictionary(row => row.GetProperty("environmentId").GetString()!, row => row.GetProperty("state").GetString());
+        Assert.Equal(20, states.Count);
+        for (var i = 0; i < 20; i++)
+            Assert.Equal(i switch { 0 => "asleep", 1 => "waking", _ => "awake" }, states[$"env-{i}"]);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await otherClient.GetAsync(url)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/api/apps/missing/environment-power-summary")).StatusCode);
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>("/api/apps/empty/environment-power-summary"))!);
+
+        _powerSummaryCommands.FailSummaryRead = true;
+        using var failed = await client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+
+        SelfrunApplication Application(string id, string? orgId = null) => new()
+        {
+            Id = id, OrganizationId = orgId ?? org.OrganizationId, Name = id, Slug = id, NormalizedSlug = id
+        };
+        static SelfrunApp Environment(string id, string appId, string orgId, string kind = EnvironmentKinds.Persistent) => new()
+        {
+            Id = id, ApplicationId = appId, OrganizationId = orgId, Name = id, Slug = id,
+            EnvironmentName = id, NormalizedEnvironmentName = id, EnvironmentKind = kind
+        };
     }
 
     [Fact]
@@ -664,7 +727,22 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
         public Task WaitForPropagationAsync(string hostname, string ipAddress, TimeSpan timeout, CancellationToken cancellationToken = default) => throw new NotImplementedException();
     }
 
-    private sealed class ApiFactory(SqliteConnection connection) : WebApplicationFactory<Program>
+    private sealed class PowerSummaryCommands : DbCommandInterceptor
+    {
+        public List<string> Sql { get; } = [];
+        public bool FailSummaryRead { get; set; }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Sql.Add(command.CommandText);
+            if (FailSummaryRead && command.CommandText.Contains("LEFT JOIN \"environment_sleep_settings\"", StringComparison.Ordinal))
+                throw new InvalidOperationException("Synthetic power summary read failure.");
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private sealed class ApiFactory(SqliteConnection connection, PowerSummaryCommands powerSummaryCommands) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -686,6 +764,7 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
             builder.ConfigureTestServices(services =>
             {
                 services.UseSharedSqliteConnection(connection);
+                services.ConfigureDbContext<SelfrunDbContext>(options => options.AddInterceptors(powerSummaryCommands));
                 services.RemoveAll<ISecretStore>();
                 services.AddSingleton<ISecretStore, FixtureSecretStore>();
             });

@@ -5,7 +5,7 @@ import { Link } from "react-router-dom";
 import type { ApplicationEnvironment, Application } from "@/models/application";
 import { appSettingsPath } from "./AppsModule";
 import { formatAge } from "./AppsModule";
-import { getEnvironment } from "@/api/applicationsApi";
+import { getEnvironmentPowerSummary, type EnvironmentPowerSummary } from "@/api/applicationsApi";
 import type { EnvironmentSleep } from "@/models/application";
 
 type Props = {
@@ -23,7 +23,12 @@ type Props = {
 const PERSISTENT_LABEL = "Persistent environments";
 const PREVIEW_LABEL = "Previews";
 
-export function EnvironmentScopeHeader({
+export function EnvironmentScopeHeader(props: Props) {
+  const { organizationId, id } = props.application;
+  return <ScopedHeader key={JSON.stringify([organizationId, id])} {...props} />;
+}
+
+function ScopedHeader({
   application,
   environment,
   currentTab,
@@ -37,42 +42,32 @@ export function EnvironmentScopeHeader({
   const persistents = application.environments.filter((e) => e.kind !== "preview");
   const previews = application.environments.filter((e) => e.kind === "preview");
   const value = environment.id;
-  const [sleepByEnvironment, setSleepByEnvironment] = useState<Record<string, EnvironmentSleep | null>>(() =>
-    Object.fromEntries(application.environments.filter(env => env.sleep).map(env => [env.id, env.sleep!])),
-  );
-  const [sleepStatusLoaded, setSleepStatusLoaded] = useState(false);
+  const [powerSummary, setPowerSummary] = useState<EnvironmentPowerSummary[] | undefined>();
   const [sleepStatusLoading, setSleepStatusLoading] = useState(false);
-  const [sleepStatusError, setSleepStatusError] = useState<string | null>(null);
-  const [unavailableSleepStatuses, setUnavailableSleepStatuses] = useState<string[]>([]);
-  const mounted = useRef(true);
+  const request = useRef<AbortController | null>(null);
+  const powerByEnvironment = new Map(powerSummary?.map(({ environmentId, state }) => [environmentId, state]));
+  const selectedPower = environment.applicationId === application.id && environment.organizationId === application.organizationId
+    ? environment.sleep?.state
+    : undefined;
+  const powerState = (env: ApplicationEnvironment) =>
+    (env.id === value ? selectedPower : undefined) ?? env.sleep?.state ?? powerByEnvironment.get(env.id);
+  const unknownEnvironments = application.environments.filter(env => powerState(env) === undefined);
+  const summaryFinished = powerSummary !== undefined;
 
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+  useEffect(() => () => request.current?.abort(), []);
 
   async function loadSleepStatuses() {
-    if (sleepStatusLoaded || sleepStatusLoading) return;
+    if (request.current || unknownEnvironments.length === 0) return;
+    const controller = new AbortController();
+    request.current = controller;
     setSleepStatusLoading(true);
-    setSleepStatusError(null);
-    const results = await Promise.all(application.environments.map(async env => {
-      if (env.sleep) return { id: env.id, sleep: env.sleep, failed: false };
-      try {
-        const detail = await getEnvironment(application.id, env.id);
-        return { id: env.id, sleep: detail?.sleep ?? null, failed: false };
-      } catch {
-        return { id: env.id, sleep: null, failed: true };
-      }
-    }));
-    if (mounted.current) {
-      setSleepByEnvironment(Object.fromEntries(results.map(result => [result.id, result.sleep])));
-      const failedNames = results.filter(result => result.failed)
-        .map(result => application.environments.find(env => env.id === result.id)?.name)
-        .filter((name): name is string => Boolean(name));
-      setUnavailableSleepStatuses(results.filter(result => result.failed).map(result => result.id));
-      setSleepStatusError(failedNames.length ? `Sleep status could not be loaded for ${failedNames.join(", ")}.` : null);
-      setSleepStatusLoaded(true);
-      setSleepStatusLoading(false);
+    try {
+      const summary = await getEnvironmentPowerSummary(application.id, controller.signal);
+      if (!controller.signal.aborted) setPowerSummary(summary ?? []);
+    } catch {
+      if (!controller.signal.aborted) setPowerSummary([]);
+    } finally {
+      if (!controller.signal.aborted) setSleepStatusLoading(false);
     }
   }
 
@@ -96,7 +91,7 @@ export function EnvironmentScopeHeader({
                     <SelectItem key={env.id} value={env.id} disabled={!!env.deletionStatus && env.deletionStatus !== "failed"}>
                       <span className="flex items-center gap-2">
                         <span>{env.name}</span>
-                        <EnvironmentHint env={env} sleep={sleepByEnvironment[env.id] ?? env.sleep} statusUnavailable={unavailableSleepStatuses.includes(env.id)} />
+                        <EnvironmentHint env={env} powerState={powerState(env)} summaryFinished={summaryFinished} />
                       </span>
                     </SelectItem>
                   ))}
@@ -109,7 +104,7 @@ export function EnvironmentScopeHeader({
                     <SelectItem key={env.id} value={env.id} disabled={!!env.deletionStatus && env.deletionStatus !== "failed"}>
                       <span className="flex items-center gap-2">
                         <span>{env.name}</span>
-                        <EnvironmentHint env={env} sleep={sleepByEnvironment[env.id] ?? env.sleep} statusUnavailable={unavailableSleepStatuses.includes(env.id)} />
+                        <EnvironmentHint env={env} powerState={powerState(env)} summaryFinished={summaryFinished} />
                       </span>
                     </SelectItem>
                   ))}
@@ -152,7 +147,11 @@ export function EnvironmentScopeHeader({
         <span className="ml-2">In environment {environment.name}.</span>
       </p>
       {sleepStatusLoading ? <p role="status" aria-live="polite" className="text-xs text-muted-foreground">Checking environment sleep status…</p> : null}
-      {sleepStatusError ? <p role="status" aria-live="polite" className="text-xs text-muted-foreground">{sleepStatusError}</p> : null}
+      {summaryFinished && unknownEnvironments.length > 0 ? (
+        <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
+          Sleep status could not be loaded for {unknownEnvironments.map(env => env.name).join(", ")}.
+        </p>
+      ) : null}
       <p className="sr-only" aria-live="polite">
         Viewing {application.name}, environment {environment.name}, tab {currentTab}.
       </p>
@@ -160,10 +159,16 @@ export function EnvironmentScopeHeader({
   );
 }
 
-function EnvironmentHint({ env, sleep, statusUnavailable }: { env: ApplicationEnvironment; sleep?: EnvironmentSleep | null; statusUnavailable: boolean }) {
-  if (sleep?.state === "asleep") return <span className="text-xs text-muted-foreground">Asleep</span>;
-  if (sleep?.state === "waking") return <span className="text-xs text-muted-foreground">Waking</span>;
-  if (statusUnavailable) return <span className="text-xs text-muted-foreground">Sleep status unavailable</span>;
+function EnvironmentHint({ env, powerState, summaryFinished }: { env: ApplicationEnvironment; powerState?: EnvironmentSleep["state"]; summaryFinished: boolean }) {
+  if (powerState === "asleep") return <span className="text-xs text-muted-foreground">Asleep</span>;
+  if (powerState === "waking") return <span className="text-xs text-muted-foreground">Waking</span>;
+  return <>
+    <RuntimeHint env={env} />
+    {summaryFinished && powerState === undefined ? <span className="text-xs text-muted-foreground">Sleep status unavailable</span> : null}
+  </>;
+}
+
+function RuntimeHint({ env }: { env: ApplicationEnvironment }) {
   const obs = env.runtimeObservation;
   if (env.deletionStatus && env.deletionStatus !== "failed") return <span className="text-xs text-muted-foreground">Deleting</span>;
   if (env.deletionStatus === "failed") return <span className="text-xs text-destructive">Deletion failed</span>;
