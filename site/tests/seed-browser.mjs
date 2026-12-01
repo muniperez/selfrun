@@ -94,7 +94,7 @@ try {
     assert.match(await page.locator("#output-status").textContent(), /Clipboard unavailable/);
     assert.equal(await page.locator("#connection-output").evaluate(input => input.selectionEnd - input.selectionStart), (await page.locator("#connection-output").inputValue()).length);
     await page.locator("#initialCreationIntent").uncheck();
-    await page.getByText("Existing target & independent host trust", { exact: true }).click();
+    await page.getByText("Continue on an existing server", { exact: true }).click();
     await page.locator("#serverId").fill("123-abc");
     await page.locator("#ipv4").fill("192.0.2.1");
     await page.locator("#hostFingerprint").fill("SHA256:" + "a".repeat(43));

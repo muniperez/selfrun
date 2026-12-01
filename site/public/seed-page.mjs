@@ -16,9 +16,9 @@ function catalogErrors() {
   const errors = {};
   const data = catalog[field("provider").value];
   for (const key of catalogKeys) {
-    if (selection[key].confirm && field(key).value) errors[key] = "Provider changed. Explicitly choose or edit this ID for the selected provider.";
+    if (selection[key].confirm && field(key).value) errors[key] = "Provider changed. Choose or edit this ID for the new provider.";
     else if (catalogConflict(data, key, field(key).value, field("architecture").value, field("region").value)) {
-      errors[key] = "This catalog ID is incompatible with the selected architecture or region. Choose a compatible ID or verify a different Custom ID.";
+      errors[key] = "This ID is incompatible with the architecture or region. Choose another or verify a Custom ID.";
     }
   }
   return errors;
@@ -52,16 +52,16 @@ function refreshChoices() {
     select.value = custom ? "__custom" : matched ? value : "";
     field(`${key}-manual`).hidden = !custom;
     field(`${key}-guidance`).textContent = errors[key] || (!data
-      ? "Published data unavailable for this provider. Enter the exact ID manually."
-      : !choices.length ? "No compatible published choices. Enter a verified exact ID manually."
-        : "Custom IDs and imported values are preserved. Unknown availability must be checked with the provider.");
+      ? "No catalog is available. Enter the provider's exact ID."
+      : !choices.length ? "No matching choices. Enter a verified provider ID."
+        : "Check Custom IDs with your provider.");
   }
   const provenance = field("catalog-status");
   provenance.replaceChildren();
   const message = document.createElement("p");
   message.textContent = data ? `Collected ${data.updatedAt}. ${catalogFreshness(data)}`
-    : catalogLoading ? "Loading published provider choices. Manual IDs remain available."
-      : "Published catalog unavailable for this provider. Manual entry remains available; verify IDs with the provider.";
+    : catalogLoading ? "Loading provider choices. You can also enter IDs manually."
+      : "No catalog is available for this provider. Enter verified IDs manually.";
   provenance.append(message);
   if (data) {
     const sources = document.createElement("p");
@@ -137,7 +137,7 @@ function updatePreview(review = false) {
   if (!cryptoReady || Object.keys(errors).length) {
     invalidateOutput();
     field("settings-summary").replaceChildren();
-    field("preview-guidance").textContent = "Complete or review your settings. No stale connection or workflow is available to copy.";
+    field("preview-guidance").textContent = "Complete the required settings to see your connection and workflow.";
     if (review && Object.keys(errors).length) showErrors(errors);
     return;
   }
@@ -153,8 +153,8 @@ function updatePreview(review = false) {
     summary.append(term, definition);
   }
   output.hidden = false;
-  field("preview-guidance").textContent = "Preview is current. Review settings and replace both workflow pins before use.";
-  const message = "Prepared locally. Review settings and replace both workflow pins before use.";
+  field("preview-guidance").textContent = "Your connection and workflow are below.";
+  const message = "Review your settings before saving.";
   if (status.textContent !== message) status.textContent = message;
 }
 
@@ -186,8 +186,8 @@ field("artifact-source").addEventListener("change", () => {
   const localSource = field("artifact-source").value === "local-source";
   field("serverVersion").placeholder = localSource ? "server-v1.2.3-local.reviewed" : "server-vMAJOR.MINOR.PATCH";
   field("version-help").textContent = localSource
-    ? "TEST mode requires server-vX.Y.Z-local.NAME, for example server-v1.2.3-local.reviewed. Choose the reviewed package version matching your exact source SHA; a plain version or -test.1 is not supported."
-    : "Enter a reviewed version. A signed V1 release is not asserted available. Verify the exact signed release assets independently.";
+    ? "Use the reviewed build's exact version: server-vX.Y.Z-local.NAME."
+    : "Use the exact version of the release you verified.";
 });
 form.addEventListener("submit", event => {
   event.preventDefault();
@@ -209,7 +209,7 @@ field("load-connection").addEventListener("click", () => {
     updatePreview();
     field("target-details").open = Boolean(config.serverId);
     field("import-connection").value = "";
-    error.textContent = "Loaded locally. Identity and exact IDs preserved; preview updates automatically when valid.";
+    error.textContent = "Connection loaded. Your seed ID and settings are preserved.";
   } catch (reason) {
     error.textContent = reason.message;
     field("import-connection").setAttribute("aria-invalid", "true");
@@ -226,7 +226,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     } catch {
       target.focus();
       target.select();
-      status.textContent = "Clipboard unavailable. Text selected; use your browser's Copy command.";
+      status.textContent = "Clipboard unavailable. The text is selected; use your browser's Copy command.";
     }
   });
 }
@@ -238,7 +238,7 @@ try {
 } catch {
   const error = field("startup-error");
   error.hidden = false;
-  error.textContent = "Secure browser crypto is unavailable. Use HTTPS or localhost in a supported browser; no weak identity was generated.";
+  error.textContent = "Your browser cannot securely generate a seed ID. Use HTTPS or localhost in a supported browser.";
   field("load-connection").disabled = true;
 }
 
