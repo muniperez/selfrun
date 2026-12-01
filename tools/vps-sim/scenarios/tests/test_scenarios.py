@@ -314,8 +314,22 @@ class SeedDeployTests(unittest.TestCase):
         state = make_state(self.root)
         state.runner, state.remote_port = runner, 1
         state.facts.update(archive_sha256="f" * 64, approval="d" * 64)
-        seed_deploy.step_seed_create(state)
+        booting = {"id": 7, "status": "initializing", "public_net": {"ipv4": {"ip": None}}}
+        running = {"id": 7, "status": "running", "public_net": {"ipv4": {"ip": "192.168.170.9"}}}
+        with mock.patch.object(seed_deploy, "_emulator_servers", side_effect=[[booting], [running]]), \
+                mock.patch.object(seed_deploy.time, "sleep") as sleep:
+            evidence = seed_deploy.step_seed_create(state)
+        sleep.assert_called_once()
+        self.assertIn("boot_wait_seconds", evidence)
         self.assertEqual(state.target, {"serverId": "7", "ipv4": "192.168.170.9", "image": "ubuntu-24.04"})
+        report["target"] = {}
+        runner.responses["cat "] = CommandResult(0, json.dumps(report))
+        with mock.patch.object(seed_deploy, "_emulator_servers", return_value=[running]):
+            seed_deploy.step_seed_create(state)
+        self.assertEqual(state.target["serverId"], "7")
+        with mock.patch.object(seed_deploy, "_emulator_servers", return_value=[dict(running, status="off")]):
+            with self.assertRaisesRegex(StepFailed, "is off"):
+                seed_deploy.step_seed_create(state)
 
     def test_seed_plan_failure_carries_reasons(self):
         runner = FakeRunner({"bin/selfrun": CommandResult(2, "Invalid domain"),

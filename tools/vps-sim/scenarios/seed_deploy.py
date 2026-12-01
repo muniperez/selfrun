@@ -39,6 +39,7 @@ import shlex
 import shutil
 import socket
 import time
+import urllib.request
 from typing import Any, Dict, List, Optional
 
 from harness import components
@@ -371,14 +372,47 @@ def step_seed_plan(state: SeedDeployState) -> Dict[str, Any]:
     return evidence
 
 
+def _emulator_servers(state: SeedDeployState) -> List[Dict[str, Any]]:
+    request = urllib.request.Request(state.emulator.url + "servers",
+                                     headers={"Authorization": "Bearer " + SIM_TOKEN})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        return json.loads(response.read()).get("servers") or []
+
+
+def _await_running(state: SeedDeployState, server_id: Optional[str], timeout: float) -> Dict[str, Any]:
+    """Wait for the emulator's (asynchronous, like Hetzner) server create to reach `running` with an IPv4."""
+    deadline = time.monotonic() + timeout
+    while True:
+        servers = _emulator_servers(state)
+        if server_id is None and len(servers) == 1:
+            server_id = str(servers[0]["id"])
+        server = next((s for s in servers if str(s["id"]) == str(server_id)), None)
+        if server_id is not None and server is None:
+            raise StepFailed("emulator has no server {}".format(server_id))
+        ipv4 = (((server or {}).get("public_net") or {}).get("ipv4") or {}).get("ip")
+        if server and server.get("status") == "running" and ipv4:
+            return {"id": server_id, "ipv4": ipv4}
+        if server and server.get("status") not in ("initializing", "starting", "running"):
+            raise StepFailed("emulator server {} is {}".format(server_id, server.get("status")))
+        if time.monotonic() >= deadline:
+            raise StepFailed("emulator server {} did not reach running".format(server_id))
+        time.sleep(5)
+
+
 def step_seed_create(state: SeedDeployState) -> Dict[str, Any]:
     evidence = _seed(state, "apply", ["--new-seed", "--approve", state.facts["approval"]], timeout=1200)
     target = evidence.get("target") or {}
-    # Create stops (exit 10, result pending) for the out-of-band host-key handoff.
-    if not target.get("id") or not target.get("address"):
-        raise StepFailed("seed apply did not report a created target (exit {}, result {}): {}".format(
+    # Create stops (exit 10, result pending) for the out-of-band host-key handoff; the provider
+    # create answers while the server is still initializing, so the boot is awaited here.
+    if evidence["exit"] not in (0, 10) or evidence.get("result") not in ("pending", "succeeded", "ready", None):
+        raise StepFailed("seed apply did not create a target (exit {}, result {}): {}".format(
             evidence["exit"], evidence.get("result"), evidence.get("reasons") or evidence["output_tail"][-400:]))
-    state.target = {"serverId": str(target["id"]), "ipv4": target["address"]}
+    started = time.monotonic()
+    server = _await_running(state, str(target["id"]) if target.get("id") else None, timeout=900)
+    if target.get("address") and target["address"] != server["ipv4"]:
+        raise StepFailed("seed report address differs from the emulator server")
+    evidence["boot_wait_seconds"] = round(time.monotonic() - started, 1)
+    state.target = {"serverId": str(server["id"]), "ipv4": server["ipv4"]}
     for source, key in (("image", "image"), ("primaryIpId", "primaryIpId")):
         if target.get(source):
             state.target[key] = target[source]
