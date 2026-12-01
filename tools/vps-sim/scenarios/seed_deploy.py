@@ -424,8 +424,9 @@ def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
         raise StepFailed("continuation plan failed (exit {}): {}".format(plan["exit"], plan.get("reasons")))
     applied = _seed(state, "apply", extra + ["--approve", plan["approval"]], timeout=5400)
     if applied["exit"] != 0:
-        raise StepFailed("seed apply install failed (exit {}, result {}): {}".format(
-            applied["exit"], applied.get("result"), applied.get("reasons")))
+        raise StepFailed("seed apply install failed (exit {}, result {}): {} | {}".format(
+            applied["exit"], applied.get("result"), applied.get("reasons"),
+            applied["output_tail"].strip().splitlines()[-3:] if applied.get("output_tail") else ""))
     return {"plan": plan, "apply": applied}
 
 
