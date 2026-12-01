@@ -73,7 +73,7 @@
           <div class="seed-grid">
             <div class="field"><label for="serverId">Existing provider server ID</label><input id="serverId" name="serverId" spellcheck="false"></div>
             <div class="field"><label for="ipv4">Existing server IPv4</label><input id="ipv4" name="ipv4" spellcheck="false" inputmode="decimal"></div>
-            <div class="field seed-wide"><label for="hostFingerprint">Verified ed25519 host fingerprint</label><input id="hostFingerprint" name="hostFingerprint" placeholder="SHA256:…" spellcheck="false"><small>Verify this in your provider's authenticated browser console, not through an SSH scan. <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#create-trust-and-continue-on-the-same-vps">Verification steps</a>.</small></div>
+            <div class="field seed-wide"><label for="hostFingerprint">Pinned ed25519 host fingerprint (optional)</label><input id="hostFingerprint" name="hostFingerprint" placeholder="SHA256:…" spellcheck="false"><small>Seed pins the first SSH host key automatically. Copy <code>verifiedHostFingerprint</code> from a prior report to keep that pin across runs. <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#create-pin-and-continue-on-the-same-vps">Details</a>.</small></div>
             <div class="field"><label for="image-choice">Existing target image (optional)</label><select id="image-choice" aria-describedby="image-help"></select><div id="image-manual"><label for="image">Custom existing target image ID (optional)</label><input id="image" name="image" spellcheck="false"></div><small id="image-help">For an existing Ubuntu 24.04 server only; this does not choose a new server's image.</small><small id="image-guidance"></small></div>
             <div class="field"><label for="primaryIpId">Existing primary IP resource ID (optional)</label><input id="primaryIpId" name="primaryIpId" spellcheck="false"></div>
           </div>
@@ -115,7 +115,7 @@
       <h3>Run and finish setup</h3>
       <p>Run <code>plan</code> with <code>approve</code> empty. Review the account, server, source and billable cost. If you agree to the charges, run <code>apply</code> with the plan's approval digest and unchanged settings. Use <code>new_seed: true</code> for both runs when creating; use <code>new_seed: false</code> when continuing.</p>
       <p>Creation pauses for host verification. Load your saved connection, add the verified server details above, uncheck initial creation and update the Environment variable. Keep the same SSH key, source and version, then review a new plan before applying.</p>
-      <p>Follow the guide to <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#create-trust-and-continue-on-the-same-vps">verify the host and configure DNS</a>, then <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#private-recovery-export-and-browser-setup">save recovery files privately and finish browser setup</a>. A successful workflow alone does not mean setup is complete.</p>
+      <p>Follow the guide to <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#create-pin-and-continue-on-the-same-vps">continue on the server and configure DNS</a>, then <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#private-recovery-export-and-browser-setup">save recovery files privately and finish browser setup</a>. A successful workflow alone does not mean setup is complete.</p>
     </section>
   </main>
 </body>

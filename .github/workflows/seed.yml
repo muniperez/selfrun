@@ -614,6 +614,8 @@ jobs:
           ]
           if report and report["rootKeyFingerprint"]:
               summary.append(f"| SSH key | `{report['rootKeyFingerprint']}` |")
+          if report and report["verifiedHostFingerprint"]:
+              summary.append(f"| Pinned host key | `{report['verifiedHostFingerprint']}` |")
           if approval:
               summary.append(f"| Approval digest | `{approval}` |")
           if report and report["target"]:

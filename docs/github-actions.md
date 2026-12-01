@@ -288,8 +288,7 @@ remains open; publishing this page does not qualify the flow.
   See [exact account-binding rules](stateless-seed.md#protected-configuration-and-user-owned-key).
   Never invent a scope to bypass a mismatch.
 - Control the dashboard hostname, its `api.` hostname, and a separate application
-  suffix. Have provider **browser console** access for host verification.
-  Permit root key-based TCP 22 from Actions and your workstation, public TCP
+  suffix. Permit root key-based TCP 22 from Actions and your workstation, public TCP
   80/443, and outbound HTTPS for installation. Seed does not configure firewalls.
 - Keep a trusted workstation with OpenSSH, a secure editor and the matching
   CLI for the private recovery handoff below. For this TEST example,
@@ -492,7 +491,7 @@ Hosted Environment resolution, independent fresh-runner plan/apply execution,
 and live installation/browser/recovery qualification remain separate gates;
 local tests are not those gates.
 
-### Create, trust and continue on the same VPS
+### Create, pin and continue on the same VPS
 
 1. In your repository's **Actions → Selfrun control plane → Run workflow**
    (or **Seed Selfrun** for the generated caller, selecting your Environment),
@@ -519,19 +518,15 @@ local tests are not those gates.
    SSH key, release or target changed. A changed plan cannot approve itself:
    plan and review again.
 4. Handoff: after creation the run ends with `handoff_pending`. Read the server
-   details from the job summary or validated report and verify them in the provider's
-   authenticated console. Resume the same seed in the generator: copy report
-   `target.id` to `serverId`, `target.address` to `ipv4`, `target.image` to `image`
-   and `target.primaryIpId` to `primaryIpId` if reported. Obtain `hostFingerprint`
-   independently: open that server's **authenticated provider browser console**
-   (not SSH to the untrusted address), confirm its resource ID and run:
-
-   ```sh
-   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
-   ```
-
-   Copy only the `SHA256:...` fingerprint into the generator's existing-target
-   field. A public `ssh-keyscan` result alone is not independent verification.
+   details from the job summary or validated report. Resume the same seed in the
+   generator: copy report `target.id` to `serverId`, `target.address` to `ipv4`,
+   `target.image` to `image` and `target.primaryIpId` to `primaryIpId` if
+   reported. The next run pins the server's first ed25519 SSH host key
+   automatically (trust on first use) and shows it as **Pinned host key**. Each
+   Actions run starts without local state, so copy that value into the optional
+   host fingerprint field to keep the pin; a changed key then fails closed. A
+   network attacker present during the first scan could impersonate the host,
+   so protect the provider account and runner network.
    Replace the Environment connection variable with the new
    generated string, preserving `seedId`. For legacy `SELFRUN_SEED_CONFIG`,
    map report `target.id` to
@@ -539,7 +534,7 @@ local tests are not those gates.
    `target.image`, and `target.primaryIpId` to `target.primaryIpId` if reported.
    If the report has no address yet, obtain it from the authenticated inventory.
    `target.image` is required for initial host-only preparation without provider
-   inventory access. Never use an unverified scan for `target.hostFingerprint`.
+   inventory access.
 5. **Uncheck the generator's initial-creation assertion**, generate/save the
    updated connection, set `new_seed: false`, and dispatch a new
    `plan` and `apply` with the **new** reviewed digest to continue on that VPS. DNS,
@@ -576,7 +571,7 @@ matching pinned CLI (see prerequisites). The CLI does **not** accept the
 button**. Use a secure local editor to create
 `.local/artifacts/seed-private/seed-config.json` from this template, copying
 the **exact decoded settings from your saved continuation connection** and
-the verified existing target. Do not copy example values literally:
+the existing target. Do not copy example values literally:
 
 ```json
 {
@@ -591,15 +586,15 @@ the verified existing target. Do not copy example values literally:
   "appDomain": "apps.example.com",
   "serverVersion": "server-v1.0.0-local.seed1",
   "target": {
-    "serverId": "YOUR_VERIFIED_SERVER_ID",
+    "serverId": "YOUR_SERVER_ID",
     "ipv4": "203.0.113.10",
-    "hostFingerprint": "SHA256:YOUR_INDEPENDENTLY_VERIFIED_FINGERPRINT",
+    "hostFingerprint": "SHA256:YOUR_PINNED_HOST_KEY_FROM_THE_REPORT",
     "image": "YOUR_REPORTED_IMAGE_ID"
   }
 }
 ```
 
-`serverId`, `ipv4`, `hostFingerprint`, `image` and optional `primaryIpId`
+`serverId`, `ipv4`, `image`, optional `hostFingerprint` and optional `primaryIpId`
 move from the URI's flat fields into `target`; add `schemaVersion: 1`,
 keep all other settings unchanged and omit `initialCreationIntent`.
 Decode URL encoding (`+` is a space, `%2B` a literal plus); the generator's
@@ -648,7 +643,7 @@ backup are separate completion checks; none proves the others.
 | Exit code | Result | Job | Meaning |
 | --- | --- | --- | --- |
 | `0` | `success` | Succeeds | Completed (plan computed, apply step done, or check current). |
-| `10` | `handoff_pending` | Succeeds with a warning | A user action is required (host fingerprint, DNS, TLS or browser setup). Complete it, then rerun. |
+| `10` | `handoff_pending` | Succeeds with a warning | A user action or wait is required (target details, SSH startup, DNS, TLS or browser setup). Complete it, then rerun. |
 | `11` | `upgrade_required` | Fails | The installed release differs from `serverVersion`. Use the existing coordinated [server maintenance](server-maintenance.md) upgrade. The workflow never upgrades. |
 | `12` | `reconciliation_required` | Fails | Provider or host state is ambiguous or conflicting, including an uncertain create. Reconcile in the provider console; do not retry blindly or create another VPS. |
 | Other | `error` | Fails | CLI or input error. No automatic retry. |

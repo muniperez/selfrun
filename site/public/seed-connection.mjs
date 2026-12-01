@@ -48,7 +48,7 @@ export function validateConnection(config) {
     if (config[key] && !config.serverId) errors[key] = "Existing-target details require a server ID.";
   }
   check("ipv4", /^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(config.ipv4) && config.ipv4.split(".").every(part => +part <= 255), "Use a valid public IPv4 address from your provider.");
-  check("hostFingerprint", /^SHA256:[A-Za-z0-9+/]{43}$/.test(config.hostFingerprint), "Use an independently verified ed25519 SHA256 fingerprint (43 base64 characters, no padding).");
+  check("hostFingerprint", /^SHA256:[A-Za-z0-9+/]{43}$/.test(config.hostFingerprint), "Use the pinned ed25519 SHA256 fingerprint from a prior seed report (43 base64 characters, no padding).");
   check("image", /^[A-Za-z0-9._-]{1,100}$/.test(config.image), "Use the existing target's exact image ID, not a new-image selection.");
   return errors;
 }
