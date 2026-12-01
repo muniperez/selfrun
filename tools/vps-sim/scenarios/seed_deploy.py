@@ -621,7 +621,7 @@ def app_source(marker: str, application_id: str, slug: str) -> Dict[str, bytes]:
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     """Provider, arm64 plan and app through the API, then `selfrun deploy` (source build mode; seed installs have
     no managed image publication) from `r`. The worker creates the app server through the emulator and builds the
-    image there. The app hostnames are published in the test zone once the API reports their target IP, then the
+    image there. The app hostnames are published in the test zone at the app server's IP once both exist, then the
     page and a PUT/GET round trip on the data path are checked over HTTPS trusting the test root."""
     state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
     marker = "vps-sim app " + state.seed_id[:12]
@@ -651,7 +651,13 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
         report = _owner(state, "status", status_args, timeout=120)
         if cli_exit is None:
             cli_exit = state.runner.sh("cat {} 2>/dev/null".format(APP_DEPLOY_EXIT), timeout=60).output.strip() or None
-        wanted = {d["hostname"]: d["targetIp"] for d in report.get("domains") or [] if d.get("hostname") and d.get("targetIp")}
+        # Manual DNS mode records the binding's targetIp only after propagation, so the target is the app server
+        # the worker created through the emulator.
+        hostnames = [d["hostname"] for d in report.get("domains") or [] if d.get("hostname")]
+        app_ips = [((s.get("public_net") or {}).get("ipv4") or {}).get("ip") for s in _emulator_servers(state)
+                   if str(s["id"]) != state.target["serverId"]] if hostnames else []
+        app_ips = [ip for ip in app_ips if ip]
+        wanted = {h: app_ips[0] for h in hostnames} if len(app_ips) == 1 else {}
         if wanted and wanted != published:
             records = {DOMAIN: state.target["ipv4"], "api." + DOMAIN: state.target["ipv4"]}
             records.update(wanted)

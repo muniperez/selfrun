@@ -279,8 +279,7 @@ class SeedDeployTests(unittest.TestCase):
                     "applicationSlug": "hello", "environmentName": "production", "planName": "VPS-SIM-ARM64"}
         none = {"status": None, "domains": []}
         pending = {"number": "1", "status": "deploying", "domains": [{"hostname": "hello.apps.x", "targetIp": None}]}
-        routed = {"number": "1", "status": "deploying", "domains": [{"hostname": "hello.apps.x", "targetIp": "192.168.170.10"}]}
-        done = dict(routed, status="succeeded", websiteUrl="https://hello.apps.x")
+        done = dict(pending, status="succeeded", websiteUrl="https://hello.apps.x")
         state.runner = FakeRunner({"owner.py prepare": CommandResult(0, json.dumps(prepared)),
                                    "cat " + seed_deploy.APP_DEPLOY_EXIT: CommandResult(0, "1\n"),
                                    "curl": CommandResult(0, marker)})
@@ -306,7 +305,7 @@ class SeedDeployTests(unittest.TestCase):
             with self.assertRaisesRegex(StepFailed, "exited 1 before creating"):
                 seed_deploy.step_deploy_app(state)
             stored["cli_exit"] = "0\n"
-            replies = iter([none, pending, routed, done])
+            replies = iter([none, pending, pending, done])
             evidence = seed_deploy.step_deploy_app(state)
         launch = next(x for x in state.runner.scripts if "selfrun deploy" in x)
         self.assertIn("--environment production", launch)
@@ -328,8 +327,9 @@ class SeedDeployTests(unittest.TestCase):
             with self.assertRaisesRegex(StepFailed, "did not match"):
                 seed_deploy.step_deploy_app(state)
         replies = iter([dict(done, status="failed", failureCode="health")])
-        with self.assertRaisesRegex(StepFailed, "failed: health"):
-            seed_deploy.step_deploy_app(state)
+        with mock.patch.object(seed_deploy, "_emulator_servers", return_value=[app]):
+            with self.assertRaisesRegex(StepFailed, "failed: health"):
+                seed_deploy.step_deploy_app(state)
 
     def test_owner_prepare_names_plan_and_uses_sqlite(self):
         from scenarios.guest import owner
