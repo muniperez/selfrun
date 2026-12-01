@@ -1695,6 +1695,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         await EnqueueWakeAsync(fixture);
         fixture.Provider.RestoreStatus = (id, _) =>
             Task.FromResult(new ProviderServerStatus(id, "starting", null, IsRunning: false));
+        var snapshotReadsBefore = fixture.Provider.SnapshotReadCount;
         Assert.True(await CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromMilliseconds(10),
             readyTimeout: TimeSpan.FromMilliseconds(20)).ProcessNextAsync(default));
         fixture.Db.ChangeTracker.Clear();
@@ -1703,6 +1704,28 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
         Assert.Equal(fixture.Provider.ServerId, operation.RestoreProviderServerId);
         Assert.Equal(EnvironmentPowerStates.WakeFailed, (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(1, fixture.Provider.SnapshotReadCount - snapshotReadsBefore);
+    }
+
+    [Fact]
+    public async Task TransientAddressTimeoutStillRetriesWithoutEarlyWarning()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var attempts = 0;
+        fixture.Provider.BeforeAssignAddress = () =>
+        {
+            if (++attempts == 1)
+                throw new TimeoutException("synthetic address timeout");
+            return Task.CompletedTask;
+        };
+        Assert.True(await CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(30)).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Equal(2, attempts);
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }
 
@@ -2911,6 +2934,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         public string ServerId { get; set; } = "provider-server";
         public string? RestoreOperationId { get; private set; }
         public int RestoreCreateCount { get; private set; }
+        public int SnapshotReadCount { get; private set; }
         public IReadOnlyDictionary<string, string>? RestoreLabels { get; set; }
         private IReadOnlyList<string>? RestoreTags { get; set; }
         public string ServerIp { get; set; } = "203.0.113.20";
@@ -3032,6 +3056,7 @@ public sealed partial class EnvironmentPowerProcessorTests
 
         public Task<ProviderSnapshot?> GetSnapshotAsync(string snapshotId, CancellationToken ct)
         {
+            SnapshotReadCount++;
             snapshots.TryGetValue(snapshotId, out var snapshot);
             return Task.FromResult(snapshot);
         }

@@ -104,7 +104,8 @@ public sealed class EnvironmentWakeProcessor(
                     current.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged)
                     throw;
                 failureSince ??= clock.GetUtcNow();
-                if (clock.GetUtcNow() - failureSince >= options.RestoreMissingServerTimeout)
+                if (error is RestoreReadinessTimeoutException ||
+                    clock.GetUtcNow() - failureSince >= options.RestoreMissingServerTimeout)
                 {
                     logger?.LogWarning("Wake operation {OperationId} could not complete its acknowledged restore ({FailureType}).",
                         operation.Id, error.GetType().Name);
@@ -886,7 +887,7 @@ public sealed class EnvironmentWakeProcessor(
                  (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback))))
                 return status;
             if (status is not null && status.Status != "not_found" && now >= deadline)
-                throw new TimeoutException("The restored provider server did not become ready.");
+                throw new RestoreReadinessTimeoutException();
             await Task.Delay(options.PollInterval, clock, ct);
         }
     }
@@ -1715,6 +1716,9 @@ public sealed class EnvironmentWakeProcessor(
 
     private static string Required(string? value, string message) =>
         !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidOperationException(message);
+
+    private sealed class RestoreReadinessTimeoutException()
+        : TimeoutException("The restored provider server did not become ready.");
 
     private sealed record ClaimedOperation(string Id, string OrganizationId, string EnvironmentId, string OwnerToken);
     private sealed record Placement(
