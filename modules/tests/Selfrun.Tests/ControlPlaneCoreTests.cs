@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
@@ -20,9 +22,7 @@ public class ApiKeyTokenServiceTests
         Assert.StartsWith("mc_live_", token.Token);
         Assert.Equal(4, token.Token.Split('_').Length);
         Assert.Equal(3, token.Prefix.Split('_').Length);
-        Assert.True(service.Verify(token.Token, hash));
-        Assert.False(service.Verify(token.Token + "x", hash));
-        Assert.DoesNotContain(token.Token, hash);
+        AssertTokenHashes(token.Token, hash, service.Verify);
     }
 
     [Fact]
@@ -36,6 +36,22 @@ public class ApiKeyTokenServiceTests
         Assert.Equal(3, token.Token.Split('_').Length);
         Assert.Equal(2, token.Prefix.Split('_').Length);
         Assert.Equal(token.Prefix, service.ExtractPrefix(token.Token));
+        AssertTokenHashes(token.Token, service.Hash(token.Token), service.Verify);
+    }
+
+    private static void AssertTokenHashes(string token, string hash, Func<string, string, bool> verify)
+    {
+        Assert.Equal($"sha256v1${Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)))}", hash);
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var digest = Rfc2898DeriveBytes.Pbkdf2(token, salt, 210_000, HashAlgorithmName.SHA256, 32);
+        var legacyHash = $"pbkdf2_sha256$210000${Convert.ToBase64String(salt)}${Convert.ToBase64String(digest)}";
+        foreach (var storedHash in new[] { hash, legacyHash })
+        {
+            Assert.True(verify(token, storedHash));
+            Assert.False(verify(token + "x", storedHash));
+        }
+        Assert.False(verify(token, "pbkdf2_sha256$210000$$"));
+        Assert.False(verify(token, "sha256v1$not-hex"));
     }
 
     [Fact]

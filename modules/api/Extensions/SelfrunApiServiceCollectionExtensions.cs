@@ -118,7 +118,6 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddScoped<TelemetryService>();
         services.AddScoped<TelemetryQueryService>();
         services.AddSingleton<TelemetryQueryLimiter>();
-        services.AddScoped<TelemetryCredentialAuthService>();
         services.Configure<TelemetryClientOptions>(
             configuration.GetSection(TelemetryClientOptions.SectionName));
         services.AddSingleton<TelemetryAuthoritySyncService>();
