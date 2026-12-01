@@ -300,12 +300,18 @@ class SeedDeployTests(unittest.TestCase):
             return original(script, **kwargs)
         state.runner.sh = sh
         app = {"id": 2, "status": "running", "public_net": {"ipv4": {"ip": "192.168.170.10"}}}
+        busy = [TimeoutError()]
+
+        def busy_once(*args, **kwargs):
+            if busy:
+                raise busy.pop()
+            return [{"id": 1}, app]
         with mock.patch.object(seed_deploy.time, "sleep"), \
-                mock.patch.object(seed_deploy, "_emulator_servers", return_value=[{"id": 1}, app]):
+                mock.patch.object(seed_deploy, "_emulator_servers", side_effect=busy_once):
             with self.assertRaisesRegex(StepFailed, "exited 1 before creating"):
                 seed_deploy.step_deploy_app(state)
             stored["cli_exit"] = "0\n"
-            replies = iter([none, pending, pending, done])
+            replies = iter([none, pending, pending, pending, done])
             evidence = seed_deploy.step_deploy_app(state)
         launch = next(x for x in state.runner.scripts if "selfrun deploy" in x)
         self.assertIn("--environment production", launch)

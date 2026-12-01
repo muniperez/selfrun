@@ -374,10 +374,10 @@ def step_seed_plan(state: SeedDeployState) -> Dict[str, Any]:
     return evidence
 
 
-def _emulator_servers(state: SeedDeployState) -> List[Dict[str, Any]]:
+def _emulator_servers(state: SeedDeployState, timeout: float = 15) -> List[Dict[str, Any]]:
     request = urllib.request.Request(state.emulator.url + "servers",
                                      headers={"Authorization": "Bearer " + SIM_TOKEN})
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read()).get("servers") or []
 
 
@@ -654,8 +654,13 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
         # Manual DNS mode records the binding's targetIp only after propagation, so the target is the app server
         # the worker created through the emulator.
         hostnames = [d["hostname"] for d in report.get("domains") or [] if d.get("hostname")]
-        app_ips = [((s.get("public_net") or {}).get("ipv4") or {}).get("ip") for s in _emulator_servers(state)
-                   if str(s["id"]) != state.target["serverId"]] if hostnames else []
+        try:
+            # The Lima driver holds its lock while booting the app server, so listing can stall; retry next poll.
+            servers = _emulator_servers(state, timeout=60) if hostnames else []
+        except OSError:
+            servers = []
+        app_ips = [((s.get("public_net") or {}).get("ipv4") or {}).get("ip") for s in servers
+                   if str(s["id"]) != state.target["serverId"]]
         app_ips = [ip for ip in app_ips if ip]
         wanted = {h: app_ips[0] for h in hostnames} if len(app_ips) == 1 else {}
         if wanted and wanted != published:
