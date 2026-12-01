@@ -91,9 +91,9 @@ Evidence records the snapshot ID, the Primary IP and a short hash of the value.
 `vps-sim run redeploy-rollback` runs `seed-deploy` followed by the lifecycle
 steps. `vps-sim run sleep-wake-lifecycle` runs `sleep-wake` first, then those
 same steps after `app-after-wake`. Both are opt-in and experimental. The
-combined scenario passed once on a Mac at `e582e66`; the standalone
+combined scenario passed on a Mac at `e582e66` and `954c5f5`; the standalone
 `redeploy-rollback` scenario has not been live-validated. They need the
-runner, control plane and app server: three VMs. One pass does not establish
+runner, control plane and app server: three VMs. Two passes do not establish
 broad reliability or provider qualification; see
 [local-e2e status](../../../docs/local-e2e.md#local-e2e-scenarios).
 

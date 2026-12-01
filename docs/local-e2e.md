@@ -22,20 +22,26 @@ qualification.
 | Scenario | Status |
 | --- | --- |
 | Fresh VM lifecycle: raw cloud-init user data, first boot, reboot, stop/start, authenticated SSH, run isolation and cleanup | Available as an opt-in smoke ([LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup)). |
-| Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Experimental application-proxy test ACME passed as part of one combined run below. |
-| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed in the combined run below, not yet established as reliable. |
-| Redeploy and manual redispatch | Experimental `sleep-wake-lifecycle` passed these steps in the combined run below ([#536](https://github.com/muniperez/selfrun/issues/536)); this is not automatic rollback. Standalone `redeploy-rollback` has not been live-validated. |
+| Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Experimental application-proxy test ACME passed in the combined runs below. |
+| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed in the combined runs below, not yet established as reliable. |
+| Redeploy and manual redispatch | Experimental `sleep-wake-lifecycle` passed these steps in the combined runs below ([#536](https://github.com/muniperez/selfrun/issues/536)); this is not automatic rollback. Standalone `redeploy-rollback` has not been live-validated. |
 | Migration, upgrade, backup and restore | Pending live validation. Local-source maintenance overlay support passed offline tests ([#542](https://github.com/muniperez/selfrun/issues/542)); backup and restore remain unverified ([#540](https://github.com/muniperez/selfrun/issues/540)). |
-| Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); its steps passed in the combined run below. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
+| Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); its steps passed in the combined runs below. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
 
-Live Mac `sleep-wake-lifecycle` run `13314d` passed at exact source revision
-`e582e6601d515a268e455c90e521461eb39e90ca` in 543.9 seconds with three VMs,
-normal TLS and strict SSH. Seed/deploy, snapshot sleep, retained IP, wake and
-persisted data, a second deployment, and manual redispatch of the first
-version with data all passed. Run-owned resources were cleaned up. The later
-coordinator revision `7bf69e1` includes a unit-tested guest mutation guard
-but was not used for this run. One Mac pass does not establish broad
-reliability or qualify a provider. See
+Live Mac `sleep-wake-lifecycle` runs passed at these exact source revisions:
+
+- `13314d`: `e582e6601d515a268e455c90e521461eb39e90ca`, 543.9 seconds.
+- `d19b4e`: `954c5f5619d7134cc0e095da3099a80bf1315258`, 488.0 seconds;
+  includes the guest mutation guard ([#544](https://github.com/muniperez/selfrun/issues/544))
+  and worker recovery ([#545](https://github.com/muniperez/selfrun/issues/545)).
+
+Both used three VMs, normal TLS and strict SSH. Seed/deploy, snapshot sleep,
+the same retained IPv4 on wake, persisted data, a second deployment and manual
+redispatch of the first version with data passed; manifest-owned resources
+were cleaned up. These Mac passes do not establish broad reliability or
+qualify a provider. In `d19b4e`, the runner's empty run-private Lima cache
+caused a fresh download of the pinned approximately 617 MB image before
+conversion; see [#549](https://github.com/muniperez/selfrun/issues/549). See
 [#474](https://github.com/muniperez/selfrun/issues/474) and
 [#475](https://github.com/muniperez/selfrun/issues/475) for sanitized evidence.
 

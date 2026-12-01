@@ -14,7 +14,8 @@ VMs. The standalone Hetzner CLI still uses the fake driver.
   the installed executable separately.
 - A pinned `ubuntu-24.04-server-cloudimg-arm64.img` from Ubuntu, SHA-256
   `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`.
-  Lima verifies the digest. The first run downloads it.
+  Lima verifies the digest. An isolated run can download it again into its
+  run-private cache; see [#549](https://github.com/muniperez/selfrun/issues/549).
 - The **main owning checkout**, with an existing git-ignored
   `.local/artifacts/`. A unique one-character `LIMA_HOME` is created directly
   beneath it. The network name is one character and instances are five bytes;
@@ -149,9 +150,9 @@ fixture's internal networks are not used by Lima guests.
 run's Pebble issuing root) to the system trust of VMs created afterwards
 through the same vendor-data, so provider-created app guests (the runtime
 agent) can verify the test-CA control API. Host trust, provider user-data and
-TLS verification are unchanged. Live run `13314d` at `e582e66` passed the
-combined product scenario, including app health over normal TLS with the
-experimental worker trust fixture; see
+TLS verification are unchanged. Live runs `13314d` at `e582e66` and `d19b4e`
+at `954c5f5` passed the combined product scenario, including app health over
+normal TLS with the experimental worker trust fixture; see
 [local-e2e status](../../docs/local-e2e.md#local-e2e-scenarios).
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
@@ -162,12 +163,12 @@ running VM's snapshot is only crash-consistent; Selfrun sleep powers off and
 confirms `off` before it snapshots; creating from that image uses it as the Lima image location. Each
 create gets a new cloud-init instance-id and enrollment marker. Following an
 earlier SSH identity mismatch ([#544](https://github.com/muniperez/selfrun/issues/544)),
-run `13314d` passed restore and wake with strict SSH.
+runs `13314d` and `d19b4e` passed restore and wake with strict SSH.
 Snapshots and retained addresses live only in the run home and are removed with it.
 The emulator runs these actions in the background and reports
 `stopping`/`starting` meanwhile.
 
 Provider volumes and networks are not implemented, and Windows is not
 validated. The driver alone does not establish a full Selfrun deployment;
-one combined Mac run passed, without establishing broad reliability.
+two combined Mac runs passed, without establishing broad reliability.
 `restart_for_validation` is only a smoke helper.

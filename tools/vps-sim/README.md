@@ -80,7 +80,7 @@ are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
 guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) provides
 fresh guests and a runner; an experimental [combined product scenario](scenarios/README.md)
-passed once on a Mac, not as provider qualification or broad reliability proof.
+passed twice on a Mac, not as provider qualification or broad reliability proof.
 
 ## Test-only fault injection
 

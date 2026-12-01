@@ -66,8 +66,9 @@ console through real HTTP-01 validation.
 The simulator-only worker path configures the test ACME directory and its
 directory CA in app-server cloud-init; the deployment script preserves the
 test Caddy global options. This is separate from the control-plane bundle.
-Live Mac run `13314d` at `e582e66` passed the combined sleep/wake lifecycle,
-including app health and data checks over normal TLS. See
+Live Mac runs `13314d` at `e582e66` and `d19b4e` at `954c5f5` passed the
+combined sleep/wake lifecycle, including app health and data checks over
+normal TLS. See
 [local-e2e status](../../../docs/local-e2e.md#local-e2e-scenarios).
 
 ## Harness seam on the Lima network
@@ -133,8 +134,9 @@ the link.
 Guest system trust for the issuing root is not handled by this seam. The
 scenario's `test-ca-trust` step installs it on `r` and the seed target and,
 through `LimaRun.set_test_ca`, configures provider VMs created afterwards.
-Live run `13314d` at `e582e66` passed worker health verification with the
-experimental worker-container issuing-root trust fixture.
+Live runs `13314d` at `e582e66` and `d19b4e` at `954c5f5` passed worker
+health verification with the experimental worker-container issuing-root trust
+fixture.
 
 ## Not verified here
 
