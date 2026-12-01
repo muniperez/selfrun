@@ -175,6 +175,19 @@ public sealed class EnvironmentWakeProcessor(
             var expiredLeaseReclaim =
                 (operation.Status is EnvironmentPowerOperationStatuses.Running or EnvironmentPowerOperationStatuses.Cancelling) &&
                 (operation.LeaseExpiresAt is null || operation.LeaseExpiresAt <= now);
+            // A wake admitted while a sleep was in progress becomes redundant when that sleep
+            // rolls back and leaves the original server running. No sleep is active here.
+            if (operation.Status == EnvironmentPowerOperationStatuses.Queued &&
+                app is not null && app.DeletionStatus is null &&
+                settings?.PowerState == EnvironmentPowerStates.Awake)
+            {
+                CompleteRedundantWake(operation, settings, now);
+                await authority.EnsureCommitAuthorityAsync(db, ct);
+                await db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+                return;
+            }
+
             if (app is null || app.DeletionStatus is not null || settings is null ||
                 (settings.PowerState is not (EnvironmentPowerStates.Asleep or
                     EnvironmentPowerStates.SleepFailed or EnvironmentPowerStates.WakeFailed) &&
@@ -1205,7 +1218,8 @@ public sealed class EnvironmentWakeProcessor(
         settings.LastActivityKind = "wake";
         settings.LastErrorCode = null;
         settings.LastErrorMessage = null;
-        settings.KeepAwakeUntil = null;
+        if (settings.KeepAwakeUntil <= now)
+            settings.KeepAwakeUntil = null;
         row.Status = EnvironmentPowerOperationStatuses.Completed;
         row.Step = "completed";
         row.ErrorCode = null;
@@ -1513,6 +1527,31 @@ public sealed class EnvironmentWakeProcessor(
         await db.SaveChangesAsync(ct);
         if (transaction is not null)
             await transaction.CommitAsync(ct);
+    }
+
+    private void CompleteRedundantWake(
+        EnvironmentPowerOperation operation, EnvironmentSleepSettings settings, DateTimeOffset now)
+    {
+        operation.Status = EnvironmentPowerOperationStatuses.Completed;
+        operation.Step = "completed";
+        operation.ErrorCode = null;
+        operation.ErrorMessage = null;
+        operation.CompletedAt = now;
+        operation.OwnershipToken = null;
+        operation.LeaseExpiresAt = null;
+        operation.UpdatedAt = now;
+        settings.LastActivityAt = now;
+        settings.LastActivityKind = "wake";
+        db.AuditEvents.Add(new AuditEvent
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            OrganizationId = operation.OrganizationId,
+            AppId = operation.EnvironmentId,
+            Actor = "worker",
+            Action = "environment.wake_skipped",
+            Details = operation.Id,
+            CreatedAt = now
+        });
     }
 
     private void FailClaim(
