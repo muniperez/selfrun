@@ -20,7 +20,7 @@ Steps (requirements in brackets):
 13. `emulator-private` [emulator-forward] - runner relay exposing the emulator on `r`'s private IPv4.
 14. `dns-records` [host-key-handoff, dns-acme] - console/API A records in the test zone.
 15. `test-ca-trust` [dns-records] - Pebble issuing root in system trust on `r` and the target,
-    standing in for public ACME roots.
+    and through vendor-data on provider VMs created afterwards, standing in for public ACME roots.
 16. `seed-install` [test-ca-trust, emulator-private] - continuation plan/apply; passes when the
     installer reports `awaiting_operator` (owner setup) or `ready`.
 17. `control-plane-health` [seed-install] - API `/api/instance` revision and dashboard over test-CA HTTPS.
@@ -487,7 +487,9 @@ def step_test_ca_trust(state: SeedDeployState) -> Dict[str, Any]:
     result = _target_root(state, TRUST_SCRIPT, input_bytes=pem)
     if result.returncode != 0:
         raise StepFailed("could not trust the test issuing root on the target (exit {})".format(result.returncode))
-    return {"issuer_root_sha256": root["sha256"], "hosts": ["r", "target"]}
+    # App VMs the worker creates later run the runtime agent, which calls the test-CA control API.
+    state.driver.run.set_test_ca(pem)
+    return {"issuer_root_sha256": root["sha256"], "hosts": ["r", "target", "later-vms"]}
 
 
 SEED_INSTALLED = ("ready", "awaiting_operator")

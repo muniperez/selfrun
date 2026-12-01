@@ -27,6 +27,9 @@ from hetzner import ApiError, HetznerSimulator
 from harness.components import RunContext
 from harness.runs import RunError
 
+TEST_CA_PEM = (b"-----BEGIN CERTIFICATE-----\n" + b"\n".join([b"A" * 64] * 4)
+               + b"\n-----END CERTIFICATE-----\n")
+
 
 def public_key(byte):
     blob = b"\0\0\0\x0bssh-ed25519\0\0\0 " + bytes([byte]) * 32
@@ -270,6 +273,21 @@ class LimaDriverTests(unittest.TestCase):
                          json.loads((run.home / ".s" / second["id"] / "resolver.json").read_text()))
         run.set_test_resolver(None, None)
         self.assertIsNone(run.test_resolver)
+
+    def test_test_ca_applies_only_to_later_vms_and_refuses_non_certificates(self):
+        run = self.new()
+        first = run.create("before", ssh_public_keys=[public_key(9)])
+        self.assertFalse((run.home / ".s" / first["id"] / "test-ca.pem").exists())
+        run.delete(first["id"])
+        for bad in (b"not a cert", "text", TEST_CA_PEM + TEST_CA_PEM, TEST_CA_PEM.replace(b"AAAA", b"A'A;")):
+            with self.subTest(bad=bad[:12]), self.assertRaises(lima_seed.SeedError):
+                run.set_test_ca(bad)
+        self.assertIsNone(run.test_ca)
+        run.set_test_ca(TEST_CA_PEM)
+        second = run.create("after", ssh_public_keys=[public_key(9)])
+        self.assertEqual(TEST_CA_PEM, (run.home / ".s" / second["id"] / "test-ca.pem").read_bytes())
+        run.set_test_ca(None)
+        self.assertIsNone(run.test_ca)
 
     def test_unsafe_names_and_unsupported_features_do_not_mutate(self):
         run = self.new()
@@ -1289,6 +1307,47 @@ class LimaSeedTests(unittest.TestCase):
         (self.state / "instance.json").write_text(json.dumps({"run_id": self.run_id, "instance": self.instance_id}))
         (self.state / "enrollment").write_bytes(self.secret)
         (self.instance / "ssh.known_hosts").write_text("")
+
+    def test_vendor_data_trusts_only_the_given_test_root_in_system_trust(self):
+        plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()
+        trusted = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1),
+                                        test_ca=TEST_CA_PEM).decode()
+        self.assertNotIn("update-ca-certificates", plain)
+        hook = base64.b64decode(trusted.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
+        encoded = hook.split("printf %s '")[-1].split("'")[0]
+        self.assertEqual(TEST_CA_PEM, base64.b64decode(encoded))
+        self.assertIn("mv {0}.new {0}\nupdate-ca-certificates".format(lima_seed.TEST_CA_PATH), hook)
+        self.assertNotIn("insecure", hook.lower())
+        with self.assertRaises(lima_seed.SeedError):
+            lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1), test_ca=b"x")
+
+    def test_prepare_iso_passes_the_recorded_test_root_into_vendor_data(self):
+        home = self.base / "home"
+        (home / "_config").mkdir(parents=True)
+        (home / "_config" / "user.pub").write_text(public_key(1))
+        (home / ".owner.json").write_text(json.dumps({"run_id": self.run_id}))
+        (home / self.instance_id).mkdir()
+        (home / self.instance_id / "cidata.iso").write_bytes(b"iso")
+        (self.state / "user-data").write_bytes(b"#cloud-config\n")
+        (self.state / "ssh-keys.json").write_text("[]")
+        (self.state / "test-ca.pem").write_bytes(TEST_CA_PEM)
+        seen = {}
+
+        def fake_run(argv, env, cwd=None):
+            if argv[1] == "-xf":
+                for name in ("user-data", "meta-data", "boot.sh", "lima.env"):
+                    (Path(argv[-1]) / name).write_bytes(b"")
+            elif argv[1] == "makehybrid":
+                seen["vendor"] = (Path(argv[-1]) / "vendor-data").read_text()
+                Path(argv[-2]).write_bytes(b"image")
+            else:
+                return b"#cloud-config\n"
+            return b""
+
+        with mock.patch.object(lima_seed, "_run", side_effect=fake_run):
+            lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {})
+        hook = base64.b64decode(seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
+        self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
 
     def test_vendor_data_routes_only_the_test_zone_when_a_resolver_is_set(self):
         plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()

@@ -25,6 +25,16 @@ UID = 52161
 # zone-scoped routing. Link-local, outside Lima and Docker address pools.
 CONTAINER_RESOLVER = "169.254.53.53"
 RESOLVER_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+# Same path the scenario's test-ca-trust step uses on `r` and the seed target.
+TEST_CA_PATH = "/usr/local/share/ca-certificates/selfrun-vps-sim-test-root.crt"
+_TEST_CA_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]{64,12000}-----END CERTIFICATE-----\n?")
+
+
+def test_ca_pem(value):
+    """Validate one PEM certificate for the run's test issuing root; anything else is refused."""
+    if not isinstance(value, bytes) or not _TEST_CA_PEM.fullmatch(value):
+        raise SeedError("Invalid test CA certificate")
+    return value if value.endswith(b"\n") else value + b"\n"
 
 
 class SeedError(RuntimeError):
@@ -122,7 +132,7 @@ def create_tag(secret):
     return hashlib.sha256(b"selfrun-vps-sim-create\n" + secret).hexdigest()[:16]
 
 
-def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None):
+def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None, test_ca=None):
     if len(secret) != 32 or not 1 <= port <= 65535:
         raise SeedError("Invalid private enrollment setup")
     public_key = base64.b64encode(lima_public_key.encode("ascii")).decode("ascii")
@@ -223,6 +233,16 @@ SELFRUN_DOCKER_EOF
 systemctl --no-block try-reload-or-restart systemd-resolved.service || true
 systemctl --no-block try-restart docker.service || true
 """.format(address=address, domain=domain, stub=CONTAINER_RESOLVER)
+    if test_ca is not None:
+        # Adds only the run's test issuing root to the guest's system trust, like a public ACME
+        # root on a real VPS, so later guests (the runtime agent) verify the test-CA control API.
+        hook += """\
+install -d -m 755 /usr/local/share/ca-certificates
+printf %s '{pem}' | base64 -d > {path}.new
+chmod 644 {path}.new
+mv {path}.new {path}
+update-ca-certificates >/dev/null
+""".format(pem=base64.b64encode(test_ca_pem(test_ca)).decode("ascii"), path=TEST_CA_PATH)
     message = MIMEMultipart()
     message.attach(MIMEText("#cloud-config\ndisable_root: false\n", "cloud-config", "utf-8"))
     message.attach(MIMEText(hook, "cloud-boothook", "utf-8"))
@@ -264,6 +284,8 @@ def prepare_iso(home, instance, state, port, env):
     secret = (state / "enrollment").read_bytes()
     resolver_path = state / "resolver.json"
     resolver = json.loads(resolver_path.read_text(encoding="utf-8")) if resolver_path.is_file() else None
+    test_ca_path = state / "test-ca.pem"
+    test_ca = test_ca_path.read_bytes() if test_ca_path.is_file() else None
     image = state / "patched.iso"
     extracted = state / "iso-tree"
     if image.exists() or extracted.exists():
@@ -286,7 +308,7 @@ def prepare_iso(home, instance, state, port, env):
         }
         (extracted / "meta-data").write_bytes(json.dumps(nocloud).encode("ascii"))
         (extracted / "vendor-data").write_bytes(
-            vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver)
+            vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver, test_ca)
         )
         _run([
             "/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",

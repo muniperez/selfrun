@@ -131,8 +131,12 @@ Test DNS and Pebble for Lima guests run inside `r` through
 only that zone to it through a systemd-resolved drop-in in private vendor-data.
 The address must be in the run subnet and the domain must be a valid name.
 Host DNS is unchanged. Participants must start after DNS/ACME. The Docker
-fixture's internal networks are not used by Lima guests; scoped CA trust for
-seeded stacks remains integration work.
+fixture's internal networks are not used by Lima guests.
+`LimaRun.set_test_ca(pem)` likewise adds one validated PEM certificate (the
+run's Pebble issuing root) to the system trust of VMs created afterwards
+through the same vendor-data, so provider-created app guests (the runtime
+agent) verify the test-CA control API. Host trust, provider user-data and TLS
+verification are unchanged.
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
 `limactl stop --force`, and `poweron`/`reboot` start the instance through the

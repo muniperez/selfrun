@@ -338,6 +338,13 @@ class LimaRun:
         self._transient = {}
         self._closed = False
         self.test_resolver = None
+        self.test_ca = None
+
+    def set_test_ca(self, pem):
+        """Trust the run's test issuing root in VMs created afterwards, through private vendor-data.
+
+        Host trust and provider user-data are untouched; TLS verification stays on. None clears it."""
+        self.test_ca = None if pem is None else lima_seed.test_ca_pem(pem)
 
     def set_test_resolver(self, address, domain):
         """Route `domain` lookups of VMs created afterwards to the run's test DNS.
@@ -742,6 +749,8 @@ class LimaRun:
                 _write_json(state / "ssh-keys.json", keys)
                 if self.test_resolver is not None:
                     _write_json(state / "resolver.json", self.test_resolver)
+                if self.test_ca is not None:
+                    _write_new(state / "test-ca.pem", self.test_ca)
                 _write_new(state / "enrollment", secrets.token_bytes(32))
                 config = {
                     "vmType": "vz", "arch": "aarch64", "cpus": cpus,

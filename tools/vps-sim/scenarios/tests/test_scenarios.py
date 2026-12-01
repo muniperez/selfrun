@@ -183,8 +183,12 @@ class SeedDeployTests(unittest.TestCase):
         state.target_host_key = "ssh-ed25519 AAAAkey"
         state.runner = FakeRunner()
         state.runner.root = mock.Mock(return_value=b"")
-        seed_deploy.step_test_ca_trust(state)
+        state.driver = mock.Mock()
+        result = seed_deploy.step_test_ca_trust(state)
         state.runner.root.assert_called_once_with(seed_deploy.TRUST_SCRIPT, input_bytes=pem, timeout=120)
+        # Later app VMs run the runtime agent, which must verify the test-CA control API.
+        state.driver.run.set_test_ca.assert_called_once_with(pem)
+        self.assertIn("later-vms", result["hosts"])
         self.assertEqual(state.runner.uploads[seed_deploy.WORKDIR + "/keys/target_known_hosts"],
                          b"192.168.170.9 ssh-ed25519 AAAAkey\n")
         hop = state.runner.scripts[-1]

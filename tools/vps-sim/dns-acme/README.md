@@ -142,7 +142,8 @@ link is pending. An earlier attempt using a networkd `.netdev` did not create
 the link.
 
 Gaps: the guests' system trust for the issuing root is not handled here; the
-scenarios step `test-ca-trust` handles it. Application-proxy ACME (#485) is
+scenarios step `test-ca-trust` trusts it on `r` and the seed target and, through
+`LimaRun.set_test_ca`, on provider VMs created afterwards. Application-proxy ACME (#485) is
 still separate.
 
 ## Not verified here
