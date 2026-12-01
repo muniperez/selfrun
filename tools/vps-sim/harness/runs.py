@@ -120,7 +120,13 @@ class GuestOperation:
     read that wrapper's completion receipt from the guest and call `confirm(receipt)`.
     Leaving the `with` block normally after a safe `confirm` clears the guard. Any
     exception (timeout, interrupt, lost SSH, failure), a failed or fenced receipt, or
-    leaving without `confirm` retains the guard and the run's collaborators."""
+    leaving without `confirm` retains the guard and the run's collaborators.
+
+    A restore deliberately ends fenced (awaiting `restore-confirm`). Its guest receipt
+    (`outcome` "succeeded", `maintenance` "fenced") is accepted only by `hold_fenced`,
+    which keeps the guard and lets exactly one `restore-confirm` continue it via
+    `guest_operation(..., follows=restore_operation_id)`; only that guest's clear
+    receipt resolves the guard."""
 
     def __init__(self, store: "RunStore", run_id: str, operation: str, operation_id: str):
         self.store = store
@@ -128,6 +134,7 @@ class GuestOperation:
         self.operation = operation
         self.operation_id = operation_id
         self._receipt: Optional[Dict] = None
+        self._held = False
 
     def confirm(self, receipt: Mapping) -> None:
         """Accept the guest's completion receipt; raises and retains the guard unless it is safe."""
@@ -145,7 +152,24 @@ class GuestOperation:
                 self.operation, verdict))
         self._receipt = dict(receipt)
 
+    def hold_fenced(self, receipt: Mapping) -> None:
+        """Accept a restore's succeeded-but-fenced guest receipt and retain the guard for
+        the following `restore-confirm`; raises (guard retained) for anything else."""
+        if self.operation != "restore":
+            raise GuestOperationUnresolved("only a restore may be held fenced; the guard is retained")
+        try:
+            self.store.hold_guest_fenced(self.run_id, self.operation_id, receipt)
+        except GuestOperationUnresolved:
+            raise
+        except RunError:
+            with contextlib.suppress(Exception):
+                self.store.observe_guest_operation(self.run_id, self.operation_id, "receipt-rejected")
+            raise GuestOperationUnresolved("guest restore receipt was rejected; the guard is retained")
+        self._held = True
+
     def _finish(self) -> None:
+        if self._held:
+            return
         if self._receipt is None:
             with contextlib.suppress(Exception):
                 self.store.observe_guest_operation(self.run_id, self.operation_id, "unconfirmed")
@@ -171,11 +195,11 @@ class RunRecorder:
     def retire_lima_instance(self, name: str, generation: str) -> bool:
         return self.store.retire_lima_instance(self.manifest, name, generation)
 
-    def guest_operation(self, operation: str):
-        return self.store.guest_operation(self.run_id, operation)
+    def guest_operation(self, operation: str, follows: Optional[str] = None):
+        return self.store.guest_operation(self.run_id, operation, follows=follows)
 
 
-def guest_operation(run, operation: str):
+def guest_operation(run, operation: str, follows: Optional[str] = None):
     """`with guest_operation(context, "restore") as op:` for a harness `RunContext` (or its recorder).
 
     Fails if the context was not created by the harness, so no guest maintenance can run
@@ -183,7 +207,7 @@ def guest_operation(run, operation: str):
     recorder = getattr(run, "record", run)
     if not isinstance(recorder, RunRecorder) or getattr(run, "run_id", recorder.run_id) != recorder.run_id:
         raise RunError("guest maintenance needs a harness-owned run context")
-    return recorder.guest_operation(operation)
+    return recorder.guest_operation(operation, follows=follows)
 
 
 class RunStore:
@@ -598,18 +622,39 @@ class RunStore:
         finally:
             os.close(directory_fd)
 
-    def record_guest_intent(self, run_id: str, operation: str) -> str:
+    def record_guest_intent(self, run_id: str, operation: str, follows: Optional[str] = None) -> str:
         """Durably write the guard for one guest operation before anything runs remotely.
 
         Returns the operation ID that the guest-side wrapper must echo in its completion
-        receipt. Prefer `guest_operation`, which also records the local outcome."""
+        receipt. Prefer `guest_operation`, which also records the local outcome. With
+        `follows`, a `restore-confirm` atomically replaces the held fenced restore guard of
+        that operation ID (archived as "fenced-continued"); the run stays guarded throughout."""
         if operation not in GUEST_OPERATIONS:
             raise RunError("unsupported guarded guest operation")
+        if follows is not None and operation != "restore-confirm":
+            raise RunError("only restore-confirm may continue a guest operation")
         with self._guest_lock(run_id):
             if not self._available_locked(self.load(run_id)):
                 raise RunError("run is not available for a guest operation")
             path = self._guest_journal_path(run_id)
             operation_id = secrets.token_hex(16)
+            if follows is not None:
+                if not TOKEN.match(str(follows)) or not os.path.lexists(path):
+                    raise RunError("no held fenced restore to continue")
+                held = self._read_guest_journal(run_id, follows)
+                if held["operation"] != "restore" or "fenced_receipt" not in held:
+                    raise RunError("the guarded operation is not a held fenced restore")
+                self._archive_guest_locked(run_id, held, held["fenced_receipt"], "fenced-continued")
+                payload = json.dumps({"schema": 1, "run_id": run_id, "operation_id": operation_id,
+                                      "operation": operation, "observations": [],
+                                      "follows": {"operation_id": follows, "receipt": held["fenced_receipt"]}},
+                                     sort_keys=True) + "\n"
+                try:
+                    _write_private(path, payload)
+                    self._fsync_directory(os.path.dirname(path))
+                except OSError as error:
+                    raise RunError("guest-operation intent could not be durably recorded; retain the run") from error
+                return operation_id
             payload = json.dumps({"schema": 1, "run_id": run_id, "operation_id": operation_id,
                                   "operation": operation, "observations": []}, sort_keys=True) + "\n"
             try:
@@ -629,7 +674,17 @@ class RunStore:
     def _read_guest_journal(self, run_id: str, operation_id: str) -> Dict:
         path = self._guest_journal_path(run_id)
         record = self._read_private_json(path)
-        if (set(record) != {"schema", "run_id", "operation_id", "operation", "observations"}
+        base = {"schema", "run_id", "operation_id", "operation", "observations"}
+        extra = set(record) - base if isinstance(record, dict) else {None}
+        if (not base <= set(record) or extra - {"fenced_receipt", "follows"}
+                or ("fenced_receipt" in extra and (record.get("operation") != "restore"
+                                                   or not self._held_fenced(record["fenced_receipt"],
+                                                                            operation_id, "restore")))
+                or ("follows" in extra and (record.get("operation") != "restore-confirm"
+                                            or not isinstance(record["follows"], dict)
+                                            or set(record["follows"]) != {"operation_id", "receipt"}
+                                            or not self._held_fenced(record["follows"]["receipt"],
+                                                                     record["follows"]["operation_id"], "restore")))
                 or record["schema"] != 1 or record["run_id"] != run_id or record["operation_id"] != operation_id
                 or not isinstance(record["operation"], str) or record["operation"] not in GUEST_OPERATIONS
                 or not isinstance(record["observations"], list)
@@ -647,6 +702,33 @@ class RunStore:
             path = self._guest_journal_path(run_id)
             record = self._read_guest_journal(run_id, operation_id)
             record["observations"].append(observation)
+            _write_private(path, json.dumps(record, sort_keys=True) + "\n")
+            self._fsync_directory(os.path.dirname(path))
+
+    @classmethod
+    def _held_fenced(cls, receipt: object, operation_id: object, operation: str) -> bool:
+        try:
+            return (isinstance(operation_id, str) and bool(TOKEN.match(operation_id))
+                    and cls.check_guest_receipt(receipt, operation_id, operation) == "fenced"
+                    and receipt["outcome"] == "succeeded")
+        except RunError:
+            return False
+
+    def hold_guest_fenced(self, run_id: str, operation_id: str, receipt: Mapping) -> None:
+        """Record a restore's succeeded-and-fenced guest receipt; the guard stays in place."""
+        with self._guest_lock(run_id, blocking=True):
+            record = self._read_guest_journal(run_id, operation_id)
+            if record["operation"] != "restore" or "fenced_receipt" in record:
+                raise RunError("only an unheld restore may be held fenced")
+            verdict = self.check_guest_receipt(receipt, operation_id, "restore")
+            if verdict != "fenced" or receipt["outcome"] != "succeeded":
+                self._append_observation_locked(run_id, record, verdict)
+                raise GuestOperationUnresolved("guest restore reported {}; the guard is retained".format(
+                    "failed" if receipt["outcome"] == "failed" else "an unfenced restore"))
+            record["fenced_receipt"] = dict(receipt)
+            if len(record["observations"]) < 31:
+                record["observations"].append("fenced")
+            path = self._guest_journal_path(run_id)
             _write_private(path, json.dumps(record, sort_keys=True) + "\n")
             self._fsync_directory(os.path.dirname(path))
 
@@ -669,6 +751,11 @@ class RunStore:
         return "safe" if receipt["outcome"] == "succeeded" else "failed"
 
     def _resolve_guest_locked(self, run_id: str, record: Mapping, receipt: Mapping, how: str) -> None:
+        run_dir = self._archive_guest_locked(run_id, record, receipt, how)
+        os.unlink(self._guest_journal_path(run_id))
+        self._fsync_directory(run_dir)
+
+    def _archive_guest_locked(self, run_id: str, record: Mapping, receipt: Mapping, how: str) -> str:
         run_dir = self._verify_run_dir(self.load(run_id))
         archive = os.path.join(run_dir, GUEST_ARCHIVE)
         try:
@@ -683,8 +770,7 @@ class RunStore:
         _write_private(os.path.join(archive, record["operation_id"] + ".json"),
                        json.dumps(resolved, sort_keys=True) + "\n")
         self._fsync_directory(archive)
-        os.unlink(self._guest_journal_path(run_id))
-        self._fsync_directory(run_dir)
+        return run_dir
 
     def complete_guest_operation(self, run_id: str, operation_id: str, receipt: Mapping) -> None:
         """Clear the guard only for a verified safe receipt; otherwise retain it and raise."""
@@ -739,19 +825,24 @@ class RunStore:
         The receipt must name this exact operation ID, report the operation completed and
         quiescent, and report the maintenance fence clear. A definite failed outcome is
         cleared only with `accept_failed`. A fenced or still-running operation is never
-        cleared; local timeouts, lost SSH or absent processes are not accepted as proof."""
+        cleared; local timeouts, lost SSH or absent processes are not accepted as proof.
+        A held fenced restore is cleared only by a clear `restore-confirm` receipt that the
+        guest wrapper produced under the restore's own operation ID."""
         with self._guest_lock(run_id, blocking=True):
             record = self._read_guest_journal(run_id, operation_id)
-            verdict = self.check_guest_receipt(receipt, operation_id, record["operation"])
+            operation = record["operation"]
+            if "fenced_receipt" in record:
+                operation = "restore-confirm"
+            verdict = self.check_guest_receipt(receipt, operation_id, operation)
             if verdict == "fenced" or (verdict == "failed" and not accept_failed):
                 raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(
                     record["operation"], verdict))
             self._resolve_guest_locked(run_id, record, receipt, "reconciled")
 
     @contextlib.contextmanager
-    def guest_operation(self, run_id: str, operation: str):
+    def guest_operation(self, run_id: str, operation: str, follows: Optional[str] = None):
         """Guard one remote maintenance operation; see `GuestOperation`."""
-        handle = GuestOperation(self, run_id, operation, self.record_guest_intent(run_id, operation))
+        handle = GuestOperation(self, run_id, operation, self.record_guest_intent(run_id, operation, follows))
         try:
             yield handle
         except BaseException as error:
@@ -773,6 +864,12 @@ class RunStore:
         try:
             with self.cleanup_guard(run_id):
                 manifest = self.load(run_id)
+                # The supervised emulator may still record resources or drive Lima while it
+                # finishes in-flight work, so it is stopped before the Lima and manifest locks.
+                for resource in manifest["resources"]:
+                    if (resource.get("kind") == "process" and resource.get("role") == "hetzner-emulator"
+                            and resource.get("state") != "removed"):
+                        self._stop_supervised_emulator(manifest, resource)
                 with self._teardown_guard(manifest):
                     with self._manifest_lock(run_id):
                         current = self.load(run_id)
@@ -1001,7 +1098,54 @@ class RunStore:
         text = result.stdout.strip()
         return text if result.ok and text else None
 
+    SUPERVISED_STOP_TIMEOUT = 600.0
+
+    def _stop_supervised_emulator(self, manifest: Mapping, resource: Mapping) -> None:
+        """Stop the run's supervised emulator (#547) with a verified SIGTERM only.
+
+        It may be finishing provider or Lima work, so it is never SIGKILLed: an unresolved
+        guest operation, an unverifiable identity or a stop timeout leaves it running and
+        fails teardown closed."""
+        from types import SimpleNamespace
+        from . import emulator_supervisor as supervisor
+        run_id = manifest["run_id"]
+        if os.path.lexists(self._guest_journal_path(run_id)):
+            raise RunError("guest maintenance outcome is unresolved; the supervised emulator is retained")
+        context = SimpleNamespace(run_id=run_id, run_dir=self._verify_run_dir(manifest))
+        status = supervisor.inspect(context)
+        state = status["status"]
+        if state in (supervisor.service.STOPPED, supervisor.service.STOPPED_UNSETTLED):
+            return
+        try:
+            if state == "ready":
+                supervisor.attach(context).stop(timeout=self.SUPERVISED_STOP_TIMEOUT)
+                return
+            # Lost: the service failed closed or its process is gone. Stop a still-running,
+            # verified service gracefully; an exited one needs nothing.
+            state_dir = resource.get("state_dir")
+            if state != "lost" or state_dir != os.path.join(context.run_dir, supervisor.service.DIRECTORY):
+                raise RunError("supervised emulator is {}; retain the run".format(state))
+            pid = resource.get("pid")
+            if not supervisor._lock_held(state_dir):
+                if isinstance(pid, int) and supervisor.fingerprint(pid) == resource.get("fingerprint"):
+                    raise RunError("supervised emulator released its lock but is still running")
+                return
+            if not isinstance(pid, int) or supervisor.fingerprint(pid) != resource.get("fingerprint"):
+                raise RunError("supervised emulator identity cannot be verified; retain the run")
+            os.kill(pid, signal.SIGTERM)
+            deadline = self.clock() + self.SUPERVISED_STOP_TIMEOUT
+            while supervisor._lock_held(state_dir):
+                if self.clock() >= deadline:
+                    raise RunError("supervised emulator did not stop; it was left running")
+                self.sleep(0.2)
+        except supervisor.SupervisorError as error:
+            raise RunError("supervised emulator could not be stopped safely: {}".format(error)) from error
+
     def _stop_process(self, resource: Mapping) -> None:
+        if resource.get("role") == "hetzner-emulator":
+            run_id = validate_run_id(os.path.basename(os.path.dirname(str(resource.get("state_dir", "")))))
+            self._stop_supervised_emulator(self.load(run_id), resource)
+            return
         pid, expected = resource.get("pid"), resource.get("fingerprint")
         if not isinstance(pid, int) or pid <= 1 or not expected:
             raise RunError("process record lacks a pid/fingerprint")

@@ -18,14 +18,21 @@ runner and test ACME CA, restating the original test overlays (docs/stateless-se
 7. `restore-confirm` reopens writes; `post-restore-health` rechecks health, re-applies the
    disposable worker CA fixture, the markers, and a write/delete round trip.
 
-Two prerequisites are required, not emulated. Missing either fails closed before any VM starts:
-- #546 guest-operation guard: `state.context.guest_operation(operation, detail)` returns a context
-  manager that durably records the guard *before* the remote command runs and yields a handle whose
-  `completed(evidence)` is called only after a definite terminal result. Any exception, timeout or
-  interrupt leaves the guard unresolved.
-- #547 supervised emulator: `state.components.start_supervised_emulator(driver, context)` returns a
-  handle with `url`, `supervised is True`, `verify()` and `close()`. It replaces `seed-deploy`'s
-  in-process `emulator` step and is re-verified before every guarded command.
+Guest-operation guard (#546): every maintenance command runs inside
+`harness.runs.guest_operation`, which durably records the guard before the remote
+command starts. On the target, `scenarios/guest/maintenance_op.py` runs the exact
+command for that operation ID in a detached supervisor (an SSH drop does not stop it),
+then derives the completion receipt from the tool's own JSON result and the following
+`maintenance status`. Only that guest receipt resolves the guard: backup, verify-backup
+and restore-confirm need `succeeded`/`clear`; restore must report `succeeded`/`fenced`
+and is *held* (the run stays guarded) until restore-confirm continues the same guard
+and its guest receipt reports the fence clear. Timeouts, lost SSH, failures or a
+missing receipt leave the guard unresolved, which blocks `vps-sim down`.
+
+Supervised emulator (#547): after the runner and DNS/ACME exist, the run's Lima
+driver is delegated to an out-of-process emulator, which is then the only process
+that creates, powers, snapshots, restores or deletes VMs. It is re-verified (ready,
+same instance, no unsettled provider work) before every guarded command.
 """
 
 import base64
@@ -39,12 +46,14 @@ import shlex
 import tarfile
 from typing import Any, Dict, List, Optional
 
+from harness import runs
+
 from . import seed_deploy
-from .framework import Blocked, Scenario, Step, StepFailed
+from .framework import Scenario, Step, StepFailed
 
 NAME = "backup-restore"
-GUARD_ISSUE = "#546"
-SUPERVISOR_ISSUE = "#547"
+WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest", "maintenance_op.py")
+WRAPPER_MARKER = "SELFRUN_GUEST_OPERATION "
 MAINTENANCE_ROOT = "/var/lib/selfrun-vps-sim-maintenance"
 RUNNER_MEMBER = "scripts/self-hosting/local_source.py"
 CA_FILE = "test-acme-directory-ca.pem"
@@ -63,82 +72,87 @@ class State(seed_deploy.SeedDeployState):
         self.markers: Dict[str, str] = {}
 
 
-# -- prerequisite adapter (#546, #547) -----------------------------------------
+# -- guarded execution (#546, #547) -------------------------------------------
 
-def _guest_operation(state: State):
-    begin = getattr(state.context, "guest_operation", None)
-    if not callable(begin):
-        raise Blocked([GUARD_ISSUE], "guest-operation guard (context.guest_operation) is required; "
-                                     "maintenance never runs unguarded")
-    return begin
-
-
-def _supervised_starter(state: State):
-    start = getattr(state.components, "start_supervised_emulator", None)
-    if not callable(start):
-        raise Blocked([SUPERVISOR_ISSUE], "supervised emulator (components.start_supervised_emulator) is required; "
-                                          "the in-process emulator does not survive an interruption")
-    return start
-
-
-def _require_supervised(state: State) -> None:
+def _require_supervised(state: State) -> Dict[str, Any]:
     emulator = state.emulator
-    if emulator is None or getattr(emulator, "supervised", False) is not True:
+    instance = getattr(emulator, "instance_id", None)
+    if emulator is None or not instance:
         raise StepFailed("the Hetzner emulator is not the supervised emulator; refusing maintenance")
-    try:
-        emulator.verify()
-    except Exception as exc:  # any failure means the supervisor cannot vouch for the emulator
-        raise StepFailed("supervised emulator verification failed ({})".format(type(exc).__name__))
+    status = state.components.supervised_emulator_status(state.context)
+    if status.get("status") != "ready" or status.get("instance_id") != instance:
+        raise StepFailed("supervised emulator is {}; refusing maintenance".format(status.get("status")))
+    if any(status.get("unsettled", {}).values()):
+        raise StepFailed("supervised emulator has unsettled provider work; refusing maintenance")
+    return status
 
 
 def step_prerequisites(state: State) -> Dict[str, Any]:
-    gaps = []
-    for check in (_guest_operation, _supervised_starter):
-        try:
-            check(state)
-        except Blocked as exc:
-            gaps.append(exc)
-    if gaps:
-        raise Blocked(sorted({i for g in gaps for i in g.issues}), "; ".join(g.what for g in gaps if g.what))
+    if not isinstance(getattr(state.context, "record", None), runs.RunRecorder):
+        raise StepFailed("guest maintenance needs a harness-owned run context; it never runs unguarded")
     state.capabilities.require(state.source_root, ["local-maintenance"])
     return {"guest_operation_guard": True, "supervised_emulator": True}
 
 
 def step_supervised_emulator(state: State) -> Dict[str, Any]:
-    handle = _supervised_starter(state)(state.driver, state.context)
+    handle = state.components.start_supervised_emulator(state.context, driver="lima", lima_run=state.driver.run)
     state.emulator = handle
     state.closers.add("emulator", handle.close)
-    _require_supervised(state)
-    return {"url": handle.url, "supervised": True}
+    status = _require_supervised(state)
+    return {"url": handle.url, "supervised": True, "driver": "lima", "instance_id": status["instance_id"]}
 
 
-def _guarded(state: State, operation: str, command: str, *, timeout: float, expect_exit: int,
-             expect_state: str) -> Dict[str, Any]:
-    """Run one maintenance command inside a #546 guard. Only a definite expected result resolves it."""
-    begin = _guest_operation(state)
-    _require_supervised(state)
-    detail = {"target": state.target["ipv4"], "seedId": state.seed_id, "maintenance": operation}
-    with begin("maintenance-" + operation, detail) as guard:
-        result = seed_deploy._target_root(state, command, timeout=timeout)
-        report = _report(state, operation, result, expect_exit, expect_state)
-        guard.completed(report)
-    return report
+def command_sha256(argv: List[str]) -> str:
+    """Same digest as the guest wrapper's, binding its receipt to the exact command."""
+    return hashlib.sha256(json.dumps(argv, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _report(state: State, operation: str, result, expect_exit: int, expect_state: str) -> Dict[str, Any]:
-    lines = (result.output or "").strip().splitlines()
-    last = lines[-1] if lines else ""
+def _envelope(result, operation: str, argv: List[str]) -> Dict[str, Any]:
+    lines = [line for line in (result.output or "").splitlines() if line.startswith(WRAPPER_MARKER)]
     try:
-        data = json.loads(last)
+        envelope = json.loads(lines[-1][len(WRAPPER_MARKER):]) if lines else None
     except ValueError:
-        data = None
+        envelope = None
+    if not isinstance(envelope, dict) or envelope.get("command_sha256") != command_sha256(argv):
+        raise StepFailed("maintenance {} returned no guest operation record for this command (exit {})".format(
+            operation, result.returncode))
+    if envelope.get("receipt") is None:
+        raise StepFailed("maintenance {} has no guest completion receipt; the guard is retained".format(operation))
+    return envelope
+
+
+def _guarded(state: State, operation: str, extra: List[str], *, timeout: float, expect_exit: int,
+             expect_state: str, follows: Optional[str] = None):
+    """Run one maintenance command inside its guard; returns (report, guard operation ID).
+
+    The guard resolves (or, for restore, is held fenced) only from the guest-produced
+    receipt for this guard's operation ID and exact command."""
+    _require_supervised(state)
+    m = state.maintenance
+    argv = maintenance_argv(m, operation, extra)
+    try:
+        with runs.guest_operation(state.context, operation, follows=follows) as guard:
+            command = wrapper_command(m, guard.operation_id, operation, argv)
+            result = seed_deploy._target_root(state, command, timeout=timeout)
+            envelope = _envelope(result, operation, argv)
+            if operation == "restore":
+                guard.hold_fenced(envelope["receipt"])
+            else:
+                guard.confirm(envelope["receipt"])
+    except runs.GuestOperationUnresolved as exc:
+        raise StepFailed("maintenance {}: {}".format(operation, exc))
+    return _report(state, operation, envelope, expect_exit, expect_state), guard.operation_id
+
+
+def _report(state: State, operation: str, envelope: Dict[str, Any], expect_exit: int,
+            expect_state: str) -> Dict[str, Any]:
+    data = envelope.get("result")
     if not isinstance(data, dict):
-        raise StepFailed("maintenance {} did not report a result (exit {}): {}".format(
-            operation, result.returncode, last[-300:]))
+        raise StepFailed("maintenance {} did not report a result (exit {})".format(operation, envelope.get("exit")))
     report = {k: data[k] for k in REPORT_FIELDS if k in data}
-    if result.returncode != expect_exit or data.get("state") != expect_state:
+    if envelope.get("exit") != expect_exit or data.get("state") != expect_state:
         raise StepFailed("maintenance {} ended {} (exit {}), expected {} (exit {})".format(
-            operation, data.get("state"), result.returncode, expect_state, expect_exit))
+            operation, data.get("state"), envelope.get("exit"), expect_state, expect_exit))
     if data.get("artifactTrust") != LOCAL_TRUST or \
             data.get("sourceArchiveSha256") != state.facts["archive_sha256"]:
         raise StepFailed("maintenance {} ran against a different artifact authority".format(operation))
@@ -154,11 +168,10 @@ def verify_assets_command(paths: Dict[str, str]) -> str:
                c=paths["ca_sha256"], f=CA_FILE)
 
 
-def maintenance_command(paths: Dict[str, str], operation: str, extra: List[str]) -> str:
-    """The documented local-source maintenance invocation, verified against the reviewed hashes first."""
+def maintenance_argv(paths: Dict[str, str], operation: str, extra: List[str]) -> List[str]:
+    """The documented local-source maintenance invocation (docs/stateless-seed.md)."""
     assets = paths["assets"]
-    verify = verify_assets_command(paths)
-    argv = ["python3", "-B", assets + "/local-source.py", "maintenance", operation,
+    return ["python3", "-B", assets + "/local-source.py", "maintenance", operation,
             "--source-archive", assets + "/source.tar.gz", "--sha256", paths["archive_sha256"],
             "--tag", "server-v" + seed_deploy.LOCAL_VERSION,
             "--config", paths["operation"] + "/configuration.json",
@@ -168,7 +181,20 @@ def maintenance_command(paths: Dict[str, str], operation: str, extra: List[str])
             "--test-acme-directory-ca", assets + "/" + CA_FILE,
             "--test-acme-directory-ca-sha256", paths["ca_sha256"],
             "--test-hetzner-api", paths["hetzner_api"]] + extra
-    return verify + " && " + " ".join(shlex.quote(a) for a in argv)
+
+
+def maintenance_command(paths: Dict[str, str], operation: str, extra: List[str]) -> str:
+    """The maintenance invocation, verified against the reviewed hashes first."""
+    return verify_assets_command(paths) + " && " + shlex.join(maintenance_argv(paths, operation, extra))
+
+
+def wrapper_command(paths: Dict[str, str], operation_id: str, operation: str, argv: List[str]) -> str:
+    """Verify the reviewed assets and the guest wrapper, then run `argv` under the wrapper for this guard."""
+    check = "printf '%s  %s\\n' {} {} | sha256sum --check --strict --status".format(
+        paths["wrapper_sha256"], shlex.quote(paths["wrapper"]))
+    wrapper = ["python3", "-B", paths["wrapper"], "run", "--state-dir", paths["operations"],
+               "--operation-id", operation_id, "--operation", operation, "--"] + argv
+    return verify_assets_command(paths) + " && " + check + " && " + shlex.join(wrapper)
 
 
 def _runner_sha256(archive_path: str) -> str:
@@ -185,6 +211,9 @@ def _escrow_dir(state: State) -> str:
     os.chmod(path, 0o700)
     return path
 
+
+WRAPPER_SCRIPT = ("install -d -m 0700 {run} && umask 077 && cat > {wrapper}.new && chmod 0700 {wrapper}.new && "
+                  "mv -f {wrapper}.new {wrapper} && sha256sum {wrapper}")
 
 KEYS_SCRIPT = r"""set -eu
 umask 077
@@ -239,11 +268,21 @@ def step_maintenance_inputs(state: State) -> Dict[str, Any]:
     check = seed_deploy._target_root(state, verify_assets_command(paths))
     if check.returncode != 0:
         raise StepFailed("reviewed archive, runner or test CA differ on the target")
+    with open(WRAPPER, "rb") as handle:
+        wrapper = handle.read()
+    paths["wrapper"] = run + "/maintenance_op.py"
+    paths["wrapper_sha256"] = hashlib.sha256(wrapper).hexdigest()
+    paths["operations"] = run + "/operations"
+    upload = seed_deploy._target_root(state, WRAPPER_SCRIPT.format(
+        run=shlex.quote(run), wrapper=shlex.quote(paths["wrapper"])), input_bytes=wrapper)
+    if upload.returncode != 0 or paths["wrapper_sha256"] not in (upload.output or "").split():
+        raise StepFailed("could not install the guest maintenance wrapper (exit {})".format(upload.returncode))
     paths["installation_id"] = installation_id[0]
     state.maintenance = paths
     state.markers = {kind: "vps-sim-{}-{}".format(kind, state.seed_id[:10]) for kind in ("keep", "drop", "fence", "open")}
     return {"maintenance_dir": run, "identity_sha256": match.group(1), "escrow": escrow_path,
-            "installation_id": installation_id[0], "runner_sha256": paths["runner_sha256"]}
+            "installation_id": installation_id[0], "runner_sha256": paths["runner_sha256"],
+            "wrapper_sha256": paths["wrapper_sha256"]}
 
 
 # -- control-plane state -------------------------------------------------------
@@ -283,8 +322,8 @@ def step_state_change(state: State) -> Dict[str, Any]:
 
 def step_backup(state: State) -> Dict[str, Any]:
     m = state.maintenance
-    report = _guarded(state, "backup", maintenance_command(m, "backup", [
-        "--backup-dir", m["backups"], "--recipients-file", m["recipients"], "--identity-file", m["identity"]]),
+    report, _ = _guarded(state, "backup", [
+        "--backup-dir", m["backups"], "--recipients-file", m["recipients"], "--identity-file", m["identity"]],
         timeout=BACKUP_TIMEOUT, expect_exit=0, expect_state="backup_saved")
     archive = report.get("archive")
     if report.get("fullCoordinatedBackup") is not True or not SAFE.fullmatch(str(report.get("backupId") or "")) or \
@@ -297,9 +336,8 @@ def step_backup(state: State) -> Dict[str, Any]:
 
 def step_verify_backup(state: State) -> Dict[str, Any]:
     m = state.maintenance
-    report = _guarded(state, "verify-backup", maintenance_command(m, "verify-backup", [
-        "--archive", m["archive"], "--identity-file", m["identity"]]),
-        timeout=SHORT_TIMEOUT, expect_exit=0, expect_state="backup_verified")
+    report, _ = _guarded(state, "verify-backup", ["--archive", m["archive"], "--identity-file", m["identity"]],
+                         timeout=SHORT_TIMEOUT, expect_exit=0, expect_state="backup_verified")
     if report.get("backupId") != m["backup_id"]:
         raise StepFailed("verified backup differs from the one just taken")
     return report
@@ -307,9 +345,11 @@ def step_verify_backup(state: State) -> Dict[str, Any]:
 
 def step_restore(state: State) -> Dict[str, Any]:
     m = state.maintenance
-    report = _guarded(state, "restore", maintenance_command(m, "restore", [
-        "--archive", m["archive"], "--identity-file", m["identity"], "--confirm-replace-live", m["installation_id"]]),
+    # The guest receipt is `succeeded`/`fenced`: the guard is held, not cleared, until restore-confirm.
+    report, guard = _guarded(state, "restore", [
+        "--archive", m["archive"], "--identity-file", m["identity"], "--confirm-replace-live", m["installation_id"]],
         timeout=RESTORE_TIMEOUT, expect_exit=2, expect_state="restored_fenced")
+    m["restore_guard"] = guard
     if report.get("backupId") != m["backup_id"] or not SAFE.fullmatch(str(report.get("operationId") or "")):
         raise StepFailed("restore did not report the selected backup and an operation id")
     m["restore_operation"] = report["operationId"]
@@ -328,9 +368,9 @@ def step_restored_state(state: State) -> Dict[str, Any]:
 
 def step_restore_confirm(state: State) -> Dict[str, Any]:
     m = state.maintenance
-    report = _guarded(state, "restore-confirm", maintenance_command(m, "restore-confirm", [
-        "--confirm-operation-id", m["restore_operation"]]),
-        timeout=SHORT_TIMEOUT, expect_exit=0, expect_state="restore_confirmed")
+    report, _ = _guarded(state, "restore-confirm", ["--confirm-operation-id", m["restore_operation"]],
+                         timeout=SHORT_TIMEOUT, expect_exit=0, expect_state="restore_confirmed",
+                         follows=m["restore_guard"])
     if report.get("operationId") != m["restore_operation"] or report.get("backupId") != m["backup_id"]:
         raise StepFailed("restore confirmation differs from the pending restore")
     return report
@@ -360,13 +400,22 @@ MAINTENANCE_STEPS = [
 
 
 def _seed_steps() -> List[Step]:
-    steps = []
+    """`seed-deploy`'s steps with the supervised emulator in place of the in-process one.
+
+    The runner VM and the DNS/ACME resolver are created by this process first; only then is
+    the Lima driver handed to the supervised emulator, which owns every later VM mutation."""
+    steps, supervised = [], None
     for step in seed_deploy.STEPS:
         if step.name == "emulator":
-            step = dataclasses.replace(step, run=step_supervised_emulator)
+            supervised = dataclasses.replace(step, run=step_supervised_emulator, requires=("runner", "dns-acme"))
+            continue
         if not step.requires:
             step = dataclasses.replace(step, requires=("prerequisites",))
         steps.append(step)
+        if step.name == "dns-acme":
+            steps.append(supervised)
+    if supervised is None or supervised not in steps:
+        raise RuntimeError("seed-deploy step layout changed; place the supervised emulator explicitly")
     return steps
 
 

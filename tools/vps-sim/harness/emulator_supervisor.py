@@ -327,14 +327,60 @@ def _terminate_unregistered(pid: int, expected: str, state_dir: str) -> None:
         pass  # an unregistered service exits by itself after its registration timeout
 
 
-def start(context, driver: str = "fake", python: Optional[str] = None, timeout: float = 30.0) -> SupervisedEmulator:
-    """Start this run's supervised emulator. Refuses if the run ever had one."""
+class _ConfigSink:
+    """Forwards the delegated `LimaRun`'s test CA/resolver changes to the service, signed."""
+
+    def __init__(self, run_id: str, secret: bytes):
+        self.run_id, self.secret = run_id, secret
+        self.instance_id = self.url = None
+        self.sequence = 0
+
+    def __call__(self, config: Dict) -> None:
+        if self.url is None:
+            raise SupervisorError("the supervised emulator is not ready for Lima configuration")
+        self.sequence += 1
+        body = {"sequence": self.sequence, "test_ca": config["test_ca"], "test_resolver": config["test_resolver"]}
+        body["proof"] = service.proof(self.secret, "lima-config", self.run_id, self.instance_id, self.sequence,
+                                      service.lima_config_digest(body))
+        status, _ = _request(self.url, "POST", service.CONTROL + "/lima-config", body)
+        if status != 200:
+            raise SupervisorError("the supervised emulator refused the Lima configuration")
+
+
+def _lima_config(context, lima_run) -> Dict:
+    import lima_driver
+    from .runs import RunRecorder
+    owner = getattr(lima_run, "owner", None) or {}
+    if (not isinstance(lima_run, lima_driver.LimaRun) or lima_run.delegated
+            or str(lima_run.home) != context.lima_home or str(lima_run.root) != context.checkout
+            or not isinstance(lima_run.record, RunRecorder) or lima_run.record.run_id != context.run_id
+            or owner.get("manager") != "harness" or owner.get("harness_run_id") != context.run_id
+            or lima_run.network != context.network):
+        raise SupervisorError("the Lima driver is not this run's harness-owned, undelegated Lima run")
+    return {"schema": service.SCHEMA, "checkout": context.checkout, "run_id": context.run_id,
+            "run_dir": os.path.abspath(context.run_dir), "lima_home": context.lima_home,
+            "network": context.network, "path": lima_run.path, "limactl": lima_run.limactl,
+            "driver_run_id": lima_run.run_id,
+            "test_ca": None if lima_run.test_ca is None else lima_run.test_ca.decode("ascii"),
+            "test_resolver": None if lima_run.test_resolver is None else dict(lima_run.test_resolver)}
+
+
+def start(context, driver: str = "fake", python: Optional[str] = None, timeout: float = 30.0,
+          lima_run=None) -> SupervisedEmulator:
+    """Start this run's supervised emulator. Refuses if the run ever had one.
+
+    With `driver="lima"`, `lima_run` must be the run's harness-owned `LimaRun`. It is
+    delegated before the service starts (and stays delegated if start fails, failing
+    closed): only the service then creates, powers, snapshots, restores or deletes VMs."""
     if driver not in service.DRIVERS:
-        raise SupervisorError("driver {!r} cannot be owned by a supervised emulator yet".format(driver))
+        raise SupervisorError("driver {!r} cannot be owned by a supervised emulator".format(driver))
+    if (driver == "lima") != (lima_run is not None):
+        raise SupervisorError("the Lima driver needs the run's LimaRun, and only the Lima driver takes one")
     run_dir, state_dir = _run_paths(context)
     manifest = _manifest(run_dir, context.run_id)
     if _records(manifest):
         raise SupervisorError("run already recorded a supervised emulator; attach or reconcile it")
+    lima_config = _lima_config(context, lima_run) if lima_run is not None else None
     try:
         os.mkdir(state_dir, 0o700)
     except FileExistsError:
@@ -343,12 +389,20 @@ def start(context, driver: str = "fake", python: Optional[str] = None, timeout: 
     instance_id = secrets.token_hex(16)
     secret = secrets.token_bytes(32)
     service.write_private(os.path.join(state_dir, service.SECRET), secret.hex().encode("ascii"), exclusive=True)
+    sink = None
+    if lima_config is not None:
+        service.write_private(os.path.join(state_dir, service.LIMA_CONFIG), service.encode(lima_config),
+                              exclusive=True)
+        sink = _ConfigSink(context.run_id, secret)
+        sink.instance_id = instance_id
+        lima_run.delegate(sink)
     log_fd = os.open(os.path.join(state_dir, service.LOG), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600)
     argv = [python or context.python or sys.executable, "-B", SERVICE_PATH, "--detach",
             "--state-dir", state_dir, "--run-id", context.run_id, "--instance-id", instance_id,
             "--driver", driver, "--registration-timeout", str(timeout)]
-    env = {"PATH": os.environ.get("PATH", os.defpath), "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C"}
+    path = (context.env or {}).get("PATH") if lima_config is not None else None
+    env = {"PATH": path or os.environ.get("PATH", os.defpath), "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C"}
     try:
         launcher = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log_fd,
                                     cwd=state_dir, env=env, close_fds=True, start_new_session=True)
@@ -385,7 +439,10 @@ def start(context, driver: str = "fake", python: Optional[str] = None, timeout: 
                          {"proof": service.proof(secret, "register", context.run_id, instance_id)})
     if status != 200:
         raise SupervisorError("emulator registration failed")
-    return attach(context)
+    handle = attach(context)
+    if sink is not None:
+        sink.url = handle.url
+    return handle
 
 
 def _stop(handle: SupervisedEmulator, timeout: float) -> str:

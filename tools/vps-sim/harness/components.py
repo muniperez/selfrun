@@ -150,13 +150,15 @@ def start_emulator(driver, host: str = "127.0.0.1", port: int = 0, tools_dir: Op
     return EmulatorHandle(server, thread)
 
 
-def start_supervised_emulator(context: RunContext, driver: str = "fake"):
+def start_supervised_emulator(context: RunContext, driver: str = "fake", lima_run=None):
     """Opt-in #547 seam: a run-owned emulator process that survives scenario interruption.
 
     Returns a handle with `url`, `close()` (detach only) and `stop()` (explicit teardown).
-    Requires the run manifest and records the process through `context.record`."""
+    Requires the run manifest and records the process through `context.record`. With
+    `driver="lima"`, pass the run's `LimaRun`; it is delegated to the service, which is then
+    the only process that mutates the run's VMs."""
     from . import emulator_supervisor
-    return emulator_supervisor.start(context, driver=driver)
+    return emulator_supervisor.start(context, driver=driver, lima_run=lima_run)
 
 
 def attach_supervised_emulator(context: RunContext):

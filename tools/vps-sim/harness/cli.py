@@ -230,6 +230,11 @@ def cmd_guest_status(host: Host, args) -> int:
         return EXIT_OK
     print("run {}: unresolved guest {} operation {}; local observations: {}".format(
         args.run_id, record["operation"], record["operation_id"], ", ".join(record["observations"]) or "none"))
+    if "fenced_receipt" in record:
+        print("run {}: fenced restore awaiting restore-confirm; reconcile only with the guest's clear "
+              "restore-confirm receipt for operation {}".format(args.run_id, record["operation_id"]))
+    elif "follows" in record:
+        print("run {}: continues held restore {}".format(args.run_id, record["follows"]["operation_id"]))
     return EXIT_TEARDOWN
 
 

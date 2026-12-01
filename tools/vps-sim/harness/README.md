@@ -143,6 +143,15 @@ with guest_operation(state.context, "restore") as op:  # backup | verify-backup 
   `failed`), a `failed` or `fenced` receipt, a malformed or foreign receipt
   (`receipt-rejected`), or leaving without `confirm` (`unconfirmed`). The
   last three raise `GuestOperationUnresolved`.
+- A restore ends fenced by design (`restored_fenced`, awaiting
+  `restore-confirm`). Its guest receipt (`succeeded`, `fenced`) is accepted
+  only by `op.hold_fenced(receipt)`, which records it in the journal and keeps
+  the guard. The next guarded `guest_operation(context, "restore-confirm",
+  follows=restore_operation_id)` atomically replaces that journal (archived as
+  `fenced-continued`), so the run is never unguarded; only a `succeeded`/`clear`
+  receipt for the restore-confirm resolves it. A held restore can be
+  reconciled only with a clear `restore-confirm` receipt under the restore's
+  own operation ID. `vps-sim guest-status` reports a held restore.
 - While any journal exists, including a corrupt file or symlink, these fail
   closed: `down` (with or without `--purge`), automatic scenario teardown,
   registered closers (emulator, forwards, relays, DNS/ACME) and the `up`

@@ -145,9 +145,35 @@ Integration seam for #540 and #546: require
 treat `lost`, `unverifiable` and `stopped-unsettled` as unresolved. The status
 function only reads; it never writes the manifest.
 
-Only the fake driver is available in the supervised process. The Lima driver
-needs a writable cross-process run attachment and manifest transactions before
-another process may own its VMs, so `driver="lima"` is refused.
+Teardown (`vps-sim down`) checks the guest-operation guard first: while a
+guarded guest operation is unresolved (including a held fenced restore) the
+supervised emulator is left running and teardown fails closed. Otherwise it
+stops the service with a verified `SIGTERM` and waits up to 10 minutes for the
+lock, never `SIGKILL`; a `lost` service is signalled only if its fingerprint
+still matches, and an `unverifiable` one is retained.
+
+### Lima driver in the supervised process
+
+`start_supervised_emulator(context, driver="lima", lima_run=run)` hands the
+run's harness-owned `LimaRun` (from `components.create_driver`) to the service:
+
+- Before launch, `start` writes a private `lima.json` (checkout, run, run
+  directory, `LIMA_HOME`, network, `PATH`, `limactl`, driver run ID, current
+  test CA and resolver) and calls `run.delegate(sink)`. Delegation is
+  irreversible: the scenario's `LimaRun` then refuses `create`, `power`,
+  snapshots, address release, `delete`, `restart_for_validation` and `close`
+  (`OwnershipError`). Reads (`inspect`, `read_view`) and SSH forwards stay
+  available. If the start fails, the run stays delegated (fail closed).
+- The service attaches with `LimaRun.attach_delegated`, which requires the
+  same home, `.owner.json` (`manager: "harness"`, this harness run and driver
+  run ID) and the run's recorded `lima-network`. It records through the
+  harness `RunStore` in its own process, so instance generations, deletion
+  receipts and the Lima `flock` are shared with `vps-sim down` (#546).
+- `set_test_ca` and `set_test_resolver` on the delegated run validate locally
+  and forward the change to `POST /__vps-sim/supervisor/lima-config`, signed
+  with the instance secret and a strictly increasing sequence.
+- Strict SSH host-key pinning, the isolated `LIMA_HOME` and normal TLS are
+  unchanged. Default scenarios keep the in-process emulator.
 
 ## Test-only fault injection
 

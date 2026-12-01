@@ -340,12 +340,44 @@ class LimaRun:
         self._closed = False
         self.test_resolver = None
         self.test_ca = None
+        # Set once VM lifecycle ownership moved to the supervised emulator process (#540/#547).
+        self._delegate_sink = None
+
+    @property
+    def delegated(self):
+        return self._delegate_sink is not None
+
+    def delegate(self, sink):
+        """Hand VM lifecycle ownership to the supervised emulator process, irreversibly.
+
+        Afterwards this object refuses every Lima mutation (create, power, snapshot, address
+        release, delete, restart, close); read-only inspection and SSH stay available. Test
+        CA and resolver changes are validated here and forwarded through `sink`, so VMs the
+        service creates later use them. Only the service drives Lima from then on."""
+        if not callable(sink):
+            raise OwnershipError("Delegation needs a configuration sink")
+        if self.record is None or self.owner.get("manager") != "harness":
+            raise OwnershipError("Only a harness-owned Lima run can be delegated")
+        with self._locked():
+            if self._delegate_sink is not None:
+                raise OwnershipError("Lima run is already delegated")
+            self._delegate_sink = sink
+
+    def _require_lifecycle_owner(self):
+        if self._delegate_sink is not None:
+            raise OwnershipError("Lima lifecycle is owned by the supervised emulator process")
+
+    def _forward_test_config(self):
+        if self._delegate_sink is not None:
+            self._delegate_sink({"test_ca": None if self.test_ca is None else self.test_ca.decode("ascii"),
+                                 "test_resolver": None if self.test_resolver is None else dict(self.test_resolver)})
 
     def set_test_ca(self, pem):
         """Trust the run's test issuing root in VMs created afterwards, through private vendor-data.
 
         Host trust and provider user-data are untouched; TLS verification stays on. None clears it."""
         self.test_ca = None if pem is None else lima_seed.test_ca_pem(pem)
+        self._forward_test_config()
 
     def set_test_resolver(self, address, domain):
         """Route `domain` lookups of VMs created afterwards to the run's test DNS.
@@ -354,12 +386,13 @@ class LimaRun:
         host's DNS and the provider user-data are untouched. None clears it."""
         if address is None:
             self.test_resolver = None
-            return
-        ip = ipaddress.ip_address(address)
-        if ip.version != 4 or ip not in self.subnet or not isinstance(domain, str) \
-                or not lima_seed.RESOLVER_DOMAIN.fullmatch(domain):
-            raise DriverError("Invalid test resolver")
-        self.test_resolver = {"address": str(ip), "domain": domain}
+        else:
+            ip = ipaddress.ip_address(address)
+            if ip.version != 4 or ip not in self.subnet or not isinstance(domain, str) \
+                    or not lima_seed.RESOLVER_DOMAIN.fullmatch(domain):
+                raise DriverError("Invalid test resolver")
+            self.test_resolver = {"address": str(ip), "domain": domain}
+        self._forward_test_config()
 
     @classmethod
     def new(cls, product_root, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
@@ -433,10 +466,9 @@ class LimaRun:
                 raise CleanupRequired("Run setup failed; reconcile the isolated home " + str(home)) from exc
             raise
 
-    @classmethod
-    def from_context(cls, context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
-        """Attach only to a newly allocated, manifest-owned harness home."""
-        runner = runner or ProcessRunner()
+    @staticmethod
+    def _owned_context(context):
+        """Validate a harness context against its manifest; returns (root, home, manifest)."""
         root = Path(context.checkout).absolute()
         artifacts = root / ".local" / "artifacts"
         home = Path(context.lima_home).absolute()
@@ -467,8 +499,10 @@ class LimaRun:
                            and item.get("dev") == info.st_dev and item.get("ino") == info.st_ino
                            and item.get("state") == "present" for item in resources)):
             raise OwnershipError("Harness manifest does not own this Lima home")
-        if any(home.iterdir()):
-            raise OwnershipError("Harness Lima home must be unused")
+        return root, home, manifest
+
+    @staticmethod
+    def _context_tools(context, root, home, manifest, runner, limactl):
         _check_platform()
         if not _host_tools_available():
             raise DriverError("macOS SSH/ISO tools are required")
@@ -488,16 +522,49 @@ class LimaRun:
         if shutil.disk_usage(str(home)).free < 13 * GIB:
             raise DriverError("Insufficient free disk for the minimum fresh VM and reserve")
         check_socket_paths(home, context.network, context.network + "0000")
+        return str(limactl), path
+
+    @classmethod
+    def from_context(cls, context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
+        """Attach only to a newly allocated, manifest-owned harness home."""
+        runner = runner or ProcessRunner()
+        root, home, manifest = cls._owned_context(context)
+        if any(home.iterdir()):
+            raise OwnershipError("Harness Lima home must be unused")
+        limactl, path = cls._context_tools(context, root, home, manifest, runner, limactl)
         run_id = secrets.token_hex(16)
         owner = {"version": 1, "run_id": run_id, "network": context.network,
                  "manager": "harness", "harness_run_id": context.run_id}
         _initialize_home(home, owner, context.python or sys.executable)
-        run = cls(root, home, run_id, str(limactl), runner, enroller_factory,
+        run = cls(root, home, run_id, limactl, runner, enroller_factory,
                   network=context.network, owner=owner, record=context.record, path=path)
         with run._locked():
             context.record({"kind": "lima-network", "name": run.network})
             run._mutating_lima(["network", "create", run.network, "--mode", "user-v2",
                                 "--gateway", str(run.subnet.network_address + 1) + "/24"])
+        return run
+
+    @classmethod
+    def attach_delegated(cls, context, driver_run_id, *, runner=None, limactl=None,
+                         enroller_factory=_EnrollmentServer):
+        """Attach the supervised emulator process to the run's existing harness Lima home.
+
+        The home, its network and `.owner.json` (with this exact driver run ID) must already
+        be recorded by the harness manifest; nothing is created here."""
+        runner = runner or ProcessRunner()
+        if not isinstance(driver_run_id, str) or not RUN_ID.fullmatch(driver_run_id):
+            raise OwnershipError("Invalid run ownership token")
+        root, home, manifest = cls._owned_context(context)
+        owner = {"version": 1, "run_id": driver_run_id, "network": context.network,
+                 "manager": "harness", "harness_run_id": context.run_id}
+        if _read_json(home / ".owner.json") != owner or not any(
+                isinstance(item, dict) and item.get("kind") == "lima-network" and item.get("name") == context.network
+                and item.get("state") == "present" for item in manifest["resources"]):
+            raise OwnershipError("Harness Lima home is not owned by this driver run")
+        limactl, path = cls._context_tools(context, root, home, manifest, runner, limactl)
+        run = cls(root, home, driver_run_id, limactl, runner, enroller_factory,
+                  network=context.network, owner=owner, record=context.record, path=path)
+        run._check_owner()
         return run
 
     @classmethod
@@ -591,6 +658,7 @@ class LimaRun:
         marker.unlink()
 
     def _mutating_lima(self, args, *, timeout=60, wrapper_instance=None, port=None):
+        self._require_lifecycle_owner()
         with self._journal(args[0]):
             return self._lima(args, timeout=timeout, wrapper_instance=wrapper_instance, port=port)
 
@@ -717,6 +785,7 @@ class LimaRun:
 
     def create(self, name, *, user_data=None, ssh_public_keys=(), cpus=2, memory_mib=2048, disk_gib=8,
                server_id=None, snapshot_id=None, ipv4=None, _runner=False, **features):
+        self._require_lifecycle_owner()
         if features:
             raise UnsupportedFeature("Volumes and other lifecycle options are unsupported")
         if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -876,6 +945,7 @@ class LimaRun:
 
     def power(self, instance, operation):
         """Provider power actions; returns guest info when running, else None."""
+        self._require_lifecycle_owner()
         with self._locked():
             return self._power(instance, operation)
 
@@ -930,6 +1000,7 @@ class LimaRun:
 
         Like a Hetzner snapshot of a running server, a running VM's clone is only
         crash-consistent; the worker powers off first."""
+        self._require_lifecycle_owner()
         with self._locked():
             return self._snapshot_create(instance, snapshot_id)
 
@@ -962,6 +1033,7 @@ class LimaRun:
         return disk.stat().st_blocks * 512 / GIB
 
     def snapshot_delete(self, snapshot_id):
+        self._require_lifecycle_owner()
         with self._locked():
             disk, record = self._snapshot_paths(snapshot_id)
             for path in (disk, record):
@@ -969,6 +1041,7 @@ class LimaRun:
                     path.unlink()
 
     def release_ipv4(self, ipv4):
+        self._require_lifecycle_owner()
         with self._locked():
             path = self._address_path(ipv4)
             if not path.exists():
@@ -1133,12 +1206,14 @@ class LimaRun:
             raise CleanupRequired("The instance has an unresolved boot or power outcome; reconcile it first")
 
     def delete(self, instance):
+        self._require_lifecycle_owner()
         with self._locked():
             self._refuse_guest_active(instance)
             self._delete(instance)
 
     def restart_for_validation(self, instance):
         """Stop/start only for first-boot validation, not a provider reboot API."""
+        self._require_lifecycle_owner()
         with self._locked():
             state, meta = self._state(instance)
             meta["phase"] = "stopping"
@@ -1153,6 +1228,7 @@ class LimaRun:
             return info
 
     def close(self):
+        self._require_lifecycle_owner()
         if self.record is not None:
             raise UnsupportedFeature("A harness-owned run must be removed with vps-sim down")
         with self._locked():

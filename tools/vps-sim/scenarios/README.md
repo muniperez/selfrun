@@ -133,20 +133,38 @@ restores the control plane through the real on-host
 `local_source.py maintenance <operation>` path
 ([#540](https://github.com/muniperez/selfrun/issues/540)). It is implemented
 and unit-tested with fakes but **not live-validated**. It is opt-in and
-experimental.
-
-It refuses to run until two prerequisites land. The `prerequisites` step
-blocks every other step, before any VM starts, without them:
+experimental. The `prerequisites` step requires a harness run context and the
+`local-maintenance` source capability before any VM starts.
 
 - [#546](https://github.com/muniperez/selfrun/issues/546) guest-operation
-  guard. `context.guest_operation(operation, detail)` is a context manager that
-  durably records the guard before the remote command runs. It yields a handle
-  whose `completed(evidence)` is called only after the expected terminal
-  result. Failure, timeout or interrupt leaves the guard unresolved.
+  guard. Every maintenance command runs inside
+  `harness.runs.guest_operation(context, operation)`. On the target,
+  [`guest/maintenance_op.py`](guest/maintenance_op.py) (uploaded and
+  hash-checked by `maintenance-inputs`) runs the exact command for the guard's
+  operation ID in a detached supervisor, so a lost SSH session does not stop
+  it. It derives the receipt from the tool's own JSON result and exit code and
+  the following `maintenance status`, and prints it with the result and the
+  command's SHA-256. The scenario resolves the guard only with that receipt
+  for this operation ID and command. Restore must yield `succeeded`/`fenced`
+  (`restored_fenced`, status `restore_pending_confirmation`) and is held;
+  `restore-confirm` continues the same guard and must yield
+  `succeeded`/`clear`. A timeout, lost SSH, failure or missing receipt leaves
+  the guard unresolved, which blocks `vps-sim down`. To reconcile, read the
+  receipt with `maintenance_op.py show --state-dir
+  /var/lib/selfrun-vps-sim-maintenance/RUN/operations --operation-id ID
+  --operation OP` and pass it to `vps-sim guest-reconcile`.
 - [#547](https://github.com/muniperez/selfrun/issues/547) supervised emulator.
-  `components.start_supervised_emulator(driver, context)` returns a handle with
-  `url`, `supervised = True`, `verify()` and `close()`. It replaces the
-  in-process `emulator` step and is verified before every guarded command.
+  The `emulator` step moves after `runner` and `dns-acme` and calls
+  `components.start_supervised_emulator(context, driver="lima",
+  lima_run=driver.run)`. From then on only the emulator process creates,
+  powers, snapshots, restores or deletes VMs. It must be `ready`, the same
+  instance and have no unsettled work before every guarded command.
+
+```sh
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
+  tools/vps-sim/vps-sim --checkout /path/to/main/checkout \
+  run backup-restore --source /path/to/clean/committed/source
+```
 
 Each maintenance command first checks the reviewed archive, runner and test
 ACME CA with `sha256sum --check --strict`. It then restates the original test

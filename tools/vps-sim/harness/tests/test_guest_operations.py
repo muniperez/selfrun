@@ -431,6 +431,75 @@ class GuardedGuestOperationTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.path))
         self.assertTrue(self.store.teardown(self.id, purge=True).ok)
 
+    def held_restore(self):
+        with runs.guest_operation(self.context(), "restore") as op:
+            op.hold_fenced(receipt(op.operation_id, maintenance="fenced"))
+        return op.operation_id
+
+    def test_fenced_restore_is_held_until_its_restore_confirm_receipt_is_clear(self):
+        restore = self.held_restore()
+        self.assertEqual(self.journal()["fenced_receipt"], receipt(restore, maintenance="fenced"))
+        self.assertFalse(self.store.teardown(self.id).ok)
+        code, output = self.run_cli("guest-status", "--run-id", self.id)
+        self.assertEqual(cli.EXIT_TEARDOWN, code)
+        self.assertIn("fenced restore awaiting restore-confirm", output)
+        for operation, follows in (("backup", None), ("restore-confirm", None), ("restore", restore),
+                                   ("restore-confirm", "f" * 32)):
+            with self.subTest(operation=operation, follows=follows), self.assertRaises(runs.RunError):
+                with runs.guest_operation(self.context(), operation, follows=follows):
+                    self.fail("ran without continuing the held restore")
+        self.assertEqual(restore, self.journal()["operation_id"])
+        with runs.guest_operation(self.context(), "restore-confirm", follows=restore) as op:
+            journal = self.journal()
+            self.assertEqual(("restore-confirm", restore), (journal["operation"], journal["follows"]["operation_id"]))
+            self.assertFalse(self.store.teardown(self.id).ok)
+            op.confirm(receipt(op.operation_id, "restore-confirm"))
+        self.assertFalse(os.path.lexists(self.path))
+        archive = os.path.join(self.run["run_dir"]["path"], runs.GUEST_ARCHIVE)
+        with open(os.path.join(archive, restore + ".json")) as source:
+            self.assertEqual("fenced-continued", json.load(source)["resolution"]["how"])
+        self.assertTrue(self.store.teardown(self.id, purge=True).ok)
+
+    def test_only_a_successful_fenced_restore_receipt_can_be_held(self):
+        cases = (("restore", {}), ("restore", {"outcome": "failed", "maintenance": "fenced"}),
+                 ("restore", {"operation_id": "f" * 32, "maintenance": "fenced"}), ("backup", {"maintenance": "fenced"}))
+        for operation, changes in cases:
+            with self.subTest(operation=operation, changes=changes):
+                if os.path.lexists(self.path):
+                    os.unlink(self.path)
+                with self.assertRaises(runs.GuestOperationUnresolved):
+                    with runs.guest_operation(self.context(), operation) as op:
+                        op.hold_fenced(dict(receipt(op.operation_id, operation), **changes))
+                self.assertNotIn("fenced_receipt", self.journal())
+                self.assertFalse(self.store.teardown(self.id).ok)
+
+    def test_failed_restore_confirm_and_tampered_hold_keep_the_guard(self):
+        restore = self.held_restore()
+        with self.assertRaises(runs.GuestOperationUnresolved):
+            with runs.guest_operation(self.context(), "restore-confirm", follows=restore) as op:
+                op.confirm(receipt(op.operation_id, "restore-confirm", outcome="failed", maintenance="fenced"))
+        self.assert_retained("fenced")
+        with self.assertRaises(runs.RunError):  # continued exactly once
+            self.store.record_guest_intent(self.id, "restore-confirm", follows=restore)
+        os.unlink(self.path)
+        restore = self.held_restore()
+        record = self.journal()
+        record["fenced_receipt"]["maintenance"] = "clear"
+        runs._write_private(self.path, json.dumps(record))
+        with self.assertRaisesRegex(runs.RunError, "invalid"):
+            self.store.record_guest_intent(self.id, "restore-confirm", follows=restore)
+        self.assertFalse(self.store.teardown(self.id).ok)
+
+    def test_held_restore_reconciles_only_with_a_clear_restore_confirm_receipt(self):
+        restore = self.held_restore()
+        for bad in (receipt(restore), receipt(restore, "restore-confirm", maintenance="fenced"),
+                    receipt("f" * 32, "restore-confirm")):
+            with self.subTest(receipt=bad), self.assertRaises(runs.RunError):
+                self.store.reconcile_guest_operation(self.id, restore, bad)
+        self.assertTrue(os.path.lexists(self.path))
+        self.store.reconcile_guest_operation(self.id, restore, receipt(restore, "restore-confirm"))
+        self.assertFalse(os.path.lexists(self.path))
+
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(cli, "_store", return_value=self.store), \

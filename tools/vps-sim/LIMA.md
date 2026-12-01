@@ -126,6 +126,13 @@ exact home and its private ownership metadata; `LimaRun.resume(owner,
 home_name, run_id)` can retry scoped cleanup after a definite failure is
 resolved. Never remove another home or kill processes by name.
 
+A harness run's `LimaRun` can be delegated once to the run's supervised
+emulator process (`LimaRun.delegate`, `LimaRun.attach_delegated`; see
+[Lima driver in the supervised process](README.md#lima-driver-in-the-supervised-process)).
+The service process then owns every lifecycle mutation under the same `.lock`,
+generations and deletion receipts; the delegating process may only read and
+SSH.
+
 The smoke retains its runs on any error or interruption. The driver journals
 mutating Lima commands, including power stop/start and the snapshot clone. A
 power action keeps the instance in a `powering` phase until its outcome is

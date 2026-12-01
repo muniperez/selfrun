@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from support import TOOLS_DIR, scratch_dir
 from harness import components, emulator_supervisor as supervisor, runs
@@ -39,10 +40,16 @@ def make_run(root, run_id=None):
     run_id = run_id or secrets.token_hex(3)
     run_dir = store.run_dir(run_id)
     os.mkdir(run_dir, 0o700)
-    manifest = {"schema": runs.SCHEMA, "run_id": run_id, "checkout": root, "run_dir": {"path": run_dir},
+    manifest = {"schema": runs.SCHEMA, "run_id": run_id, "checkout": root, "run_dir": dict(path=run_dir, **runs._identity(run_dir)),
                 "lima_home": None, "resources": [], "state": "isolated"}
-    store.save(manifest)
+    runs._write_private(store.manifest_path(run_id), json.dumps(manifest))
     return store, context_for(store, run_id)
+
+
+def save(store, manifest):
+    """Rewrite a manifest under its lock (#546 manifest transactions)."""
+    with store._manifest_lock(manifest["run_id"]):
+        store._save_locked(manifest)
 
 
 def context_for(store, run_id):
@@ -210,7 +217,7 @@ class SupervisedEmulatorTests(unittest.TestCase):
         manifest = store.load(context.run_id)
         [record] = [r for r in manifest["resources"] if r.get("role") == supervisor.ROLE]
         record["fingerprint"] = "Mon Jan  1 00:00:00 2024 /usr/bin/other"
-        store.save(manifest)
+        save(store, manifest)
         with self.assertRaises(supervisor.EmulatorLost):
             supervisor.attach(context_for(store, context.run_id))
         self.assertEqual(supervisor.inspect(context)["status"], "lost")
@@ -229,7 +236,7 @@ class SupervisedEmulatorTests(unittest.TestCase):
         manifest = store.load(context.run_id)
         [record] = [r for r in manifest["resources"] if r.get("role") == supervisor.ROLE]
         record["url"] = other.url
-        store.save(manifest)
+        save(store, manifest)
         with self.assertRaisesRegex(supervisor.SupervisorError, "did not prove"):
             supervisor.attach(context_for(store, context.run_id))
         self.assertFalse(os.path.exists(os.path.join(handle.state_dir, service.LOST)))
@@ -294,9 +301,42 @@ class SupervisedEmulatorTests(unittest.TestCase):
     def test_drivers_without_cross_process_ownership_are_refused(self):
         _, context = make_run(self.root)
         with self.assertRaisesRegex(supervisor.SupervisorError, "cannot be owned"):
+            components.start_supervised_emulator(context, driver="other")
+        with self.assertRaisesRegex(supervisor.SupervisorError, "needs the run's LimaRun"):
             components.start_supervised_emulator(context, driver="lima")
+        with self.assertRaisesRegex(supervisor.SupervisorError, "only the Lima driver"):
+            components.start_supervised_emulator(context, driver="fake", lima_run=object())
+        with self.assertRaisesRegex(supervisor.SupervisorError, "not this run's harness-owned"):
+            components.start_supervised_emulator(context, driver="lima", lima_run=object())
         self.assertFalse(os.path.exists(os.path.join(context.run_dir, service.DIRECTORY)))
         self.assertEqual(supervisor.inspect(context), {"status": "absent"})
+
+    def test_teardown_never_stops_it_while_a_guest_operation_is_unresolved(self):
+        store, context, handle = self.start()
+        [record] = [r for r in store.load(context.run_id)["resources"] if r.get("role") == supervisor.ROLE]
+        for held in (False, True):
+            with self.subTest(held=held):
+                operation_id = store.record_guest_intent(context.run_id, "restore")
+                if held:
+                    store.hold_guest_fenced(context.run_id, operation_id, {
+                        "schema": 1, "operation_id": operation_id, "operation": "restore", "state": "completed",
+                        "outcome": "succeeded", "maintenance": "fenced"})
+                with self.assertRaisesRegex(runs.RunError, "unresolved"):
+                    store._stop_process(record)
+                self.assertEqual(supervisor.inspect(context)["status"], "ready")
+                os.unlink(os.path.join(context.run_dir, runs.GUEST_JOURNAL))
+        with mock.patch.object(supervisor, "inspect", return_value={"status": "unverifiable"}), \
+                self.assertRaisesRegex(runs.RunError, "unverifiable"):
+            store._stop_process(record)
+        with mock.patch.object(supervisor, "inspect", return_value={"status": "lost", "pid": handle.pid}), \
+                mock.patch.object(supervisor, "_lock_held", return_value=False), \
+                mock.patch.object(supervisor, "fingerprint", return_value=record["fingerprint"]), \
+                self.assertRaises(runs.RunError):
+            store._stop_process(record)  # lock released but the same process is still alive: never killed
+        with mock.patch.object(runs.os, "kill", wraps=os.kill) as kill:
+            store._stop_process(record)
+        self.assertNotIn(signal.SIGKILL, [c.args[1] for c in kill.call_args_list])
+        self.assertEqual(supervisor.inspect(context)["status"], "stopped")
 
 
 if __name__ == "__main__":

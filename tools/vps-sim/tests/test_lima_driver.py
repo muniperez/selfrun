@@ -14,6 +14,8 @@ import sys
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from dataclasses import replace
 from unittest import mock
 
@@ -1354,6 +1356,201 @@ class _StoreHost:
 
     def which(self, _name):
         return None
+
+
+class DelegatedLimaTests(unittest.TestCase):
+    """Lima ownership handed to the supervised emulator process (#547 with the Lima driver)."""
+
+    setUpClass = classmethod(LimaDriverTests.setUpClass.__func__)
+    tearDownClass = classmethod(LimaDriverTests.tearDownClass.__func__)
+    setUp = LimaDriverTests.setUp
+
+    def harness(self):
+        from harness.checkout import Checkout
+        from harness.runs import RunStore
+        with mock.patch("harness.runs.sockets.planned_socket_paths", return_value=("", [])):
+            self.store = RunStore(_StoreHost(), Checkout(str(self.root)))
+            self.manifest = self.store.create({"limactl": "/fake/limactl", "python": sys.executable})
+        self.context = RunContext(
+            run_id=self.manifest["run_id"], checkout=str(self.root), run_dir=self.manifest["run_dir"]["path"],
+            lima_home=self.manifest["lima_home"]["path"], network="n",
+            env={"LIMA_HOME": self.manifest["lima_home"]["path"], "PATH": "/usr/bin:/bin"},
+            python=sys.executable, log=lambda _: None, record=self.store.recorder(self.manifest))
+        self.runner.leases = {}
+        return driver.LimaRun.from_context(self.context, runner=self.runner, limactl="/fake/limactl",
+                                           enroller_factory=FakeEnrollment)
+
+    def test_delegated_run_refuses_every_lifecycle_mutation_and_forwards_test_config(self):
+        run = self.harness()
+        runner = run.create("runner", server_id=1)
+        sent = []
+        run.delegate(sent.append)
+        calls = len(self.runner.calls)
+        for name, call in (("create", lambda: run.create("x", server_id=2)),
+                           ("power", lambda: run.power(runner["id"], "poweroff")),
+                           ("snapshot", lambda: run.snapshot_create(runner["id"], 7)),
+                           ("delete", lambda: run.delete(runner["id"])),
+                           ("close", run.close),
+                           ("delegate again", lambda: run.delegate(sent.append))):
+            with self.subTest(name), self.assertRaises(driver.OwnershipError):
+                call()
+        self.assertEqual(len(self.runner.calls), calls)
+        self.assertEqual(run.inspect(runner["id"])["id"], runner["id"])  # reads stay available
+        run.set_test_ca(TEST_CA_PEM)
+        address = str(run.subnet.network_address + 53)
+        run.set_test_resolver(address, "vps-sim.example.com")
+        self.assertEqual(sent[-1]["test_ca"], TEST_CA_PEM.decode())
+        self.assertEqual(sent[-1]["test_resolver"], {"address": address, "domain": "vps-sim.example.com"})
+        run.set_test_resolver(None, None)
+        self.assertIsNone(sent[-1]["test_resolver"])
+        with self.assertRaises(driver.OwnershipError):
+            driver.LimaRun.new(self.root, runner=self.runner, limactl="/fake/limactl",
+                               enroller_factory=FakeEnrollment).delegate(sent.append)
+
+    def test_service_attaches_to_the_same_home_and_keeps_manifest_transactions(self):
+        import emulator_service as service
+        run = self.harness()
+        run.create("runner", server_id=1)
+        run.set_test_ca(TEST_CA_PEM)
+        foreign = dict(self.context.__dict__, run_id="ffffff")
+        for bad in ("0" * 31, "f" * 32):
+            with self.subTest(driver_run_id=bad), self.assertRaises(driver.OwnershipError):
+                driver.LimaRun.attach_delegated(self.context, bad, runner=self.runner, limactl="/fake/limactl",
+                                                enroller_factory=FakeEnrollment)
+        with self.assertRaises(driver.OwnershipError):
+            driver.LimaRun.attach_delegated(RunContext(**foreign), run.run_id, runner=self.runner,
+                                            limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        state_dir = os.path.join(self.context.run_dir, service.DIRECTORY)
+        os.mkdir(state_dir, 0o700)
+        from harness import emulator_supervisor
+        config = emulator_supervisor._lima_config(self.context, run)
+        service.write_private(os.path.join(state_dir, service.LIMA_CONFIG), service.encode(config), exclusive=True)
+        run.delegate(lambda _config: None)
+        with self.assertRaises(emulator_supervisor.SupervisorError):
+            emulator_supervisor._lima_config(self.context, run)  # never delegated twice
+        attach = driver.LimaRun.attach_delegated.__func__
+        with mock.patch.object(driver.LimaRun, "attach_delegated", classmethod(
+                lambda cls, *a, **k: attach(cls, *a, **dict(k, runner=self.runner,
+                                                              enroller_factory=FakeEnrollment)))):
+            vm_driver = service.DRIVERS["lima"](state_dir, self.context.run_id)
+        owned = vm_driver.run
+        self.assertEqual((owned.home, owned.run_id, owned.test_ca), (run.home, run.run_id, run.test_ca))
+        name, ipv4 = None, None
+        created = owned.create("original", server_id=2)
+        name, ipv4 = created["id"], created["ipv4"]
+        owned.snapshot_create(name, 7)
+        owned.delete(name)
+        restored = owned.create("restored", server_id=3, snapshot_id=7, ipv4=ipv4)
+        self.assertEqual((restored["id"], restored["ipv4"]), (name, ipv4))
+        records = [item for item in self.store.load(self.context.run_id)["resources"]
+                   if item["kind"] == "lima-instance" and item["name"] == name]
+        self.assertEqual(["removed", "present"], [item["state"] for item in records])
+        self.assertEqual(run.inspect(name)["id"], name)  # the scenario process still reads
+        service.write_private(os.path.join(state_dir, service.LIMA_CONFIG),
+                              service.encode(dict(config, run_dir="/elsewhere")))
+        with self.assertRaises(service.PrivateFileError):
+            service.DRIVERS["lima"](state_dir, self.context.run_id)
+
+    def test_supervised_service_process_owns_lima_and_teardown_waits_for_guest_work(self):
+        """A real detached service process drives (fake) Lima; the scenario process only delegates."""
+        from harness import emulator_supervisor as supervisor, runs
+        from hetzner import TOKEN
+        run = self.harness()
+        run.create("runner", server_id=99)
+        run.set_test_ca(TEST_CA_PEM)
+        shim = self.root / "shim"
+        shim.mkdir(mode=0o700)
+        (shim / "leases.json").write_text(json.dumps(self.runner.leases))
+        tests_dir = Path(__file__).resolve().parent
+        (shim / "sitecustomize.py").write_text(SERVICE_SITECUSTOMIZE.format(leases=str(shim / "leases.json")))
+        (shim / "python").write_text('#!/bin/sh\nPYTHONPATH={}:{}:{} exec {} "$@"\n'.format(
+            shim, tests_dir.parent, tests_dir, sys.executable))
+        (shim / "python").chmod(0o700)
+        handle = supervisor.start(self.context, driver="lima", python=str(shim / "python"), lima_run=run)
+        self.addCleanup(lambda: supervisor._lock_held(handle.state_dir) and handle.stop(timeout=30))
+        self.assertTrue(run.delegated)
+        with self.assertRaises(driver.OwnershipError):
+            run.create("x", server_id=5)
+        run.set_test_resolver(str(run.subnet.network_address + 53), "vps-sim.example.com")  # signed, forwarded
+        run._delegate_sink.sequence -= 1
+        with self.assertRaises(supervisor.SupervisorError):  # a replayed sequence is refused
+            run.set_test_resolver(None, None)
+
+        def api(method, path, body=None):
+            request = urllib.request.Request(handle.url + path, method=method,
+                                             data=None if body is None else json.dumps(body).encode(),
+                                             headers={"Authorization": "Bearer " + TOKEN,
+                                                      "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    raw = response.read()
+                    return response.status, json.loads(raw) if raw else None
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read() or b"null")
+
+        def until(predicate):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                value = predicate()
+                if value:
+                    return value
+                time.sleep(0.1)
+            raise AssertionError(supervisor.inspect(self.context))
+
+        api("POST", "ssh_keys", {"name": "k", "public_key": public_key(3)})
+        status, created = api("POST", "servers", {"name": "s1", "location": "fsn1", "server_type": "cax11",
+                                                  "image": "ubuntu-24.04", "ssh_keys": [1]})
+        self.assertEqual(status, 201, created)
+        server = created["server"]["id"]
+        until(lambda: api("GET", "servers/{}".format(server))[1]["server"]["status"] == "running")
+        lima = [item for item in self.store.load(self.context.run_id)["resources"]
+                if item["kind"] == "lima-instance" and item["state"] == "present"]
+        self.assertEqual(len(lima), 2)  # the runner (scenario process) and s1 (service process)
+        # Teardown never stops the service while a guest operation is unresolved.
+        operation_id = self.store.record_guest_intent(self.context.run_id, "backup")
+        outcome = self.store.teardown(self.context.run_id)
+        self.assertFalse(outcome.ok)
+        self.assertEqual(supervisor.inspect(self.context)["status"], "ready")
+        record = [item for item in self.store.load(self.context.run_id)["resources"]
+                  if item.get("role") == supervisor.ROLE][0]
+        with self.assertRaisesRegex(runs.RunError, "guest maintenance outcome is unresolved"):
+            self.store._stop_process(record)
+        self.assertEqual(supervisor.inspect(self.context)["status"], "ready")
+        self.store.complete_guest_operation(self.context.run_id, operation_id, {
+            "schema": 1, "operation_id": operation_id, "operation": "backup", "state": "completed",
+            "outcome": "succeeded", "maintenance": "clear"})
+        status, _ = api("DELETE", "servers/{}".format(server))
+        self.assertIn(status, (200, 201))
+        until(lambda: api("GET", "servers/{}".format(server))[0] == 404)
+        retired = [item for item in self.store.load(self.context.run_id)["resources"]
+                   if item["kind"] == "lima-instance" and item["state"] == "removed"]
+        self.assertEqual(len(retired), 1)
+        self.assertEqual(retired[0]["retirement"]["driver_run_id"], run.run_id)
+        self.store._stop_process(record)
+        self.assertFalse(supervisor._lock_held(handle.state_dir))
+        self.assertEqual(supervisor.inspect(self.context)["status"], "stopped")
+
+
+SERVICE_SITECUSTOMIZE = """\
+# Generated by test_lima_driver: fake Lima inside the supervised emulator process.
+import json
+from unittest import mock
+
+import lima_driver as driver
+from test_lima_driver import FakeEnrollment, FakeRunner
+
+runner = FakeRunner()
+with open({leases!r}) as source:
+    runner.leases = json.load(source)
+driver.ProcessRunner = lambda: runner
+for target, name, value in ((driver.platform, "system", "Darwin"), (driver.platform, "machine", "arm64"),
+                            (driver.platform, "mac_ver", ("13.0", ("", "", ""), ""))):
+    mock.patch.object(target, name, return_value=value).start()
+mock.patch.object(driver, "_host_tools_available", return_value=True).start()
+mock.patch.object(driver, "check_socket_paths").start()
+mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)).start()
+driver.LimaRun.attach_delegated.__func__.__kwdefaults__["enroller_factory"] = FakeEnrollment
+"""
 
 
 class HarnessDeletionReceiptTests(unittest.TestCase):

@@ -8,6 +8,11 @@ exclusive lock on `<run>/emulator/lock` for its whole life, binds 127.0.0.1 on a
 ephemeral port, and persists the API state to `state.json` (0600, atomic) before
 answering each request and after each background action. It never starts over
 existing emulator state, so a lost process cannot be replaced by an empty one.
+
+With `--driver lima` the service attaches to the run's existing harness Lima home
+(described by the private `lima.json` the supervisor wrote) and is then the only
+process that creates, powers, snapshots, restores or deletes the run's VMs. The
+scenario's own `LimaRun` was delegated before launch and refuses those mutations.
 """
 
 import argparse
@@ -31,18 +36,73 @@ from driver import FakeVmDriver  # noqa: E402
 
 SCHEMA = 1
 DIRECTORY = "emulator"
-SECRET, IDENTITY, STATE, LOCK, LOST, LOG = (
-    "secret", "identity.json", "state.json", "lock", "lost.json", "service.log")
+SECRET, IDENTITY, STATE, LOCK, LOST, LOG, LIMA_CONFIG = (
+    "secret", "identity.json", "state.json", "lock", "lost.json", "service.log", "lima.json")
+LIMA_KEYS = frozenset(("schema", "checkout", "run_id", "run_dir", "lima_home", "network", "path", "limactl",
+                       "driver_run_id", "test_ca", "test_resolver"))
 CONTROL = "/__vps-sim/supervisor"
 RUN_ID = re.compile(r"[0-9a-f]{6}\Z")
 INSTANCE_ID = re.compile(r"[0-9a-f]{32}\Z")
 CHALLENGE = re.compile(r"[0-9a-f]{32,128}\Z")
 MAX_FILE = 16 * 1024 * 1024
 REGISTRATION_TIMEOUT = 30.0
+
+
+def _fake_driver(directory: str, run_id: str):
+    return FakeVmDriver()
+
+
+def _lima_driver(directory: str, run_id: str):
+    """Attach to the run's delegated harness Lima home; manifest writes go through the
+    harness `RunStore` (flock transactions, generations and deletion receipts, #546)."""
+    from harness.checkout import Checkout
+    from harness.components import RunContext
+    from harness.runs import RunStore
+    from harness.system import Host
+    import lima_driver
+
+    config = read_private_json(os.path.join(directory, LIMA_CONFIG))
+    if (set(config) != LIMA_KEYS or config["schema"] != SCHEMA or config["run_id"] != run_id
+            or config["network"] != "n"
+            or not all(isinstance(config[key], str) and os.path.isabs(config[key])
+                       for key in ("checkout", "run_dir", "lima_home", "limactl"))
+            or os.path.dirname(directory) != config["run_dir"]):
+        raise PrivateFileError("Lima configuration does not belong to this run")
+    store = RunStore(Host(), Checkout(config["checkout"]))
+    if store.run_dir(run_id) != config["run_dir"]:
+        raise PrivateFileError("Lima configuration does not belong to this run")
+    recorder = store.recorder(store.load(run_id))
+    context = RunContext(run_id=run_id, checkout=config["checkout"], run_dir=config["run_dir"],
+                         lima_home=config["lima_home"], network=config["network"],
+                         env={"LIMA_HOME": config["lima_home"], "PATH": config["path"]},
+                         python=sys.executable, log=log, record=recorder)
+    run = lima_driver.LimaRun.attach_delegated(context, config["driver_run_id"], limactl=config["limactl"])
+    _apply_lima_config(run, config)
+    return lima_driver.LimaVmDriver(run)
+
+
+def _apply_lima_config(run, config: dict) -> None:
+    resolver = config["test_resolver"]
+    if resolver is not None and (not isinstance(resolver, dict) or set(resolver) != {"address", "domain"}):
+        raise ValueError("invalid test resolver")
+    if config["test_ca"] is not None and not isinstance(config["test_ca"], str):
+        raise ValueError("invalid test CA")
+    with run._thread_lock:
+        run.set_test_ca(None if config["test_ca"] is None else config["test_ca"].encode("ascii"))
+        if resolver is None:
+            run.set_test_resolver(None, None)
+        else:
+            run.set_test_resolver(resolver["address"], resolver["domain"])
+
+
+def lima_config_digest(config: dict) -> str:
+    body = json.dumps({"test_ca": config["test_ca"], "test_resolver": config["test_resolver"]}, sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
 # Drivers the supervised process may own. Each instance is created inside the service and
-# belongs only to it. The Lima driver is not listed: it needs a writable cross-process run
-# attachment and manifest transactions (#546) before another process may own its VMs.
-DRIVERS = {"fake": FakeVmDriver}
+# belongs only to it. The Lima driver attaches to a harness home delegated to this process.
+DRIVERS = {"fake": _fake_driver, "lima": _lima_driver}
 READY, AWAITING = "ready", "awaiting-registration"
 STOPPED, STOPPED_UNSETTLED = "stopped", "stopped-unsettled"
 
@@ -146,6 +206,7 @@ class Service:
         self._last_bytes = None
         self.server = None
         self.url = None
+        self.config_sequence = 0
 
     def path(self, name: str) -> str:
         return os.path.join(self.directory, name)
@@ -239,7 +300,30 @@ class Service:
             self.set_status(READY)
             self.registered.set()
             return 200, self.report()
+        if path == CONTROL + "/lima-config" and method == "POST" and not query:
+            return self.lima_config(handler._body())
         raise hetzner.unsupported()
+
+    def lima_config(self, body):
+        """Apply the scenario's forwarded test CA/resolver to VMs this service creates later."""
+        run = getattr(self.server.simulator.driver, "run", None) if self.driver_name == "lima" else None
+        if (run is None or not isinstance(body, dict) or set(body) != {"proof", "sequence", "test_ca", "test_resolver"}
+                or type(body["sequence"]) is not int or not isinstance(body["proof"], str)):
+            raise hetzner.invalid()
+        expected = proof(self.secret, "lima-config", self.run_id, self.instance_id, body["sequence"],
+                         lima_config_digest(body))
+        if not hmac.compare_digest(body["proof"].encode("ascii", "replace"), expected.encode("ascii")):
+            raise hetzner.ApiError(403, "forbidden", "Configuration proof is invalid.")
+        with self._persist_lock:
+            if not self.serving() or body["sequence"] <= self.config_sequence:
+                raise hetzner.ApiError(409, "conflict", "Configuration is stale or the emulator is not ready.")
+            self.config_sequence = body["sequence"]
+        try:
+            _apply_lima_config(run, body)
+        except Exception:
+            raise hetzner.invalid()
+        log("applied lima configuration {}".format(body["sequence"]))
+        return 200, {"sequence": body["sequence"]}
 
 
 class SupervisedHandler(hetzner.Handler):
@@ -316,7 +400,12 @@ def run(args) -> int:
     service = Service(directory, args.run_id, args.instance_id, secret, args.driver)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: service.stop.set())
-    server = SupervisedServer(service, DRIVERS[args.driver]())
+    try:
+        driver = DRIVERS[args.driver](directory, args.run_id)
+    except Exception as error:
+        log("driver attach failed: {}".format(type(error).__name__))
+        return 5
+    server = SupervisedServer(service, driver)
     service.server = server
     service.url = "http://127.0.0.1:{}/v1/".format(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, name="vps-sim-supervised-emulator", daemon=False)
