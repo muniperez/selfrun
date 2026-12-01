@@ -1,0 +1,161 @@
+# Hetzner API simulator: fake-driver foundation
+
+This is a local, synthetic test double, not Hetzner or a provider qualification.
+It uses Python 3.9+ and the standard library only. The included driver creates
+no VM, process, network connection, or disk. Returned `198.18.0.0/15` addresses
+are synthetic benchmarking addresses: the fake does not allocate or verify
+them, so do not connect to them. Catalog prices, availability, and sizes are
+fixtures, not real quotations.
+
+```sh
+python3 -B tools/vps-sim/hetzner.py --host 127.0.0.1 --port 0
+```
+
+The only startup output is the chosen `http://127.0.0.1:PORT/v1/` URL. Specify
+a port from 1–65535 instead of `0` to choose it explicitly. `::1` is the only
+other accepted host; hostnames, wildcard addresses, and non-loopback literals
+are refused. Every API request requires exactly
+`Authorization: Bearer vps-sim-test-only`; missing, duplicate, or any other
+credentials are refused.
+The fixed token is public and is **not** a security boundary: do not expose this
+HTTP service to an untrusted machine. The listener never contacts a provider.
+
+Request/access logs and driver exception text are suppressed. Credentials are
+not retained as simulator state. SSH public keys and arbitrary cloud-init user
+data are held in memory only, never written to files or logs. Each in-memory
+copy is discarded with its associated fake VM or key, or when the process
+exits. SSH-key API responses include the registered public key because seed
+needs to compare it.
+Use synthetic test material only; do not send real credentials or keys.
+Do not capture request headers or bodies in external proxies or test reports.
+
+Seed's endpoint override is tracked separately by #468 and is not included
+in this slice. Once integrated, build with `-p:EnableVpsSimulator=true` and set
+`SELFRUN_VPS_SIM_HETZNER_API` to the runner's literal-loopback `/v1/` URL. A
+runner on another machine needs its own local port forward; a direct remote
+HTTP URL is refused. Signed/default CLI builds do not accept that override.
+
+## Supported API
+
+All paths start with `/v1/`. IDs are positive, deterministic counters scoped
+to one simulator process; state is in memory and resets on restart. The fake
+can assign at most 131,070 server IDs per process, including IDs consumed by
+deleted or failed creates; it fails explicitly after that limit.
+
+| Operation | Supported behavior |
+| --- | --- |
+| `GET locations`, `server_types`, `datacenters` | Synthetic paged catalog; optional exact `name` filter. `cx23` and `cx22` are x86 in `fsn1`/`nbg1`; `cax11` is ARM in `fsn1`. The latter uses seed's datacenter availability fallback. |
+| `GET images?type=system&architecture=x86` or `arm` | One available synthetic Ubuntu 24.04 image per architecture. `type=system` is mandatory so a snapshot inventory is never falsely reported empty. |
+| `GET pricing` | Synthetic EUR server and auto-assigned IPv4 prices with the fields consumed by seed. |
+| `GET/POST ssh_keys`, `GET/DELETE ssh_keys/{id}` | Numeric IDs, public key and labels; duplicate names or key material conflict. OpenSSH Ed25519, RSA, and NIST P-256/P-384/P-521 key encodings are checked structurally, not cryptographically. |
+| `GET/POST servers`, `GET/DELETE servers/{id}` | Name and labels are preserved; registered numeric key IDs, Ubuntu image ID or `ubuntu-24.04`, requested size, location, and optional `user_data` go to the driver. Name conflicts are refused. |
+| `GET primary_ips/{id}` | The server's synthetic IPv4, location, server assignee, and `auto_delete: true`; successful server deletion removes it. |
+| `GET actions/{id}`, `GET servers/actions/{id}` | Read the synchronous create/delete actions. An action succeeds only after the driver call succeeds; it does not assert that the guest has finished booting. |
+
+List responses use `meta.pagination` with `page`, `per_page`, `previous_page`,
+`next_page`, `last_page`, and `total_entries`. The default page size is 25;
+`per_page` must be 1–100. Keys and servers support exact `name` and
+`label_selector` filters before pagination. Selectors support equality
+(`=`, `==`), inequality (`!=`), existence (`key`, `!key`), and set membership
+(`in`, `notin`), with comma-separated AND terms. Unknown filters, operations,
+and requested features return explicit errors; malformed JSON, duplicate
+fields, invalid IDs, and invalid pagination are rejected. Labels are preserved,
+not inferred from names: the client must verify ownership before deletion.
+JSON requests are limited to 8 MiB and accept a content length or chunked
+transfer without chunk extensions or trailers.
+
+The simulated create default is IPv4-only, including when `public_net` is
+omitted by the worker; this differs from a real provider's networking defaults.
+Explicit IPv6, disabling IPv4, retaining/assigning a primary IP, creating a
+stopped VM, volumes, networks, snapshots, power actions, other image operations,
+async action transitions, and HTTP fault injection are **unsupported** (501),
+not simulated successes. DNS, TLS, a Mac/Lima driver, and actual guest boot and
+SSH are outside this slice. #469 tracks the remaining API work.
+
+## VM driver boundary
+
+The HTTP layer owns API IDs, labels, catalog lookup, pagination and actions.
+`driver.py` contains a separate `VmDriver` protocol:
+
+```python
+create(request: VmCreateRequest) -> VmInfo
+inspect(server_id: int) -> Optional[VmInfo]
+delete(server_id: int) -> None
+```
+
+An embedding harness can pass a dedicated driver instance to
+`LoopbackServer("127.0.0.1", port, driver)` in `hetzner.py` and run its
+`serve_forever()` method. The command-line entry point always uses the fake.
+
+`VmCreateRequest` contains `server_id`, `name`, `server_type`, `location`,
+`image`, `architecture` (`x86` or `arm` here), `cpus`, `memory_mib`, `disk_gib`,
+`ssh_public_keys: tuple[str, ...]`, and `user_data: Optional[str]`. The API
+passes the selected keys and user data unchanged; missing user data is `None`.
+The sensitive fields are excluded from the dataclass representation. The
+driver must not log them. If a future driver must materialize bootstrap data,
+it must protect and remove that material and never expose it in reports.
+
+`VmInfo` contains the same `server_id`, a status of `initializing`, `running`,
+or `off`, and an optional IPv4 string. A running VM must have a valid,
+non-loopback, non-multicast IPv4; initializing/off may have no address.
+The driver must not assign the same IPv4 to two active VMs. `create` returns
+`initializing` or `running` only after allocation is known to have succeeded;
+an `off` create result fails closed. The new VM must be immediately
+inspectable: the API verifies it before reporting create success. `inspect`
+returns `None` only for confirmed absence and otherwise reports actual state.
+`delete` is idempotent, touches only VMs owned by this driver/run, and returns
+only after absence is confirmed. Calls are serialized by the API; the fake
+driver also protects its own state. The fake's test-only `inspect_request`
+exposes the in-memory request for assertions and is not an HTTP endpoint.
+
+Drivers raise `DriverError(code, outcome_unknown=False)` for a definite failure
+only when no VM was created. Set `outcome_unknown=True` for an ambiguous create;
+unexpected exceptions are also treated as ambiguous. The API returns a
+sanitized 503 and reserves the server ID/name rather than allowing a duplicate.
+If inspection can prove a VM exists, it can be found by name/ownership label
+and explicitly deleted; if inspection cannot resolve it, reads fail closed.
+A failed delete keeps the API record, and successful deletion is verified by
+inspection. Exception text and `code` are never sent to clients or logged.
+No automatic mutation retry is performed.
+
+Each simulator run must use its own driver instance. Numeric IDs are
+not globally unique: a future real driver must use a distinct run namespace,
+persist protected ownership/recovery metadata, and never adopt or delete a VM
+from another run. Derive host-resource names and paths from safe, run-scoped
+identifiers, not from untrusted API names or shell interpolation. This
+in-memory API does not provide that persistence; do not attach a real VM
+driver until its lifecycle/recovery harness exists. Stopping the standalone
+fake process closes its listener and discards its state; closing an embedded
+listener does not delete VMs or clear a retained driver instance. After starting
+its `serve_forever()` thread, an embedding test calls `shutdown()`,
+`server_close()`, and joins that thread. Closing waits for in-flight handlers;
+driver calls must not be abandoned while mutating a VM.
+
+## Tests
+
+```sh
+python3 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py'
+mkdir -p .local/artifacts/vps-sim/tmp
+export TMPDIR="$PWD/.local/artifacts/vps-sim/tmp"
+export DOTNET_CLI_HOME="$PWD/.local/artifacts/vps-sim/dotnet-home"
+dotnet build modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
+  --configuration Release --artifacts-path "$PWD/.local/artifacts/vps-sim/dotnet" --no-restore -m:1 &&
+dotnet test modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
+  --configuration Release --artifacts-path "$PWD/.local/artifacts/vps-sim/dotnet" \
+  --no-build --filter FullyQualifiedName~VpsSimHetznerContractTests \
+  --results-directory "$PWD/.local/artifacts/vps-sim/test-results"
+```
+
+If the build reports missing `project.assets.json`, run the restore below and
+then rerun the build and tests above:
+
+```sh
+dotnet restore modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
+  --artifacts-path "$PWD/.local/artifacts/vps-sim/dotnet"
+```
+
+The .NET tests invoke the real worker client and the real seed provider against
+the loopback server. Until #468 is integrated, a test-only message handler
+forwards seed requests to loopback after checking their original HTTPS origin;
+it never performs an external provider request. Both seed catalog availability
+branches and owned resource cleanup are exercised.

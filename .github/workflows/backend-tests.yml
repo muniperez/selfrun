@@ -27,6 +27,8 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
+      - name: Verify the fake VPS simulator
+        run: python3 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py' -q
       - name: Verify runtime bootstrap ordering and argument handling
         run: python3 scripts/github-actions/selfrun-deploy/test-runtime-bootstrap.py
       - name: Verify health-gated app rollout and rollback
