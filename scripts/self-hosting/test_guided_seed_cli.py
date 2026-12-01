@@ -430,7 +430,7 @@ esac
             assert (state / "private-recovery" / "test-setup-token").stat().st_mode & 0o777 == 0o600
             (root / "ready.json").write_text(json.dumps(dict(observation, progress="ready", health="ready",
                                                              openBao="ready", browser="ready")))
-            dialogue(cli, root, env, state, [("Export private recovery", "")], 0)
+            dialogue(cli, root, env, state, [], 0)
             assert (root / "mutations").read_text().splitlines() == ["install"]
             assert fixture.posts == ["/v2/account/keys", "/v2/droplets"]
             assert all(path.read_text() == '{"interrupted":' for path in abandoned)
@@ -443,7 +443,7 @@ esac
             legacy_dispatch.write_text(json.dumps(old))
             # Older sessions may retain an enrollment secret; resume removes it and keeps the existing pin.
             (legacy / "ssh-enrollment.secret").write_bytes(os.urandom(32))
-            dialogue(cli, root, env, legacy, [("Export private recovery", "")], 0)
+            dialogue(cli, root, env, legacy, [], 0)
             assert not (legacy / "ssh-enrollment.secret").exists()
             assert json.loads((legacy / "target.json").read_text())["hostFingerprint"] == pin
             check_hetzner_resume(cli, root, env, hetzner)
