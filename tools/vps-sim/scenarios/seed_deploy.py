@@ -1,0 +1,432 @@
+# SPDX-License-Identifier: MPL-2.0
+"""`seed-deploy`: seed a control plane from exact local source, then deploy an ARM64 app.
+
+Steps (requirements in brackets):
+
+1. `source` - exact source revision; the tree must be clean.
+2. `build-cli` [source] - Linux ARM64 single-file CLI with `-p:EnableVpsSimulator=true`
+   (or a supplied `--runner-cli`), checked to be an aarch64 ELF.
+3. `package-source` [source] - reviewed `local_source.py package` archive and SHA256.
+4. `lima-driver` - the run's #487 Lima driver (creates the run network).
+5. `emulator` [lima-driver] - #482 Hetzner emulator on host loopback, backed by the driver.
+6. `runner` [lima-driver] - runner VM `r` on the run network.
+7. `dns-acme` [runner] - #471 DNS/Pebble seam on the Lima network.
+8. `upload` [runner, build-cli, package-source] - CLI and archive, SHA256-verified on the guest.
+9. `emulator-forward` [runner, emulator] - SSH reverse forward to the runner's loopback.
+10. `seed-plan` [upload, emulator-forward] - `selfrun seed plan --new-seed` against the emulator.
+11. `seed-create` [seed-plan] - `selfrun seed apply --approve` creates the provider VM.
+12. `host-key-handoff` [seed-create] - the driver's authenticated host-key pin stands in for
+    the provider console; the target is pinned in the config.
+13. `seed-install` [host-key-handoff, dns-acme] - continuation plan/apply. Needs #484 and #471 seed wiring.
+14. `control-plane-health` [seed-install] - API `/api/instance` revision and dashboard over test-CA HTTPS.
+15. `deploy-app` [control-plane-health] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
+
+Provider VMs plus the runner stay within two VMs. All evidence is sanitized.
+"""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import socket
+import time
+from typing import Any, Dict, List, Optional
+
+from harness import components
+
+from . import capabilities
+from .framework import Blocked, Closers, Scenario, Step, StepFailed
+from .runner_vm import WORKDIR, RunnerVm, host_key_fingerprint
+
+NAME = "seed-deploy"
+LOCAL_VERSION = "0.0.1-local.1"
+DOMAIN = "cloud.vps-sim.example.com"
+APP_DOMAIN = "apps.vps-sim.example.com"
+REGION, SIZE = "fsn1", "cax11"
+SIM_TOKEN = "vps-sim-test-only"
+ELF_AARCH64 = 0xB7
+
+
+class SeedDeployState:
+    """Everything a step needs. Collaborators are injectable for unit tests."""
+
+    def __init__(self, *, host, context: components.RunContext, source_root: str, runner_cli: Optional[str] = None,
+                 dotnet: str = "dotnet", comp=components, runner_factory=RunnerVm.create,
+                 caps=capabilities, port_picker=None):
+        self.host = host
+        self.context = context
+        self.source_root = source_root
+        self.runner_cli = runner_cli
+        self.dotnet = dotnet
+        self.components = comp
+        self.runner_factory = runner_factory
+        self.capabilities = caps
+        self.port_picker = port_picker or _free_port
+        self.closers = Closers()
+        self.facts: Dict[str, Any] = {}
+        self.driver = None
+        self.emulator = None
+        self.runner: Optional[RunnerVm] = None
+        self.dns = None
+        self.cli_bytes: Optional[bytes] = None
+        self.archive_path: Optional[str] = None
+        self.remote_port: Optional[int] = None
+        self.seed_id = secrets.token_hex(16)
+        self.target: Optional[Dict[str, str]] = None
+
+    @property
+    def log(self):
+        return self.context.log
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _private_dir(path: str) -> str:
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _host_env(state: SeedDeployState, **extra) -> Dict[str, str]:
+    env = dict(state.context.env)
+    tools = os.path.join(state.context.checkout, ".local", "artifacts", "vps-sim")
+    env.update({"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+                "DOTNET_CLI_HOME": _private_dir(os.path.join(tools, "dotnet-home")),
+                "TMPDIR": _private_dir(os.path.join(state.context.run_dir, "tmp"))})
+    env.update(extra)
+    return env
+
+
+# -- host-side steps -----------------------------------------------------------
+
+def step_source(state: SeedDeployState) -> Dict[str, Any]:
+    head = state.host.run(["git", "-C", state.source_root, "rev-parse", "HEAD"], timeout=15)
+    status = state.host.run(["git", "-C", state.source_root, "status", "--porcelain", "--untracked-files=normal"],
+                            timeout=60)
+    if not head.ok or not re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()):
+        raise StepFailed("cannot resolve the source revision")
+    if not status.ok or status.stdout.strip():
+        raise StepFailed("source checkout has uncommitted changes; local-source packaging needs a clean commit")
+    state.facts["source_revision"] = head.stdout.strip()
+    state.facts["capabilities"] = state.capabilities.report(state.source_root)
+    return {"revision": state.facts["source_revision"], "clean": True,
+            "capabilities": state.facts["capabilities"]}
+
+
+def _check_elf_aarch64(data: bytes) -> None:
+    if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != 2 or int.from_bytes(data[18:20], "little") != ELF_AARCH64:
+        raise StepFailed("runner CLI is not a 64-bit Linux aarch64 ELF executable")
+
+
+def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
+    if state.runner_cli:
+        path, built = os.path.abspath(state.runner_cli), False
+    else:
+        out = os.path.join(state.context.run_dir, "cli")
+        result = state.host.run([state.dotnet, "publish", os.path.join(state.source_root, "modules/cli/Selfrun.Cli.csproj"),
+                                 "--configuration", "Release", "--runtime", "linux-arm64", "--output", out,
+                                 "--artifacts-path", os.path.join(state.context.run_dir, "cli-build"),
+                                 "-p:PublishProfile=Seed", "-p:EnableVpsSimulator=true",
+                                 "-p:SourceRevisionId=" + state.facts["source_revision"]],
+                                env=_host_env(state), timeout=1800, cwd=state.source_root)
+        if not result.ok:
+            tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-6:])
+            raise StepFailed("dotnet publish failed (exit {}): {}".format(result.returncode, tail))
+        path, built = os.path.join(out, "selfrun"), True
+    with open(path, "rb") as handle:
+        data = handle.read()
+    _check_elf_aarch64(data)
+    state.cli_bytes = data
+    sha = hashlib.sha256(data).hexdigest()
+    state.facts["cli_sha256"] = sha
+    dotnet = state.host.run([state.dotnet, "--version"], timeout=30)
+    return {"built": built, "sha256": sha, "bytes": len(data), "elf": "aarch64",
+            "simulator_build": built or "supplied", "dotnet_sdk": dotnet.stdout.strip() if dotnet.ok else None}
+
+
+def step_package_source(state: SeedDeployState) -> Dict[str, Any]:
+    python = state.context.python
+    if not python:
+        raise StepFailed("no Python >= 3.10 with hashlib.file_digest; run `vps-sim doctor`")
+    out_dir = _private_dir(os.path.join(state.context.run_dir, "source"))
+    output = os.path.join(out_dir, "source.tar.gz")
+    result = state.host.run([python, "-B", os.path.join(state.source_root, "scripts/self-hosting/local_source.py"),
+                             "package", "--root", state.source_root, "--version", LOCAL_VERSION, "--output", output],
+                            env=_host_env(state), timeout=900, cwd=state.source_root)
+    if not result.ok:
+        raise StepFailed("local_source.py package failed (exit {}): {}".format(
+            result.returncode, (result.stderr or result.stdout).strip()[-600:]))
+    try:
+        descriptor = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise StepFailed("local_source.py package printed no descriptor")
+    sha = _sha256_file(output)
+    if descriptor.get("sha256") != sha:
+        raise StepFailed("packaged archive hash differs from the packager descriptor")
+    revision = descriptor.get("revision") or descriptor.get("sourceRevision")
+    if revision is not None and revision != state.facts["source_revision"]:
+        raise StepFailed("packaged revision differs from the selected source revision")
+    state.archive_path = output
+    state.facts["archive_sha256"] = sha
+    version = state.host.run([python, "--version"], timeout=15)
+    return {"sha256": sha, "revision": revision, "version": LOCAL_VERSION, "bytes": os.path.getsize(output),
+            "python": (version.stdout or version.stderr).strip()}
+
+
+# -- simulator components -----------------------------------------------------
+
+def step_lima_driver(state: SeedDeployState) -> Dict[str, Any]:
+    state.driver = state.components.create_driver(state.context)
+    limactl = state.host.run([state.context.env.get("VPS_SIM_LIMACTL") or "limactl", "--version"],
+                             env=state.context.env, timeout=30)
+    return {"network": state.context.network, "limactl": limactl.stdout.strip() if limactl.ok else None}
+
+
+def step_emulator(state: SeedDeployState) -> Dict[str, Any]:
+    state.emulator = state.components.start_emulator(state.driver)
+    state.closers.add("emulator", state.emulator.close)
+    return {"url": state.emulator.url}
+
+
+def step_runner(state: SeedDeployState) -> Dict[str, Any]:
+    state.runner = state.runner_factory(state.driver.run)
+    facts = state.runner.facts()
+    if facts.get("machine") != "aarch64":
+        raise StepFailed("runner is not aarch64")
+    return {"instance": state.runner.instance, "role": "r", "ipv4": state.runner.ipv4, **facts}
+
+
+def step_dns_acme(state: SeedDeployState) -> Dict[str, Any]:
+    try:
+        state.dns = state.components.start_dns_acme(state.context)
+    except components.ComponentUnavailable as error:
+        raise Blocked(error.issues, error.what)
+    state.closers.add("dns-acme", state.dns.close)
+    return {"directory_url": getattr(state.dns, "directory_url", None)}
+
+
+def step_upload(state: SeedDeployState) -> Dict[str, Any]:
+    runner = state.runner
+    cli_sha = runner.upload(state.cli_bytes, WORKDIR + "/bin/selfrun", mode="0700")
+    with open(state.archive_path, "rb") as handle:
+        archive_sha = runner.upload(handle.read(), WORKDIR + "/source/source.tar.gz")
+    if cli_sha != state.facts["cli_sha256"] or archive_sha != state.facts["archive_sha256"]:
+        raise StepFailed("uploaded artifacts differ from the reviewed hashes")
+    version = runner.check(WORKDIR + "/bin/selfrun --version", what="runner CLI --version", timeout=120)
+    state.facts["cli_version"] = version.strip().splitlines()[-1] if version.strip() else ""
+    if state.facts["source_revision"] not in version:
+        raise StepFailed("runner CLI version does not embed the selected source revision")
+    return {"cli_sha256": cli_sha, "archive_sha256": archive_sha, "cli_version": state.facts["cli_version"]}
+
+
+def step_emulator_forward(state: SeedDeployState) -> Dict[str, Any]:
+    local_port = int(state.emulator.url.rsplit(":", 1)[1].split("/", 1)[0])
+    remote_port = state.port_picker()
+    process, _ = state.runner.reverse_forward(remote_port, local_port)
+    fingerprint = None
+    for _ in range(20):
+        fingerprint = state.host.run(["ps", "-o", "lstart=", "-o", "command=", "-p", str(process.pid)],
+                                     timeout=10).stdout.strip()
+        if fingerprint:
+            break
+        time.sleep(0.1)
+    if not fingerprint:
+        process.kill()
+        raise StepFailed("SSH reverse forward exited immediately")
+    # Recorded right after spawn: a PID does not exist earlier. `down` verifies the fingerprint.
+    state.context.record({"kind": "process", "role": "emulator-forward", "pid": process.pid,
+                          "fingerprint": fingerprint})
+    state.closers.add("emulator-forward", lambda: (process.terminate(), process.wait(timeout=10)))
+    state.remote_port = remote_port
+    url = "http://127.0.0.1:{}/v1/".format(remote_port)
+    probe = None
+    for _ in range(30):
+        probe = state.runner.sh("curl -fsS -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {}' {}locations"
+                                .format(SIM_TOKEN, url), timeout=30)
+        if probe.returncode == 0:
+            break
+        time.sleep(1)
+    if probe is None or probe.returncode != 0 or probe.output.strip() != "200":
+        raise StepFailed("runner cannot reach the emulator through its loopback forward")
+    return {"runner_url": url, "http": 200}
+
+
+# -- seed --------------------------------------------------------------------
+
+def _config(state: SeedDeployState, *, initial: bool) -> Dict[str, Any]:
+    config = {"schemaVersion": 1, "seedId": state.seed_id, "provider": "hetzner",
+              "providerAccount": "hetzner-project:vps-sim-{}".format(state.context.run_id),
+              "region": REGION, "size": SIZE, "domain": DOMAIN, "appDomain": APP_DOMAIN,
+              "serverVersion": "server-v" + LOCAL_VERSION, "architecture": "linux/arm64"}
+    if initial:
+        config["initialCreationIntent"] = "one-authorized-creator-no-unresolved-create"
+    if state.target:
+        config["target"] = dict(state.target)
+    return config
+
+
+def _seed(state: SeedDeployState, action: str, extra: List[str], *, timeout: float = 900) -> Dict[str, Any]:
+    """Run `selfrun seed <action>` on the runner and return selected report fields."""
+    runner = state.runner
+    runner.upload((json.dumps(_config(state, initial="--new-seed" in extra), indent=2) + "\n").encode(),
+                  WORKDIR + "/seed/config.json")
+    args = ["seed", action, "--config", WORKDIR + "/seed/config.json", "--report", WORKDIR + "/reports/seed-report.json",
+            "--ssh-key", WORKDIR + "/keys/seed", "--credential-file", WORKDIR + "/seed/credential",
+            "--local-source", WORKDIR + "/source/source.tar.gz", "--source-sha256", state.facts["archive_sha256"]] + extra
+    script = "set -o pipefail; umask 077; mkdir -p {w}/reports; chmod 700 {w}/reports; cd {w}; " \
+             "SELFRUN_VPS_SIM_HETZNER_API={u} {w}/bin/selfrun {a} </dev/null".format(
+                 w=WORKDIR, u=shlex.quote("http://127.0.0.1:{}/v1/".format(state.remote_port)),
+                 a=" ".join(shlex.quote(a) for a in args))
+    result = runner.sh(script, timeout=timeout)
+    raw = runner.sh("cat {}/reports/seed-report.json".format(WORKDIR), timeout=60)
+    try:
+        report = json.loads(raw.output) if raw.returncode == 0 else {}
+    except ValueError:
+        report = {}
+    approval = report.get("approval")
+    target = report.get("target") or {}
+    return {"exit": result.returncode, "output_tail": result.output[-1200:], "classification": report.get("classification"),
+            "result": report.get("result"), "approval": approval, "reasons": report.get("reasons"),
+            "next_actions": report.get("nextActions"), "observation": report.get("observation"),
+            "target": {k: target.get(k) for k in ("serverId", "ipv4", "image", "region", "size") if k in target},
+            "verified_host_fingerprint": report.get("verifiedHostFingerprint")}
+
+
+def step_seed_plan(state: SeedDeployState) -> Dict[str, Any]:
+    state.runner.check("set -e; umask 077; mkdir -p {w}/keys {w}/seed; chmod 700 {w} {w}/keys {w}/seed; "
+                       "test -f {w}/keys/seed || ssh-keygen -q -t ed25519 -N '' -C vps-sim-seed -f {w}/keys/seed; "
+                       "printf %s {t} > {w}/seed/credential; chmod 600 {w}/seed/credential".format(
+                           w=WORKDIR, t=SIM_TOKEN), what="seed inputs")
+    evidence = _seed(state, "plan", ["--new-seed"])
+    if evidence["exit"] != 0 or not evidence.get("approval"):
+        raise StepFailed("seed plan did not produce an approvable plan (exit {}, result {}): {}".format(
+            evidence["exit"], evidence.get("result"), evidence.get("reasons") or evidence["output_tail"][-400:]))
+    state.facts["approval"] = evidence["approval"]
+    return evidence
+
+
+def step_seed_create(state: SeedDeployState) -> Dict[str, Any]:
+    evidence = _seed(state, "apply", ["--new-seed", "--approve", state.facts["approval"]], timeout=1200)
+    target = evidence.get("target") or {}
+    if not target.get("serverId") or not target.get("ipv4"):
+        raise StepFailed("seed apply did not report a created target (exit {}, result {}): {}".format(
+            evidence["exit"], evidence.get("result"), evidence.get("reasons") or evidence["output_tail"][-400:]))
+    state.target = {"serverId": str(target["serverId"]), "ipv4": target["ipv4"]}
+    if target.get("image"):
+        state.target["image"] = target["image"]
+    return evidence
+
+
+def _pinned_fingerprint(state: SeedDeployState, server_id: int) -> str:
+    run = state.driver.run
+    import lima_seed  # beside the harness; loaded by the driver
+    for name, path, meta in run._states():
+        if meta.get("server_id") == server_id:
+            key = lima_seed.known_key(path / "known_hosts")
+            if not key:
+                raise StepFailed("provider VM has no authenticated host-key pin")
+            return host_key_fingerprint(key)
+    raise StepFailed("provider VM {} is not owned by this run".format(server_id))
+
+
+def step_host_key_handoff(state: SeedDeployState) -> Dict[str, Any]:
+    server_id = int(state.target["serverId"])
+    info = state.driver.inspect(server_id)
+    if info is None or info.status != "running" or info.ipv4 != state.target["ipv4"]:
+        raise StepFailed("emulator target does not match the running provider VM")
+    state.target["hostFingerprint"] = _pinned_fingerprint(state, server_id)
+    return {"server_id": server_id, "ipv4": info.ipv4, "host_fingerprint": state.target["hostFingerprint"],
+            "source": "lima enrollment HMAC pin (simulated provider console)"}
+
+
+def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
+    state.capabilities.require(state.source_root, ["seed-private-ip", "seed-test-acme"])
+    ca = getattr(state.dns, "directory_ca_pem", None)
+    if not callable(ca) or not getattr(state.dns, "directory_url", None):
+        raise Blocked(["#471"], "DNS/ACME seam lacks directory_url/directory_ca_pem")
+    state.runner.upload(ca(), WORKDIR + "/seed/acme-directory-ca.pem")
+    extra = ["--test-acme-directory", state.dns.directory_url,
+             "--test-acme-directory-ca", WORKDIR + "/seed/acme-directory-ca.pem"]
+    plan = _seed(state, "plan", extra)
+    if plan["exit"] != 0 or not plan.get("approval"):
+        raise StepFailed("continuation plan failed (exit {}): {}".format(plan["exit"], plan.get("reasons")))
+    applied = _seed(state, "apply", extra + ["--approve", plan["approval"]], timeout=5400)
+    if applied["exit"] != 0:
+        raise StepFailed("seed apply install failed (exit {}, result {}): {}".format(
+            applied["exit"], applied.get("result"), applied.get("reasons")))
+    return {"plan": plan, "apply": applied}
+
+
+def _https(state: SeedDeployState, host: str, path: str) -> Dict[str, Any]:
+    result = state.runner.sh("curl -sS --max-time 20 --cacert {w}/seed/issuing-root.pem --resolve {h}:443:{ip} "
+                             "-w '\\n%{{http_code}}' https://{h}{p}".format(
+                                 w=WORKDIR, h=host, ip=state.target["ipv4"], p=path), timeout=60)
+    body, _, code = result.output.rpartition("\n")
+    return {"exit": result.returncode, "http": code.strip(), "body": body}
+
+
+def step_control_plane_health(state: SeedDeployState) -> Dict[str, Any]:
+    root = getattr(state.dns, "issuing_root_pem", None)
+    if not callable(root):
+        raise Blocked(["#471"], "DNS/ACME seam lacks issuing_root_pem")
+    state.runner.upload(root(), WORKDIR + "/seed/issuing-root.pem")
+    api = _https(state, "api." + DOMAIN, "/api/instance")
+    if api["exit"] != 0 or api["http"] != "200":
+        raise StepFailed("API /api/instance over test-CA HTTPS failed (curl {}, HTTP {})".format(api["exit"], api["http"]))
+    try:
+        instance = json.loads(api["body"])
+    except ValueError:
+        raise StepFailed("API /api/instance did not return JSON")
+    if instance.get("sourceRevision") != state.facts["source_revision"]:
+        raise StepFailed("API sourceRevision does not match the selected source revision")
+    dashboard = _https(state, DOMAIN, "/")
+    if dashboard["exit"] != 0 or dashboard["http"] != "200":
+        raise StepFailed("dashboard over test-CA HTTPS failed (curl {}, HTTP {})".format(
+            dashboard["exit"], dashboard["http"]))
+    return {"api": {k: instance.get(k) for k in ("product", "serverVersion", "sourceRevision")},
+            "dashboard_http": 200}
+
+
+def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
+    state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
+    # Owner bootstrap, app creation, an ARM64 BusyBox fixture (#489) and HTTPS
+    # checks through the app proxy are the next slice of #474.
+    raise StepFailed("not yet implemented: application deploy client (#474 next slice)")
+
+
+STEPS = [
+    Step("source", step_source),
+    Step("build-cli", step_build_cli, ("source",)),
+    Step("package-source", step_package_source, ("source",)),
+    Step("lima-driver", step_lima_driver),
+    Step("emulator", step_emulator, ("lima-driver",)),
+    Step("runner", step_runner, ("lima-driver",)),
+    Step("dns-acme", step_dns_acme, ("runner",)),
+    Step("upload", step_upload, ("runner", "build-cli", "package-source")),
+    Step("emulator-forward", step_emulator_forward, ("runner", "emulator")),
+    Step("seed-plan", step_seed_plan, ("upload", "emulator-forward")),
+    Step("seed-create", step_seed_create, ("seed-plan",)),
+    Step("host-key-handoff", step_host_key_handoff, ("seed-create",)),
+    Step("seed-install", step_seed_install, ("host-key-handoff", "dns-acme")),
+    Step("control-plane-health", step_control_plane_health, ("seed-install",)),
+    Step("deploy-app", step_deploy_app, ("control-plane-health",)),
+]
+
+
+def build(**_options) -> Scenario:
+    return Scenario(NAME, list(STEPS), description=__doc__.strip().splitlines()[0])
+State = SeedDeployState

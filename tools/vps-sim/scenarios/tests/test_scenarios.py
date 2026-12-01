@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: MPL-2.0
+import contextlib
+import io
+import json
+import os
+import stat
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harness" / "tests"))
+from support import FakeHost, Result, scratch_dir  # noqa: E402
+
+from harness import cli, components  # noqa: E402
+from scenarios import capabilities, framework, seed_deploy  # noqa: E402
+from scenarios.framework import Blocked, Scenario, Step, StepFailed  # noqa: E402
+from scenarios.runner_vm import CommandResult, RunnerVm  # noqa: E402
+
+
+def ok(_state):
+    return {"value": 1}
+
+
+class FrameworkTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = scratch_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.evidence = os.path.join(self._tmp.name, "evidence.json")
+        self.messages = []
+
+    def run_steps(self, steps, **kwargs):
+        return framework.run_scenario(Scenario("t", steps), None, log=self.messages.append,
+                                      evidence_path=self.evidence, **kwargs)
+
+    def test_block_propagates_issue_and_independent_steps_continue(self):
+        def blocked(_):
+            raise Blocked(["#485", "#471"], "routing")
+
+        def failed(_):
+            raise StepFailed("boom")
+
+        result = self.run_steps([Step("a", ok), Step("b", blocked, ("a",)), Step("c", ok, ("b",)),
+                                 Step("d", failed), Step("e", ok, ("d",)), Step("f", ok)])
+        status = {r.name: r.status for r in result.records}
+        self.assertEqual(status, {"a": "passed", "b": "blocked", "c": "blocked", "d": "failed",
+                                  "e": "skipped", "f": "passed"})
+        self.assertEqual(result.records[1].detail, "blocked: depends on #471, #485 (routing)")
+        self.assertIn("blocked: depends on #471, #485 (via b)", result.records[2].detail)
+        self.assertEqual(result.first_blocker.name, "b")
+        self.assertEqual(result.status, framework.FAILED)
+
+    def test_only_blocked_means_blocked_and_until_means_partial(self):
+        def blocked(_):
+            raise Blocked(["#484"])
+
+        self.assertEqual(self.run_steps([Step("a", ok), Step("b", blocked)]).status, framework.BLOCKED)
+        partial = self.run_steps([Step("a", ok), Step("b", blocked)], until="a")
+        self.assertEqual([r.status for r in partial.records], ["passed", "not-run"])
+        self.assertEqual(partial.status, "partial")
+
+    def test_evidence_is_private_and_redacted(self):
+        def leaky(_):
+            raise StepFailed("Authorization: Bearer abc123 token=hunter2")
+
+        self.run_steps([Step("a", lambda _: {"password": "s3cret", "object": object()}), Step("b", leaky)])
+        self.assertEqual(stat.S_IMODE(os.stat(self.evidence).st_mode), 0o600)
+        text = Path(self.evidence).read_text()
+        for secret in ("abc123", "hunter2", "s3cret"):
+            self.assertNotIn(secret, text)
+        data = json.loads(text)
+        self.assertEqual([s["status"] for s in data["steps"]], ["passed", "failed"])
+        self.assertIn("seconds", data["steps"][0])
+
+    def test_closers_run_in_reverse_and_survive_errors(self):
+        order = []
+        closers = framework.Closers()
+        closers.add("one", lambda: order.append(1))
+        closers.add("two", lambda: (_ for _ in ()).throw(RuntimeError("x")))
+        closers.add("three", lambda: order.append(3))
+        failures = closers.close_all(self.messages.append)
+        self.assertEqual(order, [3, 1])
+        self.assertEqual(len(failures), 1)
+
+    def test_requirements_must_precede(self):
+        with self.assertRaises(ValueError):
+            Scenario("t", [Step("a", ok, ("b",)), Step("b", ok)])
+
+
+class FakeRunner:
+    """Records runner scripts; `responses` maps a substring to CommandResult."""
+
+    def __init__(self, responses=None):
+        self.scripts, self.uploads = [], {}
+        self.responses = responses or {}
+        self.instance, self.ipv4 = "nab12", "192.168.170.3"
+
+    def sh(self, script, timeout=300, input_bytes=None):
+        self.scripts.append(script)
+        for needle, response in self.responses.items():
+            if needle in script:
+                return response
+        return CommandResult(0, "")
+
+    def upload(self, data, remote, mode="0600", timeout=600):
+        self.uploads[remote] = data
+        return "sha"
+
+    def check(self, script, timeout=300, what=""):
+        return self.sh(script).output
+
+
+def make_state(root, **kwargs):
+    context = components.RunContext(run_id="abcdef", checkout=root, run_dir=root, lima_home=root + "/a", network="n",
+                                    env={"PATH": "/usr/bin"}, python=None, log=lambda *_a, **_k: None,
+                                    record=mock.Mock())
+    return seed_deploy.SeedDeployState(host=kwargs.pop("host", FakeHost()), context=context, source_root=root, **kwargs)
+
+
+class SeedDeployTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = scratch_dir()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = os.path.realpath(self._tmp.name)
+
+    def test_missing_dns_seam_is_blocked_on_471(self):
+        comp = mock.Mock(start_dns_acme=mock.Mock(side_effect=components.ComponentUnavailable("test DNS/ACME", ["#471"])))
+        with self.assertRaises(Blocked) as caught:
+            seed_deploy.step_dns_acme(make_state(self.root, comp=comp))
+        self.assertIn("blocked: depends on #471", str(caught.exception))
+
+    def test_seed_install_reports_unfinished_seed_wiring(self):
+        state = make_state(self.root)
+        with self.assertRaises(Blocked) as caught:
+            seed_deploy.step_seed_install(state)
+        self.assertEqual(caught.exception.issues, ("#471", "#484"))
+        seed = Path(self.root, "modules/cli/Seed")
+        seed.mkdir(parents=True)
+        (seed / "SeedSim.cs").write_text('"--vps-simulator-ipv4" "--test-acme-directory"')
+        state.dns = SimpleNamespace()
+        with self.assertRaises(Blocked) as caught:
+            seed_deploy.step_seed_install(state)
+        self.assertEqual(caught.exception.issues, ("#471",))
+        self.assertIn("directory_url", str(caught.exception))
+
+    def test_deploy_requires_routing_and_app_acme(self):
+        with self.assertRaises(Blocked) as caught:
+            seed_deploy.step_deploy_app(make_state(self.root))
+        self.assertEqual(caught.exception.issues, ("#471", "#485"))
+        compose = Path(self.root, "packaging/server/bundle")
+        compose.mkdir(parents=True)
+        (compose / "compose.yml").write_text("Hetzner__BaseUrl: x\n")
+        self.assertEqual([c.issue for c in capabilities.missing(self.root, ["control-plane-routing"])], [])
+
+    def test_dirty_source_and_non_arm_cli_fail(self):
+        host = FakeHost({("git", "-C", self.root, "rev-parse"): Result(0, "a" * 40 + "\n"),
+                         ("git", "-C", self.root, "status"): Result(0, " M file\n")})
+        with self.assertRaisesRegex(StepFailed, "uncommitted"):
+            seed_deploy.step_source(make_state(self.root, host=host))
+        cli_path = os.path.join(self.root, "selfrun")
+        header = bytearray(64)
+        header[:5] = b"\x7fELF\x02"
+        header[18:20] = (0x3E).to_bytes(2, "little")  # x86-64
+        Path(cli_path).write_bytes(bytes(header))
+        state = make_state(self.root, runner_cli=cli_path)
+        with self.assertRaisesRegex(StepFailed, "aarch64"):
+            seed_deploy.step_build_cli(state)
+        header[18:20] = (0xB7).to_bytes(2, "little")
+        Path(cli_path).write_bytes(bytes(header))
+        self.assertEqual(seed_deploy.step_build_cli(state)["elf"], "aarch64")
+
+    def test_seed_plan_uses_simulator_endpoint_and_records_approval(self):
+        report = {"approval": "d" * 64, "result": "planned", "classification": "absent", "target": None}
+        runner = FakeRunner({"cat ": CommandResult(0, json.dumps(report))})
+        state = make_state(self.root)
+        state.runner, state.remote_port = runner, 40123
+        state.facts.update(archive_sha256="f" * 64, source_revision="a" * 40)
+        evidence = seed_deploy.step_seed_plan(state)
+        self.assertEqual(state.facts["approval"], "d" * 64)
+        seed_cmd = next(s for s in runner.scripts if "bin/selfrun seed plan" in s)
+        self.assertIn("SELFRUN_VPS_SIM_HETZNER_API=http://127.0.0.1:40123/v1/", seed_cmd)
+        for flag in ("--new-seed", "--local-source", "--source-sha256 " + "f" * 64, "--credential-file"):
+            self.assertIn(flag, seed_cmd)
+        config = json.loads(runner.uploads[seed_deploy.WORKDIR + "/seed/config.json"])
+        self.assertEqual((config["provider"], config["architecture"], config["size"]), ("hetzner", "linux/arm64", "cax11"))
+        self.assertIn("initialCreationIntent", config)
+        self.assertNotIn("providerCredential", config)
+        self.assertEqual(evidence["exit"], 0)
+
+    def test_seed_plan_failure_carries_reasons(self):
+        runner = FakeRunner({"bin/selfrun": CommandResult(2, "Invalid domain"),
+                             "cat ": CommandResult(0, json.dumps({"reasons": ["bad"], "result": "blocked"}))})
+        state = make_state(self.root)
+        state.runner, state.remote_port = runner, 1
+        state.facts.update(archive_sha256="f" * 64)
+        with self.assertRaisesRegex(StepFailed, "bad"):
+            seed_deploy.step_seed_plan(state)
+
+
+class RunnerVmTests(unittest.TestCase):
+    def test_sh_parses_exit_marker_and_upload_verifies_hash(self):
+        run = mock.Mock()
+        run._ssh.return_value = b"hello\n\n__vps_sim_rc=7\n"
+        runner = RunnerVm(run, "nab12", "192.168.170.3")
+        self.assertEqual(runner.sh("false"), CommandResult(7, "hello"))
+        run._ssh.return_value = b"0000 /x\n__vps_sim_rc=0\n"
+        with self.assertRaisesRegex(StepFailed, "hash mismatch"):
+            runner.upload(b"data", "/home/simops/sim/x")
+
+
+class FakeModule:
+    """A scenario module whose single step is blocked."""
+
+    @staticmethod
+    def build():
+        return Scenario("fake", [Step("needs-dns", lambda _: (_ for _ in ()).throw(Blocked(["#471"])))])
+
+    class State:
+        def __init__(self, **_kwargs):
+            self.closers = framework.Closers()
+
+
+class CliScenarioTests(unittest.TestCase):
+    def test_run_creates_run_tears_down_and_exits_blocked(self):
+        with scratch_dir() as tmp:
+            run_dir = os.path.join(tmp, "run")
+            os.mkdir(run_dir)
+            manifest = {"run_id": "abcdef", "checkout": tmp, "run_dir": {"path": run_dir},
+                        "lima_home": {"path": tmp + "/a"}, "network": "n"}
+            store = mock.Mock(host=FakeHost())
+            store.create.return_value = manifest
+            store.teardown.return_value = mock.Mock(ok=True, removed=["directory lima-home"], failures=[])
+            passed = mock.Mock(failed=False, facts={})
+            host = FakeHost({("git", "-C"): Result(0, tmp + "\n")})
+            out = io.StringIO()
+            with mock.patch.object(cli, "_scenarios", return_value={"fake": FakeModule}), \
+                    mock.patch.object(cli.doctor, "run_doctor", return_value=passed), \
+                    mock.patch.object(cli, "_store", return_value=store), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["--checkout", tmp, "run", "fake"], host=host)
+            self.assertEqual(code, cli.EXIT_NOT_IMPLEMENTED)
+            store.teardown.assert_called_once_with("abcdef")
+            evidence = json.loads(Path(run_dir, "scenario-fake.json").read_text())
+            self.assertEqual(evidence["status"], "blocked")
+            self.assertEqual(evidence["blocked_on"], ["#471"])
+            self.assertTrue(evidence["teardown"]["ok"])
+            self.assertIn("first blocker: needs-dns", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

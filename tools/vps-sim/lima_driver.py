@@ -689,6 +689,12 @@ class LimaRun:
 
     def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180,
              input_bytes=None):
+        argv = self.ssh_argv(instance, user=user, identity=identity) + list(command)
+        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,
+                               input_bytes=input_bytes)
+
+    def ssh_argv(self, instance, *, user=lima_seed.USER, identity=None, options=()):
+        """Strict, pinned SSH argv for an owned running instance (no remote command)."""
         state, _ = self._state(instance)
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
         item = self._instance_inventory(instance)
@@ -704,10 +710,8 @@ class LimaRun:
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlias=lima-" + instance,
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ForwardAgent=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
-            "-i", str(key), "-p", str(port), user + "@127.0.0.1",
-        ] + list(command)
-        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,
-                               input_bytes=input_bytes)
+        ] + list(options) + ["-i", str(key), "-p", str(port), user + "@127.0.0.1"]
+        return argv
 
     def _inspect(self, instance):
         state, meta = self._state(instance)
