@@ -70,6 +70,7 @@ public static class SelfrunApiServiceCollectionExtensions
                 }
 
                 policy.AllowAnyHeader().AllowAnyMethod();
+                policy.SetPreflightMaxAge(TimeSpan.FromMinutes(10));
             });
         });
 

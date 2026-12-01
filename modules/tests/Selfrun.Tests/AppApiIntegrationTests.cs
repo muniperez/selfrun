@@ -32,6 +32,7 @@ namespace Selfrun.Tests;
 
 public sealed class AppApiIntegrationTests : IAsyncLifetime
 {
+    private const string DashboardCorsOrigin = "https://dashboard.example.test";
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
     private AppApiFactory? _factory;
 
@@ -44,6 +45,20 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         await db.Database.EnsureCreatedAsync();
+    }
+
+    [Fact]
+    public async Task DashboardCorsPreflightReturnsTenMinuteMaxAge()
+    {
+        using var client = _factory!.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Options, "/api/me");
+        request.Headers.Add("Origin", DashboardCorsOrigin);
+        request.Headers.Add("Access-Control-Request-Method", "GET");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal("600", Assert.Single(response.Headers.GetValues("Access-Control-Max-Age")));
     }
 
     [Fact]
@@ -3110,7 +3125,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     ["ServerRelease:ManifestPath"] = releaseMetadataPath,
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
-                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:"
+                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
+                    ["Cors:AllowedOrigins:0"] = DashboardCorsOrigin
                 });
             });
 
