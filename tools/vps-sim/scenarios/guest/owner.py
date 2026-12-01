@@ -5,8 +5,8 @@
 setup over HTTPS. It then signs in through the dashboard's password flow and
 approves a CLI login session for an API token. `prepare` registers the emulator as a
 Hetzner provider with an arm64 plan and creates an app with SQLite storage; the CLI
-then deploys it. `status` reports a deployment (default: the environment's latest)
-and its domain bindings. HTTPS uses system trust, which `test-ca-trust`
+then deploys it. `status` reports a deployment (default: the environment's latest),
+its latest events (bounded and redacted) and its domain bindings. HTTPS uses system trust, which `test-ca-trust`
 extends with the run's test root. Secrets stay in `--secret-dir` (0600) and are
 never printed. stdout carries one JSON object of non-secret identifiers.
 """
@@ -15,6 +15,7 @@ import argparse
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import sys
 import urllib.error
@@ -22,6 +23,22 @@ import urllib.parse
 import urllib.request
 
 ENVIRONMENT = "production"
+EVENT_LIMIT, EVENT_CHARS = 5, 300
+_REDACT = [(re.compile(r"(?i)\b(bearer|basic)\s+\S+"), r"\1 <redacted>"),
+           (re.compile(r"(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)\b(\s*[=:]\s*)\S+"),
+            r"\1\2<redacted>"),
+           (re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+"), "<email>"),
+           (re.compile(r"-----BEGIN [^-]+-----.*?(-----END [^-]+-----|$)", re.S), "<pem>"),
+           (re.compile(r"\b[A-Za-z0-9_\-+/=]{40,}\b"), "<opaque>")]
+
+
+def redact(text):
+    """Bound an API string for progress output and strip credential-, key- and email-shaped values."""
+    text = str(text or "")
+    for pattern, replacement in _REDACT:
+        text = pattern.sub(replacement, text)
+    text = " ".join(text.split())
+    return text if len(text) <= EVENT_CHARS else text[:EVENT_CHARS - 1] + "\u2026"
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
@@ -179,8 +196,14 @@ def status(args):
         number, urllib.parse.quote(organization)), origin=False, token=token)
     domains = client.call("GET", "/api/domains?appId=" + urllib.parse.quote(args.environment), origin=False,
                           token=token)
+    events = client.call("GET", "/api/deployments/{}/events?organizationId={}".format(
+        urllib.parse.quote(str(number)), urllib.parse.quote(organization)), origin=False, token=token) or []
     print(json.dumps({"number": deployment.get("number"), "status": deployment.get("status"), "websiteUrl": deployment.get("websiteUrl"),
-                      "failureCode": deployment.get("failureCode"), "failureMessage": deployment.get("failureMessage"),
+                      "failureCode": deployment.get("failureCode"),
+                      "failureMessage": redact(deployment.get("failureMessage")) or None,
+                      "eventCount": len(events),
+                      "events": [{"createdAt": e.get("createdAt"), "level": e.get("level"), "message": redact(e.get("message"))}
+                                 for e in events[-EVENT_LIMIT:]],
                       "domains": [{k: d.get(k) for k in ("hostname", "targetIp", "dnsStatus", "sslStatus", "status")}
                                   for d in domains]}))
 

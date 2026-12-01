@@ -618,6 +618,56 @@ def app_source(marker: str, application_id: str, slug: str) -> Dict[str, bytes]:
             "www/index.html": (marker + "\n").encode(), "www" + APP_DATA_PATH: APP_VALUE_CGI.encode()}
 
 
+DEPLOY_TERMINAL = ("succeeded", "failed", "canceled", "cancelled")
+DEPLOY_PROGRESS_SECONDS, DEPLOY_STALL_SECONDS, STATUS_POLL_RETRIES = 60, 300, 3
+
+
+def _event_line(event: Dict[str, Any]) -> str:
+    return "{} {} {}".format(event.get("createdAt"), event.get("level"), event.get("message"))
+
+
+class DeployProgress:
+    """Logs deployment status changes and new (owner.py-redacted) events as they appear, a heartbeat every
+    DEPLOY_PROGRESS_SECONDS, and a possible-stall note once nothing changed for DEPLOY_STALL_SECONDS. It only
+    reports: terminal state comes from the deployment status alone, so a canceled phase event is not terminal."""
+
+    def __init__(self, state: SeedDeployState, started: float):
+        self.log, self.started = state.log, started
+        self.status: Optional[str] = None
+        self.event_count = 0
+        self.changed_at = self.logged_at = started
+        self.timeline: List[Dict[str, Any]] = []
+        self.stall_notes = 0
+        self.events: List[Dict[str, Any]] = []
+
+    def observe(self, report: Dict[str, Any], now: float) -> None:
+        status, count = report.get("status"), int(report.get("eventCount") or 0)
+        self.events = list(report.get("events") or [])
+        elapsed = round(now - self.started)
+        if status != self.status or count != self.event_count:
+            if status != self.status and len(self.timeline) < 50:
+                self.timeline.append({"status": status, "after_seconds": elapsed})
+            self.log("deploy-app +{}s: deployment {} {}".format(elapsed, report.get("number"), status))
+            fresh = min(count - self.event_count, len(self.events))
+            for event in self.events[len(self.events) - fresh:] if fresh > 0 else []:
+                self.log("deploy-app   event " + _event_line(event))
+            self.status, self.event_count, self.changed_at, self.logged_at = status, count, now, now
+        elif now - self.logged_at >= DEPLOY_PROGRESS_SECONDS:
+            quiet = round(now - self.changed_at)
+            stalled = quiet >= DEPLOY_STALL_SECONDS
+            self.stall_notes += stalled
+            self.log("deploy-app +{}s: {}deployment {} still {}; no status change or new event for {}s; last event: {}".format(
+                elapsed, "possible stall: " if stalled else "", report.get("number"), status, quiet,
+                _event_line(self.events[-1]) if self.events else "none"))
+            self.logged_at = now
+
+    def recent(self) -> str:
+        return " | ".join(_event_line(e) for e in self.events) or "no events"
+
+    def evidence(self) -> Dict[str, Any]:
+        return {"timeline": self.timeline, "stall_notes": self.stall_notes, "recent_events": self.events}
+
+
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     """Provider, arm64 plan and app through the API, then `selfrun deploy` (source build mode; seed installs have
     no managed image publication) from `r`. The worker creates the app server through the emulator and builds the
@@ -647,8 +697,21 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     deadline = time.monotonic() + 1800
     report: Dict[str, Any] = {}
     cli_exit: Optional[str] = None
+    progress = DeployProgress(state, started)
+    poll_failures = 0
     while True:
-        report = _owner(state, "status", status_args, timeout=120)
+        try:
+            report = _owner(state, "status", status_args, timeout=120)
+            poll_failures = 0
+        except StepFailed as exc:
+            poll_failures += 1
+            if poll_failures >= STATUS_POLL_RETRIES:
+                raise
+            state.log("deploy-app: status poll failed ({}/{}), retrying: {}".format(poll_failures, STATUS_POLL_RETRIES, exc))
+            time.sleep(10)
+            continue
+        progress.observe(report, time.monotonic())
+        evidence["progress"] = progress.evidence()
         if cli_exit is None:
             cli_exit = state.runner.sh("cat {} 2>/dev/null".format(APP_DEPLOY_EXIT), timeout=60).output.strip() or None
         # Manual DNS mode records the binding's targetIp only after propagation, so the target is the app server
@@ -669,18 +732,20 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
             state.dns.set_records(records)
             published = wanted
             evidence["dns_published_after_seconds"] = round(time.monotonic() - started, 1)
-        if report.get("status") in ("succeeded", "failed", "canceled", "cancelled"):
+        if report.get("status") in DEPLOY_TERMINAL:
             break
         if report.get("status") is None and cli_exit is not None:
             raise StepFailed("selfrun deploy exited {} before creating a deployment: {}".format(cli_exit, _deploy_log_tail(state)))
         if time.monotonic() >= deadline:
-            raise StepFailed("deployment {} still {} after 30 minutes".format(report.get("number"), report.get("status")))
+            raise StepFailed("deployment {} still {} after 30 minutes; recent events: {}".format(
+                report.get("number"), report.get("status"), progress.recent()))
         time.sleep(10)
     evidence.update(deploymentNumber=report.get("number"), deploy_seconds=round(time.monotonic() - started, 1),
                     status=report.get("status"), website_url=report.get("websiteUrl"), domains=report.get("domains"))
     if report.get("status") != "succeeded":
-        raise StepFailed("deployment {} {}: {} {}".format(report.get("number"), report.get("status"),
-                                                          report.get("failureCode"), report.get("failureMessage")))
+        raise StepFailed("deployment {} {}: {} {}; recent events: {}".format(
+            report.get("number"), report.get("status"), report.get("failureCode"), report.get("failureMessage"),
+            progress.recent()))
     wait_until = time.monotonic() + 120
     while cli_exit is None and time.monotonic() < wait_until:
         time.sleep(5)

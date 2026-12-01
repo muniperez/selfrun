@@ -337,6 +337,70 @@ class SeedDeployTests(unittest.TestCase):
             with self.assertRaisesRegex(StepFailed, "failed: health"):
                 seed_deploy.step_deploy_app(state)
 
+    def test_deploy_app_reports_progress_stalls_and_failure_events(self):
+        state = make_state(self.root)
+        logs = []
+        state.context.log = logs.append
+        state.capabilities = mock.Mock()
+        state.target = {"ipv4": "192.168.170.9", "serverId": "1"}
+        state.dns = mock.Mock()
+        prepared = {"organizationId": "org_1", "environmentId": "app_1", "applicationId": "appl_1",
+                    "applicationSlug": "hello", "environmentName": "production", "planName": "VPS-SIM-ARM64"}
+        queued = {"number": "1", "status": "provisioning", "eventCount": 1, "domains": [],
+                  "events": [{"createdAt": "t1", "level": "info", "message": "Provisioning new Hetzner server"}]}
+        canceled = dict(queued, eventCount=2, events=queued["events"] + [
+            {"createdAt": "t2", "level": "info", "message": "Deployment phase 'resolve-provision' canceled in 40150 ms."}])
+        failed = dict(canceled, status="failed", failureCode="worker_timeout", failureMessage="timed out")
+        # None is a transient owner.py failure; the canceled phase event and a 6-minute silence are not terminal.
+        replies = iter([queued, None, canceled] + [canceled] * 40 + [failed])
+        clock = [0.0]
+        state.runner = FakeRunner({"owner.py prepare": CommandResult(0, json.dumps(prepared))})
+        original = state.runner.sh
+
+        def sh(script, **kwargs):
+            if "owner.py status" in script:
+                reply = next(replies)
+                return CommandResult(1, "status 503") if reply is None else CommandResult(0, json.dumps(reply))
+            return original(script, **kwargs)
+
+        def sleep(seconds):
+            clock[0] += seconds
+        state.runner.sh = sh
+        with mock.patch.object(seed_deploy.time, "sleep", sleep), \
+                mock.patch.object(seed_deploy.time, "monotonic", lambda: clock[0]):
+            with self.assertRaises(StepFailed) as caught:
+                seed_deploy.step_deploy_app(state)
+        message = str(caught.exception)
+        self.assertIn("failed: worker_timeout timed out", message)
+        self.assertIn("'resolve-provision' canceled", message)
+        self.assertTrue(any("status poll failed (1/3)" in line for line in logs))
+        self.assertTrue(any(line.endswith("canceled in 40150 ms.") and "event t2" in line for line in logs))
+        heartbeats = [line for line in logs if "no status change or new event" in line]
+        self.assertTrue(heartbeats and "possible stall" not in heartbeats[0])
+        self.assertTrue(any("possible stall: deployment 1 still provisioning" in line for line in heartbeats))
+        self.assertLessEqual(len(heartbeats), 9)
+
+    def test_owner_status_reports_bounded_redacted_events(self):
+        from scenarios.guest import owner
+        Path(self.root, "api-token").write_text("tok\n")
+        secret = "A" * 48
+        events = [{"createdAt": str(i), "level": "info", "message": "step {}".format(i)} for i in range(8)]
+        events[-1]["message"] = ("Bearer abc.def token=xyz owner@example.com key " + secret + " " + "x " * 400)
+        replies = {"/api/me": {"organizations": [{"id": "org_1"}]}, "/api/deployments": [{"number": "1", "createdAt": "a"}],
+                   "/api/deployments/1": {"number": "1", "status": "failed", "failureMessage": "password: hunter2"},
+                   "/api/domains": [], "/api/deployments/1/events": events}
+        out = io.StringIO()
+        with mock.patch.object(owner.Client, "call", lambda c, m, path, *a, **k: replies[path.split("?")[0]]), \
+                mock.patch("sys.stdout", out):
+            owner.main(["status", "--api", "https://api.x", "--console", "https://x", "--email", "o@x",
+                        "--secret-dir", self.root, "--environment", "app_1"])
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["eventCount"], [e["createdAt"] for e in report["events"]]), (8, ["3", "4", "5", "6", "7"]))
+        last = report["events"][-1]["message"]
+        for leaked in ("abc.def", "xyz", "owner@example.com", secret, "hunter2"):
+            self.assertNotIn(leaked, last + report["failureMessage"])
+        self.assertLessEqual(len(last), owner.EVENT_CHARS)
+
     def test_owner_prepare_names_plan_and_uses_sqlite(self):
         from scenarios.guest import owner
         calls = []
