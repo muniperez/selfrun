@@ -9,6 +9,22 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 import component_smoke as component
+import registry_smoke
+
+
+class RegistryPlatformSelectionTests(unittest.TestCase):
+    def test_native_docker_architectures_map_to_one_platform(self):
+        for architecture, expected in (("amd64", ("linux/amd64", "x86_64")), ("x86_64", ("linux/amd64", "x86_64")),
+                                       ("arm64", ("linux/arm64", "aarch64")), ("aarch64", ("linux/arm64", "aarch64"))):
+            with self.subTest(architecture=architecture):
+                self.assertEqual(registry_smoke.select_platform(architecture), expected)
+
+    def test_explicit_override_wins_and_unsupported_values_fail(self):
+        self.assertEqual(registry_smoke.select_platform("arm64", "linux/amd64"), ("linux/amd64", "x86_64"))
+        for architecture, override in (("s390x", None), ("", None), ("amd64", "linux/arm/v7"), ("amd64", "arm64")):
+            with self.subTest(architecture=architecture, override=override), \
+                    self.assertRaisesRegex(ValueError, registry_smoke.PLATFORM_OVERRIDE_ENV):
+                registry_smoke.select_platform(architecture, override)
 
 
 class ComponentReadinessTests(unittest.TestCase):

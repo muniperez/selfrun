@@ -15,6 +15,16 @@ The smoke pauses PostgreSQL for three seconds while both workers hold independen
 claims, resumes it, and verifies recovery without duplicate claim events. This tests
 database connectivity interruption, not remote SSH process quiescence.
 
+`registry_smoke.py` selects one target platform from the Docker server
+architecture (`amd64`/`x86_64` → `linux/amd64`, `arm64`/`aarch64` →
+`linux/arm64`) and uses it for the planned-platform setting, image builds, the
+runtime `uname -m` fixture and the server build platform. It fails on other
+architectures. Set `SELFRUN_REGISTRY_SMOKE_PLATFORM=linux/amd64` or
+`linux/arm64` only for an intentional cross-platform run, which requires the
+host's own emulation. The JSON evidence records `platform`,
+`dockerServerArchitecture` and `platformOverride`. Only this smoke is
+platform-aware; other fixtures make no arm64 claim.
+
 Run the normal backend test suite from the repository root; the deployment checks run automatically:
 
 ```sh
