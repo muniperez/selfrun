@@ -7,6 +7,7 @@ Each seam is a small, explicit entry point. A missing component fails with
 | Seam | Owner | Entry point |
 | --- | --- | --- |
 | Hetzner emulator | #482 | `hetzner.LoopbackServer(host, port, driver)` (present) |
+| Supervised emulator | #547 | `start_supervised_emulator(context)`, `attach_supervised_emulator(context)`, `supervised_emulator_status(context)` (opt-in) |
 | Lima VM driver | #487 | `lima_driver.create_run_driver(context) -> driver.VmDriver` |
 | Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url) -> Runner` |
 | DNS/ACME | #471 | `dns-acme/seam.py: start_for_run(context) -> handle with close()` |
@@ -147,3 +148,24 @@ def start_emulator(driver, host: str = "127.0.0.1", port: int = 0, tools_dir: Op
     thread = threading.Thread(target=server.serve_forever, name="vps-sim-emulator", daemon=False)
     thread.start()
     return EmulatorHandle(server, thread)
+
+
+def start_supervised_emulator(context: RunContext, driver: str = "fake"):
+    """Opt-in #547 seam: a run-owned emulator process that survives scenario interruption.
+
+    Returns a handle with `url`, `close()` (detach only) and `stop()` (explicit teardown).
+    Requires the run manifest and records the process through `context.record`."""
+    from . import emulator_supervisor
+    return emulator_supervisor.start(context, driver=driver)
+
+
+def attach_supervised_emulator(context: RunContext):
+    """Re-attach (read/write API access) after a scenario restart; raises if unverifiable or lost."""
+    from . import emulator_supervisor
+    return emulator_supervisor.attach(context)
+
+
+def supervised_emulator_status(context: RunContext) -> Dict:
+    """Read-only status for guards: `absent`, `ready`, `stopped`, `stopped-unsettled`, `lost` or `unverifiable`."""
+    from . import emulator_supervisor
+    return emulator_supervisor.inspect(context)

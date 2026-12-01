@@ -42,7 +42,9 @@ HTTP URL is refused. Signed/default CLI builds do not accept that override.
 ## Supported API
 
 All paths start with `/v1/`. IDs are positive, deterministic counters scoped
-to one simulator process; state is in memory and resets on restart. The fake
+to one simulator process; state is in memory and resets on restart (the
+[supervised emulator](#supervised-emulator-opt-in) also records it but never
+restarts). The fake
 can assign at most 131,070 server IDs per process, including IDs consumed by
 deleted or failed creates; it fails explicitly after that limit.
 
@@ -81,6 +83,71 @@ not simulated successes. The standalone fake CLI has no DNS, TLS, or real
 guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) provides
 fresh guests and a runner; an experimental [combined product scenario](scenarios/README.md)
 passed twice on a Mac, not as provider qualification or broad reliability proof.
+
+## Supervised emulator (opt-in)
+
+By default a harness scenario serves the emulator from a thread of its own
+process (`components.start_emulator`), so interrupting the scenario loses the
+emulator and its in-memory state. For a guest operation that must outlive the
+scenario process (#540, #546), a scenario can opt in to a run-owned emulator
+process (#547):
+
+```python
+from harness import components
+
+emulator = components.start_supervised_emulator(context)   # driver="fake"
+emulator.url                       # http://127.0.0.1:PORT/v1/, same bearer and API
+# ... after a scenario restart, in a new process with the same run:
+emulator = components.attach_supervised_emulator(context)   # verified, writable API access
+components.supervised_emulator_status(context)["status"]    # for guards; never raises
+emulator.stop()                    # explicit teardown: "stopped" or "stopped-unsettled"
+```
+
+[`emulator_service.py`](emulator_service.py) detaches into its own session, so
+a crash, `SIGKILL` or Ctrl-C of the scenario process group does not stop it.
+Its run binding and checks:
+
+- Files live in `<run_dir>/emulator/` (`0700`, each file `0600`, atomic writes
+  with `fsync`): `secret` (per-instance HMAC key), `identity.json`,
+  `state.json`, `lock`, `service.log` and, after proven loss, `lost.json`.
+- The process holds an exclusive `flock` on `lock` for its whole life. Before
+  it answers any API request, `start` records it in the run manifest as a
+  `process` resource with role `hetzner-emulator`, its pid, `ps` start-time
+  and command fingerprint (the command embeds a random instance ID), the
+  instance ID, URL and state directory. An unregistered process exits after
+  its registration timeout.
+- Readiness is `GET /__vps-sim/supervisor?challenge=HEX` behind the usual
+  bearer. The response is an HMAC over the challenge, run, instance, pid,
+  status and state generation/hash with the instance secret. `attach` checks
+  the manifest record, identity, lock, fingerprint, this proof and that
+  `state.json` is the generation the process last wrote.
+- `state.json` holds the API state: keys (fingerprints only, no key material),
+  servers, Primary IPs, snapshots, actions, pending actions and an
+  `unsettled` summary (`creating`, `unresolved`, `busy`, `running_actions`).
+  User data and SSH public keys are never written. The process writes it
+  before answering each request and after each background action. If the file
+  is removed or replaced, the process fails closed: it answers `503` to
+  every API request and reports `failed`.
+
+Failure handling never restarts, guesses or deletes. A released lock, a gone
+or reused pid, foreign or missing state, or a `failed` service writes
+`lost.json` and raises `EmulatorLost`. A run whose emulator directory or
+manifest record exists can never start another emulator, and the service
+refuses to start over existing state. `stopped-unsettled` means the process
+exited cleanly with work whose outcome is not final. An unverifiable listener,
+identity or `ps` result raises `SupervisorError` without marking loss. `close()`
+on the handle only detaches. `vps-sim down` stops it through the existing
+`process` record (`SIGTERM`; the service finishes in-flight driver work first).
+
+Integration seam for #540 and #546: require
+`supervised_emulator_status(context)["status"] == "ready"` with empty
+`unsettled` before starting or tearing down a guarded guest operation, and
+treat `lost`, `unverifiable` and `stopped-unsettled` as unresolved. The status
+function only reads; it never writes the manifest.
+
+Only the fake driver is available in the supervised process. The Lima driver
+needs a writable cross-process run attachment and manifest transactions before
+another process may own its VMs, so `driver="lima"` is refused.
 
 ## Test-only fault injection
 

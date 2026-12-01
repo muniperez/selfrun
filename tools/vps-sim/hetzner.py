@@ -805,6 +805,39 @@ class HetznerSimulator:
             else:
                 record.state = "unresolved"
 
+    def export_state(self):
+        """A JSON-safe snapshot of API state for durable run records.
+
+        SSH public keys, key material and user data are omitted; keys are identified by
+        fingerprint. `unsettled` lists work whose outcome is not final."""
+        with self._lock:
+            servers = sorted(self._servers.values(), key=lambda record: record.id)
+            running = sorted(action_id for action_id, action in self._actions.items()
+                             if action["status"] == "running")
+            return {
+                "counters": {"next_key": self._next_key, "next_server": self._next_server,
+                             "next_ip": self._next_ip, "next_image": self._next_image,
+                             "next_action": self._next_action, "clock": self._clock},
+                "ssh_keys": [{"id": key.id, "name": key.name, "fingerprint": key.fingerprint,
+                              "labels": dict(key.labels)} for key in sorted(self._keys.values(), key=lambda k: k.id)],
+                "servers": [{"id": record.id, "name": record.name, "labels": dict(record.labels),
+                             "location": record.location["name"], "server_type": record.server_type["name"],
+                             "image": record.image.get("id"), "primary_ip_id": record.primary_ip_id,
+                             "state": record.state, "busy_status": record.busy_status} for record in servers],
+                "primary_ips": [primary.response() for _, primary in sorted(self._primary_ips.items())],
+                "images": [image.response() for _, image in sorted(self._images.items())],
+                "actions": [json.loads(json.dumps(action)) for _, action in sorted(self._actions.items())],
+                "pending_actions": [{"id": action_id, "polls": pending[0]}
+                                    for action_id, pending in sorted(self._pending.items())],
+                "unsettled": {
+                    "creating": [record.id for record in servers if record.state == "creating"],
+                    "unresolved": [record.id for record in servers if record.state == "unresolved"],
+                    "busy": [{"id": record.id, "status": record.busy_status}
+                             for record in servers if record.busy_status is not None],
+                    "running_actions": running,
+                },
+            }
+
     def wait_for_creates(self, timeout=None):
         """Join background create, power and snapshot actions."""
         for thread in list(self._create_threads):
@@ -1315,14 +1348,14 @@ class Handler(BaseHTTPRequestHandler):
 class LoopbackServer(ThreadingHTTPServer):
     daemon_threads = False
 
-    def __init__(self, host: str, port: int, driver: VmDriver):
+    def __init__(self, host: str, port: int, driver: VmDriver, handler=Handler, create_runner=None):
         if host not in ("127.0.0.1", "::1"):
             raise ValueError("Host must be the literal loopback address 127.0.0.1 or ::1.")
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Port must be between 0 and 65535.")
         self.address_family = socket.AF_INET6 if host == "::1" else socket.AF_INET
-        self.simulator = HetznerSimulator(driver)
-        super().__init__((host, port), Handler)
+        self.simulator = HetznerSimulator(driver, create_runner)
+        super().__init__((host, port), handler)
 
     def handle_error(self, request, client_address):
         pass
