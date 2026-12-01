@@ -746,6 +746,20 @@ class SleepWakeTests(unittest.TestCase):
         woken = sleep_wake.step_app_after_wake(self.state)
         self.assertEqual((200, True), (woken["https"], woken["data_persisted"]))
 
+    def test_data_reads_require_successful_curl_and_exact_response(self):
+        self.emulator.routes["servers"] = {"servers": [server(1, "192.168.170.9"),
+                                                        server(2, "192.168.170.20")]}
+        self.state.primary_ip = {"id": 7, "ip": "192.168.170.20"}
+        self.state.marker = "m" * 32
+        good = {"exit": 0, "http": "200", "body": self.state.marker}
+        for step in (sleep_wake.step_app_data, sleep_wake.step_app_after_wake):
+            for read in (dict(good, exit=7), dict(good, http="500"), dict(good, body=good["body"] + " ")):
+                with self.subTest(step=step.__name__, read=read), \
+                     mock.patch.object(sleep_wake.secrets, "token_hex", return_value=self.state.marker), \
+                     mock.patch.object(sleep_wake, "_app_https", side_effect=[good, read]):
+                    with self.assertRaises(StepFailed):
+                        step(self.state)
+
     def test_sleep_and_wake_fail_on_provider_mismatches(self):
         routes = self.emulator.routes
         self.state.app_server_id, self.state.primary_ip, self.state.snapshot_id = 2, {"id": 7, "ip": "192.168.170.20"}, 40

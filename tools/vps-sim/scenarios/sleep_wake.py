@@ -128,7 +128,7 @@ def step_app_data(state: SleepWakeState) -> Dict[str, Any]:
     if written["exit"] != 0 or not written["http"].startswith("2"):
         raise StepFailed("app did not store the value (curl {}, HTTP {})".format(written["exit"], written["http"]))
     read = _app_https(state, ipv4["ip"], app["data_path"])
-    if read["http"] != "200" or read["body"].strip() != state.marker:
+    if read["exit"] != 0 or read["http"] != "200" or read["body"] != state.marker:
         raise StepFailed("app did not return the stored value before sleep")
     return {"server_id": server["id"], "primary_ip_id": ipv4["id"], "ipv4": ipv4["ip"],
             "marker_sha256_prefix": _digest(state.marker)}
@@ -202,7 +202,7 @@ def step_app_after_wake(state: SleepWakeState) -> Dict[str, Any]:
         raise StepFailed("woken app is not reachable over test-CA HTTPS (curl {}, HTTP {})".format(
             home and home["exit"], home and home["http"]))
     read = _app_https(state, ip, app["data_path"])
-    if read["http"] != "200" or read["body"].strip() != state.marker:
+    if read["exit"] != 0 or read["http"] != "200" or read["body"] != state.marker:
         raise StepFailed("the value stored before sleep did not persist")
     return {"https": 200, "ipv4": ip, "data_persisted": True, "marker_sha256_prefix": _digest(state.marker)}
 
