@@ -1,7 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 import {
   loadRuntimeConfig,
   parseRuntimeConfig,
@@ -52,90 +49,6 @@ describe("parseRuntimeConfig", () => {
   ])("rejects %s", (_description, config) => {
     expect(() => parseRuntimeConfig(config)).toThrow();
   });
-
-  describe("dashboard startup", () => {
-    function runStartup(environment: Record<string, string | undefined>) {
-      const artifacts = resolve(process.cwd(), "../../.local/artifacts");
-      mkdirSync(artifacts, { recursive: true });
-      const fixture = mkdtempSync(join(artifacts, "dashboard-startup-"));
-      try {
-        const bin = join(fixture, "bin");
-        mkdirSync(bin);
-        writeFileSync(
-          join(bin, "nginx"),
-          '#!/bin/sh\nprintf "%s\\n" "$@" > "$NGINX_ARGV_FILE"\n',
-          { mode: 0o700 }
-        );
-        const argvFile = join(fixture, "nginx-argv");
-        const configFile = join(fixture, "runtime-config.json");
-        const result = spawnSync(
-          process.execPath,
-          [resolve(process.cwd(), "dashboard-startup.mjs")],
-          {
-            encoding: "utf8",
-            env: {
-              ...process.env,
-              SELFRUN_API_URL: "https://api.example.test",
-              SELFRUN_APP_DOMAIN: "apps.example.test",
-              SELFRUN_SOURCE_URL: "https://github.com/muniperez/selfrun",
-              ...environment,
-              SELFRUN_DASHBOARD_HTML_ROOT: fixture,
-              NGINX_ARGV_FILE: argvFile,
-              PATH: `${bin}:${process.env.PATH}`
-            },
-            timeout: 10000
-          }
-        );
-        return {
-          status: result.status,
-          output: `${result.stdout}${result.stderr}`,
-          config: existsSync(configFile) ? JSON.parse(readFileSync(configFile, "utf8")) : undefined,
-          serverStarted: existsSync(argvFile)
-        };
-      } finally {
-        rmSync(fixture, { recursive: true, force: true });
-      }
-    }
-
-    it("uses the same startup executable for unrelated installations and excludes private inputs", () => {
-      for (const [apiBaseUrl, appDomain] of [
-        ["https://api.alpha.example", "apps.alpha.example"],
-        ["https://control.beta.test:8443", "workloads.beta.test"]
-      ]) {
-        const result = runStartup({
-          SELFRUN_API_URL: apiBaseUrl,
-          SELFRUN_APP_DOMAIN: appDomain,
-          OpenBao__Address: "https://openbao:8200",
-          OpenBao__Token: "synthetic-private-token",
-          Kratos__AdminBaseUrl: "http://kratos:4434/",
-          SELFRUN_SETUP_TOKEN: "synthetic-setup-token"
-        });
-        expect(result.status, result.output).toBe(0);
-        expect(result.serverStarted).toBe(true);
-        expect(parseRuntimeConfig(result.config)).toEqual({
-          apiBaseUrl,
-          appDomain,
-          sourceUrl: "https://github.com/muniperez/selfrun",
-          auth: { origin: apiBaseUrl, capabilitiesUrl: `${apiBaseUrl}/api/account/capabilities` }
-        });
-        expect(JSON.stringify(result.config)).not.toMatch(/openbao|kratos|synthetic/);
-      }
-    });
-
-    it.each([
-      { SELFRUN_API_URL: "http://api.example.test" },
-      { SELFRUN_API_URL: "https://api.example.test/admin" },
-      { SELFRUN_API_URL: "https://user:synthetic-secret@api.example.test" },
-      { SELFRUN_APP_DOMAIN: "apps.example.test/path" },
-      { SELFRUN_SOURCE_URL: "https://user:synthetic-secret@example.test/source" }
-    ])("rejects invalid public values before writing configuration or starting the server: %j", (environment) => {
-      const result = runStartup(environment);
-      expect(result.status).toBe(1);
-      expect(result.serverStarted).toBe(false);
-      expect(result.config).toBeUndefined();
-      expect(result.output).not.toContain("synthetic-secret");
-    });
-  });
 });
 
 describe("loadRuntimeConfig", () => {
@@ -150,7 +63,7 @@ describe("loadRuntimeConfig", () => {
     expect(runtimeConfig.appDomain).toBe(config.appDomain);
   });
 
-  it("loads and validates the startup-generated configuration", async () => {
+  it("loads and validates the public runtime configuration", async () => {
     const fetchConfig = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(validConfig), { status: 200 })
     );

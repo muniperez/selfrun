@@ -152,9 +152,13 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `SELFRUN_HOST_ID` | Optional non-secret host-local maintenance identity from `<root>/host-id`, written by the packaged maintenance tooling and never backed up. Leave empty for manual Compose; `transfer` binds the maintenance authority to it. |
 | `OPENBAO_ROOT_TOKEN_FILE` | Used only by the `openbao-configure` maintenance service. Unset during normal operation. |
 
-The dashboard container receives only `SELFRUN_API_URL`,
-`SELFRUN_APP_DOMAIN` and `SELFRUN_SOURCE_URL`. At startup it validates them
-and writes `runtime-config.json`, so one image serves any installation.
+Caddy serves the dashboard SPA from the read-only `dashboard-assets` volume.
+The dashboard image publishes assets to that volume and exits successfully; it
+does not run a web server. A new build publishes hashed assets before switching
+the HTML entry point and retains the previous build's assets for open tabs.
+Caddy serves `/runtime-config.json` with `no-store` using only the public,
+installer-validated `API_URL`, `APP_DOMAIN` and `SELFRUN_SOURCE_URL`. The same
+dashboard image works on any installation without a rebuild.
 
 ### Protected files
 

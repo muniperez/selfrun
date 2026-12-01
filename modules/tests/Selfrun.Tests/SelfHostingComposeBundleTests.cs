@@ -25,7 +25,7 @@ public sealed class SelfHostingComposeBundleTests
 
         Assert.Equal(["80:80", "443:443", "443:443/udp"], Sequence(Service("caddy"), "ports"));
         var caddyfile = File.ReadAllText(Path.Combine(Bundle, "Caddyfile"));
-        Assert.Equal(["api:8080", "dashboard:8080"],
+        Assert.Equal(["api:8080"],
             Regex.Matches(caddyfile, @"reverse_proxy\s+(\S+)").Select(match => match.Groups[1].Value).Order());
         Assert.Equal(["maintenance"], Sequence(Service("openbao-configure"), "profiles"));
     }
@@ -132,8 +132,14 @@ public sealed class SelfHostingComposeBundleTests
         }
 
         var dashboard = Service("dashboard");
-        Assert.Equal(["SELFRUN_API_URL", "SELFRUN_APP_DOMAIN", "SELFRUN_SOURCE_URL"], Environment(dashboard).Keys.Order());
-        Assert.False(dashboard.Children.ContainsKey("secrets") || dashboard.Children.ContainsKey("volumes") || dashboard.Children.ContainsKey("env_file"));
+        Assert.Equal("no", Scalar(dashboard, "restart"));
+        Assert.Empty(Environment(dashboard));
+        Assert.DoesNotContain(new[] { "healthcheck", "secrets", "env_file" }, key => dashboard.Children.ContainsKey(key));
+        Assert.Contains(("dashboard-assets", "/srv/dashboard", false), Mounts(dashboard));
+        var caddy = Service("caddy");
+        Assert.Contains(("dashboard-assets", "/srv/dashboard", true), Mounts(caddy));
+        Assert.Equal(["API_HOSTNAME", "API_URL", "APP_DOMAIN", "CONSOLE_HOSTNAME", "SELFRUN_SOURCE_URL"],
+            Environment(caddy).Keys.Order());
 
         Assert.Equal("service_healthy", DependencyCondition("database-initialize", "postgres"));
         Assert.Equal("service_completed_successfully", DependencyCondition("api-migrate", "database-initialize"));
@@ -142,7 +148,7 @@ public sealed class SelfHostingComposeBundleTests
         Assert.Equal("service_completed_successfully", DependencyCondition("api", "api-migrate"));
         Assert.Equal("service_healthy", DependencyCondition("api", "kratos"));
         Assert.Equal("service_healthy", DependencyCondition("worker", "api"));
-        Assert.Equal("service_healthy", DependencyCondition("caddy", "dashboard"));
+        Assert.Equal("service_completed_successfully", DependencyCondition("caddy", "dashboard"));
     }
 
     [Fact]

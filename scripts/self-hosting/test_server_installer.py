@@ -193,7 +193,7 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual("awaiting_dns_tls", subject.execute()["state"])
         self.assertTrue(subject.state["credentialsComplete"])
         self.assertIn("verify-and-pull", subject.events)
-        self.assertIn(("up", "-d", "caddy"), subject.events)
+        self.assertIn(("up", "-d", "--wait", "--wait-timeout", "180", "caddy"), subject.events)
         self.assertEqual("awaiting_dns_tls", subject.state["phase"])
 
     def test_pending_or_unknown_maintenance_blocks_install_before_any_host_operation(self):
@@ -322,6 +322,9 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(installer.InstallError, "exact HTTPS"):
             self.subject()
         value["apiUrl"] = "https://api.cloud.example.com"
+        self.config.write_text(json.dumps(value | {"appDomain": "apps.123"}))
+        with self.assertRaisesRegex(installer.InstallError, "DNS hostnames"):
+            self.subject()
         self.config.write_text(json.dumps(value))
         os.chmod(self.config, 0o644)
         with self.assertRaisesRegex(installer.InstallError, "0600/0400"):
@@ -330,6 +333,20 @@ class InstallerTests(unittest.TestCase):
         self.args.recovery_dir = self.assets
         with self.assertRaisesRegex(installer.InstallError, "must not overlap"):
             self.subject()
+
+    def test_dashboard_source_url_rejects_non_public_settings_and_normalizes_the_link(self):
+        config = json.loads(self.config.read_text())
+        for invalid in ("http://example.test/source", "https://user@example.test/source",
+                        "https://example.test/source?token=synthetic", "https://example.test/source#fragment",
+                        "https://example.test:bad/source", "https://[broken/source", "https://example.123/source"):
+            with self.subTest(source=invalid):
+                self.config.write_text(json.dumps(config | {"sourceUrl": invalid}))
+                with self.assertRaisesRegex(installer.InstallError, "Invalid HTTPS source URL"):
+                    self.subject()
+        self.config.write_text(json.dumps(config | {"sourceUrl": "https://SRC.example.test:443"}))
+        subject = self.subject()
+        subject.initialize_state()
+        self.assertEqual("https://src.example.test/", subject.environment()["SELFRUN_SOURCE_URL"])
 
     def test_portal_session_policy_is_validated_and_drives_api_and_kratos_lifespan(self):
         value = json.loads(self.config.read_text())
@@ -678,6 +695,7 @@ class InstallerTests(unittest.TestCase):
              mock.patch.object(installer, "https_json", side_effect=[
                  {"serverVersion": "0.1.0", "sourceRevision": "a" * 40}, {"state": "ready"},
                  {"apiBaseUrl": "https://api.cloud.example.com", "appDomain": "apps.example.com",
+                  "sourceUrl": "https://github.com/muniperez/selfrun",
                   "auth": {"origin": "https://api.cloud.example.com",
                            "capabilitiesUrl": "https://api.cloud.example.com/api/account/capabilities"}}]):
             opener.return_value.open.return_value = response
@@ -688,6 +706,7 @@ class InstallerTests(unittest.TestCase):
         subject = self.subject()
         services = [{"Service": name, "State": "running", "Health": "healthy"}
                     for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy")]
+        services[5] = {"Service": "dashboard", "State": "exited", "ExitCode": 0}
         services[-2]["State"] = "exited"
         subject.compose = mock.Mock(return_value="\n".join(json.dumps(value) for value in services).encode())
         with self.assertRaisesRegex(installer.InstallError, "worker is not running"):
@@ -697,6 +716,21 @@ class InstallerTests(unittest.TestCase):
         subject.compose.return_value = json.dumps(services).encode()
         with self.assertRaisesRegex(installer.InstallError, "openbao-agent is not healthy"):
             subject.service_readiness()
+
+    def test_readiness_requires_a_completed_dashboard_publisher(self):
+        subject = self.subject()
+        services = [{"Service": name, "State": "running", "Health": "healthy"}
+                    for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "worker", "caddy")]
+        dashboard = {"Service": "dashboard", "State": "exited", "ExitCode": 0}
+        subject.compose = mock.Mock(side_effect=lambda *args: json.dumps([*services, dashboard]).encode())
+        subject.service_readiness()
+        dashboard["ExitCode"] = 1
+        with self.assertRaisesRegex(installer.InstallError, "publisher did not exit successfully"):
+            subject.service_readiness()
+        dashboard.update(State="running", Health="healthy")
+        with self.assertRaisesRegex(installer.InstallError, "publisher did not exit successfully"):
+            subject.service_readiness()
+        subject.service_readiness(allow_legacy_dashboard=True)
 
     def bootstrap_namespace(self):
         code = (BUNDLE / "install-server.sh").read_text().split("<<'PY'\n", 1)[1]

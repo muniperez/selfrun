@@ -270,7 +270,7 @@ class ReleaseTests(unittest.TestCase):
         worker.write_text(original)
         dashboard = self.root / "modules/dashboard/Dockerfile"
         dashboard.write_text("ARG VITE_FIREBASE_API_KEY\n")
-        with self.assertRaisesRegex(release.ReleaseError, "startup configuration"):
+        with self.assertRaisesRegex(release.ReleaseError, "public runtime configuration"):
             release.preflight(self.root, self.config, self.payload, TAG, SOURCE)
         dashboard.write_text("FROM example\n")
         (self.payload / "maintenance.sh").unlink()
