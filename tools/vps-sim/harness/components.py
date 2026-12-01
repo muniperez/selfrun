@@ -115,7 +115,8 @@ def create_driver(context: RunContext, tools_dir: Optional[str] = None):
 
 
 def start_runner(context: RunContext, runner_cli: str, emulator_url: str, tools_dir: Optional[str] = None):
-    return _load(RUNNER_VM, tools_dir)(context, runner_cli, emulator_url)
+    context.runner = _load(RUNNER_VM, tools_dir)(context, runner_cli, emulator_url)
+    return context.runner
 
 
 def start_dns_acme(context: RunContext, tools_dir: Optional[str] = None):

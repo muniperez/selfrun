@@ -98,13 +98,17 @@ def _supervise(store: RunStore, manifest, log: RunLog, args) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     try:
-        dns = components.start_dns_acme(context)
+        runner = components.start_runner(context, args.runner_cli, emulator.url)
+        context.runner = runner
         try:
-            components.start_runner(context, args.runner_cli, emulator.url)
-            log("run {} is up".format(manifest["run_id"]))
-            stop.wait()
+            dns = components.start_dns_acme(context)
+            try:
+                log("run {} is up".format(manifest["run_id"]))
+                stop.wait()
+            finally:
+                dns.close()
         finally:
-            dns.close()
+            runner.close()
     finally:
         emulator.close()
         log("supervisor stopped; remove recorded resources with `vps-sim down --run-id {}`".format(

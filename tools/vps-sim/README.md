@@ -78,8 +78,9 @@ moving a Primary IP, creating a stopped VM, volumes, networks (including
 `attach_to_network`), backups, rebuild/rescue/resize and other server actions
 are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
-guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) is
-separate; it does not complete the harness.
+guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) provides
+fresh guests and a runner for the harness; full product scenarios remain
+separate work.
 
 ## Test-only fault injection
 
@@ -179,8 +180,8 @@ from another run. Derive host-resource names and paths from safe, run-scoped
 identifiers, not from untrusted API names or shell interpolation. This
 in-memory API does not provide that persistence; do not attach a real VM
 driver without a separate lifecycle/recovery harness. The experimental Lima
-driver can use the manifest-owned #472 context, but full harness startup is
-still blocked as described in [LIMA.md](LIMA.md). Stopping the standalone
+driver uses the manifest-owned #472 context, as described in [LIMA.md](LIMA.md).
+Stopping the standalone
 fake process closes its listener and discards its state; closing an embedded
 listener does not delete VMs or clear a retained driver instance. After starting
 its `serve_forever()` thread, an embedding test calls `shutdown()`,

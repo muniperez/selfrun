@@ -2,7 +2,8 @@
 
 First slice of [#472](https://github.com/muniperez/selfrun/issues/472). It runs
 with Python 3.9+ and the standard library only, and targets Apple Silicon
-macOS with stock Lima 2.3.0 (`vmType: vz`). It creates no VM in this slice.
+macOS with stock Lima 2.3.0 (`vmType: vz`). `up --isolation-only` creates no
+VM; full `up` creates a run-owned runner VM and starts test DNS/ACME on it.
 
 ```sh
 tools/vps-sim/vps-sim doctor                 # host preflight; exit 1 on failure
@@ -90,7 +91,7 @@ creates any run state.
 | --- | --- | --- |
 | Hetzner emulator | #482 | `components.start_emulator(driver)` serves `hetzner.LoopbackServer("127.0.0.1", 0, driver)` and returns `.url` (`http://127.0.0.1:PORT/v1/`) and `.close()` |
 | VM driver | #487 | `tools/vps-sim/lima_driver.py: create_run_driver(context) -> driver.VmDriver`, as specified in `driver.py` |
-| Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url)`; `shell` will use it |
+| Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url)` creates `r`, verifies and uploads the ARM64 CLI, and provides pinned SSH, guest command/upload and scoped loopback forwarding |
 | DNS/ACME | #471 | `tools/vps-sim/dns-acme/seam.py: start_for_run(context)` returns a handle with `close()`, `directory_url`, `directory_ca`, `issuer_root`, `set_records()` and `verify_root()`; it needs `context.driver` and `context.runner` (start the runner first); `proxy` and `up` require it |
 | Runner CLI | #468 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with `-p:EnableVpsSimulator=true` |
 | API/worker routing | #485 | required by `run smoke` |

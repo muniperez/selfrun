@@ -4,7 +4,9 @@
 
 import base64
 import contextlib
+from dataclasses import dataclass
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -12,6 +14,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import select
 import shlex
 import shutil
 import socket
@@ -19,6 +22,8 @@ import stat
 import subprocess
 import sys
 import threading
+import time
+from urllib.parse import urlsplit
 
 import driver as vm_contract
 import lima_seed
@@ -34,6 +39,7 @@ RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
 HARNESS_RUN_ID = re.compile(r"[0-9a-f]{6}\Z")
 SLOTS = "abcdefghijklmnopqrstuvwxyz0123456789"
 DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+RUNNER_DIR = "/home/" + lima_seed.USER + "/sim"
 
 
 class DriverError(RuntimeError):
@@ -407,7 +413,7 @@ class LimaRun:
                 same_home = stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == identity
             except OSError:
                 same_home = False
-            if same_home and not (home / "_networks").exists():
+            if same_home and not (home / "_networks").exists() and not (home / ".operation.json").exists():
                 shutil.rmtree(home)
             else:
                 raise CleanupRequired("Run setup failed; reconcile the isolated home " + str(home)) from exc
@@ -564,7 +570,9 @@ class LimaRun:
             return result
 
     def _state(self, instance):
-        if not isinstance(instance, str) or not INSTANCE.fullmatch(instance) or instance[0] != self.network:
+        server = isinstance(instance, str) and INSTANCE.fullmatch(instance) and instance[0] == self.network
+        runner = instance == "r" and self.owner.get("manager") == "harness" and self.network == "n"
+        if not server and not runner:
             raise OwnershipError("Unsafe or foreign instance name")
         state = self.home / ".s" / instance
         try:
@@ -572,7 +580,8 @@ class LimaRun:
         except OSError as exc:
             raise OwnershipError("Instance is not owned by this run") from exc
         meta = _read_json(state / "instance.json")
-        if meta.get("run_id") != self.run_id or meta.get("instance") != instance:
+        if (meta.get("run_id") != self.run_id or meta.get("instance") != instance
+                or (runner and (meta.get("name") != "r" or meta.get("server_id") is not None))):
             raise OwnershipError("Instance ownership does not match")
         instance_dir = self.home / instance
         if instance_dir.is_symlink() or (instance_dir.exists() and not instance_dir.is_dir()):
@@ -591,7 +600,14 @@ class LimaRun:
             raise OwnershipError("Lima inventory does not match the owned instance")
         return item
 
-    def _allocate_instance(self, preferred=None):
+    def _allocate_instance(self, preferred=None, runner=False):
+        if runner:
+            instance = "r"
+            state = self.home / ".s" / instance
+            if os.path.lexists(self.home / instance) or os.path.lexists(state):
+                raise AlreadyExists("Runner instance already exists")
+            state.mkdir(mode=0o700)
+            return instance, state
         if preferred is not None:
             state = self.home / ".s" / preferred
             if os.path.lexists(self.home / preferred):
@@ -620,13 +636,17 @@ class LimaRun:
         return {entry.name for entry in self.home.iterdir() if not entry.name.startswith(("_", "."))}
 
     def create(self, name, *, user_data=None, ssh_public_keys=(), cpus=2, memory_mib=2048, disk_gib=8,
-               server_id=None, snapshot_id=None, ipv4=None, **features):
+               server_id=None, snapshot_id=None, ipv4=None, _runner=False, **features):
         if features:
             raise UnsupportedFeature("Volumes and other lifecycle options are unsupported")
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise DriverError("Unsafe server name")
         if server_id is not None and (type(server_id) is not int or server_id < 1):
             raise DriverError("Invalid server ID")
+        if _runner and (self.owner.get("manager") != "harness" or self.network != "n"
+                        or self.record is None or name != "r" or server_id is not None or user_data is not None
+                        or snapshot_id is not None or ipv4 is not None):
+            raise OwnershipError("Only a harness-owned run can create the reserved runner")
         data, keys = _user_data(user_data), _public_keys(ssh_public_keys)
         _resources(cpus, memory_mib, disk_gib)
         with self._locked():
@@ -637,9 +657,9 @@ class LimaRun:
                 raise UnsupportedFeature("A run is limited to four fresh VMs")
             if shutil.disk_usage(str(self.home)).free < (disk_gib + 5) * GIB:
                 raise DriverError("Insufficient free disk for the requested VM and reserve")
-            check_socket_paths(self.home, self.network, self.network + "0000")
+            check_socket_paths(self.home, self.network, "r" if _runner else self.network + "0000")
             image, preferred = self._lifecycle_inputs(states, snapshot_id, ipv4, disk_gib)
-            instance, state = self._allocate_instance(preferred)
+            instance, state = self._allocate_instance(preferred, runner=_runner)
             meta = {"version": 1, "run_id": self.run_id, "instance": instance, "name": name,
                     "server_id": server_id, "phase": "allocating", "disk_gib": disk_gib}
             create_finished = False
@@ -867,14 +887,31 @@ class LimaRun:
             raise DriverError("The running NoCloud seed was not prepared by this driver")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
 
-    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180,
-             input_bytes=None):
-        argv = self.ssh_argv(instance, user=user, identity=identity) + list(command)
-        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,
-                               input_bytes=input_bytes)
-
     def ssh_argv(self, instance, *, user=lima_seed.USER, identity=None, options=()):
-        """Strict, pinned SSH argv for an owned running instance (no remote command)."""
+        """Build a strict, authenticated SSH command for this owned instance."""
+        if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise DriverError("Unsafe SSH user")
+        if not isinstance(options, (list, tuple)) or not all(isinstance(value, str) for value in options):
+            raise DriverError("Invalid SSH options")
+        index = 0
+        while index < len(options):
+            option = options[index]
+            if option in ("-N", "-T"):
+                index += 1
+                continue
+            if option == "-o" and index + 1 < len(options):
+                setting = options[index + 1]
+                if (setting == "ExitOnForwardFailure=yes"
+                        or re.fullmatch(r"ServerAlive(?:Interval|CountMax)=[1-9][0-9]{0,2}", setting)):
+                    index += 2
+                    continue
+            if option == "-R" and index + 1 < len(options):
+                forward = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5}):127\.0\.0\.1:([0-9]{1,5})",
+                                       options[index + 1])
+                if forward and all(1 <= int(port) <= 65535 for port in forward.groups()):
+                    index += 2
+                    continue
+            raise DriverError("Unsupported or unsafe SSH option")
         state, _ = self._state(instance)
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
         item = self._instance_inventory(instance)
@@ -884,14 +921,20 @@ class LimaRun:
         if item.get("sshAddress", "127.0.0.1") not in ("", "127.0.0.1"):
             raise DriverError("Lima SSH forward is not loopback")
         key = identity or self.home / "_config" / "user"
-        argv = [
+        return [
             "/usr/bin/ssh", "-F", "/dev/null", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + str(state / "known_hosts"),
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlias=lima-" + instance,
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ForwardAgent=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
-        ] + list(options) + ["-i", str(key), "-p", str(port), user + "@127.0.0.1"]
-        return argv
+            "-i", str(key), "-p", str(port),
+        ] + list(options) + [user + "@127.0.0.1"]
+
+    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180,
+             input_bytes=None):
+        argv = self.ssh_argv(instance, user=user, identity=identity) + list(command)
+        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,
+                               input_bytes=input_bytes)
 
     def _inspect(self, instance):
         state, meta = self._state(instance)
@@ -1156,6 +1199,278 @@ class LimaVmDriver:
                 self.run.release_ipv4(ipv4)
             except Exception as exc:
                 raise vm_contract.DriverError("address_in_use") from exc
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    output: str
+
+
+_GUEST_EXEC = r"""
+import os
+import subprocess
+
+header = bytearray()
+while len(header) < 10:
+    char = os.read(0, 1)
+    if not char:
+        raise SystemExit(125)
+    if char == b'\n':
+        break
+    header.extend(char)
+else:
+    raise SystemExit(125)
+if not header.isdigit() or int(header) > 262144:
+    raise SystemExit(125)
+size = int(header)
+chunks = []
+while size:
+    chunk = os.read(0, min(size, 65536))
+    if not chunk:
+        raise SystemExit(125)
+    chunks.append(chunk)
+    size -= len(chunk)
+read_fd, write_fd = os.pipe()
+child = subprocess.Popen([{shell}, '/dev/fd/' + str(read_fd)], stdin=0, stdout=1,
+                         stderr={stderr}, pass_fds=(read_fd,))
+os.close(read_fd)
+try:
+    with os.fdopen(write_fd, 'wb') as stream:
+        stream.write(b''.join(chunks))
+except BrokenPipeError:
+    pass
+status = child.wait()
+if status < 0:
+    status = 128 - status
+os.write(1, b'\n' + {marker} + str(status).encode('ascii') + b'\n')
+"""
+
+
+class RunnerVm:
+    """Run-owned runner with authenticated SSH and stdin-only command payloads."""
+
+    def __init__(self, run, instance, ipv4, root_key):
+        self.run = run
+        self.instance = instance
+        self.ipv4 = ipv4
+        self.root_key = Path(root_key)
+        self.cli_path = RUNNER_DIR + "/bin/selfrun"
+        self.cli_sha256 = None
+        self.emulator_url = None
+        self._forwards = []
+
+    @classmethod
+    def create(cls, run, *, cpus=2, memory_mib=4096, disk_gib=12):
+        if run.record is None or run.owner.get("manager") != "harness" or run.network != "n":
+            raise OwnershipError("The runner requires a harness-owned Lima run")
+        key = run.home / "_home" / "runner-root"
+        with run._locked():
+            if os.path.lexists(key) or os.path.lexists(str(key) + ".pub"):
+                raise AlreadyExists("Runner key already exists")
+            run.runner.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                            "-C", "vps-sim-runner-root", "-f", str(key)],
+                           env=run._env(), cwd=str(run.home), timeout=30)
+            info = key.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OwnershipError("Runner private key is not private and owned")
+            public = Path(str(key) + ".pub").read_text(encoding="ascii").strip()
+            _public_keys([public])
+        info = run.create("r", ssh_public_keys=[public], cpus=cpus, memory_mib=memory_mib,
+                          disk_gib=disk_gib, _runner=True)
+        return cls(run, info["id"], info["ipv4"], key)
+
+    def _command(self, script, *, user, identity, timeout, input_bytes, merge_stderr):
+        if (not isinstance(script, str) or "\0" in script
+                or (input_bytes is not None and not isinstance(input_bytes, bytes))):
+            raise DriverError("Invalid runner command or input")
+        body = script.encode("utf-8")
+        if len(body) > 262144:
+            raise DriverError("Runner command is too large")
+        marker = ("vps-sim-status-" + secrets.token_hex(16) + ":").encode("ascii")
+        loader = _GUEST_EXEC.format(
+            shell=repr("/bin/bash" if merge_stderr else "/bin/sh"),
+            stderr="subprocess.STDOUT" if merge_stderr else "subprocess.DEVNULL",
+            marker=repr(marker),
+        )
+        framed = str(len(body)).encode("ascii") + b"\n" + body + (input_bytes or b"")
+        raw = self.run._ssh(
+            self.instance, ["/usr/bin/python3", "-c", shlex.quote(loader)],
+            user=user, identity=identity, timeout=timeout, input_bytes=framed,
+        )
+        output, separator, suffix = raw.rpartition(b"\n" + marker)
+        if not separator or not re.fullmatch(rb"(?:0|[1-9][0-9]{0,2})\n", suffix):
+            raise DriverError("Runner command did not return a valid status")
+        code = int(suffix[:-1])
+        if code > 255:
+            raise DriverError("Runner command returned an invalid status")
+        return code, output
+
+    def root(self, command, *, input_bytes=None, timeout=180, allowed=(0,)):
+        code, output = self._command(command, user="root", identity=self.root_key,
+                                     timeout=timeout, input_bytes=input_bytes, merge_stderr=False)
+        if code not in allowed:
+            raise DriverError("Runner root command failed (exit {})".format(code))
+        return output
+
+    def sh(self, script, *, timeout=300, input_bytes=None):
+        code, output = self._command(script, user=lima_seed.USER, identity=None,
+                                     timeout=timeout, input_bytes=input_bytes, merge_stderr=True)
+        return CommandResult(code, output.decode("utf-8", "replace"))
+
+    def check(self, script, *, timeout=300, what="runner command"):
+        result = self.sh(script, timeout=timeout)
+        if result.returncode:
+            raise DriverError("{} failed (exit {})".format(what, result.returncode))
+        return result.output
+
+    def upload(self, data, remote, *, mode="0600", timeout=600):
+        if (not isinstance(data, bytes) or not isinstance(remote, str)
+                or not remote.startswith(RUNNER_DIR + "/") or len(remote) > 1024
+                or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in (".", "..")
+                       for part in remote[len(RUNNER_DIR) + 1:].split("/"))
+                or not isinstance(mode, str) or not re.fullmatch(r"0[0-7]{3}", mode)):
+            raise DriverError("Unsafe runner upload")
+        expected = hashlib.sha256(data).hexdigest()
+        temporary = remote + ".part-" + secrets.token_hex(8)
+        script = ("set -euo pipefail; umask 077; mkdir -p -- {directory}; cat > {temporary}; "
+                  "chmod {mode} {temporary}; printf '%s  %s\\n' {digest} {temporary} | "
+                  "sha256sum -c --quiet; mv -f -- {temporary} {destination}; sha256sum {destination}").format(
+                      directory=shlex.quote(remote.rsplit("/", 1)[0]), temporary=shlex.quote(temporary),
+                      mode=mode, digest=shlex.quote(expected), destination=shlex.quote(remote))
+        result = self.sh(script, timeout=timeout, input_bytes=data)
+        if result.returncode or result.output.split()[:1] != [expected]:
+            raise DriverError("Runner upload failed or its SHA256 did not match")
+        return expected
+
+    def facts(self):
+        output = self.check("uname -m; . /etc/os-release; echo \"$VERSION_ID\"", what="runner facts").split()
+        return {"machine": output[0] if output else "", "ubuntu": output[1] if len(output) > 1 else ""}
+
+    def reverse_forward(self, remote_port, local_port):
+        """Record a strict SSH reverse forward before returning its ready handle."""
+        if any(type(port) is not int or not 1 <= port <= 65535 for port in (remote_port, local_port)):
+            raise DriverError("Invalid reverse-forward port")
+        if self.run.record is None:
+            raise OwnershipError("A reverse forward needs a harness manifest")
+        spec = "127.0.0.1:{}:127.0.0.1:{}".format(remote_port, local_port)
+        argv = self.run.ssh_argv(self.instance, options=(
+            "-T", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3", "-R", spec,
+        )) + ["printf 'SELFRUN_FORWARD_READY\\n'; cat >/dev/null"]
+        process = None
+        with self.run._locked():
+            marker = self.run.home / ".operation.json"
+            _write_json(marker, {"version": 1, "run_id": self.run.run_id, "operation": "ssh-forward"})
+            try:
+                process = subprocess.Popen(
+                    argv, env=self.run._env(), cwd=str(self.run.home), stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                fingerprint = self.run.runner.run(
+                    ["/bin/ps", "-o", "lstart=", "-o", "command=", "-p", str(process.pid)],
+                    env=self.run._env(), cwd=str(self.run.home), timeout=10,
+                ).decode("utf-8", "replace").strip()
+                if not fingerprint or process.poll() is not None:
+                    raise DriverError("SSH reverse forward exited before it could be recorded")
+                self.run.record({"kind": "process", "role": "emulator-forward", "pid": process.pid,
+                                 "fingerprint": fingerprint})
+                marker.unlink()
+            except BaseException:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired as exc:
+                        raise CleanupRequired("SSH reverse forward needs reconciliation") from exc
+                if marker.exists():
+                    marker.unlink()
+                raise
+        try:
+            deadline = time.monotonic() + 30
+            ready = bytearray()
+            while b"\n" not in ready and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise DriverError("SSH reverse forward exited before becoming ready")
+                readable, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if readable:
+                    data = os.read(process.stdout.fileno(), 64)
+                    if not data:
+                        break
+                    ready.extend(data)
+                    if len(ready) > 64:
+                        break
+            if bytes(ready) != b"SELFRUN_FORWARD_READY\n" or process.poll() is not None:
+                raise DriverError("SSH reverse forward did not become ready")
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired as exc:
+                    raise CleanupRequired("SSH reverse forward needs reconciliation") from exc
+            raise
+        self._forwards.append(process)
+        return process, argv
+
+    def close(self):
+        for process in reversed(self._forwards):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired as exc:
+                    raise CleanupRequired("SSH reverse forward needs reconciliation") from exc
+            if process.stdin:
+                process.stdin.close()
+            if process.stdout:
+                process.stdout.close()
+        self._forwards.clear()
+
+
+def _runner_cli_bytes(path):
+    try:
+        fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 64 <= info.st_size <= 512 * 1024 * 1024:
+                raise ValueError()
+            data = stream.read()
+        if (data[:4] != b"\x7fELF" or data[4:6] != b"\x02\x01"
+                or data[6] != 1 or int.from_bytes(data[16:18], "little") not in (2, 3)
+                or int.from_bytes(data[18:20], "little") != 183):
+            raise ValueError()
+        return data
+    except (OSError, TypeError, ValueError) as exc:
+        raise DriverError("Runner CLI must be a regular Linux ARM64 executable") from exc
+
+
+def start_runner(context, runner_cli, emulator_url=None):
+    """Create the reserved runner, upload the CLI, and expose its pinned SSH."""
+    from harness.runs import RunError
+    try:
+        adapter = getattr(context, "driver", None)
+        run = getattr(adapter, "run", None)
+        if (not isinstance(run, LimaRun) or str(run.home) != context.lima_home or run.network != context.network
+                or getattr(context, "runner", None) is not None):
+            raise OwnershipError("Start the run's Lima driver before its runner")
+        if emulator_url is not None:
+            endpoint = urlsplit(emulator_url)
+            if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1"
+                    or not endpoint.port or endpoint.path != "/v1/" or endpoint.query or endpoint.fragment
+                    or endpoint.username is not None or endpoint.password is not None):
+                raise DriverError("The emulator must use a literal-loopback HTTP /v1/ URL")
+        data = _runner_cli_bytes(runner_cli)
+        runner = RunnerVm.create(run)
+        context.runner = runner
+        runner.emulator_url = emulator_url
+        runner.cli_sha256 = runner.upload(data, runner.cli_path, mode="0700")
+        runner.check(shlex.quote(runner.cli_path) + " --version", timeout=120, what="runner CLI")
+        return runner
+    except RunError:
+        raise
+    except (DriverError, OSError, TypeError, UnicodeError, ValueError) as exc:
+        raise RunError("Runner setup failed: {}".format(exc)) from exc
 
 
 def create_run_driver(context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):

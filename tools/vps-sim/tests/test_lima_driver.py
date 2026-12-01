@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MPL-2.0
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
+import subprocess
 import sys
 import unittest
 from dataclasses import replace
@@ -49,6 +52,14 @@ class FakeRunner:
             return b""
         if args[0] == "/usr/sbin/sysctl":
             return b"0\n" if self.fail == "no-hypervisor" else b"1\n"
+        if args[0] == "/usr/bin/ssh-keygen":
+            key = Path(args[args.index("-f") + 1])
+            key.write_text("synthetic private key")
+            key.chmod(0o600)
+            Path(str(key) + ".pub").write_text(public_key(9))
+            return b""
+        if args[0] == "/bin/ps":
+            return b"Mon Dec  1 10:00:00 2026 synthetic-forward\n"
         home = Path(env["LIMA_HOME"])
         if args[1:3] == ["network", "create"]:
             if self.fail == "network-replaced-home":
@@ -114,7 +125,8 @@ class FakeRunner:
             shutil.rmtree(home / args[-1])
             return b""
         if args[1] == "list":
-            names = [entry.name for entry in home.iterdir() if driver.INSTANCE.fullmatch(entry.name) and entry.is_dir()]
+            names = [entry.name for entry in home.iterdir()
+                     if (driver.INSTANCE.fullmatch(entry.name) or entry.name == "r") and entry.is_dir()]
             names += self.foreign
             return b"\n".join(json.dumps({
                 "name": name, "dir": str(home / name), "vmType": "vz", "arch": "aarch64",
@@ -188,8 +200,11 @@ class LimaDriverTests(unittest.TestCase):
         records = []
 
         def record(resource):
-            operation = ["network", "create"] if resource["kind"] == "lima-network" else ["create"]
-            self.assertFalse(any(args[1:1 + len(operation)] == operation for args, _ in self.runner.calls))
+            if resource["kind"] == "lima-network":
+                self.assertFalse(any(args[1:3] == ["network", "create"] for args, _ in self.runner.calls))
+            elif resource["kind"] == "lima-instance":
+                self.assertFalse(any(args[1:2] == ["create"] and resource["name"] in args
+                                     for args, _ in self.runner.calls))
             records.append(resource)
 
         context = RunContext(
@@ -799,6 +814,146 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual(1, len(list((run.home / ".s").iterdir())))
         adapter.delete(8)
         run.close()
+
+    def make_runner(self):
+        context, records = self.harness_context()
+        context.driver = driver.create_run_driver(context, runner=self.runner, enroller_factory=FakeEnrollment)
+        cli = self.root / ".local" / "artifacts" / "selfrun-linux-arm64"
+        image = bytearray(64)
+        image[:7] = b"\x7fELF\x02\x01\x01"
+        image[16:18] = (2).to_bytes(2, "little")
+        image[18:20] = (183).to_bytes(2, "little")
+        cli.write_bytes(image)
+        with mock.patch.object(driver.RunnerVm, "upload", return_value="reviewed-sha256") as upload, \
+             mock.patch.object(driver.RunnerVm, "check", return_value="selfrun test"):
+            runner = driver.start_runner(context, cli, "http://127.0.0.1:2345/v1/")
+        upload.assert_called_once_with(bytes(image), driver.RUNNER_DIR + "/bin/selfrun", mode="0700")
+        return context, records, runner
+
+    def test_reserved_runner_is_pinned_and_not_a_provider_vm(self):
+        context, records, runner = self.make_runner()
+        self.assertIs(context.runner, runner)
+        self.assertEqual("r", runner.instance)
+        self.assertEqual("reviewed-sha256", runner.cli_sha256)
+        self.assertEqual(["n", "r"], [item["name"] for item in records])
+        self.assertEqual("running", runner.run.inspect("r")["status"])
+        self.assertIsNone(context.driver.inspect(9))
+        context.driver.delete(9)
+        self.assertTrue((runner.run.home / "r").exists())
+        argv = runner.run.ssh_argv("r", user="root", identity=runner.root_key)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertIn("IdentityAgent=none", argv)
+        self.assertIn("ForwardAgent=no", argv)
+        self.assertIn("root@127.0.0.1", argv)
+        for options in (("-o", "StrictHostKeyChecking=no"), ("-R", "0.0.0.0:1:127.0.0.1:2")):
+            with self.subTest(options=options), self.assertRaises(driver.DriverError):
+                runner.run.ssh_argv("r", options=options)
+        with self.assertRaises(RunError):
+            driver.start_runner(context, "unused", "http://127.0.0.1:2345/v1/")
+
+    def test_invalid_cli_and_non_loopback_emulator_do_not_start_runner(self):
+        context, records = self.harness_context()
+        context.driver = driver.create_run_driver(context, runner=self.runner, enroller_factory=FakeEnrollment)
+        cli = self.root / ".local" / "artifacts" / "bad-cli"
+        cli.write_bytes(b"not an executable")
+        for url in ("http://127.0.0.1:4321/v1/", "http://example.com:4321/v1/"):
+            with self.subTest(url=url), self.assertRaises(RunError):
+                driver.start_runner(context, cli, url)
+        self.assertEqual(["lima-network"], [item["kind"] for item in records])
+        self.assertFalse(any(args[0] == "/usr/bin/ssh-keygen" for args, _ in self.runner.calls))
+
+    def test_runner_commands_keep_payloads_off_argv_and_report_exit(self):
+        class LocalTransport:
+            def __init__(self):
+                self.calls = []
+
+            def _ssh(self, instance, command, **kwargs):
+                self.calls.append((command, kwargs))
+                loader = shlex.split(command[-1])[0]
+                result = subprocess.run([sys.executable, "-c", loader], input=kwargs["input_bytes"],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                if result.returncode:
+                    raise driver.DriverError("local transport failed")
+                return result.stdout
+
+        transport = LocalTransport()
+        runner = driver.RunnerVm(transport, "r", "192.168.160.2", "/owned/key")
+        secret = "synthetic-approval-secret"
+        result = runner.sh("printf %s {}; printf error >&2; exit 7".format(shlex.quote(secret)))
+        self.assertEqual(driver.CommandResult(7, secret + "error"), result)
+        command, kwargs = transport.calls[-1]
+        self.assertNotIn(secret, " ".join(command))
+        self.assertIn(secret.encode(), kwargs["input_bytes"])
+        self.assertEqual(b"payload", runner.root("cat; exit 5", input_bytes=b"payload", allowed=(5,)))
+        with self.assertRaises(driver.DriverError):
+            runner.root("printf secret >&2; exit 5")
+
+    def test_runner_upload_checks_paths_mode_and_remote_digest(self):
+        runner = driver.RunnerVm(mock.Mock(), "r", "192.168.160.2", "/owned/key")
+        data = b"synthetic upload payload"
+        digest = hashlib.sha256(data).hexdigest()
+        with mock.patch.object(runner, "sh", return_value=driver.CommandResult(0, digest + "  file\n")) as command:
+            self.assertEqual(digest, runner.upload(data, driver.RUNNER_DIR + "/bin/selfrun", mode="0700"))
+        self.assertEqual(data, command.call_args.kwargs["input_bytes"])
+        self.assertNotIn(data.decode(), command.call_args.args[0])
+        for remote, mode in (("/etc/passwd", "0600"), (driver.RUNNER_DIR + "/../escape", "0600"),
+                             (driver.RUNNER_DIR + "/x", "0600;id")):
+            with self.subTest(remote=remote, mode=mode), self.assertRaises(driver.DriverError):
+                runner.upload(data, remote, mode=mode)
+        with mock.patch.object(runner, "sh", return_value=driver.CommandResult(0, "wrong")):
+            with self.assertRaises(driver.DriverError):
+                runner.upload(data, driver.RUNNER_DIR + "/bin/selfrun")
+
+    def test_reverse_forward_is_recorded_before_return_and_loopback_only(self):
+        _, records, runner = self.make_runner()
+        real_popen = subprocess.Popen
+
+        def fake_ssh(argv, **kwargs):
+            return real_popen([sys.executable, "-c",
+                               "import sys; print('SELFRUN_FORWARD_READY', flush=True); sys.stdin.buffer.read()"],
+                              **kwargs)
+
+        with mock.patch.object(driver.subprocess, "Popen", side_effect=fake_ssh):
+            process, argv = runner.reverse_forward(31234, 31235)
+        self.assertIsNone(process.poll())
+        self.assertIn("127.0.0.1:31234:127.0.0.1:31235", argv)
+        self.assertEqual("process", records[-1]["kind"])
+        self.assertEqual(process.pid, records[-1]["pid"])
+        runner.close()
+        self.assertIsNotNone(process.poll())
+        self.assertFalse((runner.run.home / ".operation.json").exists())
+
+    def test_forward_record_failure_stops_process_before_clearing_journal(self):
+        _, _, runner = self.make_runner()
+        real_popen = subprocess.Popen
+        spawned = []
+
+        def fake_ssh(argv, **kwargs):
+            process = real_popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], **kwargs)
+            spawned.append(process)
+            return process
+
+        runner.run.record = mock.Mock(side_effect=RunError("record failed"))
+        with mock.patch.object(driver.subprocess, "Popen", side_effect=fake_ssh):
+            with self.assertRaises(RunError):
+                runner.reverse_forward(31234, 31235)
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertFalse((runner.run.home / ".operation.json").exists())
+        spawned[0].stdin.close()
+        spawned[0].stdout.close()
+
+    def test_unstoppable_unrecorded_forward_retains_journal(self):
+        _, _, runner = self.make_runner()
+        process = mock.Mock(pid=1234)
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("ssh", 10)
+        runner.run.record = mock.Mock(side_effect=RunError("record failed"))
+        with mock.patch.object(driver.subprocess, "Popen", return_value=process):
+            with self.assertRaises(driver.CleanupRequired):
+                runner.reverse_forward(31234, 31235)
+        self.assertTrue((runner.run.home / ".operation.json").exists())
+        with self.assertRaises(driver.CleanupRequired):
+            runner.run.inspect("r")
 
 
 class LimaSmokeTests(unittest.TestCase):

@@ -112,16 +112,24 @@ timeout. There is no automatic reconciliation: retain the exact home and
 manifest until the operation and its descendants have been verified and the
 outcome is known. A pending journal also blocks `LimaRun.resume` operations.
 
-The #472 `start_runner` seam is deliberately **absent**, so full `vps-sim up`
-still fails early. Test DNS and Pebble for Lima guests run inside the runner
-VM `r` through `dns-acme/seam.py` (see `dns-acme/README.md`), on `r`'s
-private user-v2 address. `LimaRun.set_test_resolver(address, domain)` makes
-VMs created afterwards route only that zone to it through a systemd-resolved
-drop-in in private vendor-data. The address must be in the run subnet and the
-domain must be a valid name. Host DNS is unchanged. The harness must start
-the runner before DNS/ACME, and must start participants after DNS/ACME. The
-Docker fixture's internal networks are not used by Lima guests. Container DNS
-inside guests and scoped CA trust for seeded stacks remain integration work.
+The #472 `start_runner` seam creates the reserved `r` guest (2 CPUs, 4 GiB RAM,
+12 GiB disk) before DNS/ACME. It generates a run-local root key, uses the same
+authenticated host-key pin as provider guests, and checks and uploads the
+specified Linux ARM64 simulator CLI. Runner commands and upload bytes travel
+on SSH stdin, not host command lines; uploads are verified with SHA-256. A
+scenario can request a dynamically chosen reverse SSH forward from guest
+loopback to host loopback. Its PID and fingerprint are recorded before the
+ready handle is returned, and the forward closes on supervisor exit or scoped
+teardown.
+
+Test DNS and Pebble for Lima guests run inside `r` through
+`dns-acme/seam.py` (see `dns-acme/README.md`), on its private user-v2 address.
+`LimaRun.set_test_resolver(address, domain)` makes VMs created afterwards route
+only that zone to it through a systemd-resolved drop-in in private vendor-data.
+The address must be in the run subnet and the domain must be a valid name.
+Host DNS is unchanged. Participants must start after DNS/ACME. The Docker
+fixture's internal networks are not used by Lima guests; scoped CA trust for
+seeded stacks remains integration work.
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
 `limactl stop --force`, and `poweron`/`reboot` start the instance through the

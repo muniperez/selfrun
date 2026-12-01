@@ -117,6 +117,56 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, cli.EXIT_FAILED)
         self.assertFalse(os.path.exists(os.path.join(self.root, ".local")))
 
+    def test_supervisor_starts_runner_before_dns_and_closes_in_reverse(self):
+        events = []
+        context = mock.Mock()
+        context.runner = None
+        store = mock.Mock()
+        store.process_fingerprint.return_value = "supervisor fingerprint"
+        runner = mock.Mock()
+        runner.close.side_effect = lambda: events.append("runner-close")
+        dns = mock.Mock()
+        dns.close.side_effect = lambda: events.append("dns-close")
+        emulator = mock.Mock(url="http://127.0.0.1:1234/v1/")
+        emulator.close.side_effect = lambda: events.append("emulator-close")
+        stop = mock.Mock()
+        stop.wait.side_effect = lambda: events.append("wait")
+
+        def start_runner(*args):
+            events.append("runner-start")
+            return runner
+
+        def start_dns(given):
+            self.assertIs(given.runner, runner)
+            events.append("dns-start")
+            return dns
+
+        args = mock.Mock(runner_cli="/owned/cli")
+        with mock.patch.object(cli, "_context", return_value=context), \
+             mock.patch.object(components, "create_driver", return_value=mock.Mock()), \
+             mock.patch.object(components, "start_emulator", return_value=emulator), \
+             mock.patch.object(components, "start_runner", side_effect=start_runner), \
+             mock.patch.object(components, "start_dns_acme", side_effect=start_dns), \
+             mock.patch.object(cli.threading, "Event", return_value=stop), \
+             mock.patch.object(cli.signal, "signal"):
+            self.assertEqual(cli.EXIT_OK, cli._supervise(store, {"run_id": "abcdef"}, lambda _: None, args))
+        self.assertEqual(["runner-start", "dns-start", "wait", "dns-close", "runner-close", "emulator-close"], events)
+
+    def test_supervisor_closes_runner_if_dns_start_fails(self):
+        context = mock.Mock()
+        runner, emulator = mock.Mock(), mock.Mock(url="http://127.0.0.1:1234/v1/")
+        store = mock.Mock()
+        with mock.patch.object(cli, "_context", return_value=context), \
+             mock.patch.object(components, "create_driver", return_value=mock.Mock()), \
+             mock.patch.object(components, "start_emulator", return_value=emulator), \
+             mock.patch.object(components, "start_runner", return_value=runner), \
+             mock.patch.object(components, "start_dns_acme", side_effect=RuntimeError("dns failure")), \
+             mock.patch.object(cli.signal, "signal"):
+            with self.assertRaises(RuntimeError):
+                cli._supervise(store, {"run_id": "abcdef"}, lambda _: None, mock.Mock())
+        runner.close.assert_called_once_with()
+        emulator.close.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
