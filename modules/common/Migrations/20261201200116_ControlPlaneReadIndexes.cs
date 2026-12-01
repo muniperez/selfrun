@@ -11,18 +11,6 @@ namespace Selfrun.Common.Migrations
         protected override void Up(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.CreateIndex(
-                name: "ix_runtime_status_snapshots_server_observed",
-                table: "runtime_status_snapshots",
-                columns: new[] { "runtime_server_id", "observed_at", "id" },
-                descending: new[] { false, true, true });
-
-            migrationBuilder.CreateIndex(
-                name: "ix_runtime_status_snapshots_server_received",
-                table: "runtime_status_snapshots",
-                columns: new[] { "runtime_server_id", "received_at", "id" },
-                descending: new[] { false, true, true });
-
-            migrationBuilder.CreateIndex(
                 name: "ix_environment_power_operations_display_history",
                 table: "environment_power_operations",
                 columns: new[] { "organization_id", "environment_id", "updated_at", "created_at", "id" },
@@ -37,14 +25,6 @@ namespace Selfrun.Common.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.DropIndex(
-                name: "ix_runtime_status_snapshots_server_observed",
-                table: "runtime_status_snapshots");
-
-            migrationBuilder.DropIndex(
-                name: "ix_runtime_status_snapshots_server_received",
-                table: "runtime_status_snapshots");
-
             migrationBuilder.DropIndex(
                 name: "ix_environment_power_operations_display_history",
                 table: "environment_power_operations");

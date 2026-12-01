@@ -3658,14 +3658,6 @@ namespace Selfrun.Common.Migrations
 
                     b.HasIndex("AppId", "ReceivedAt");
 
-                    b.HasIndex("RuntimeServerId", "ObservedAt", "Id")
-                        .IsDescending(false, true, true)
-                        .HasDatabaseName("ix_runtime_status_snapshots_server_observed");
-
-                    b.HasIndex("RuntimeServerId", "ReceivedAt", "Id")
-                        .IsDescending(false, true, true)
-                        .HasDatabaseName("ix_runtime_status_snapshots_server_received");
-
                     b.ToTable("runtime_status_snapshots", (string)null);
                 });
 
