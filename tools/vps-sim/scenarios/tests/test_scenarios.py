@@ -275,7 +275,8 @@ class SeedDeployTests(unittest.TestCase):
         state.target = {"ipv4": "192.168.170.9", "serverId": "1"}
         state.dns = mock.Mock()
         marker = "vps-sim app " + state.seed_id[:12]
-        deployed = {"organizationId": "org_1", "environmentId": "app_1", "deploymentNumber": "1", "applicationId": "a"}
+        deployed = {"organizationId": "org_1", "environmentId": "app_1", "deploymentNumber": "1", "applicationId": "a",
+                    "applicationSlug": "hello", "environmentName": "production", "dataPath": "/cgi-bin/value"}
         pending = {"status": "deploying", "domains": [{"hostname": "hello.apps.x", "targetIp": None}]}
         routed = {"status": "deploying", "domains": [{"hostname": "hello.apps.x", "targetIp": "192.168.170.10"}]}
         done = dict(routed, status="succeeded", websiteUrl="https://hello.apps.x")
@@ -283,10 +284,15 @@ class SeedDeployTests(unittest.TestCase):
                                    "curl": CommandResult(0, marker)})
         replies = iter([pending, routed, done])
         original = state.runner.sh
+        stored = {}
 
         def sh(script, **kwargs):
             if "owner.py status" in script:
                 return CommandResult(0, json.dumps(next(replies)))
+            if "/cgi-bin/value" in script:
+                if "-X PUT" in script:
+                    stored["value"] = kwargs["input_bytes"].decode()
+                return CommandResult(0, stored.get("value", ""))
             return original(script, **kwargs)
         state.runner.sh = sh
         app = {"id": 2, "status": "running", "public_net": {"ipv4": {"ip": "192.168.170.10"}}}
@@ -297,6 +303,10 @@ class SeedDeployTests(unittest.TestCase):
                                                        "api." + seed_deploy.DOMAIN: "192.168.170.9",
                                                        "hello.apps.x": "192.168.170.10"})
         self.assertEqual((evidence["https_check"], evidence["app_servers"][0]["ipv4"]), ("ok", "192.168.170.10"))
+        self.assertEqual(state.app, {"config_dir": seed_deploy.WORKDIR + "/app", "environment": "production",
+                                     "hostname": "hello.apps.x", "data_path": "/cgi-bin/value"})
+        self.assertIn(b"appId: a\n", state.runner.uploads[seed_deploy.WORKDIR + "/app/selfrun.yml"])
+        self.assertEqual(evidence["data_roundtrip"], "ok")
         state.runner.responses["curl"] = CommandResult(0, "other")
         replies = iter([done])
         with mock.patch.object(seed_deploy, "_emulator_servers", return_value=[app]):
@@ -320,6 +330,47 @@ class SeedDeployTests(unittest.TestCase):
             self.assertEqual(descriptor["digest"], "sha256:" + hashlib.sha256(data).hexdigest())
         with owner.tarfile.open(fileobj=io.BytesIO(owner.gzip.decompress(blobs[-1]))) as tar:
             self.assertEqual(tar.extractfile("www/index.html").read(), b"hello\n")
+            cgi = tar.getmember("www" + owner.DATA_PATH)
+            self.assertEqual(cgi.mode, 0o755)
+            self.assertIn(b"/data/sqlite/", tar.extractfile(cgi).read())
+
+    def test_owner_deploy_names_plan_and_uses_sqlite(self):
+        from scenarios.guest import owner
+        calls = []
+        replies = {
+            ("GET", "/api/providers"): [{"id": "pa_1", "providerType": "hetzner"}],
+            ("GET", "/api/plans"): [],
+            ("POST", "/api/plans"): {"id": "plan_1", "name": "VPS-SIM-ARM64"},
+            ("GET", "/api/apps"): [],
+            ("POST", "/api/apps"): {"id": "a1", "slug": "hello", "defaultEnvironmentId": "env_1"},
+            ("GET", "/api/environments/env_1/image-build-target"): {"platform": "linux/arm64"},
+            ("POST", "/api/environments/env_1/image-publications"): {"id": "pub_1"},
+            ("POST", "/api/environments/env_1/image-publications/pub_1/credentials"): {},
+            ("POST", "/api/environments/env_1/image-publications/pub_1/complete"): {},
+            ("POST", "/api/deployments"): {"id": "d1", "number": "1", "status": "queued"},
+        }
+
+        def call(client, method, path, body=None, **kwargs):
+            calls.append((method, path.split("?")[0], body))
+            return replies[(method, path.split("?")[0])]
+
+        secret_dir = Path(self.root, "owner")
+        secret_dir.mkdir()
+        (secret_dir / "api-token").write_text("tok")
+        out = io.StringIO()
+        with mock.patch.object(owner.Client, "call", call), mock.patch.object(owner, "login"), \
+                mock.patch.object(owner, "owned_organization", return_value="org_1"), \
+                mock.patch.object(owner, "build_image", return_value=(b"m", [b"c"])), \
+                mock.patch.object(owner, "push_image", return_value="sha256:x"), mock.patch("sys.stdout", out):
+            owner.main(["deploy", "--api", "https://api.x", "--console", "https://x", "--email", "o@x",
+                        "--secret-dir", str(secret_dir)])
+        app = next(body for method, path, body in calls if (method, path) == ("POST", "/api/apps"))
+        self.assertEqual(app["initialEnvironment"], {"name": "production", "plan": "VPS-SIM-ARM64", "database": "sqlite"})
+        deployment = next(body for method, path, body in calls if path == "/api/deployments")
+        self.assertEqual((deployment["appId"], deployment["database"]), ("env_1", "sqlite"))
+        summary = json.loads(out.getvalue())
+        self.assertEqual((summary["applicationSlug"], summary["environmentName"], summary["dataPath"]),
+                         ("hello", "production", owner.DATA_PATH))
 
     def test_dirty_source_and_non_arm_cli_fail(self):
         host = FakeHost({("git", "-C", self.root, "rev-parse"): Result(0, "a" * 40 + "\n"),

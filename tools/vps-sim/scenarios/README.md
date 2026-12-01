@@ -57,7 +57,7 @@ like secrets are dropped.
 | `seed-install` | Runs a continuation plan/apply with the test ACME directory and emulator routing. Passes when the installer reports `awaiting_operator` (exit 10, owner setup pending) or `ready`. |
 | `control-plane-health` | Checks `/api/instance` `sourceRevision` and dashboard HTTP 200 over HTTPS, trusting only the test CA. |
 | `owner-bootstrap` | From `r`: pipes the protected setup token from the target into `guest/owner.py`, which completes first operator setup, signs in with the password flow and exchanges an approved CLI login session for an API token. The password and token stay 0600 under `/home/simops/sim/owner`; evidence holds only the organization ID and scopes. |
-| `deploy-app` | Deploys an arm64 app over HTTPS. Not implemented yet: the worker provisions the app server through the emulator, so this needs a third VM beyond the 2-VM run budget. |
+| `deploy-app` | Needs a third VM: the worker provisions the app server through the emulator. `guest/owner.py deploy` registers the emulator as a Hetzner provider with an arm64 plan, creates the app with SQLite storage, publishes a linux/arm64 BusyBox httpd image through the control plane registry and deploys it. Once the API reports the app domains, it publishes them in the test zone. It then checks the page over test-CA HTTPS, writes `selfrun.yml` on `r` and does a `PUT`/`GET` round trip on `data_path` (`/cgi-bin/value`, stored in the app's `/data/sqlite` host directory). |
 
 The assumed interfaces of unfinished components are listed in
 [capabilities.py](capabilities.py). Steps never emulate or bypass a missing
@@ -71,7 +71,7 @@ deployed app through the product's CLI, API and worker against the emulator
 token is read inside the guest shell and never printed.
 
 `deploy-app` must hand over `state.app` with `config_dir` (the app's
-`selfrun.json` directory on `r`), `environment`, `hostname` and `data_path`.
+`selfrun.yml` directory on `r`), `environment`, `hostname` and `data_path`.
 `PUT data_path` stores the body on durable storage and `GET` returns it.
 `server_id` is optional. Without this handoff, the steps are `blocked`.
 

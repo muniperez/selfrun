@@ -39,6 +39,7 @@ import shlex
 import shutil
 import socket
 import time
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
@@ -83,6 +84,7 @@ class SeedDeployState:
         self.archive_path: Optional[str] = None
         self.remote_port: Optional[int] = None
         self.test_hetzner_api: Optional[str] = None
+        self.app: Optional[Dict[str, Any]] = None
         self.seed_id = secrets.token_hex(16)
         self.target: Optional[Dict[str, str]] = None
         self.target_host_key: Optional[str] = None
@@ -631,6 +633,23 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     if body.returncode != 0 or body.output.strip() != marker:
         raise StepFailed("app page over test-CA HTTPS did not match (exit {})".format(body.returncode))
     evidence["https_check"] = "ok"
+    hostname = urllib.parse.urlsplit(url).hostname or ""
+    config_dir = WORKDIR + "/app"
+    config = ("app: {slug}\nappId: {app}\ndatabase: sqlite\nservices:\n  web:\n    port: 8080\n    public: true\n"
+              "    path: /\n    healthPath: /\n").format(slug=deployed["applicationSlug"], app=deployed["applicationId"])
+    state.runner.upload(config.encode(), config_dir + "/selfrun.yml")
+    state.app = {"config_dir": config_dir, "environment": deployed["environmentName"], "hostname": hostname,
+                 "data_path": deployed["dataPath"]}
+    probe = secrets.token_hex(8)
+    data_url = shlex.quote("https://{}{}".format(hostname, deployed["dataPath"]))
+    stored = state.runner.sh("curl -fsS --max-time 20 -X PUT --data-binary @- {}".format(data_url), timeout=60,
+                             input_bytes=probe.encode())
+    read = state.runner.sh("curl -fsS --max-time 20 {}".format(data_url), timeout=60)
+    if stored.returncode != 0 or read.returncode != 0 or read.output.strip() != probe:
+        raise StepFailed("app data path did not return the stored value (put exit {}, get exit {})".format(
+            stored.returncode, read.returncode))
+    evidence["app"] = dict(state.app)
+    evidence["data_roundtrip"] = "ok"
     return evidence
 
 

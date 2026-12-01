@@ -16,7 +16,7 @@ Runs every `seed-deploy` step, then (requirements in brackets):
    the value stored before sleep.
 
 `deploy-app` hands over `state.app`: `config_dir` (directory on `r` holding the app's
-`selfrun.json`), `environment` (environment name), `hostname` (app HTTPS host) and
+`selfrun.yml`), `environment` (environment name), `hostname` (app HTTPS host) and
 `data_path` (an app path where `PUT` stores the request body on durable storage and `GET`
 returns it). `server_id` is optional; otherwise the one emulator server besides the control
 plane is the app server. Sleep and wake use the CLI token from `owner-bootstrap`.

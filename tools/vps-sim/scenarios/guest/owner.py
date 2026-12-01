@@ -5,7 +5,9 @@
 setup over HTTPS. It then signs in through the dashboard's password flow and
 approves a CLI login session for an API token. `deploy` registers the emulator as a
 Hetzner provider with an arm64 plan, creates an app, publishes a BusyBox httpd image
-for linux/arm64 through the control plane's registry and starts a deployment.
+for linux/arm64 through the control plane's registry and starts a deployment. The app
+serves the marker at `/` and, at `DATA_PATH`, stores a `PUT` body in the app's SQLite
+directory (a bind mount on the server disk) and returns it on `GET`.
 `status` reports the deployment and its domain bindings. HTTPS uses system trust, which `test-ca-trust`
 extends with the run's test root. Secrets stay in `--secret-dir` (0600) and are
 never printed. stdout carries one JSON object of non-secret identifiers.
@@ -35,6 +37,17 @@ MANIFEST_ACCEPT = ", ".join([OCI_MANIFEST, "application/vnd.oci.image.index.v1+j
                              "application/vnd.docker.distribution.manifest.v2+json",
                              "application/vnd.docker.distribution.manifest.list.v2+json"])
 BASE_REGISTRY, BASE_REPOSITORY, BASE_TAG = "registry-1.docker.io", "library/busybox", "1.37"
+DATA_PATH = "/cgi-bin/value"
+# BusyBox httpd passes PUT to CGI with the body on stdin. /data/sqlite is the app's durable host directory.
+VALUE_CGI = """#!/bin/sh
+f=/data/sqlite/vps-sim-value
+case "$REQUEST_METHOD" in
+PUT) head -c "${CONTENT_LENGTH:-0}" >"$f.tmp" && mv "$f.tmp" "$f" && sync && printf 'Status: 204 No Content\\r\\n\\r\\n' ||
+     printf 'Status: 500 Internal Server Error\\r\\n\\r\\n' ;;
+GET) if [ -f "$f" ]; then printf 'Content-Type: text/plain\\r\\n\\r\\n'; cat "$f"; else printf 'Status: 404 Not Found\\r\\n\\r\\n'; fi ;;
+*) printf 'Status: 405 Method Not Allowed\\r\\n\\r\\n' ;;
+esac
+"""
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -205,13 +218,15 @@ def base_image(platform):
 def site_layer(marker):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        directory = tarfile.TarInfo("www")
-        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
-        tar.addfile(directory)
-        page = (marker + "\n").encode()
-        info = tarfile.TarInfo("www/index.html")
-        info.size, info.mode = len(page), 0o644
-        tar.addfile(info, io.BytesIO(page))
+        for name in ("www", "www/cgi-bin"):
+            directory = tarfile.TarInfo(name)
+            directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(directory)
+        for name, data, mode in (("www/index.html", (marker + "\n").encode(), 0o644),
+                                 ("www" + DATA_PATH, VALUE_CGI.encode(), 0o755)):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
     raw = buffer.getvalue()
     return raw, gzip.compress(raw, mtime=0)
 
@@ -280,7 +295,7 @@ def deploy(args):
     if application is None:
         application = client.call("POST", "/api/apps", {
             "organizationId": organization, "name": args.app, "slug": args.app,
-            "initialEnvironment": {"name": "production", "plan": plan["id"], "database": "none"}},
+            "initialEnvironment": {"name": "production", "plan": plan["name"], "database": "sqlite"}},
             expect=(200, 201))
     environment = application.get("defaultEnvironmentId") or application["environments"][0]["id"]
     with open(os.path.join(args.secret_dir, "api-token")) as handle:
@@ -300,11 +315,12 @@ def deploy(args):
     api("POST", "/api/environments/{}/image-publications/{}/complete".format(environment, publication["id"]),
         {"manifestDigest": digest})
     deployment = api("POST", "/api/deployments", {
-        "appId": environment, "database": "none", "services": [{
+        "appId": environment, "database": "sqlite", "services": [{
             "name": "web", "port": 8080, "public": True, "path": "/", "healthPath": "/",
             "imagePublicationId": publication["id"]}]}, expect=(200, 201, 202))
     print(json.dumps({"organizationId": organization, "providerId": provider["id"], "planId": plan["id"],
-                      "applicationId": application["id"], "environmentId": environment,
+                      "applicationId": application["id"], "applicationSlug": application.get("slug") or args.app,
+                      "environmentId": environment, "environmentName": "production", "dataPath": DATA_PATH,
                       "imagePublicationId": publication["id"], "manifestDigest": digest,
                       "imageBytes": sum(len(b) for b in blobs), "deploymentId": deployment["id"],
                       "deploymentNumber": deployment["number"], "status": deployment.get("status")}))
