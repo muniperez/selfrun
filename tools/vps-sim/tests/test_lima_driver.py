@@ -131,6 +131,8 @@ class FakeRunner:
             (home / instance / "ssh.known_hosts").write_bytes(pin)
             (state / "known_hosts").write_bytes(pin)
             (state / "verified").write_bytes(b"verified\n")
+            if self.fail != "no-final":
+                (state / "final").write_bytes(b"final\n")
             (state / "iso.sha256").write_text(lima_seed.digest(home / instance / "cidata.iso"))
             self.statuses[instance] = "Running"
             return b""
@@ -445,6 +447,22 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual(env["SSH"], str(run.home / "_bin" / "ssh"))
         self.assertTrue(os.access(run.home / "_bin" / "ssh", os.X_OK))
         self.assertIn(" -B ", (run.home / "_bin" / "ssh").read_text())
+        run.close()
+
+    def test_missing_final_host_key_report_fails_closed_and_removes_the_vm(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            8, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.runner.fail = "no-final"
+        with mock.patch.object(driver, "FINAL_ENROLLMENT_TIMEOUT", 0.2):
+            with self.assertRaises(vm_contract.DriverError) as error:
+                adapter.create(request)
+        self.assertFalse(error.exception.outcome_unknown)
+        self.assertTrue(any(args[1:3] == ["delete", "--force"] for args, _ in self.runner.calls))
+        self.assertFalse((run.home / ".operation.json").exists())
+        self.assertIsNone(adapter.inspect(8))
         run.close()
 
     def test_validation_restart_uses_graceful_stop(self):
@@ -1406,6 +1424,63 @@ class LimaSeedTests(unittest.TestCase):
         with self.assertRaises(lima_seed.SeedError):
             lima_seed.accept_proof(self.state, self.instance, message)
         self.assertFalse((self.state / "verified").exists())
+
+    def final(self, key, port=1234):
+        return {"key": key, "phase": "final",
+                "proof": lima_seed.final_proof(self.secret, self.run_id, self.instance_id, port, key)}
+
+    def test_final_report_repins_a_rotated_key_only_with_this_starts_proof(self):
+        first, rotated = public_key(1), public_key(2)
+        lima_seed.accept_proof(self.state, self.instance,
+                               {"key": first, "proof": lima_seed.proof(self.secret, self.run_id, self.instance_id, first)})
+        rejected = (
+            (self.final(rotated, port=4321), 1234),  # another start's port
+            (dict(self.final(rotated), proof="0" * 64), 1234),
+            ({"key": rotated, "proof": lima_seed.proof(self.secret, self.run_id, self.instance_id, rotated)}, 1234),
+            (self.final(rotated), None),
+        )
+        for message, port in rejected:
+            with self.assertRaises(lima_seed.SeedError):
+                lima_seed.accept_proof(self.state, self.instance, message, port=port)
+            self.assertEqual(lima_seed.known_key(self.state / "known_hosts"), first)
+            self.assertEqual(lima_seed.known_key(self.instance / "ssh.known_hosts"), first)
+            self.assertFalse((self.state / "final").exists())
+        lima_seed.accept_proof(self.state, self.instance, self.final(rotated), port=1234)
+        self.assertEqual(lima_seed.known_key(self.state / "known_hosts"), rotated)
+        self.assertEqual(lima_seed.known_key(self.instance / "ssh.known_hosts"), rotated)
+        lima_seed.wait_for_final_enrollment(self.base, "instance", self.state, timeout=1)
+
+    def test_final_report_requires_a_prior_authenticated_enrollment(self):
+        with self.assertRaises(lima_seed.SeedError):
+            lima_seed.accept_proof(self.state, self.instance, self.final(public_key(2)), port=1234)
+        self.assertFalse((self.state / "final").exists())
+        self.assertIsNone(lima_seed.known_key(self.state / "known_hosts"))
+        with self.assertRaises(lima_seed.SeedError):
+            lima_seed.wait_for_final_enrollment(self.base, "instance", self.state, timeout=0.2)
+
+    def test_guest_script_reports_a_rotated_key_to_the_listener_after_cloud_final(self):
+        guest = self.base / "guest"
+        guest.mkdir()
+        server = driver._EnrollmentServer(self.state, self.instance)
+        try:
+            vendor = lima_seed.vendor_data(self.run_id, self.instance_id, server.port, self.secret, public_key(1)).decode()
+            hook = base64.b64decode(vendor.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
+            boot = hook.split("<<'SELFRUN_BOOT_EOF'\n")[1].split("SELFRUN_BOOT_EOF")[0]
+            self.assertLess(boot.index("enroll.py\n"), boot.index("--property=After=cloud-final.service"))
+            self.assertLess(boot.index("enroll.py final"), boot.index("exec /mnt/lima-cidata/boot.sh"))
+            script = hook.split("<<'SELFRUN_ENROLL_EOF'\n")[1].split("SELFRUN_ENROLL_EOF")[0]
+            script = (script.replace("/etc/ssh/ssh_host_ed25519_key.pub", str(guest / "key.pub"))
+                      .replace("/var/lib/selfrun-vps-sim/", str(guest) + "/")
+                      .replace("host.lima.internal", "127.0.0.1"))
+            (guest / "enroll.py").write_text(script)
+            for key, argv in ((public_key(1), []), (public_key(3), ["final"])):
+                (guest / "key.pub").write_text(key + " root@guest\n")
+                subprocess.run([sys.executable, "-B", str(guest / "enroll.py")] + argv, check=True, timeout=30)
+            lima_seed.wait_for_final_enrollment(self.base, "instance", self.state, timeout=5)
+        finally:
+            server.close()
+        self.assertEqual(lima_seed.known_key(self.state / "known_hosts"), public_key(3))
+        self.assertEqual(lima_seed.known_key(self.instance / "ssh.known_hosts"), public_key(3))
 
     def test_malformed_key_is_rejected_without_stopping_enrollment(self):
         with self.assertRaises(lima_seed.SeedError):

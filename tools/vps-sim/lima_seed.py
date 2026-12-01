@@ -96,6 +96,12 @@ def proof(secret, run_id, instance, public_key):
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
+def final_proof(secret, run_id, instance, port, public_key):
+    """Binds the post-cloud-final key report to this start's enrollment port."""
+    message = "\n".join((PROTOCOL + "-final", run_id, instance, str(port), ed25519_key(public_key))).encode("ascii")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
 def known_key(path):
     try:
         lines = Path(path).read_text(encoding="ascii").splitlines()
@@ -113,12 +119,16 @@ def known_key(path):
     return keys[0] if keys else None
 
 
-def accept_proof(state, instance_dir, message):
+def accept_proof(state, instance_dir, message, port=None):
     state = Path(state)
     instance_dir = Path(instance_dir)
     metadata = json.loads((state / "instance.json").read_text(encoding="utf-8"))
     secret = (state / "enrollment").read_bytes()
-    if len(secret) != 32 or not isinstance(message, dict) or set(message) != {"key", "proof"}:
+    if len(secret) != 32 or not isinstance(message, dict):
+        raise SeedError("Invalid enrollment proof")
+    if set(message) == {"key", "proof", "phase"} and message["phase"] == "final" and port is not None:
+        return _accept_final(state, instance_dir, metadata, secret, port, message)
+    if set(message) != {"key", "proof"}:
         raise SeedError("Invalid enrollment proof")
     candidate = ed25519_key(message["key"])
     supplied = message["proof"]
@@ -137,6 +147,39 @@ def accept_proof(state, instance_dir, message):
     atomic_write(state / "verified", b"verified\n")
 
 
+def _accept_final(state, instance_dir, metadata, secret, port, message):
+    """Repin to the key the guest serves after cloud-final, like a product wake rotation.
+
+    Only an HMAC proof bound to this start's port can move the pin, and only after
+    this create's authenticated enrollment; the key is never learned from the network."""
+    candidate = ed25519_key(message["key"])
+    supplied = message["proof"]
+    expected = final_proof(secret, metadata["run_id"], metadata["instance"], port, candidate)
+    if not isinstance(supplied, str) or not hmac.compare_digest(supplied, expected):
+        raise SeedError("Invalid enrollment proof")
+    authenticated = known_key(state / "known_hosts")
+    lima_hosts = instance_dir / "ssh.known_hosts"
+    if not (state / "verified").is_file() or authenticated is None or known_key(lima_hosts) != authenticated:
+        raise SeedError("Final host-key report without an authenticated enrollment")
+    if candidate != authenticated:
+        line = ("lima-" + metadata["instance"] + " " + candidate + "\n").encode("ascii")
+        atomic_write(state / "known_hosts", line)
+        atomic_write(lima_hosts, line)
+    atomic_write(state / "final", b"final\n")
+
+
+def wait_for_final_enrollment(home, instance, state, timeout):
+    """Wait until the guest reports its post-cloud-final host key for this start."""
+    state = Path(state)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (state / "final").is_file():
+            wait_for_authenticated_pin(home, instance, state, timeout=1)
+            return
+        time.sleep(0.5)
+    raise SeedError("The guest did not report its final host key")
+
+
 def create_tag(secret):
     """Non-secret identifier of one create's enrollment secret."""
     return hashlib.sha256(b"selfrun-vps-sim-create\n" + secret).hexdigest()[:16]
@@ -147,21 +190,30 @@ def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None, 
         raise SeedError("Invalid private enrollment setup")
     public_key = base64.b64encode(lima_public_key.encode("ascii")).decode("ascii")
     enrollment = """\
-import hashlib, hmac, json, pathlib, socket, time
+import hashlib, hmac, json, pathlib, socket, sys, time
 
+final = sys.argv[1:] == ["final"]
 # Scoped to this create so a disk restored from a snapshot enrolls its new host key.
 done = pathlib.Path("/var/lib/selfrun-vps-sim/enrolled-" + {tag!r})
-if not done.exists():
+if final or not done.exists():
     key = " ".join(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
-    message = "\\n".join(({protocol!r}, {run_id!r}, {instance!r}, key)).encode("ascii")
-    mac = hmac.new(bytes.fromhex({secret!r}), message, hashlib.sha256).hexdigest()
-    payload = (json.dumps({{"key": key, "proof": mac}}) + "\\n").encode("ascii")
-    for attempt in range(90):
+    if final:
+        # Sent every boot after cloud-final: user-data (a product wake) may rotate the key.
+        message = "\\n".join(({protocol!r} + "-final", {run_id!r}, {instance!r}, str({port}), key))
+    else:
+        message = "\\n".join(({protocol!r}, {run_id!r}, {instance!r}, key))
+    mac = hmac.new(bytes.fromhex({secret!r}), message.encode("ascii"), hashlib.sha256).hexdigest()
+    body = {{"key": key, "proof": mac}}
+    if final:
+        body["phase"] = "final"
+    payload = (json.dumps(body) + "\\n").encode("ascii")
+    for attempt in range(600 if final else 90):
         try:
             with socket.create_connection(("host.lima.internal", {port}), timeout=2) as connection:
                 connection.sendall(payload)
                 if connection.recv(8) == b"ok\\n":
-                    done.touch(mode=0o600)
+                    if not final:
+                        done.touch(mode=0o600)
                     break
         except OSError:
             time.sleep(1)
@@ -173,6 +225,9 @@ if not done.exists():
 #!/bin/sh
 set -eu
 /usr/bin/python3 /var/lib/selfrun-vps-sim/enroll.py
+# Queued behind cloud-final, which runs user-data after this per-boot script.
+systemd-run --quiet --no-block --collect --unit=selfrun-vps-sim-final-enroll \\
+    --property=After=cloud-final.service /usr/bin/python3 /var/lib/selfrun-vps-sim/enroll.py final
 mkdir -p -m 700 /mnt/lima-cidata
 mount -o ro,mode=0700,dmode=0700,overriderockperm,exec,uid=0 /dev/disk/by-label/cidata /mnt/lima-cidata
 export LIMA_CIDATA_MNT=/mnt/lima-cidata

@@ -33,6 +33,7 @@ IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubu
 IMAGE_SHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
 SOCKET_LIMIT = 104
 GIB = 1024 ** 3
+FINAL_ENROLLMENT_TIMEOUT = 600
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 INSTANCE = re.compile(r"[a-z][0-9a-f]{4}\Z")
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -292,7 +293,7 @@ class _EnrollmentServer:
                     if len(data) > 8192 or not data.endswith(b"\n"):
                         continue
                     message = json.loads(data.decode("ascii"))
-                    lima_seed.accept_proof(self.state, self.instance_dir, message)
+                    lima_seed.accept_proof(self.state, self.instance_dir, message, port=self.port)
                     connection.sendall(b"ok\n")
                 except lima_seed.SeedError as exc:
                     if "tentative host key" in str(exc):
@@ -975,6 +976,9 @@ class LimaRun:
             path.unlink()
 
     def _start(self, instance, state):
+        final = state / "final"
+        if final.exists():
+            final.unlink()
         enrollment = self.enroller_factory(state, self.home / instance)
         try:
             try:
@@ -988,6 +992,12 @@ class LimaRun:
                     # The wrapper writes only its fixed error category, never guest data.
                     raise DriverError("Lima seed hook failed: " + hook_failure.read_text()[:100]) from exc
                 raise
+            # User-data (e.g. a product wake) may rotate the host key after the early
+            # enrollment; keep the authenticated channel open until cloud-final reports.
+            try:
+                lima_seed.wait_for_final_enrollment(self.home, instance, state, FINAL_ENROLLMENT_TIMEOUT)
+            except lima_seed.SeedError as exc:
+                raise DriverError("The guest did not report an authenticated final host key") from exc
         finally:
             enrollment.close()
         if not (state / "verified").is_file() or not (state / "iso.sha256").is_file():

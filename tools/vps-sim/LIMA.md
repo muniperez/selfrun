@@ -58,6 +58,13 @@ tentative pin before any driver SSH. Lima's host-agent SSH is also routed
 through a private wrapper that forces the authenticated pin and strict host
 verification. This does not rely on an unauthenticated key scan alone.
 
+User-data runs after that early enrollment and may replace the host key, as
+Selfrun's wake cloud-init does when it restores a snapshot (#544). On every
+boot the guest therefore reports its key again after `cloud-final`, with an
+HMAC that also binds this start's listener port. Only that proof, after this
+create's authenticated enrollment, can move both pins. Each start keeps the
+listener open until the report arrives and fails closed after 10 minutes.
+
 Only trusted synthetic guest data and keys are allowed. A guest with root
 access can read its seed secret; same-user host access and malicious guest
 root are not defended against. This proves neither Selfrun's separate SSH
