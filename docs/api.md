@@ -64,6 +64,21 @@ those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
 
+## Deployment history
+
+`GET /api/deployments` returns an array of the latest 100 deployments. Legacy
+`all=true` is capped at 200. For older history, use `GET /api/deployments/page`
+with the same organization and optional app, application or environment scope.
+It returns `{ deployments, nextCursor }`; `limit` defaults to 100 and is
+clamped to 1–200. Pass `nextCursor` as `before` with the same scope to continue,
+or stop when it is `null`. Deployments are ordered by creation time, then ID,
+both descending.
+
+Pages are not a snapshot. A head refresh discovers newer deployments; records
+inserted late behind a previously traversed boundary may require reloading.
+The dashboard refreshes only the first page and keeps older loaded rows.
+Dashboard search, filters, counts and sorts apply to the loaded rows.
+
 ## Runtime log ingestion
 
 `POST /api/runtime/ingest/logs` scopes records to the runtime server identified by

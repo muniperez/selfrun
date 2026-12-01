@@ -21,7 +21,25 @@ namespace Selfrun.Api.Controllers;
 public sealed class DeploymentsController : ControllerBase
 {
     [HttpGet]
-    public async Task<IResult> ListDeployments([FromQuery] string organizationId, [FromQuery] string? appId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] IConsoleUrlProvider consoleUrls, CancellationToken cancellationToken, [FromQuery] bool all = false, [FromQuery] string? applicationId = null, [FromQuery] string? environmentId = null)
+    public Task<IResult> ListDeployments([FromQuery] string organizationId, [FromQuery] string? appId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] IConsoleUrlProvider consoleUrls, CancellationToken cancellationToken, [FromQuery] bool all = false, [FromQuery] string? applicationId = null, [FromQuery] string? environmentId = null) =>
+        ReadDeploymentHistoryAsync(organizationId, appId, applicationId, environmentId,
+            all ? DeploymentHistoryReader.MaxPageSize : DeploymentHistoryReader.DefaultPageSize, null,
+            paged: false, db, authorization, consoleUrls, cancellationToken);
+
+    [HttpGet("page")]
+    public Task<IResult> ListDeploymentPage(
+        [FromQuery] string organizationId, [FromQuery] string? appId, [FromQuery] string? applicationId,
+        [FromQuery] string? environmentId, [FromQuery] string? before,
+        [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization,
+        [FromServices] IConsoleUrlProvider consoleUrls, CancellationToken cancellationToken,
+        [FromQuery] int limit = DeploymentHistoryReader.DefaultPageSize) =>
+        ReadDeploymentHistoryAsync(organizationId, appId, applicationId, environmentId, limit, before,
+            paged: true, db, authorization, consoleUrls, cancellationToken);
+
+    private async Task<IResult> ReadDeploymentHistoryAsync(
+        string organizationId, string? appId, string? applicationId, string? environmentId,
+        int limit, string? before, bool paged, SelfrunDbContext db, ControlPlaneAuthorization authorization,
+        IConsoleUrlProvider consoleUrls, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         if (!await authorization.CanAccessOrganizationAsync(principal.ToActorIdentity(), organizationId, OrganizationAction.ReadDeployments, cancellationToken))
@@ -36,24 +54,14 @@ public sealed class DeploymentsController : ControllerBase
             return ownershipError;
         }
 
-        var query = db.Deployments
-            .Include(x => x.App)
-            .ThenInclude(x => x.Domains)
-            .Include(x => x.Services)
-            .Include(x => x.Events.Where(e => e.Message == DeploymentLifecycleService.ManuallyQueuedMessage))
-            .Where(x => x.OrganizationId == organizationId);
-        if (!string.IsNullOrWhiteSpace(targetAppId))
+        if (!DeploymentHistoryKey.TryDecode(before, out var cursor))
         {
-            query = query.Where(x => x.AppId == targetAppId);
-        }
-        else if (!string.IsNullOrWhiteSpace(applicationId))
-        {
-            query = query.Where(x => x.App.ApplicationId == applicationId);
+            return EndpointResults.Problem("invalid_cursor", "The deployment history cursor is invalid.", StatusCodes.Status400BadRequest);
         }
 
-        var deployments = await query.ToDateTimeOffsetOrderedListAsync(db, x => x.CreatedAt, x => x.CreatedAt, descending: true, take: all ? null : 100, cancellationToken);
-        var consoleBaseUrl = consoleUrls.GetConsoleBaseUrl();
-        return Results.Ok(deployments.Select(x => x.ToResponse(consoleBaseUrl)));
+        var page = await new DeploymentHistoryReader(db).ReadAsync(organizationId, targetAppId, applicationId,
+            limit, cursor, consoleUrls.GetConsoleBaseUrl(), cancellationToken);
+        return paged ? Results.Ok(page) : Results.Ok(page.Deployments);
     }
 
     [HttpPost("validate-secrets")]

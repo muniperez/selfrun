@@ -2,7 +2,6 @@ import { listApplications } from "@/api/applicationsApi";
 import { CopyButton } from "@/core/components/CopyButton";
 import { CollectionToolbar } from "@/core/components/CollectionToolbar";
 import {
-  compareRecords,
   deploymentStatuses,
   options,
   useCollectionQuery,
@@ -53,8 +52,10 @@ export function DeploymentsModule() {
   const { selectedOrganization } = useAuth();
   const selectedOrganizationId = useRef(selectedOrganization?.id);
   selectedOrganizationId.current = selectedOrganization?.id;
-  const { deployments, error: feedError, loading: isLoading, refresh: refreshFeed } =
-    useDeploymentFeed(selectedOrganization?.id);
+  const {
+    deployments, error: feedError, loading: isLoading, observed, refresh: refreshFeed, replaceDeployment,
+    hasMore, loadMore, loadingMore, pageError,
+  } = useDeploymentFeed(selectedOrganization?.id);
   const [now, setNow] = useState(Date.now);
   const hasActiveDeployments = deployments.some(
     (deployment) => isActiveDeployment(deployment.status) && !deployment.completedAt,
@@ -95,33 +96,25 @@ export function DeploymentsModule() {
     return () => { live = false; };
   }, [selectedOrganization?.id]);
 
-  const filteredDeployments = useMemo(
-    () =>
-      deployments
-        .filter((deployment) => {
-          const f = query.filters;
-          return (
-            `${deployment.number} ${appNames[deployment.appId] ?? ""}`
-              .toLowerCase()
-              .includes(query.search.trim().toLowerCase()) &&
-            (!f.status || deployment.status === f.status) &&
-            (!f.app || deployment.appId === f.app) &&
-            (!f.database || deployment.database === f.database) &&
-            (!f.from || deployment.createdAt.slice(0, 10) >= f.from) &&
-            (!f.to || deployment.createdAt.slice(0, 10) <= f.to)
-          );
-        })
-        .sort((a, b) =>
-          compareRecords(
-            query.sort === "status" ? a.status : a.createdAt,
-            query.sort === "status" ? b.status : b.createdAt,
-            query.direction,
-            a.number,
-            b.number,
-          ),
-        ),
-    [deployments, query, appNames],
-  );
+  const filteredDeployments = useMemo(() => {
+    const filtered = deployments.filter((deployment) => {
+      const f = query.filters;
+      return (
+        `${deployment.number} ${appNames[deployment.appId] ?? ""}`
+          .toLowerCase()
+          .includes(query.search.trim().toLowerCase()) &&
+        (!f.status || deployment.status === f.status) &&
+        (!f.app || deployment.appId === f.app) &&
+        (!f.database || deployment.database === f.database) &&
+        (!f.from || deployment.createdAt.slice(0, 10) >= f.from) &&
+        (!f.to || deployment.createdAt.slice(0, 10) <= f.to)
+      );
+    });
+    if (query.sort === "status") {
+      return filtered.sort((a, b) => a.status.localeCompare(b.status) * (query.direction === "asc" ? 1 : -1));
+    }
+    return query.direction === "asc" ? filtered.reverse() : filtered;
+  }, [deployments, query, appNames]);
 
   // Pending row refreshes are keyed by organization+number and target the organization captured at click time.
   async function refreshRow(organizationId: string, number: string) {
@@ -134,7 +127,10 @@ export function DeploymentsModule() {
     update(true);
     setError(null);
     try {
-      await refreshFeed(() => refreshDeployment({ organizationId, number }));
+      const updated = await refreshDeployment({ organizationId, number });
+      if (organizationId !== selectedOrganizationId.current) return;
+      replaceDeployment(updated);
+      await refreshFeed({ afterCurrent: true });
     } catch (refreshError) {
       if (organizationId === selectedOrganizationId.current) {
         setError(
@@ -194,10 +190,12 @@ export function DeploymentsModule() {
       {!isLoading && filteredDeployments.length === 0 ? (
         <EmptyState
           title={
-            deployments.length ? "No matching deployments" : "No deployments"
+            deployments.length || hasMore ? "No matching loaded deployments" : "No deployments"
           }
         >
-          Deploy published image refs with the Selfrun API or CLI.
+          {deployments.length || hasMore
+            ? "Adjust your search or filters to see more results."
+            : "Deploy published image refs with the Selfrun API or CLI."}
         </EmptyState>
       ) : null}
       {filteredDeployments.length > 0 ? (
@@ -288,6 +286,17 @@ export function DeploymentsModule() {
             </Table>
           </CardContent>
         </Card>
+      ) : null}
+      {pageError ? <p role="status" className="text-sm text-destructive">{pageError}</p> : null}
+      {observed ? (
+        <div className="flex items-center gap-3">
+          <span className="text-sm text-muted-foreground">{deployments.length}{hasMore ? "+" : ""} loaded</span>
+          {hasMore ? (
+            <Button variant="outline" onClick={() => void loadMore()} disabled={loadingMore}>
+              {loadingMore ? "Loading more…" : "Load more"}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
     </PageScaffold>
   );
