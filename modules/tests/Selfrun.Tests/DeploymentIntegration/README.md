@@ -7,9 +7,39 @@ using each row's UTC creation date and seed the corresponding daily counters bef
 workers start, because these inserts bypass the production EF number allocator.
 Before seeding, the smoke waits for the packaged API's `/health`: API startup
 awaits all migrations before serving. A positive but partial migration-history
-count is not readiness. The Docker-free Python readiness regression runs through
+count is not readiness. The Docker-free Python readiness and runtime-archive
+regressions run through
 the existing xUnit fixture runner and can also run directly with
 `python3 -B modules/tests/Selfrun.Tests/DeploymentIntegration/test_component_smoke.py`.
+
+Fixture Compose image-build failures retain both complete output streams with
+plain BuildKit progress, redacting sensitive values from the fixture environment
+and omitting command arguments. Other commands keep their bounded diagnostics;
+full build diagnostics are only for these trusted source builds.
+
+For runner-specific API runtime package failures, manually dispatch **Backend
+tests** with `runtime_apt_diagnostic: true` on the candidate branch. The separate
+ten-minute job reports the runner OS/image, runtime image ID/digest/architecture,
+container root identity, and full APT output for the API runtime packages. It
+compares the original Ubuntu sources, HTTPS-only archive/security sources, and
+the official Azure Ubuntu archive in separate disposable containers from the
+same image, retaining suites, signing keys, signature and TLS verification.
+Bounded host requests distinguish runner-host access from container APT access.
+All probes run even if an earlier one fails; any container failure fails the
+job. APT uses ten-second HTTP/HTTPS timeouts, no retries, and strict update error
+handling. It checks out no source, mounts nothing, uses no secrets,
+and calls no infrastructure providers. This explicit diagnostic mode does not
+run the backend or ARM64 suites and is not validation evidence for them. Normal
+PR, push and default manual runs retain both suites.
+
+The API runtime's amd64 package layer uses the official Azure Ubuntu archive
+over HTTPS: the default archive/security endpoints were unreachable in the
+GitHub runner container, while the signed Azure mirror installed both packages.
+The rewrite retains Ubuntu suites and signing keys. Other architectures keep
+their image-provided sources, including ARM64's ports archive. APT update errors
+abort the layer before installation instead of leaving missing package indexes.
+The Docker-free regressions execute this layer's shell command with synthetic
+sources and package commands to check both architectures and failed updates.
 
 The smoke pauses PostgreSQL for three seconds while both workers hold independent
 claims, resumes it, and verifies recovery without duplicate claim events. This tests

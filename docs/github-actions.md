@@ -246,14 +246,16 @@ Select a CLI source revision containing these options with `selfrun_version`.
 create or continue your **own** first control-plane VPS. It needs no fork,
 existing Selfrun instance, persistent runner, Docker image or external state
 service. Progress lives with the provider and on the VPS; every run starts
-from the secrets you pass and the live provider/host state. Read the
+from your Environment settings/secrets and the live provider/host state. Read the
 [seed guide](seed.md) first: the same prerequisites, provider permissions,
 costs and security boundaries apply.
 
 This is source functionality, not a release or live-provider qualification.
 Select an exact signed Selfrun CLI tag or the full SHA of a Selfrun commit
-on canonical `main`. A compatible signed server release is
-still required for planning and installation; no example tag is approval to use it.
+on canonical `main`. Signed server installation is the default, including
+when the CLI is built from a SHA. A compatible signed server release is required
+unless you explicitly select [TEST local source](#test-local-source-build-and-seed).
+No example version or SHA placeholder is an available release or approval to use it.
 
 ### Set up
 
@@ -261,13 +263,26 @@ still required for planning and installation; no example tag is approval to use 
    `selfrun-seed`. Add **required reviewers** (strongly recommended for
    `apply`, which can create a billable VPS) and restrict deployment branches
    to your default branch.
-2. Add these **Environment** secrets. Repository secrets are not needed.
+2. Use the website seed generator to create a **non-secret connection string**.
+   Save it as **Environment variable** `SELFRUN_SEED_CONNECTION`. Keep the same
+   generated `seedId` across edits and reruns. Settings include `provider`,
+   **`providerAccount`** (stable account scope, never a credential), placement,
+   domains and exact `serverVersion`. Credentials never belong in the generator
+   or connection string. JSON is internal; you do not need to author it.
+
+   Add these **Environment** secrets. Repository-secret duplicates are not needed.
 
    | Secret | Required | Contents |
    | --- | --- | --- |
-   | `SELFRUN_SEED_CONFIG` | Yes | [Stateless seed JSON](stateless-seed.md#protected-configuration-and-user-owned-key) (`schemaVersion` 1): stable `seedId` from `selfrun seed new-id`, `provider`, **`providerAccount`** (stable account scope, never a credential), `region`, `size`, `domain`, `appDomain`, exact `serverVersion`, and optional `providerCredential` or operator keys. Add explicit initial intent or an existing `target` as described below. Keep the same `seedId` for every run. |
    | `SELFRUN_SEED_SSH_KEY` | For `plan`/`apply` | **Unencrypted** OpenSSH private key used as the seed root identity. |
-   | `SELFRUN_SEED_PROVIDER_CREDENTIAL` | For initial creation if not in config | Provider API credential; overrides embedded `providerCredential`. Optional for an explicit existing target. |
+   | `SELFRUN_SEED_PROVIDER_CREDENTIAL` | For initial creation | Provider API credential. Optional for an explicit existing target. |
+
+   Legacy callers may instead retain secret `SELFRUN_SEED_CONFIG` containing
+   [schema-1 seed JSON](stateless-seed.md#protected-configuration-and-user-owned-key).
+   It is now optional at the workflow interface, not removed. Supplying legacy
+   JSON together with either connection-string source fails as ambiguous; remove
+   the legacy secret when migrating. Legacy embedded credentials remain supported,
+   with the separate credential secret taking precedence.
 
    Generate a dedicated key for this purpose, for example
    `ssh-keygen -t ed25519 -N '' -f selfrun-seed`, store the private key only
@@ -309,21 +324,37 @@ jobs:
       new_seed: ${{ inputs.new_seed }}
       environment: selfrun-seed
       selfrun_version: v<exact-cli-version>
-    secrets:
-      SELFRUN_SEED_CONFIG: ${{ secrets.SELFRUN_SEED_CONFIG }}
-      SELFRUN_SEED_SSH_KEY: ${{ secrets.SELFRUN_SEED_SSH_KEY }}
-      SELFRUN_SEED_PROVIDER_CREDENTIAL: ${{ secrets.SELFRUN_SEED_PROVIDER_CREDENTIAL }}
 ```
+
+No caller-side `secrets` mapping or `connection_string` input is needed:
+the executing job reads its selected Environment directly. Legacy callers
+can retain their explicit same-named `SELFRUN_SEED_CONFIG` secret mapping
+instead of defining the connection variable.
 
 The caller job cannot set `environment`; the reusable workflow binds the
 `environment` input on its own executing job, so Environment protection rules
 run before the job can use its Environment secrets. Keep the **same names**
-in Environment storage, the caller mapping above and the reusable workflow;
+in Environment storage and the reusable workflow (and any legacy caller mapping);
 do not rename them to lowercase aliases. An Environment-only secret is not
 available to the caller job: the executing job resolves it by its original
 name from the selected Environment, overriding any caller-supplied value of
 that name. No repository-secret duplicates or `secrets: inherit` are needed.
-The workflow explicitly fails at runtime if a required secret is empty.
+The executing job also resolves `vars.SELFRUN_SEED_CONNECTION` **after**
+binding that Environment. Do not pass `${{ vars.SELFRUN_SEED_CONNECTION }}`
+from the caller: Environment variables are not available there. Optional
+`connection_string` overrides the executing job's variable, not legacy JSON.
+The workflow explicitly fails at runtime if required settings or secrets are empty.
+
+The connection uses `selfrun://seed?` and UTF-8 form URL encoding (spaces may
+use `+` or `%20`; a literal plus is `%2B`). Keys are case-sensitive. Duplicate,
+unknown or credential fields, malformed escapes/UTF-8, controls, empty values,
+userinfo, ports, fragments and nonempty paths other than `/` fail closed.
+Required fields are `seedId`, `provider`, `providerAccount`, `region`, `size`,
+`domain`, `appDomain`, `serverVersion`; optional fields are `architecture`
+(default `linux/amd64`), `initialCreationIntent`, `serverId`, `ipv4`,
+`hostFingerprint`, `image`, `primaryIpId`. Target details require `serverId`;
+the wrapper maps these flat fields into the existing protected `target` object
+and injects `schemaVersion: 1`. Existing CLI validation remains authoritative.
 
 Local synthetic tests check these names and protected-input handling; they
 do not prove GitHub-hosted Environment-only resolution. Verify that separately
@@ -337,6 +368,8 @@ from source integration and publication.
 | `operation` | Yes | `check` (read-only), `plan` (read-only) or `apply`. |
 | `environment` | Yes | GitHub Environment holding the seed secrets and protection rules. |
 | `selfrun_version` | Yes | Exact signed CLI tag `vX.Y.Z[-prerelease]` (verified binary install) or full lowercase canonical-`main` commit SHA (explicit source build with the .NET 10 SDK). Branches, `latest` and `server-v*` tags are rejected. There is no fallback between the two modes. |
+| `connection_string` | No | Explicit non-secret connection string overriding the executing Environment's `SELFRUN_SEED_CONNECTION` variable. Mutually exclusive with legacy JSON. Normally omit this input. |
+| `artifact_source` | No | `signed` (default) or explicit TEST `local-source`. Local source requires a full canonical-main SHA in `selfrun_version` and `serverVersion: server-vX.Y.Z-local.NAME` in the generated settings. |
 | `approve` | For `apply` | 64-character approval digest printed by a reviewed `plan`. Rejected for other operations. |
 | `new_seed` | No | Default `false`. For initial `plan`/`apply`, also requires explicit `initialCreationIntent` in the protected config. Rejected for `check`. |
 | `report_artifact_name` | No | Default `selfrun-seed-report`. Use distinct names when one run calls the workflow more than once. |
@@ -347,15 +380,48 @@ Outputs: `result` (`success`, `handoff_pending`, `upgrade_required`,
 `apply` runs only from `workflow_dispatch`; `check` may also run on
 `schedule`. Other events, including `push` and pull requests, are refused.
 
+### TEST local-source build and seed
+
+For an unpublished TEST candidate, set `artifact_source: local-source` in
+the caller, select a reviewed **full canonical-main source SHA** as
+`selfrun_version`, and generate settings with a distinct version such as
+`server-v0.0.1-local.reviewed`. Unmerged branch SHAs are not accepted. The workflow
+uses the existing source installer to build the matching CLI and verifies its
+reported source SHA. It checks out that same revision separately and invokes
+`python3 -B scripts/self-hosting/local_source.py package --version 0.0.1-local.reviewed`
+with output under the clean checkout's ignored `.local/artifacts/`.
+Build outputs and protected configuration are kept outside the packaging checkout.
+
+The existing packager derives bytes only from committed source plus the reviewed
+version. Fresh plan/apply runners use the same archive basename and produce the
+same archive SHA256. Both CLI operations receive that archive and digest through
+`--local-source` and `--source-sha256`; archive identity, version and source are
+bound into approval. Review the conspicuous **TEST — NOT signed release trust**
+summary, archive digest and exact plan before approving. `check` remains read-only
+and requires no source archive.
+
+This is explicit **operator-pinned-local-source** authority, not signed-release
+verification. There is no download/signature failure fallback or publication.
+Product images build on the VPS using the existing local-source installer.
+It cannot upgrade a ready local-source installation: preserve it and follow the
+existing maintenance/authorization boundaries rather than replacing it.
+See the [local-source interface](stateless-seed.md#explicit-local-source-alternative).
+Hosted Environment resolution, independent fresh-runner plan/apply execution,
+and live installation/browser/recovery qualification remain separate gates;
+local tests are not those gates.
+
 ### Flow
 
 1. `check`: inspect an explicit existing target without changing anything.
    Missing target or inventory is not evidence that an earlier create failed.
 2. `plan` (with `new_seed: true` for a first creation): review placement,
    prices, release and target in the job summary with its **approval digest**.
-   For initial creation, include a provider credential and add
-   `"initialCreationIntent": "one-authorized-creator-no-unresolved-create"` to
-   `SELFRUN_SEED_CONFIG` with no `target`. This, together with `new_seed: true`,
+   For initial creation, include the separate provider credential secret and
+   select explicit creation intent in the generator (`initialCreationIntent` =
+   `one-authorized-creator-no-unresolved-create`) with no existing server.
+   Legacy JSON uses
+   `"initialCreationIntent": "one-authorized-creator-no-unresolved-create"`
+   in `SELFRUN_SEED_CONFIG` with no `target`. This, together with `new_seed: true`,
    asserts that there is exactly one authorized creator and no unresolved prior
    request. Never repeat the assertion after an uncertain create; reconcile first.
 3. `apply` with `approve: <digest>` and the same `new_seed` value. The fresh
@@ -364,7 +430,12 @@ Outputs: `result` (`success`, `handoff_pending`, `upgrade_required`,
    plan and review again.
 4. Handoff: after creation the run ends with `handoff_pending`. Read the server
    details from the job summary or validated report and verify them in the provider's
-   authenticated console. In `SELFRUN_SEED_CONFIG`, map report `target.id` to
+   authenticated console. Resume the same seed in the generator: copy report
+   `target.id` to `serverId`, `target.address` to `ipv4`, `target.image` to `image`
+   and `target.primaryIpId` to `primaryIpId` if reported. Obtain `hostFingerprint`
+   independently and replace the Environment connection variable with the new
+   generated string, preserving `seedId`. For legacy `SELFRUN_SEED_CONFIG`,
+   map report `target.id` to
    config `target.serverId`, `target.address` to `target.ipv4`, `target.image` to
    `target.image`, and `target.primaryIpId` to `target.primaryIpId` if reported.
    If the report has no address yet, obtain it from the authenticated inventory.

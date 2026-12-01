@@ -11,7 +11,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace Selfrun.Cli.Tests;
 
-public sealed class ReusableSeedWorkflowTests : IDisposable
+public sealed partial class ReusableSeedWorkflowTests : IDisposable
 {
     private const string Digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private const string OtherDigest = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -57,7 +57,7 @@ public sealed class ReusableSeedWorkflowTests : IDisposable
 
         var secrets = Map(Map(Map(Workflow, "on"), "workflow_call"), "secrets");
         Assert.Equal(["SELFRUN_SEED_CONFIG", "SELFRUN_SEED_SSH_KEY", "SELFRUN_SEED_PROVIDER_CREDENTIAL"], secrets.Children.Keys.Select(Text));
-        Assert.Equal("true", Text(Map(secrets, "SELFRUN_SEED_CONFIG")["required"]));
+        Assert.Equal("false", Text(Map(secrets, "SELFRUN_SEED_CONFIG")["required"]));
 
         var concurrency = Map(Job, "concurrency");
         Assert.Equal("selfrun-seed-${{ inputs.operation == 'apply' && 'apply' || format('{0}-{1}', github.run_id, inputs.environment) }}",
@@ -90,7 +90,7 @@ public sealed class ReusableSeedWorkflowTests : IDisposable
     }
 
     [Fact]
-    public void Documentation_caller_passes_environment_secrets_by_name_and_dispatches_apply()
+    public void Documentation_caller_resolves_environment_settings_in_executing_job_and_dispatches_apply()
     {
         var docs = File.ReadAllText(Path.Combine(Root, "docs", "github-actions.md"));
         var section = docs[docs.IndexOf("## Seed a control plane", StringComparison.Ordinal)..];
@@ -102,16 +102,16 @@ public sealed class ReusableSeedWorkflowTests : IDisposable
         var job = Map(Map(caller, "jobs"), "seed");
         Assert.StartsWith("muniperez/selfrun/.github/workflows/seed.yml@", Text(job["uses"]));
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("environment")));
-        var secrets = Map(job, "secrets");
+        Assert.False(job.Children.ContainsKey(new YamlScalarNode("secrets")));
+        Assert.False(Map(job, "with").Children.ContainsKey(new YamlScalarNode("connection_string")));
         var declared = Map(Map(Map(Workflow, "on"), "workflow_call"), "secrets");
         var references = Map(Step("Write protected seed inputs"), "env").Children.Values.Select(Text).ToList();
-        Assert.Equal(declared.Children.Keys.Select(Text), secrets.Children.Keys.Select(Text));
-        foreach (var name in secrets.Children.Keys.Select(Text))
+        foreach (var name in declared.Children.Keys.Select(Text))
         {
             var reference = "${{ secrets." + name + " }}";
-            Assert.Equal(reference, Text(secrets[name]));
             Assert.Contains(reference, references);
-            Assert.Contains("| `" + name + "` |", section);
+            Assert.Equal("false", Text(Map(declared, name)["required"]));
+            if (name != "SELFRUN_SEED_CONFIG") Assert.Contains("| `" + name + "` |", section);
         }
         Assert.Equal("${{ inputs.approve }}", Text(Map(job, "with")["approve"]));
         Assert.DoesNotContain("inherit", yaml);

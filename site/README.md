@@ -17,6 +17,46 @@ python3 -m http.server 8248 --bind 127.0.0.1 --directory .local/artifacts/pages-
 
 Open <http://127.0.0.1:8248/>. Use a fresh output directory for each build.
 
+## Seed connection generator
+
+Open `./seed.html` (also linked from the home page). This is a working,
+client-only connection-string generator, not a provider catalog. It generates
+one browser-crypto seed ID per page load; save the connection and load it to
+resume without changing that identity. Settings never enter storage, a URL or
+a network request. Tokens and SSH private keys belong only in the customer's
+GitHub Environment, not this page.
+
+The form follows [the shared wire contract](../docs/specs/github-actions-seed.md).
+New creation requires an explicit one-creator/no-unresolved-create assertion;
+existing target identity and SSH trust must be obtained independently.
+Only Ubuntu 24.04 is supported. Provider selections and exact release/source
+availability require independent review.
+
+The caller YAML intentionally contains two unresolved exact workflow/CLI pins.
+Replace them with reviewed references that include the integrated connection
+interface. Signed releases are the default; source builds are an explicit TEST
+choice, never a fallback. The selected executing job reads its own Environment
+variable and secrets. Generating a caller does not qualify hosted Actions,
+authorize spending, or publish a release.
+
+Run the dependency-free contract tests:
+
+```sh
+node --test site/tests/seed-connection.test.mjs
+```
+
+For browser checks, use an existing Playwright package directory. Build beneath
+an ignored `.local/artifacts/` directory, serve its parent so `/` and `/selfrun/`
+can be checked (stage the same files at both paths), then run:
+
+```sh
+node site/tests/seed-browser.mjs PATH_TO_PLAYWRIGHT_PACKAGE http://127.0.0.1:8248 .local/artifacts/seed-browser
+```
+
+This checks desktop and 320/360/390px layouts, copy/fallback, keyboard labels,
+import/continuation, stable identity, encoding, and absence of settings requests
+or browser storage. Stop the local helper server after testing.
+
 ## Publish
 
 Set **Settings → Pages → Source** to **GitHub Actions**, then run

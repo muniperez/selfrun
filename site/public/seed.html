@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Prepare non-secret Selfrun seed settings for your own GitHub Environment. No credentials enter this page.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Seed connection generator | Selfrun</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./seed.css">
+  <script type="module" src="./seed-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link visually-hidden" href="#seed-title">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./"><img src="./mark.svg" width="22" height="22" alt=""> <span>Selfrun</span></a>
+      <nav aria-label="Primary"><ul class="nav-list"><li><a href="./">Home</a></li><li><a href="./downloads.html">Downloads</a></li><li><a href="https://github.com/muniperez/selfrun/tree/main/docs">Docs</a></li></ul></nav>
+    </div>
+  </header>
+  <main class="container seed-tool">
+    <h1 id="seed-title" tabindex="-1">Your seed connection.</h1>
+    <p class="seed-lead">Choose settings here. Run Selfrun in your own GitHub repository.</p>
+    <p class="notice">Client-only: nothing you enter is sent, saved in your browser, or added to the URL. <strong>Never paste tokens or private keys here.</strong> The connection is non-secret configuration, not authentication. Save it before leaving this page.</p>
+    <noscript><p class="notice">JavaScript is required to generate and validate a connection locally.</p></noscript>
+    <p id="startup-error" role="alert" hidden></p>
+
+    <details class="seed-panel">
+      <summary>Continue from an existing connection</summary>
+      <p>Paste only your non-secret <code>selfrun://seed?</code> connection. Loading preserves its identity and target; it does not discover or verify a host.</p>
+      <label for="import-connection">Existing connection string</label>
+      <textarea id="import-connection" rows="3" spellcheck="false" autocomplete="off" aria-describedby="import-error"></textarea>
+      <p id="import-error" class="field-error" role="alert"></p>
+      <button id="load-connection" type="button" class="btn">Load connection</button>
+    </details>
+
+    <form id="seed-form" novalidate autocomplete="off">
+      <fieldset id="seed-fields" disabled>
+        <legend>1. Review your server settings</legend>
+        <p>Only official <strong>Ubuntu 24.04</strong> is supported. Provider IDs below are manual choices, not a live catalog or availability promise. Check architecture, quota, price and capacity with your provider.</p>
+        <div class="seed-grid">
+          <div class="field"><label for="provider">Provider</label><select id="provider" name="provider"><option value="hetzner">Hetzner</option><option value="digitalocean">DigitalOcean</option><option value="vultr">Vultr</option></select></div>
+          <div class="field"><label for="providerAccount">Stable provider account / project scope</label><input id="providerAccount" name="providerAccount" required maxlength="200" placeholder="Independently obtained account scope" aria-describedby="account-help"><small id="account-help">Hetzner: hetzner-project:YOUR_PROJECT_ID. Otherwise use the exact account identity reported by the CLI/provider. This is not a token or proof of ownership.</small></div>
+          <div class="field"><label for="region">Region ID</label><input id="region" name="region" required placeholder="Provider region ID"><small>Examples only: fsn1 / nyc3 / ewr. Verify before use.</small></div>
+          <div class="field"><label for="size">Size / plan ID</label><input id="size" name="size" required placeholder="Provider size ID"><small>Review the provider's current IDs, resources and billable price.</small></div>
+          <div class="field"><label for="architecture">Architecture</label><select id="architecture" name="architecture"><option value="linux/amd64">linux/amd64 (x64)</option><option value="linux/arm64">linux/arm64 (Hetzner only)</option></select></div>
+          <div class="field"><label for="serverVersion">Exact server version</label><input id="serverVersion" name="serverVersion" required placeholder="server-vMAJOR.MINOR.PATCH" aria-describedby="version-help"><small id="version-help" aria-live="polite">Enter a reviewed version. A signed V1 release is not asserted available. Verify the exact signed release assets independently.</small></div>
+          <div class="field"><label for="domain">Dashboard domain</label><input id="domain" name="domain" required placeholder="cloud.example.com" spellcheck="false"><small>API will use api.&lt;dashboard domain&gt;.</small></div>
+          <div class="field"><label for="appDomain">Application domain suffix</label><input id="appDomain" name="appDomain" required placeholder="apps.example.com" spellcheck="false"><small>Must not overlap the dashboard or API hostname.</small></div>
+        </div>
+        <label for="seedId">Stable seed identity</label>
+        <input id="seedId" name="seedId" readonly aria-describedby="identity-help" spellcheck="false">
+        <small id="identity-help">Generated once with browser crypto. Edits and reruns must keep this ID. Reloading starts a different draft; load your saved connection to resume.</small>
+
+        <details class="seed-panel" id="target-details">
+          <summary>Existing target &amp; independent host trust</summary>
+          <p>Continuation is not replacement or upgrade authorization. Obtain these values independently from your provider and trusted console. This page never scans a host, guesses account ownership, or accepts an unverified SSH pin.</p>
+          <div class="seed-grid">
+            <div class="field"><label for="serverId">Existing provider server ID</label><input id="serverId" name="serverId" spellcheck="false"></div>
+            <div class="field"><label for="ipv4">Existing server IPv4</label><input id="ipv4" name="ipv4" spellcheck="false" inputmode="decimal"></div>
+            <div class="field seed-wide"><label for="hostFingerprint">Independently verified ed25519 host fingerprint</label><input id="hostFingerprint" name="hostFingerprint" placeholder="SHA256:…" spellcheck="false"><small>Verify through an authenticated provider console, not an unauthenticated network scan. Required before trusted SSH work; never accept a guessed pin.</small></div>
+            <div class="field"><label for="image">Existing target image ID (optional)</label><input id="image" name="image" spellcheck="false"><small>Recorded identity for an existing Ubuntu 24.04 target only. Not a new-image selector.</small></div>
+            <div class="field"><label for="primaryIpId">Existing primary IP resource ID (optional)</label><input id="primaryIpId" name="primaryIpId" spellcheck="false"></div>
+          </div>
+        </details>
+        <div class="assertion">
+          <input type="checkbox" id="initialCreationIntent" name="initialCreationIntent" aria-describedby="creation-help">
+          <label for="initialCreationIntent">Initial creation only: I confirm one authorized creator and no unresolved creation attempt.</label>
+        </div>
+        <small id="creation-help">Leave unchecked for continuation. An absent target never implies permission to create. Reconcile any uncertain earlier attempt first. Planning/applying new creation also requires explicit <code>new_seed</code> in Actions and incurs provider charges.</small>
+
+        <h2 class="seed-subheading">2. Choose artifact trust</h2>
+        <label for="artifact-source">Server artifact source</label>
+        <select id="artifact-source"><option value="signed">Signed release (default)</option><option value="local-source">Explicit local-source TEST build</option></select>
+        <p id="source-help">Signed mode requires available, verified release assets. TEST source mode requires a version like <code>server-v1.2.3-local.reviewed</code> and explicitly trusts one reviewed canonical-main commit for both CLI and server; it is not a signed release. There is no automatic fallback.</p>
+        <div id="form-errors" role="alert" tabindex="-1" hidden></div>
+        <button type="submit" class="btn btn-primary">Generate connection &amp; workflow</button>
+      </fieldset>
+    </form>
+
+    <section id="seed-output" class="seed-panel" aria-labelledby="output-title" hidden>
+      <h2 id="output-title" tabindex="-1">3. Save in your GitHub Environment</h2>
+      <p id="output-status" role="status" aria-live="polite"></p>
+      <h3>Review these settings</h3>
+      <dl id="settings-summary"></dl>
+      <label for="connection-output">SELFRUN_SEED_CONNECTION — Environment variable</label>
+      <textarea id="connection-output" rows="5" readonly spellcheck="false"></textarea>
+      <button type="button" class="btn copy-button" data-copy="connection-output">Copy connection string</button>
+      <ol class="handoffs">
+        <li>Create a named GitHub Environment in <strong>your repository</strong>, with appropriate reviewers/protection rules. Save the connection above as the Environment <strong>variable</strong> <code>SELFRUN_SEED_CONNECTION</code>.</li>
+        <li>Separately add Environment <strong>secrets</strong> <code>SELFRUN_SEED_PROVIDER_CREDENTIAL</code> and <code>SELFRUN_SEED_SSH_KEY</code> directly in GitHub. Never enter their values here. Do not also supply legacy <code>SELFRUN_SEED_CONFIG</code>.</li>
+        <li>Replace both unresolved workflow/CLI pins below with reviewed exact references. The workflow revision must include Environment connection-string support. In TEST mode use the same canonical-main SHA/version for CLI and server. No publication or hosted qualification is implied.</li>
+      </ol>
+      <label for="workflow-output">Caller YAML — .github/workflows/selfrun-seed.yml</label>
+      <textarea id="workflow-output" rows="19" readonly spellcheck="false"></textarea>
+      <button type="button" class="btn copy-button" data-copy="workflow-output">Copy caller YAML</button>
+      <h3>Run deliberately, then finish the handoffs</h3>
+      <ol class="handoffs">
+        <li>Manually dispatch <strong>check</strong> against your named Environment for read-only inspection. For a new target, review the creation assertion and independently confirm no unresolved attempt.</li>
+        <li>Dispatch <strong>plan</strong>; enable <code>new_seed</code> only for authorized billable creation. Review the exact target, cost, artifact trust and approval digest in the report.</li>
+        <li>Dispatch <strong>apply</strong> only after review, using that exact digest and the same settings, source and <code>new_seed</code> value. Protected Environment approval is separate from the plan digest. Do not create a second VPS to recover an uncertain run.</li>
+        <li>Follow reported host-trust and DNS handoffs, complete browser <code>/setup</code>, verify health, and retain independent recovery custody outside Actions. Continuation requires your saved seed identity and independently verified target details.</li>
+      </ol>
+    </section>
+  </main>
+</body>
+</html>
