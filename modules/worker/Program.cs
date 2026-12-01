@@ -75,6 +75,10 @@ builder.Services.PostConfigure<DeploymentPipelineOptions>(options =>
     }
 });
 
+builder.Services.PostConfigure<DeploymentPipelineOptions>(options =>
+    options.TestAcme = TestAcmeAuthority.Load(options.TestAcmeDirectory, options.TestAcmeDirectoryCaFile,
+        options.TestAcmeDirectoryCaSha256, builder.Configuration.GetValue<bool>("Hetzner:SimulatorOnly")));
+
 builder.Services.Configure<SshDeploymentOptions>(builder.Configuration.GetSection(SshDeploymentOptions.SectionName));
 builder.Services.AddOptions<SshDeploymentOptions>()
     .Validate(options => options.Port is >= 1 and <= 65535,

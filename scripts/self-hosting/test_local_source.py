@@ -461,6 +461,12 @@ class TestAcmeTests(unittest.TestCase):
             f"{{\n\tacme_ca {self.DIRECTORY}\n\tacme_ca_root /etc/caddy/{name}\n}}\n\n".encode()))
         self.assertTrue(files["Caddyfile"].endswith((ROOT / "packaging/server/bundle/Caddyfile").read_bytes()))
         self.assertEqual(1, files["compose.yml"].count(f"- ./{name}:/etc/caddy/{name}:ro\n".encode()))
+        worker = files["compose.yml"].decode().split("\n  worker:\n", 1)[1].split("\n  caddy:\n", 1)[0]
+        self.assertIn(f"      Worker__Pipeline__TestAcmeDirectory: {self.DIRECTORY}\n", worker)
+        self.assertIn(f"      Worker__Pipeline__TestAcmeDirectoryCaFile: {local.WORKER_TEST_ACME}\n", worker)
+        self.assertIn(f"      Worker__Pipeline__TestAcmeDirectoryCaSha256: {test_acme[0]['directoryCaSha256']}\n", worker)
+        self.assertIn(f"      - ./{name}:{local.WORKER_TEST_ACME}:ro\n", worker)
+        self.assertEqual(3, files["compose.yml"].count(b"TestAcme"))
         # A resumed package with different or absent test ACME inputs never replaces the reviewed assets.
         self.assertEqual(manifest, self.package("acme", test_acme))
         other = local.test_acme_input(self.options(self.DIRECTORY.replace("14000", "14001")))

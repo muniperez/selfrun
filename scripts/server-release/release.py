@@ -193,6 +193,8 @@ def payload_files(payload):
     require(TEST_ACME_FILE not in files, "Signed release payloads cannot carry a test-only ACME authority.")
     require(not any(b"Hetzner__" in data for name, data in files.items() if name.endswith(".yml")),
             "Signed release payloads cannot route provider APIs; the Hetzner emulator overlay is local-source only.")
+    require(not any(b"TestAcme" in data for name, data in files.items() if name.endswith(".yml")),
+            "Signed release payloads cannot configure a test-only ACME authority for app proxies.")
     for name in REQUIRED_PAYLOAD:
         require(files[name].strip(), f"Empty bundle asset: {name}")
     return files

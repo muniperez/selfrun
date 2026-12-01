@@ -282,6 +282,12 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "test-only ACME"):
             release.payload_files(self.payload)
         (self.payload / release.TEST_ACME_FILE).unlink()
+        compose = self.payload / "compose.yml"
+        original = compose.read_bytes()
+        compose.write_bytes(original + b"\n      Worker__Pipeline__TestAcmeDirectory: https://pebble.vps-sim.example.com:14000/dir\n")
+        with self.assertRaisesRegex(release.ReleaseError, "test-only ACME authority for app proxies"):
+            release.payload_files(self.payload)
+        compose.write_bytes(original)
         manifest = self.package()
         release.validate_manifest(manifest, TAG)
         for extra in ({"testAcme": {"directory": "https://pebble.vps-sim.example.com:14000/dir",

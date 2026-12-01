@@ -23,6 +23,9 @@ TRUST = "operator-pinned-local-source"
 MAX_ARCHIVE = 256 * 1024**2
 MAX_EXPANDED = 512 * 1024**2
 CADDY_MOUNT = "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n"
+WORKER_ENVIRONMENT = "      Worker__Pipeline__SshPublicKeyFile: /run/secrets/deploy-ssh-public-key\n"
+WORKER_MOUNT = "      - artifacts:/var/lib/selfrun/artifacts\n      - type: bind\n        source: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/ssh\n"
+WORKER_TEST_ACME = "/run/selfrun-test-acme/directory-ca.pem"
 TEST_ACME_DIRECTORY = re.compile(
     r"https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._~-]+)+")
 SHARED_ENVIRONMENT = "x-shared-environment: &shared-environment\n"
@@ -250,8 +253,15 @@ def apply_test_acme(files, value, test_acme, release):
     name = release.TEST_ACME_FILE
     compose = files["compose.yml"].decode()
     require(name not in files and compose.count(CADDY_MOUNT) == 1
+            and compose.count(WORKER_ENVIRONMENT) == 1 and compose.count(WORKER_MOUNT) == 1 and "TestAcme" not in compose
             and not re.match(rb"\s*\{\s*\n", files["Caddyfile"]),
             "Packaged Caddy configuration changed; review the test ACME overlay.")
+    # The worker hands the same pinned issuer to app proxies on the servers it provisions.
+    compose = compose.replace(WORKER_ENVIRONMENT, WORKER_ENVIRONMENT
+                              + f"      Worker__Pipeline__TestAcmeDirectory: {identity['directory']}\n"
+                              + f"      Worker__Pipeline__TestAcmeDirectoryCaFile: {WORKER_TEST_ACME}\n"
+                              + f"      Worker__Pipeline__TestAcmeDirectoryCaSha256: {identity['directoryCaSha256']}\n")
+    compose = compose.replace(WORKER_MOUNT, f"      - ./{name}:{WORKER_TEST_ACME}:ro\n" + WORKER_MOUNT)
     files["compose.yml"] = compose.replace(
         CADDY_MOUNT, CADDY_MOUNT + f"      - ./{name}:/etc/caddy/{name}:ro\n").encode()
     files["Caddyfile"] = (f"{{\n\tacme_ca {identity['directory']}\n\tacme_ca_root /etc/caddy/{name}\n}}\n\n"

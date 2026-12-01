@@ -55,6 +55,45 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
     }
 
     [Fact]
+    public async Task SimulatorTestAcmeIssuerReachesOnlyNewHetznerServers()
+    {
+        var testAcme = new TestAcmeAuthority("https://acme.vps-sim.example.com/dir",
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", new string('a', 64));
+        var (org, app) = await _harness.SeedOrgAndAppAsync("test-acme-other-provider");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(new Deployment { Id = "dep-test-acme-other", OrganizationId = org.Id, AppId = app.Id,
+                Status = DeploymentStatus.Provisioning });
+            await db.SaveChangesAsync();
+        }
+        var refused = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => new MockVpsProviderClient(
+                createServer: _ => throw new InvalidOperationException("Must not create.")),
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
+        var error = await Assert.ThrowsAsync<PipelineStepException>(() => refused.ExecuteAsync(new PipelineStepContext
+        {
+            DeploymentId = "dep-test-acme-other", OrganizationId = org.Id, AppId = app.Id
+        }, default));
+        Assert.Contains("limited to the Hetzner VPS simulator", error.Message);
+
+        var context = await SeedCatalogAsync("test-acme-hetzner");
+        string? userData = null;
+        using var cancellation = new CancellationTokenSource();
+        var factory = new AccountFactory(new MockVpsProviderClient(createServer: request =>
+        {
+            userData = request.UserDataCloudInit;
+            cancellation.Cancel();
+            return Task.FromResult(new ProviderServerInfo("srv-test-acme", request.Name, "", "starting"));
+        }));
+        var step = new ResolveProvisionServerStep(
+            _harness.CreateScopeFactory(services => services.AddSingleton<ProviderAccountClientFactory>(factory)),
+            _ => throw new InvalidOperationException("Catalog plan cannot use global provider credentials."),
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, cancellation.Token));
+        Assert.Contains($"import {TestAcmeAuthority.HostGlobalPath}\\n", userData);
+        Assert.Contains("acme_ca https://acme.vps-sim.example.com/dir", userData);
+    }
+
+    [Fact]
     public void BuildCloudInit_IncludesCompleteBootstrap()
     {
         var cloudInit = ResolveProvisionServerStep.BuildCloudInit(

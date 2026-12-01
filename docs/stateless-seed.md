@@ -250,8 +250,16 @@ and never falls back to a public CA. Resume or refresh with different or absent
 options fails. Signed releases refuse the file, the manifest field and the
 flags, and signed maintenance upgrades refuse a `testAcme` installation.
 A simulator-enabled CLI can pass these options during seeding. See
-[Simulator-only seed options](#simulator-only-seed-options). Application proxies on
-worker-provisioned servers have no equivalent option yet. Use
+[Simulator-only seed options](#simulator-only-seed-options). The installer also
+passes the same directory, CA file and CA SHA256 to the worker, with a read-only
+CA mount. The worker accepts them only together with the Hetzner emulator's
+`SimulatorOnly` routing. It verifies the hash, URL and single CA certificate at
+startup and refuses to provision non-Hetzner servers while they are set. New
+servers receive the CA and a `global.caddy` file with `acme_ca`/`acme_ca_root`
+through cloud-init. Cloud-init checks the CA hash before Caddy starts, and the
+deploy script imports that file ahead of the app configs. Servers created
+before the options were set keep their original issuer. Signed release payloads
+that configure the worker test ACME authority are refused. Use
 [`tools/vps-sim/dns-acme`](../tools/vps-sim/dns-acme/README.md) for the test DNS
 and Pebble fixture.
 
@@ -302,8 +310,12 @@ The plan records these values with the simulator authority, so they are part of
 the approval. If any value, the emulator endpoint or the credential changes, a
 re-run plan needs a new approval. Resume refuses an installation whose recorded
 `testAcme` or `testHetzner` differs from the approved values. Default CLI builds
-reject all four options before reading inputs. Guided seed does not accept
-them.
+reject all four options before reading inputs. In simulator-enabled builds,
+guided local-source seed offers an explicit opt-in. It copies the CA into the
+guided state, records its SHA256 and checks it again on every run. It passes the
+created target's address as `--vps-simulator-ipv4` only after inventory reports
+that target. `selfrun help seed` lists these options only in simulator-enabled
+builds.
 
 ## Protected configuration and user-owned key
 

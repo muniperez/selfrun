@@ -62,7 +62,11 @@ internal static class SeedSimulator
 
     internal static void RequireAvailable(SeedSimulatorRequest request, bool localSource)
     {
-        if (!request.Any) return;
+        if (request.Any) RequireAvailable(localSource);
+    }
+
+    internal static void RequireAvailable(bool localSource)
+    {
         SeedGuard.Require(Enabled, DisabledMessage);
         SeedGuard.Require(localSource, LocalSourceMessage);
     }
