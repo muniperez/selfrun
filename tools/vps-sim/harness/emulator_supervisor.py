@@ -351,12 +351,21 @@ def _lima_config(context, lima_run) -> Dict:
     import lima_driver
     from .runs import RunRecorder
     owner = getattr(lima_run, "owner", None) or {}
-    if (not isinstance(lima_run, lima_driver.LimaRun) or lima_run.delegated
-            or str(lima_run.home) != context.lima_home or str(lima_run.root) != context.checkout
-            or not isinstance(lima_run.record, RunRecorder) or lima_run.record.run_id != context.run_id
-            or owner.get("manager") != "harness" or owner.get("harness_run_id") != context.run_id
-            or lima_run.network != context.network):
-        raise SupervisorError("the Lima driver is not this run's harness-owned, undelegated Lima run")
+    if not isinstance(lima_run, lima_driver.LimaRun):
+        failed = ["type"]
+    else:
+        checks = {
+            "delegated": not lima_run.delegated,
+            "home": str(lima_run.home) == context.lima_home,
+            "checkout": str(lima_run.root) == context.checkout,
+            "recorder": isinstance(lima_run.record, RunRecorder) and lima_run.record.run_id == context.run_id,
+            "owner": owner.get("manager") == "harness" and owner.get("harness_run_id") == context.run_id,
+            "network": lima_run.network == context.network,
+        }
+        failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise SupervisorError("the Lima driver is not this run's harness-owned, undelegated Lima run "
+                              "(failed: {})".format(", ".join(failed)))
     return {"schema": service.SCHEMA, "checkout": context.checkout, "run_id": context.run_id,
             "run_dir": os.path.abspath(context.run_dir), "lima_home": context.lima_home,
             "network": context.network, "path": lima_run.path, "limactl": lima_run.limactl,

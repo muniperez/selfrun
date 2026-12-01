@@ -71,7 +71,11 @@ def _load(seam: Seam, tools_dir: Optional[str]):
     path = os.path.join(tools_dir or TOOLS_DIR, seam.relative_path)
     if not os.path.isfile(path):
         raise ComponentUnavailable(seam.what, [seam.issue])
-    name = "vps_sim_seam_" + seam.relative_path.replace(os.sep, "_").replace("-", "_").replace(".py", "")
+    if (tools_dir is None or os.path.abspath(tools_dir) == TOOLS_DIR) and os.sep not in seam.relative_path:
+        # Same module object as a plain `import lima_driver`, so isinstance checks across seams agree.
+        name = seam.relative_path[:-len(".py")]
+    else:
+        name = "vps_sim_seam_" + seam.relative_path.replace(os.sep, "_").replace("-", "_").replace(".py", "")
     module = sys.modules.get(name)
     if module is None:
         spec = importlib.util.spec_from_file_location(name, path)

@@ -339,5 +339,13 @@ class SupervisedEmulatorTests(unittest.TestCase):
         self.assertEqual(supervisor.inspect(context)["status"], "stopped")
 
 
+class SeamModuleIdentityTests(unittest.TestCase):
+    def test_lima_seam_shares_canonical_module(self):
+        import lima_driver
+        entry = components._load(components.LIMA_DRIVER, None)
+        self.assertIs(sys.modules[entry.__module__], lima_driver)
+        self.assertIs(entry, lima_driver.create_run_driver)
+
+
 if __name__ == "__main__":
     unittest.main()
