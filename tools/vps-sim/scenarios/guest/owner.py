@@ -5,7 +5,8 @@
 setup over HTTPS. It then signs in through the dashboard's password flow and
 approves a CLI login session for an API token. `prepare` registers the emulator as a
 Hetzner provider with an arm64 plan and creates an app with SQLite storage; the CLI
-then deploys it. `status` reports a deployment (default: the environment's latest),
+then deploys it. `identity` resolves the test app's organization and environment;
+`dispatch` redispatches a numbered deployment. `status` reports a deployment (default: the environment's latest),
 its latest events (bounded and redacted) and its domain bindings. HTTPS uses system trust, which `test-ca-trust`
 extends with the run's test root. Secrets stay in `--secret-dir` (0600) and are
 never printed. stdout carries one JSON object of non-secret identifiers.
@@ -210,9 +211,38 @@ def status(args):
                                   for d in domains]}))
 
 
+def identity(args):
+    with open(os.path.join(args.secret_dir, "api-token")) as handle:
+        token = handle.read().strip()
+    client = Client(args.api, args.console)
+    me = client.call("GET", "/api/me", origin=False, token=token)
+    organizations = me.get("organizations") or []
+    if len(organizations) != 1:
+        raise SystemExit("expected exactly one organization")
+    organization = organizations[0]["id"]
+    apps = client.call("GET", "/api/apps?organizationId=" + urllib.parse.quote(organization),
+                       origin=False, token=token)
+    matches = [app for app in apps if app.get("slug") == args.app]
+    if len(matches) != 1 or not matches[0].get("defaultEnvironmentId"):
+        raise SystemExit("expected one app with a default environment")
+    print(json.dumps({"organizationId": organization, "environmentId": matches[0]["defaultEnvironmentId"]}))
+
+
+def dispatch(args):
+    if not args.organization or not args.deployment:
+        raise SystemExit("dispatch requires organization and deployment number")
+    with open(os.path.join(args.secret_dir, "api-token")) as handle:
+        token = handle.read().strip()
+    client = Client(args.api, args.console)
+    path = "/api/deployments/{}/dispatch?organizationId={}".format(
+        urllib.parse.quote(args.deployment, safe=""), urllib.parse.quote(args.organization, safe=""))
+    result = client.call("POST", path, origin=False, token=token)
+    print(json.dumps({"number": result.get("number"), "status": result.get("status")}))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["bootstrap", "prepare", "status"])
+    parser.add_argument("command", choices=["bootstrap", "prepare", "status", "identity", "dispatch"])
     parser.add_argument("--api", required=True)
     parser.add_argument("--console", required=True)
     parser.add_argument("--email", required=True)
@@ -228,7 +258,8 @@ def main(argv=None):
     parser.add_argument("--environment")
     parser.add_argument("--organization")
     args = parser.parse_args(argv)
-    {"bootstrap": bootstrap, "prepare": prepare, "status": status}[args.command](args)
+    {"bootstrap": bootstrap, "prepare": prepare, "status": status,
+     "identity": identity, "dispatch": dispatch}[args.command](args)
 
 
 if __name__ == "__main__":
