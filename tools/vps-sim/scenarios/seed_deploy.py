@@ -569,12 +569,69 @@ def step_owner_bootstrap(state: SeedDeployState) -> Dict[str, Any]:
             "setup_before": summary.get("setup"), "token_file": OWNER_DIR + "/api-token"}
 
 
+def _owner(state: SeedDeployState, command: str, extra: str = "", timeout: float = 300) -> Dict[str, Any]:
+    script = "set -o pipefail; umask 077; python3 -B {w}/guest/owner.py {c} --api {api} --console {console} " \
+             "--email {email} --secret-dir {d} {x} </dev/null".format(
+                 w=WORKDIR, c=command, api="https://api." + DOMAIN, console="https://" + DOMAIN,
+                 email=OWNER_EMAIL, d=OWNER_DIR, x=extra)
+    result = state.runner.sh(script, timeout=timeout)
+    lines = result.output.strip().splitlines()
+    try:
+        if result.returncode == 0 and lines:
+            return json.loads(lines[-1])
+    except ValueError:
+        pass
+    raise StepFailed("owner.py {} failed (exit {}): {}".format(command, result.returncode, lines[-1:] or ""))
+
+
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
+    """Provider, arm64 plan, app and BusyBox image through the API; the worker creates the app server
+    through the emulator. The app hostnames are published in the test zone once the API reports their
+    target IP, then the page is fetched over HTTPS trusting the test root."""
     state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
-    # The worker provisions the app server through the emulator: a third VM beside `r` and
-    # the control plane. Provider registration (`selfrun seed register-provider`), an ARM64
-    # image publication (#489) and HTTPS checks through the app proxy follow once that is allowed.
-    raise StepFailed("not yet implemented: app deploy needs a third VM (app server) beyond the 2-VM run budget")
+    marker = "vps-sim app " + state.seed_id[:12]
+    started = time.monotonic()
+    deployed = _owner(state, "deploy", "--credential-file {w}/seed/credential --region {r} --sku {s} "
+                      "--marker {m}".format(w=WORKDIR, r=REGION, s=SIZE, m=shlex.quote(marker)), timeout=900)
+    evidence: Dict[str, Any] = {k: deployed.get(k) for k in (
+        "applicationId", "environmentId", "planId", "manifestDigest", "imageBytes", "deploymentNumber")}
+    evidence["publish_seconds"] = round(time.monotonic() - started, 1)
+    status_args = "--deployment {} --environment {} --organization {}".format(
+        shlex.quote(str(deployed["deploymentNumber"])), shlex.quote(deployed["environmentId"]),
+        shlex.quote(deployed["organizationId"]))
+    published: Dict[str, str] = {}
+    deadline = time.monotonic() + 1800
+    report: Dict[str, Any] = {}
+    while True:
+        report = _owner(state, "status", status_args, timeout=120)
+        wanted = {d["hostname"]: d["targetIp"] for d in report.get("domains") or [] if d.get("hostname") and d.get("targetIp")}
+        if wanted and wanted != published:
+            records = {DOMAIN: state.target["ipv4"], "api." + DOMAIN: state.target["ipv4"]}
+            records.update(wanted)
+            state.dns.set_records(records)
+            published = wanted
+            evidence["dns_published_after_seconds"] = round(time.monotonic() - started, 1)
+        if report.get("status") in ("succeeded", "failed", "canceled", "cancelled"):
+            break
+        if time.monotonic() >= deadline:
+            raise StepFailed("deployment {} still {} after 30 minutes".format(deployed["deploymentNumber"], report.get("status")))
+        time.sleep(10)
+    evidence.update(deploy_seconds=round(time.monotonic() - started, 1), status=report.get("status"),
+                    website_url=report.get("websiteUrl"), domains=report.get("domains"))
+    if report.get("status") != "succeeded":
+        raise StepFailed("deployment {} {}: {} {}".format(deployed["deploymentNumber"], report.get("status"),
+                                                          report.get("failureCode"), report.get("failureMessage")))
+    app_servers = [s for s in _emulator_servers(state) if str(s["id"]) != state.target["serverId"]]
+    evidence["app_servers"] = [{"id": s["id"], "status": s.get("status"),
+                                "ipv4": ((s.get("public_net") or {}).get("ipv4") or {}).get("ip")} for s in app_servers]
+    url = report.get("websiteUrl") or ""
+    if not url.startswith("https://"):
+        raise StepFailed("deployment reported no HTTPS website URL")
+    body = state.runner.sh("curl -fsS --max-time 20 {}".format(shlex.quote(url)), timeout=60)
+    if body.returncode != 0 or body.output.strip() != marker:
+        raise StepFailed("app page over test-CA HTTPS did not match (exit {})".format(body.returncode))
+    evidence["https_check"] = "ok"
+    return evidence
 
 
 STEPS = [

@@ -268,10 +268,58 @@ class SeedDeployTests(unittest.TestCase):
         with self.assertRaises(Blocked) as caught:
             seed_deploy.step_deploy_app(make_state(self.root))
         self.assertEqual(caught.exception.issues, ("#471", "#485"))
-        scripts = Path(self.root, "scripts/self-hosting")
-        scripts.mkdir(parents=True)
-        (scripts / "local_source.py").write_text('add_argument("--test-hetzner-api")\n')
-        self.assertEqual([c.issue for c in capabilities.missing(self.root, ["control-plane-routing"])], [])
+
+    def test_deploy_app_publishes_app_dns_and_checks_https(self):
+        state = make_state(self.root)
+        state.capabilities = mock.Mock()
+        state.target = {"ipv4": "192.168.170.9", "serverId": "1"}
+        state.dns = mock.Mock()
+        marker = "vps-sim app " + state.seed_id[:12]
+        deployed = {"organizationId": "org_1", "environmentId": "app_1", "deploymentNumber": "1", "applicationId": "a"}
+        pending = {"status": "deploying", "domains": [{"hostname": "hello.apps.x", "targetIp": None}]}
+        routed = {"status": "deploying", "domains": [{"hostname": "hello.apps.x", "targetIp": "192.168.170.10"}]}
+        done = dict(routed, status="succeeded", websiteUrl="https://hello.apps.x")
+        state.runner = FakeRunner({"owner.py deploy": CommandResult(0, json.dumps(deployed)),
+                                   "curl": CommandResult(0, marker)})
+        replies = iter([pending, routed, done])
+        original = state.runner.sh
+
+        def sh(script, **kwargs):
+            if "owner.py status" in script:
+                return CommandResult(0, json.dumps(next(replies)))
+            return original(script, **kwargs)
+        state.runner.sh = sh
+        app = {"id": 2, "status": "running", "public_net": {"ipv4": {"ip": "192.168.170.10"}}}
+        with mock.patch.object(seed_deploy.time, "sleep"), \
+                mock.patch.object(seed_deploy, "_emulator_servers", return_value=[{"id": 1}, app]):
+            evidence = seed_deploy.step_deploy_app(state)
+        state.dns.set_records.assert_called_once_with({seed_deploy.DOMAIN: "192.168.170.9",
+                                                       "api." + seed_deploy.DOMAIN: "192.168.170.9",
+                                                       "hello.apps.x": "192.168.170.10"})
+        self.assertEqual((evidence["https_check"], evidence["app_servers"][0]["ipv4"]), ("ok", "192.168.170.10"))
+        state.runner.responses["curl"] = CommandResult(0, "other")
+        replies = iter([done])
+        with mock.patch.object(seed_deploy, "_emulator_servers", return_value=[app]):
+            with self.assertRaisesRegex(StepFailed, "did not match"):
+                seed_deploy.step_deploy_app(state)
+        replies = iter([dict(done, status="failed", failureCode="health")])
+        with self.assertRaisesRegex(StepFailed, "failed: health"):
+            seed_deploy.step_deploy_app(state)
+
+    def test_owner_image_adds_site_layer_and_httpd_command(self):
+        from scenarios.guest import owner
+        base_layer = owner.gzip.compress(b"base")
+        config = {"rootfs": {"type": "layers", "diff_ids": ["sha256:" + "0" * 64]}, "config": {"Cmd": ["sh"]}}
+        with mock.patch.object(owner, "base_image", return_value=(config, [base_layer])):
+            manifest, blobs = owner.build_image("linux/arm64", "hello")
+        manifest = json.loads(manifest)
+        built = json.loads(blobs[0])
+        self.assertEqual(built["config"]["Cmd"], ["httpd", "-f", "-p", "8080", "-h", "/www"])
+        self.assertEqual(len(built["rootfs"]["diff_ids"]), 2)
+        for descriptor, data in zip([manifest["config"]] + manifest["layers"], blobs):
+            self.assertEqual(descriptor["digest"], "sha256:" + hashlib.sha256(data).hexdigest())
+        with owner.tarfile.open(fileobj=io.BytesIO(owner.gzip.decompress(blobs[-1]))) as tar:
+            self.assertEqual(tar.extractfile("www/index.html").read(), b"hello\n")
 
     def test_dirty_source_and_non_arm_cli_fail(self):
         host = FakeHost({("git", "-C", self.root, "rev-parse"): Result(0, "a" * 40 + "\n"),
