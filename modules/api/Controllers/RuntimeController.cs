@@ -743,32 +743,8 @@ public sealed class RuntimeController : ControllerBase
     static async Task PruneRuntimeLogsAsync(SelfrunDbContext db, string appId, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var cutoff = now.Subtract(RuntimeIngestionLimits.LogRetention);
-        if (db.Database.IsSqlite())
-        {
-            var expired = await db.RuntimeLogRecords
-                .Where(x => x.AppId == appId)
-                .ToListAsync(cancellationToken);
-            db.RuntimeLogRecords.RemoveRange(expired.Where(x => x.ObservedAt < cutoff));
-        }
-        else
-        {
-            await db.RuntimeLogRecords
-                .Where(x => x.AppId == appId && x.ObservedAt < cutoff)
-                .ExecuteDeleteAsync(cancellationToken);
-        }
-
-        var retainedRows = await db.RuntimeLogRecords
-            .Where(x => x.AppId == appId)
-            .ToDateTimeOffsetOrderedListAsync(db, x => x.ObservedAt, x => x.ObservedAt, descending: true, take: null, cancellationToken);
-        var excessIds = retainedRows
-            .Skip(RuntimeIngestionLimits.PerAppRetentionRows)
-            .Select(x => x.Id)
-            .ToList();
-
-        if (excessIds.Count > 0)
-        {
-            await db.RuntimeLogRecords.Where(x => excessIds.Contains(x.Id)).ExecuteDeleteAsync(cancellationToken);
-        }
+        await RuntimeLogRetention.DeleteExpiredAsync(db, cutoff, appId, cancellationToken);
+        await RuntimeLogRetention.DeleteOverflowAsync(db, appId, cancellationToken);
     }
 
     static RuntimeLogResponse ToRuntimeLogResponse(RuntimeLogRecord record) =>
