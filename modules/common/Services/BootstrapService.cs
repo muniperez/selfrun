@@ -10,7 +10,8 @@ using Selfrun.Common.Models;
 namespace Selfrun.Common.Services;
 
 public sealed class BootstrapService(
-    SelfrunDbContext db, IBootstrapIdentityStore identities, IIdGenerator ids, TimeProvider clock)
+    SelfrunDbContext db, IBootstrapIdentityStore identities, IIdGenerator ids, TimeProvider clock,
+    BrowserSessionValidationCache? validationCache = null)
 {
     public static readonly TimeSpan TokenLifetime = TimeSpan.FromMinutes(30);
 
@@ -258,6 +259,7 @@ public sealed class BootstrapService(
         await db.GrafanaLaunchCodes.Where(x => x.SelfrunUserId == userId && x.ConsumedAt == null)
             .ExecuteUpdateAsync(x => x.SetProperty(s => s.ConsumedAt, now), ct);
         await transaction.CommitAsync(ct);
+        validationCache?.EvictUser(userId);
     }
 
     private async Task<BootstrapRecord?> LoadAsync(string installationId, string? operationId, CancellationToken ct)

@@ -49,7 +49,8 @@ public sealed class ControlPlanePrincipalResolver(
     IApiKeyTokenService apiKeyTokenService,
     TimeProvider timeProvider,
     BrowserSessionService browserSessions,
-    IKratosSessionValidator kratosSessions)
+    IKratosSessionValidator kratosSessions,
+    BrowserSessionValidationCache browserSessionCache)
 {
     public async Task<ControlPlanePrincipal?> ResolveAsync(string bearerToken, CancellationToken cancellationToken)
     {
@@ -83,10 +84,7 @@ public sealed class ControlPlanePrincipalResolver(
             return null;
         }
 
-        if (await kratosSessions.GetActiveSessionAsync(
-                session.KratosSessionId,
-                session.KratosIdentityId,
-                cancellationToken) is null)
+        if (!await IsKratosSessionActiveAsync(session, cancellationToken))
         {
             await browserSessions.RevokeAsync(cookie, cancellationToken);
             return null;
@@ -99,6 +97,29 @@ public sealed class ControlPlanePrincipalResolver(
             null,
             new HashSet<string>(StringComparer.Ordinal),
             session.Id);
+    }
+
+    private async Task<bool> IsKratosSessionActiveAsync(BrowserSession session, CancellationToken cancellationToken)
+    {
+        if (browserSessionCache.TryGet(session, out var revision))
+            return true;
+
+        var checkedAt = timeProvider.GetTimestamp();
+        try
+        {
+            var upstream = await kratosSessions.GetActiveSessionAsync(
+                session.KratosSessionId, session.KratosIdentityId, cancellationToken);
+            if (upstream is null)
+                return false;
+
+            browserSessionCache.Store(session, revision, checkedAt, upstream.ExpiresAt);
+            return true;
+        }
+        catch (KratosUnavailableException) when (browserSessionCache.TryGet(session, out _))
+        {
+            // A concurrent request may have validated the session while this request was waiting on Kratos.
+            return true;
+        }
     }
 
     private async Task<ControlPlanePrincipal?> ResolveApiKeyAsync(string token, CancellationToken cancellationToken)

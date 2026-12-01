@@ -46,10 +46,12 @@ public sealed class BrowserSessionService(
     SelfrunDbContext db,
     IIdGenerator ids,
     TimeProvider timeProvider,
-    IOptions<PortalSessionOptions>? options = null)
+    IOptions<PortalSessionOptions>? options = null,
+    BrowserSessionValidationCache? validationCache = null)
 {
     // Bounds compare-and-swap retries; each retry means another writer committed to the same row in between.
     private const int WriteAttempts = 4;
+    private static readonly TimeSpan LastSeenWriteInterval = TimeSpan.FromSeconds(60);
     private readonly PortalSessionOptions _policy = options?.Value ?? new PortalSessionOptions();
 
     public PortalSessionOptions Policy => _policy;
@@ -112,20 +114,11 @@ public sealed class BrowserSessionService(
         }
 
         var tokenHash = HashSecret(cookie);
-        var session = await db.BrowserSessions
-            .Include(x => x.User)
-            .SingleOrDefaultAsync(x => x.TokenHash == tokenHash, cancellationToken);
-        for (var attempt = 0; session is not null && attempt < WriteAttempts; attempt++)
+        for (var attempt = 0; attempt < WriteAttempts; attempt++)
         {
-            if (attempt > 0)
-            {
-                await db.Entry(session).ReloadAsync(cancellationToken);
-                if (db.Entry(session).State == EntityState.Detached)
-                {
-                    break;
-                }
-            }
-            if (session.TokenHash != tokenHash || session.RevokedAt is not null)
+            var session = await db.BrowserSessions.AsNoTracking().Include(x => x.User)
+                .SingleOrDefaultAsync(x => x.TokenHash == tokenHash, cancellationToken);
+            if (session is null || session.RevokedAt is not null)
             {
                 break;
             }
@@ -135,8 +128,17 @@ public sealed class BrowserSessionService(
             var expired = deadlines.ExpiresAt <= now || deadlines.IdleExpiresAt <= now;
             if (!expired && session.User.KratosIdentityId == session.KratosIdentityId)
             {
-                session.LastSeenAt = now;
-                await db.SaveChangesAsync(cancellationToken);
+                var previous = session.LastSeenAt;
+                // Equality translates on both providers and lets only one writer advance this observation.
+                if (now - previous >= LastSeenWriteInterval)
+                {
+                    if (await db.BrowserSessions.Where(x => x.Id == session.Id && x.TokenHash == tokenHash &&
+                            x.RevokedAt == null && x.LastSeenAt == previous)
+                        .ExecuteUpdateAsync(update => update.SetProperty(x => x.LastSeenAt, now), cancellationToken) != 1)
+                        continue;
+
+                    session.LastSeenAt = now;
+                }
                 return new BrowserSessionValidation(session);
             }
 
@@ -144,7 +146,7 @@ public sealed class BrowserSessionService(
             if (await WhereUnchanged(session).ExecuteUpdateAsync(
                     update => update.SetProperty(x => x.RevokedAt, now), cancellationToken) == 1)
             {
-                await db.Entry(session).ReloadAsync(cancellationToken);
+                validationCache?.Evict(tokenHash);
                 return new BrowserSessionValidation(null, expired ? session.KratosSessionId : null);
             }
         }
@@ -212,6 +214,7 @@ public sealed class BrowserSessionService(
                     if (await WhereUnchanged(current!).ExecuteUpdateAsync(
                             update => update.SetProperty(x => x.RevokedAt, now), cancellationToken) == 1)
                     {
+                        validationCache?.Evict(tokenHash);
                         return new BrowserSessionWrite(BrowserSessionWriteOutcome.Expired, null);
                     }
                     continue;
@@ -230,12 +233,10 @@ public sealed class BrowserSessionService(
 
                 if (await WhereUnchanged(current!).ExecuteUpdateAsync(update => update
                         .SetProperty(x => x.IdleExpiresAt, renewed)
-                        .SetProperty(x => x.RenewedAt, now)
-                        .SetProperty(x => x.LastSeenAt, now), cancellationToken) == 1)
+                        .SetProperty(x => x.RenewedAt, now), cancellationToken) == 1)
                 {
                     current!.IdleExpiresAt = renewed;
                     current.RenewedAt = now;
-                    current.LastSeenAt = now;
                     return new BrowserSessionWrite(BrowserSessionWriteOutcome.Applied, current);
                 }
             }
@@ -306,6 +307,8 @@ public sealed class BrowserSessionService(
                 });
                 if (applied)
                 {
+                    if (revokedAt is not null)
+                        validationCache?.Evict(tokenHash);
                     return revokedAt is null
                         ? new BrowserSessionWrite(BrowserSessionWriteOutcome.Applied, next)
                         : new BrowserSessionWrite(BrowserSessionWriteOutcome.Expired, null);
@@ -404,6 +407,7 @@ public sealed class BrowserSessionService(
                             update => update.SetProperty(x => x.RevokedAt, now), cancellationToken) != 1)
                         return new BrowserSessionRotation(BrowserSessionWriteOutcome.Conflict, null);
                     await transaction.CommitAsync(cancellationToken);
+                    validationCache?.Evict(expected.TokenHash);
                     return new BrowserSessionRotation(BrowserSessionWriteOutcome.Expired, null);
                 }
 
@@ -449,6 +453,7 @@ public sealed class BrowserSessionService(
                 }
 
                 await transaction.CommitAsync(cancellationToken);
+                validationCache?.Evict(expected.TokenHash);
                 return new BrowserSessionRotation(BrowserSessionWriteOutcome.Applied, created);
             });
         }
@@ -485,12 +490,14 @@ public sealed class BrowserSessionService(
         var now = timeProvider.GetUtcNow();
         var cookie = CreateSecret();
         var csrfToken = CreateCsrfToken(cookie, existing.Id);
+        var oldTokenHash = existing.TokenHash;
         existing.TokenHash = HashSecret(cookie);
         existing.CsrfTokenHash = HashSecret(csrfToken);
         StartLifetime(existing, remembered, now);
         existing.RevokedAt = null;
         db.Entry(existing).Property(x => x.RevokedAt).IsModified = true;
         await db.SaveChangesAsync(cancellationToken);
+        validationCache?.Evict(oldTokenHash);
         return new CreatedBrowserSession(cookie, csrfToken, existing);
     }
 
@@ -512,13 +519,14 @@ public sealed class BrowserSessionService(
             return;
         }
 
-        var session = await db.BrowserSessions
-            .SingleOrDefaultAsync(x => x.TokenHash == HashSecret(cookie), cancellationToken);
+        var tokenHash = HashSecret(cookie);
+        var session = await db.BrowserSessions.SingleOrDefaultAsync(x => x.TokenHash == tokenHash, cancellationToken);
         if (session is not null && session.RevokedAt is null)
         {
             session.RevokedAt = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(cancellationToken);
         }
+        validationCache?.Evict(tokenHash);
     }
 
     public async Task RevokeByIdAsync(string sessionId, CancellationToken cancellationToken)
@@ -530,6 +538,8 @@ public sealed class BrowserSessionService(
             session.RevokedAt = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(cancellationToken);
         }
+        if (session is not null)
+            validationCache?.Evict(session.TokenHash);
     }
 
     public string? GetCsrfToken(BrowserSession session, string cookie)
@@ -560,6 +570,7 @@ public sealed class BrowserSessionService(
         await db.BrowserSessions
             .Where(x => x.UserId == userId && x.RevokedAt == null)
             .ExecuteUpdateAsync(update => update.SetProperty(x => x.RevokedAt, now), cancellationToken);
+        validationCache?.EvictUser(userId);
     }
 
     public bool ValidateCsrf(BrowserSession session, string? csrfToken)
