@@ -150,6 +150,7 @@ public sealed class CliSleepingEnvironmentTests
     [Theory]
     [InlineData("provider_restore_reconciliation_required")]
     [InlineData("provider_restore_server_unavailable")]
+    [InlineData("provider_restore_processing_failed")]
     public async Task WakeReportsPendingProviderReconciliationWithoutWaitingIndefinitely(string code)
     {
         await using var fixture = await Fixture.CreateAsync();
