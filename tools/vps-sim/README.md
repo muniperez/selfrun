@@ -49,11 +49,14 @@ deleted or failed creates; it fails explicitly after that limit.
 | Operation | Supported behavior |
 | --- | --- |
 | `GET locations`, `server_types`, `datacenters` | Synthetic paged catalog; optional exact `name` filter. `cx23` and `cx22` are x86 in `fsn1`/`nbg1`; `cax11` is ARM in `fsn1`. The latter uses seed's datacenter availability fallback. |
-| `GET images?type=system&architecture=x86` or `arm` | One available synthetic Ubuntu 24.04 image per architecture. `type=system` is mandatory so a snapshot inventory is never falsely reported empty. |
+| `GET images` with optional `type=system` or `snapshot`, `architecture`, `name`, `label_selector` | One available synthetic Ubuntu 24.04 system image per architecture, plus this process's snapshots. `GET images/{id}` reads either kind. `DELETE images/{id}` deletes a snapshot (403 for system images, 409 while a snapshot is still `creating`). |
 | `GET pricing` | Synthetic EUR server and auto-assigned IPv4 prices with the fields consumed by seed. |
 | `GET/POST ssh_keys`, `GET/DELETE ssh_keys/{id}` | Numeric IDs, public key and labels; duplicate names or key material conflict. OpenSSH Ed25519, RSA, and NIST P-256/P-384/P-521 key encodings are checked structurally, not cryptographically. |
-| `GET/POST servers`, `GET/DELETE servers/{id}` | Name and labels are preserved; registered numeric key IDs, Ubuntu image ID or `ubuntu-24.04`, requested size, location, and optional `user_data` go to the driver. Name conflicts are refused. `POST servers` answers at once with status `initializing` and a `running` `create_server` action; the driver create continues in the background. `DELETE` during that create returns 423 `locked`. |
-| `GET primary_ips/{id}` | The server's synthetic IPv4, location, server assignee, and `auto_delete: true`; successful server deletion removes it. |
+| `GET/POST servers`, `GET/DELETE servers/{id}` | Name and labels are preserved; registered numeric key IDs, Ubuntu image ID or `ubuntu-24.04` or an available snapshot ID (number or string), requested size, location, optional `public_net.ipv4` (an unassigned Primary IP in the same location), and optional `user_data` go to the driver. Name conflicts are refused. `POST servers` answers at once with status `initializing` and a `running` `create_server` action; the driver create continues in the background. `DELETE` during that create returns 423 `locked`. |
+| `GET/PUT/DELETE primary_ips/{id}` | IPv4, location, `assignee_type` (`server` or `unassigned`), `assignee_id` and `auto_delete` (default `true`). `PUT` changes only `auto_delete`. Deleting a server deletes an auto-delete address and otherwise leaves it `unassigned`; `DELETE` of an assigned address is 501. The address is stable across power cycles. |
+| `POST primary_ips/{id}/actions/assign` | Succeeds when the address is already assigned to that server (the wake path creates the server on the address). Moving an address onto another existing VM is 501. |
+| `POST servers/{id}/actions/{shutdown,poweroff,poweron,reboot}` | Power actions through the driver's optional `power`; an already-reached state succeeds without a driver call. 423 `locked` while the create action runs. |
+| `POST servers/{id}/actions/create_image` | `{type: "snapshot", description, labels}` returns `image` (status `creating` until the action succeeds) and `action`. The driver's `snapshot_create` copies the disk; the Lima driver requires the server to be off. |
 | `GET actions/{id}`, `GET servers/actions/{id}` | Poll actions. A create action moves from `running` (progress 0) to `success` (100) after the driver create and inspection succeed, or to `error` with code `action_failed`. Delete actions are synchronous. Success does not assert that the guest has finished booting. |
 
 List responses use `meta.pagination` with `page`, `per_page`, `previous_page`,
@@ -70,12 +73,41 @@ transfer without chunk extensions or trailers.
 
 The simulated create default is IPv4-only, including when `public_net` is
 omitted by the worker; this differs from a real provider's networking defaults.
-Explicit IPv6, disabling IPv4, retaining/assigning a primary IP, creating a
-stopped VM, volumes, networks, snapshots, power actions, other image operations,
-and HTTP fault injection are **unsupported** (501),
+Explicit IPv6, disabling IPv4, creating standalone Primary IPs, unassigning or
+moving a Primary IP, creating a stopped VM, volumes, networks (including
+`attach_to_network`), backups, rebuild/rescue/resize and other server actions
+are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
 guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) is
-separate; it does not complete the harness. #469 tracks remaining API work.
+separate; it does not complete the harness.
+
+## Test-only fault injection
+
+`/__vps-sim/faults` (outside `/v1/`, same bearer token) injects deterministic
+faults. `POST` appends rules, `GET` lists remaining rules and the `fired` log,
+and `DELETE` clears both. Rules match in insertion order by exact method and a
+`/v1/...` path where `*` matches one segment; each fires `times` times
+(default 1, at most 1000) and is then removed.
+
+```json
+{"faults": [
+  {"method": "GET", "path": "/v1/servers/*", "kind": "http", "status": 429, "times": 2},
+  {"method": "GET", "path": "/v1/servers", "kind": "delay", "seconds": 2},
+  {"method": "DELETE", "path": "/v1/servers/*", "kind": "outcome_unknown", "close": false},
+  {"method": "POST", "path": "/v1/servers/*/actions/create_image", "kind": "action_running", "polls": 3},
+  {"method": "POST", "path": "/v1/servers/*/actions/poweron", "kind": "action_error", "code": "server_error"}
+]}
+```
+
+| Kind | Effect |
+| --- | --- |
+| `http` | Returns 429, 500, 502, 503 or 504 without mutation. 429 includes `RateLimit-Limit`, `RateLimit-Remaining: 0` and `RateLimit-Reset`. |
+| `delay` | Sleeps up to 30 seconds, then handles the request normally. |
+| `outcome_unknown` | Performs the request, then returns 504 `timeout` or, with `close: true`, drops the connection. |
+| `action_running` | Server actions only. The action stays `running` for `polls` reads of `GET actions/{id}`, then applies. |
+| `action_error` | Server actions only. The action ends in `error` with `code` and nothing is applied. |
+
+The asynchronous create action is driven by the VM driver, not by these rules.
 
 ## VM driver boundary
 
@@ -87,6 +119,16 @@ create(request: VmCreateRequest) -> VmInfo
 inspect(server_id: int) -> Optional[VmInfo]
 delete(server_id: int) -> None
 ```
+
+Drivers may also implement the optional `VmLifecycleDriver` methods
+`power(server_id, op) -> VmInfo` (`shutdown`, `poweroff`, `poweron`, `reboot`),
+`snapshot_create(server_id, snapshot_id) -> SnapshotInfo`,
+`snapshot_delete(snapshot_id)` and `release_ipv4(ipv4)`. A missing method makes
+the corresponding API call return 501. `VmCreateRequest` carries optional
+`snapshot_id` (restore that disk) and `ipv4` (reuse a retained address the
+driver handed out before). Driver codes `unsupported`, `requires_off`,
+`address_unavailable` and `snapshot_unavailable` map to 501; other definite
+failures map to 422 `action_failed` or a failed action.
 
 An embedding harness can pass a dedicated driver instance to
 `LoopbackServer("127.0.0.1", port, driver)` in `hetzner.py` and run its

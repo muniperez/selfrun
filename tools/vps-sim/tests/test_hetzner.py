@@ -136,7 +136,7 @@ class BindingTests(unittest.TestCase):
                 process.communicate(timeout=5)
 
 
-class HetznerHttpTests(unittest.TestCase):
+class HttpTestCase(unittest.TestCase):
     def setUp(self):
         self.driver = FakeVmDriver()
         self.server = LoopbackServer("127.0.0.1", 0, self.driver)
@@ -216,6 +216,8 @@ class HetznerHttpTests(unittest.TestCase):
         self.assertEqual(200, status)
         return body["server"]["id"], action["action"]
 
+
+class HetznerHttpTests(HttpTestCase):
     def test_authentication_is_required_for_every_operation(self):
         for case, token in enumerate((None, "real-looking-provider-token", "", TOKEN + "-wrong")):
             with self.subTest(case=case):
@@ -320,7 +322,7 @@ class HetznerHttpTests(unittest.TestCase):
         data = "#cloud-config\nsynthetic:\n  utf8: 雪\n  nul: \u0000"
         created = self.server_create("mc-seed-op-1", ssh_keys=[key["id"]],
                                      labels={"selfrun-seed": "op-1"}, user_data=data)
-        self.assertEqual((1, "initializing", {"id": 1, "ip": "198.18.0.1"}),
+        self.assertEqual((1, "initializing", {"id": 1, "ip": "198.18.0.1", "blocked": False}),
                          (created["server"]["id"], created["server"]["status"], created["server"]["public_net"]["ipv4"]))
         self.assertEqual(("create_server", "running", 0), (created["action"]["command"],
                          created["action"]["status"], created["action"]["progress"]))
@@ -330,7 +332,7 @@ class HetznerHttpTests(unittest.TestCase):
         self.assertEqual("fsn1", server["location"]["name"])
         self.assertEqual("cx23", server["server_type"]["name"])
         self.assertEqual(1001, server["image"]["id"])
-        self.assertEqual({"id": 1, "ip": "198.18.0.1"}, server["public_net"]["ipv4"])
+        self.assertEqual({"id": 1, "ip": "198.18.0.1", "blocked": False}, server["public_net"]["ipv4"])
         self.assertFalse(data in json.dumps(created, ensure_ascii=False), "Server response exposed user data.")
         self.assertFalse(public_key(5) in json.dumps(created), "Server response exposed a public key.")
         request = self.driver.inspect_request(server["id"])
@@ -476,10 +478,11 @@ class HetznerHttpTests(unittest.TestCase):
         for payload in (
             create_payload("bad", start_after_create=False),
             create_payload("bad", public_net={"enable_ipv4": True, "enable_ipv6": True}),
-            create_payload("bad", public_net={"enable_ipv4": True, "ipv4": 9}),
             create_payload("bad", volumes=[1]),
         ):
             self.assert_error("POST", "/v1/servers", 501, "unsupported_operation", body=payload)
+        self.assert_error("POST", "/v1/servers", 404, "not_found",
+                          body=create_payload("bad", public_net={"enable_ipv4": True, "ipv4": 9}))
         self.assert_error("POST", "/v1/ssh_keys", 400, "invalid_input",
                           body={"name": "bad", "public_key": "ssh-ed25519 not-base64"})
         self.assert_error("POST", "/v1/ssh_keys", 501, "unsupported_operation",
@@ -496,15 +499,15 @@ class HetznerHttpTests(unittest.TestCase):
 
     def test_omitted_features_never_report_success(self):
         for method, path in (
-            ("GET", "/v1/images"),
-            ("GET", "/v1/images?type=snapshot"),
-            ("GET", "/v1/images/1001"),
+            ("GET", "/v1/images?type=backup"),
             ("GET", "/v1/volumes"),
+            ("POST", "/v1/volumes"),
+            ("GET", "/v1/networks?name=n"),
             ("POST", "/v1/networks"),
-            ("POST", "/v1/servers/1/actions/poweroff"),
-            ("PUT", "/v1/primary_ips/1"),
-            ("POST", "/v1/primary_ips/1/actions/assign"),
-            ("DELETE", "/v1/primary_ips/1"),
+            ("POST", "/v1/servers/1/actions/attach_to_network"),
+            ("POST", "/v1/servers/1/actions/rebuild"),
+            ("POST", "/v1/primary_ips"),
+            ("POST", "/v1/primary_ips/1/actions/unassign"),
             ("GET", "/v1/unknown"),
         ):
             with self.subTest(method=method, path=path):
@@ -726,6 +729,187 @@ class HetznerHttpTests(unittest.TestCase):
         self.assertTrue(closed.is_set())
         self.assertFalse(errors)
         self.assertEqual(201, results[0][0])
+
+
+class HetznerLifecycleAndFaultTests(HttpTestCase):
+    """Sleep/wake API surface (#475) and the test-only fault control surface (#469)."""
+
+    def raw_request(self, method, path, body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            raw = None if body is None else json.dumps(body).encode()
+            headers = {"Authorization": "Bearer " + TOKEN}
+            if raw is not None:
+                headers["Content-Type"] = "application/json"
+            connection.request(method, path, body=raw, headers=headers)
+            response = connection.getresponse()
+            data = response.read()
+            return response, json.loads(data) if data else None
+        finally:
+            connection.close()
+
+    def action(self, path, body=None):
+        status, result = self.request("POST", path, body)
+        self.assertEqual(201, status, result)
+        return result
+
+    def poll(self, action_id):
+        return self.request("GET", "/v1/actions/{}".format(action_id))[1]["action"]
+
+    def faults(self, *rules):
+        status, body = self.request("POST", "/__vps-sim/faults", {"faults": list(rules)})
+        self.assertEqual(201, status, body)
+
+    def test_power_actions_keep_the_primary_address(self):
+        self.server_create("power")
+        for command, status in (("shutdown", "off"), ("poweron", "running"), ("reboot", "running"),
+                                ("poweroff", "off"), ("poweroff", "off"), ("poweron", "running")):
+            with self.subTest(command=command):
+                result = self.action("/v1/servers/1/actions/" + command)
+                self.assertEqual((command, "success", 100), (result["action"]["command"],
+                                 result["action"]["status"], result["action"]["progress"]))
+                server = self.request("GET", "/v1/servers/1")[1]["server"]
+                self.assertEqual((status, "198.18.0.1"), (server["status"], server["public_net"]["ipv4"]["ip"]))
+        self.assert_error("POST", "/v1/servers/1/actions/shutdown", 400, "invalid_input", body={"x": 1})
+        self.assert_error("POST", "/v1/servers/9/actions/poweron", 404, "not_found")
+
+        class NoPower(FakeVmDriver):
+            power = None
+
+        self.server.simulator.driver = NoPower()
+        self.server_create("no-power")
+        self.assert_error("POST", "/v1/servers/2/actions/poweroff", 501, "unsupported_operation")
+
+    def test_sleep_and_wake_retain_the_address_and_restore_from_snapshot(self):
+        self.server_create("sleeper", labels={"selfrun-env": "e1"})
+        ip_id = self.request("GET", "/v1/servers/1")[1]["server"]["public_net"]["ipv4"]["id"]
+        self.action("/v1/servers/1/actions/shutdown")
+        snapshot = self.action("/v1/servers/1/actions/create_image",
+                               {"type": "snapshot", "description": "sleep", "labels": {"selfrun-env": "e1"}})
+        image_id = snapshot["image"]["id"]
+        self.assertEqual(("snapshot", "success"), (snapshot["image"]["type"], snapshot["action"]["status"]))
+        image = self.request("GET", "/v1/images/{}".format(image_id))[1]["image"]
+        self.assertEqual(("available", {"selfrun-env": "e1"}, 10.0, 40, {"id": 1, "name": "sleeper"}),
+                         (image["status"], image["labels"], image["image_size"], image["disk_size"],
+                          image["created_from"]))
+        listed = self.list_all("/v1/images?type=snapshot", "images")
+        self.assertEqual([image_id], [item["id"] for item in listed])
+        self.assertEqual([image_id], [item["id"] for item in self.request(
+            "GET", "/v1/images?type=snapshot&label_selector=selfrun-env%3De1")[1]["images"]])
+        self.assertTrue(all(item["type"] == "system" for item in self.list_all("/v1/images?type=system", "images")))
+        self.assert_error("DELETE", "/v1/images/1001", 403, "forbidden")
+
+        status, primary = self.request("PUT", "/v1/primary_ips/{}".format(ip_id), {"auto_delete": False})
+        self.assertEqual((200, False), (status, primary["primary_ip"]["auto_delete"]))
+        self.assert_error("DELETE", "/v1/primary_ips/{}".format(ip_id), 501, "unsupported_operation")
+        self.assertEqual(200, self.request("DELETE", "/v1/servers/1")[0])
+        primary = self.request("GET", "/v1/primary_ips/{}".format(ip_id))[1]["primary_ip"]
+        self.assertEqual(("198.18.0.1", "unassigned", None), (primary["ip"], primary["assignee_type"],
+                                                               primary["assignee_id"]))
+
+        self.assert_error("POST", "/v1/servers", 404, "not_found", body=create_payload(
+            "bad-ip", public_net={"enable_ipv4": True, "enable_ipv6": False, "ipv4": 99}))
+        self.assert_error("POST", "/v1/servers", 400, "invalid_input", body=create_payload(
+            "wrong-arch", server_type="cax11", image=str(image_id)))
+        woke = self.server_create("sleeper-restored", image=str(image_id), labels={"selfrun-restore-operation": "w1"},
+                                  public_net={"enable_ipv4": True, "enable_ipv6": False, "ipv4": ip_id})
+        self.assertEqual((image_id, "snapshot"), (woke["server"]["image"]["id"], woke["server"]["image"]["type"]))
+        server = self.request("GET", "/v1/servers?label_selector=selfrun-restore-operation%3Dw1")[1]["servers"][0]
+        self.assertEqual(("running", ip_id, "198.18.0.1"), (server["status"], server["public_net"]["ipv4"]["id"],
+                                                             server["public_net"]["ipv4"]["ip"]))
+        request = self.driver.inspect_request(server["id"])
+        self.assertEqual((image_id, "198.18.0.1"), (request.snapshot_id, request.ipv4))
+        self.assert_error("POST", "/v1/servers", 409, "conflict", body=create_payload(
+            "double", public_net={"enable_ipv4": True, "enable_ipv6": False, "ipv4": ip_id}))
+        assign = self.action("/v1/primary_ips/{}/actions/assign".format(ip_id),
+                             {"assignee_id": server["id"], "assignee_type": "server"})
+        self.assertEqual("success", self.poll(assign["action"]["id"])["status"])
+        self.server_create("other")
+        self.assert_error("POST", "/v1/primary_ips/{}/actions/assign".format(ip_id), 501,
+                          "unsupported_operation", body={"assignee_id": 3, "assignee_type": "server"})
+
+        self.assertEqual((204, None), self.request("DELETE", "/v1/images/{}".format(image_id)))
+        self.assert_error("GET", "/v1/images/{}".format(image_id), 404, "not_found")
+        self.assertEqual(200, self.request("DELETE", "/v1/servers/2")[0])
+        self.assertEqual((204, None), self.request("DELETE", "/v1/primary_ips/{}".format(ip_id)))
+        self.assert_error("GET", "/v1/primary_ips/{}".format(ip_id), 404, "not_found")
+
+    def test_fault_control_requires_auth_and_validates_rules(self):
+        self.assert_error("GET", "/__vps-sim/faults", 401, "unauthorized", token=None)
+        for rule in ({"method": "GET", "path": "/v1/servers", "kind": "http", "status": 418},
+                     {"method": "GET", "path": "/v1/servers", "kind": "action_error"},
+                     {"method": "PATCH", "path": "/v1/servers", "kind": "delay", "seconds": 1},
+                     {"method": "GET", "path": "/v1/servers", "kind": "delay", "seconds": 31},
+                     {"method": "GET", "path": "/v1/servers", "kind": "http", "status": 500, "polls": 1}):
+            with self.subTest(rule=rule):
+                self.assert_error("POST", "/__vps-sim/faults", 400, "invalid_input", body={"faults": [rule]})
+        self.assertEqual({"faults": [], "fired": []}, self.request("GET", "/__vps-sim/faults")[1])
+
+    def test_http_faults_are_consumed_in_order(self):
+        self.faults({"method": "GET", "path": "/v1/servers", "kind": "http", "status": 429, "times": 2},
+                    {"method": "GET", "path": "/v1/servers/*", "kind": "http", "status": 503})
+        for _ in range(2):
+            response, body = self.raw_request("GET", "/v1/servers")
+            self.assertEqual((429, "rate_limit_exceeded", "0"), (response.status, body["error"]["code"],
+                             response.getheader("RateLimit-Remaining")))
+            self.assertIsNotNone(response.getheader("RateLimit-Reset"))
+        self.assertEqual(200, self.request("GET", "/v1/servers")[0])
+        self.assert_error("GET", "/v1/servers/5", 503, "unavailable")
+        self.assert_error("GET", "/v1/servers/5", 404, "not_found")
+        fired = self.request("GET", "/__vps-sim/faults")[1]
+        self.assertEqual(([], 3), (fired["faults"], len(fired["fired"])))
+        self.faults({"method": "GET", "path": "/v1/servers", "kind": "delay", "seconds": 0.05})
+        self.assertEqual(200, self.request("GET", "/v1/servers")[0])
+        self.assertEqual((204, None), self.request("DELETE", "/__vps-sim/faults"))
+        self.assertEqual({"faults": [], "fired": []}, self.request("GET", "/__vps-sim/faults")[1])
+
+    def test_outcome_unknown_applies_the_mutation_then_fails(self):
+        self.server_create("ambiguous-delete")
+        self.faults({"method": "DELETE", "path": "/v1/servers/*", "kind": "outcome_unknown"})
+        self.assert_error("DELETE", "/v1/servers/1", 504, "timeout")
+        self.assert_error("GET", "/v1/servers/1", 404, "not_found")
+        self.server_create("dropped")
+        self.faults({"method": "POST", "path": "/v1/servers/*/actions/poweroff", "kind": "outcome_unknown",
+                     "close": True})
+        with self.assertRaises((http.client.HTTPException, ConnectionError)):
+            self.request("POST", "/v1/servers/2/actions/poweroff")
+        self.assertEqual("off", self.request("GET", "/v1/servers/2")[1]["server"]["status"])
+
+    def test_slow_and_failed_actions(self):
+        self.server_create("slow")
+        self.action("/v1/servers/1/actions/poweroff")
+        self.faults({"method": "POST", "path": "/v1/servers/*/actions/create_image", "kind": "action_running",
+                     "polls": 2},
+                    {"method": "POST", "path": "/v1/servers/*/actions/poweron", "kind": "action_error",
+                     "code": "server_error"})
+        created = self.action("/v1/servers/1/actions/create_image", {"type": "snapshot"})
+        image_id = created["image"]["id"]
+        self.assertEqual(("running", "creating"), (created["action"]["status"], created["image"]["status"]))
+        self.assert_error("DELETE", "/v1/images/{}".format(image_id), 409, "conflict")
+        self.assertEqual("running", self.poll(created["action"]["id"])["status"])
+        self.assertEqual("creating", self.request("GET", "/v1/images/{}".format(image_id))[1]["image"]["status"])
+        self.assertEqual("success", self.poll(created["action"]["id"])["status"])
+        self.assertEqual("available", self.request("GET", "/v1/images/{}".format(image_id))[1]["image"]["status"])
+        failed = self.action("/v1/servers/1/actions/poweron")["action"]
+        self.assertEqual(("error", "server_error"), (failed["status"], failed["error"]["code"]))
+        self.assertEqual("off", self.request("GET", "/v1/servers/1")[1]["server"]["status"])
+        self.assertEqual("success", self.action("/v1/servers/1/actions/poweron")["action"]["status"])
+
+    def test_actions_are_locked_while_create_runs(self):
+        release = threading.Event()
+
+        class Slow(FakeVmDriver):
+            def create(self, request):
+                release.wait(5)
+                return super().create(request)
+
+        self.server.simulator.driver = Slow()
+        self.assertEqual(201, self.request("POST", "/v1/servers", create_payload("slow"))[0])
+        self.assert_error("POST", "/v1/servers/1/actions/poweroff", 423, "locked")
+        self.assertEqual("198.18.0.1", self.request("GET", "/v1/primary_ips/1")[1]["primary_ip"]["ip"])
+        release.set()
+        self.settle()
+        self.assertEqual("success", self.action("/v1/servers/1/actions/poweroff")["action"]["status"])
 
 
 if __name__ == "__main__":

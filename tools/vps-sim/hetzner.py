@@ -14,6 +14,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, Optional
@@ -21,7 +22,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 sys.dont_write_bytecode = True
 import catalog
-from driver import DriverError, FakeVmDriver, VmCreateRequest, VmDriver, VmInfo
+from driver import DriverError, FakeVmDriver, SnapshotInfo, VmCreateRequest, VmDriver, VmInfo
 
 TOKEN = "vps-sim-test-only"
 MAX_BODY = 8 * 1024 * 1024
@@ -266,7 +267,6 @@ class ServerRecord:
     # "creating" until the asynchronous driver create settles, then "ready";
     # "unresolved" when the create outcome is unknown and the VM must be reconciled.
     state: str = "ready"
-    planned_ipv4: Optional[str] = None
 
 
 def _start_thread(job):
@@ -275,22 +275,167 @@ def _start_thread(job):
     return thread
 
 
+@dataclass
+class PrimaryIpRecord:
+    id: int
+    ip: str
+    location: dict
+    created: str
+    auto_delete: bool = True
+    assignee_id: Optional[int] = None
+
+    def response(self):
+        return {"id": self.id, "name": "primary_ip-{}".format(self.id), "ip": self.ip or None, "type": "ipv4",
+                "location": dict(self.location), "auto_delete": self.auto_delete,
+                "assignee_type": "server" if self.assignee_id is not None else "unassigned",
+                "assignee_id": self.assignee_id, "blocked": False, "created": self.created,
+                "labels": {}, "protection": {"delete": False}}
+
+
+@dataclass
+class ImageRecord:
+    id: int
+    description: str
+    labels: Dict[str, str]
+    architecture: str
+    disk_size: int
+    source: dict
+    created_from: dict
+    created: str
+    status: str = "creating"
+    image_size: Optional[float] = None
+
+    def response(self):
+        return {"id": self.id, "type": "snapshot", "status": self.status, "name": None,
+                "description": self.description, "image_size": self.image_size,
+                "disk_size": self.disk_size, "created": self.created,
+                "created_from": dict(self.created_from), "bound_to": None,
+                "os_flavor": self.source["os_flavor"], "os_version": self.source["os_version"],
+                "architecture": self.architecture, "rapid_deploy": False,
+                "protection": {"delete": False}, "deprecated": None, "deleted": None,
+                "labels": dict(self.labels)}
+
+
+FAULT_KINDS = ("http", "delay", "outcome_unknown", "action_running", "action_error")
+ACTION_ROUTE = re.compile(r"/v1/servers/[^/]+/actions/[^/]+\Z")
+HTTP_FAULTS = {429: "rate_limit_exceeded", 500: "service_error", 502: "service_error",
+               503: "unavailable", 504: "timeout"}
+POWER_COMMANDS = ("shutdown", "poweroff", "poweron", "reboot")
+ACTION_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+EPOCH = 1767225600  # 2026-01-01T00:00:00Z; timestamps are deterministic per process.
+
+
+def _fault_rule(value):
+    rule = _object(value, {"method", "path", "kind"},
+                   {"method", "path", "kind", "times", "status", "seconds", "polls", "code", "close"})
+    method, path, kind = rule["method"], rule["path"], rule["kind"]
+    if (method not in ("GET", "POST", "PUT", "DELETE") or not isinstance(path, str)
+            or not re.fullmatch(r"/v1(/[A-Za-z0-9_*]+){1,4}", path) or kind not in FAULT_KINDS):
+        raise invalid()
+    times = rule.get("times", 1)
+    if type(times) is not int or not 1 <= times <= 1000:
+        raise invalid()
+    expected = {"http": {"status"}, "delay": {"seconds"}, "outcome_unknown": {"close"},
+                "action_running": {"polls"}, "action_error": {"code"}}[kind]
+    if not (set(rule) - {"method", "path", "kind", "times"}).issubset(expected):
+        raise invalid()
+    result = {"method": method, "path": path, "kind": kind, "times": times}
+    if kind == "http":
+        if type(rule.get("status")) is not int or rule["status"] not in HTTP_FAULTS:
+            raise invalid()
+        result["status"] = rule["status"]
+    elif kind == "delay":
+        seconds = rule.get("seconds")
+        if type(seconds) not in (int, float) or not 0 < seconds <= 30:
+            raise invalid()
+        result["seconds"] = seconds
+    elif kind == "outcome_unknown":
+        if type(rule.get("close", False)) is not bool:
+            raise invalid()
+        result["close"] = rule.get("close", False)
+    elif kind == "action_running":
+        polls = rule.get("polls", 1)
+        if type(polls) is not int or not 1 <= polls <= 100:
+            raise invalid()
+        result["polls"] = polls
+    else:
+        code = rule.get("code", "action_failed")
+        if not isinstance(code, str) or not ACTION_ERROR_CODE.fullmatch(code):
+            raise invalid()
+        result["code"] = code
+    if kind.startswith("action_") and (method != "POST" or not ACTION_ROUTE.match(path)):
+        raise invalid()
+    return result
+
+
+def _path_matches(pattern, path):
+    expected, actual = pattern.split("/"), path.split("/")
+    return len(expected) == len(actual) and all(
+        part == "*" or part == value for part, value in zip(expected, actual))
+
+
 class HetznerSimulator:
     def __init__(self, driver: VmDriver, create_runner=None):
         self.driver = driver
         # Runs the driver create after POST /servers has answered. The default uses a thread like
         # real Hetzner's asynchronous create action; tests pass an inline runner for determinism.
         self.create_runner = create_runner or _start_thread
-        self._pending = []
+        self._create_threads = []
         self._lock = threading.RLock()
         self._keys: Dict[int, KeyRecord] = {}
         self._servers: Dict[int, ServerRecord] = {}
-        self._primary_ips: Dict[int, int] = {}
+        self._primary_ips: Dict[int, PrimaryIpRecord] = {}
+        self._images: Dict[int, ImageRecord] = {}
         self._actions: Dict[int, dict] = {}
+        self._pending: Dict[int, list] = {}
+        self._faults: list = []
+        self._fired: list = []
         self._next_key = 1
         self._next_server = 1
         self._next_ip = 1
+        self._next_image = 100001
         self._next_action = 1
+        self._clock = 0
+
+    def _now(self):
+        self._clock += 1
+        return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(EPOCH + self._clock))
+
+    # Test-only fault control. Rules are matched in insertion order and consumed.
+    def add_faults(self, payload):
+        _object(payload, {"faults"}, {"faults"})
+        if not isinstance(payload["faults"], list) or not 1 <= len(payload["faults"]) <= 100:
+            raise invalid()
+        rules = [_fault_rule(rule) for rule in payload["faults"]]
+        with self._lock:
+            if len(self._faults) + len(rules) > 100:
+                raise invalid()
+            self._faults.extend(rules)
+            return self.list_faults()
+
+    def list_faults(self):
+        with self._lock:
+            return {"faults": [dict(rule) for rule in self._faults],
+                    "fired": [dict(item) for item in self._fired]}
+
+    def clear_faults(self):
+        with self._lock:
+            self._faults.clear()
+            self._fired.clear()
+
+    def take_fault(self, method, path):
+        with self._lock:
+            for rule in self._faults:
+                if rule["method"] == method and _path_matches(rule["path"], path):
+                    if rule["kind"].startswith("action_") and not ACTION_ROUTE.match(path):
+                        continue
+                    rule["times"] -= 1
+                    if rule["times"] == 0:
+                        self._faults.remove(rule)
+                    if len(self._fired) < 1000:
+                        self._fired.append({"method": method, "path": path, "kind": rule["kind"]})
+                    return dict(rule)
+            return None
 
     def _checked_info(self, server_id, info):
         if (not isinstance(info, VmInfo) or type(info.server_id) is not int
@@ -317,11 +462,18 @@ class HetznerSimulator:
             info = self.driver.inspect(record.id)
         except Exception:
             raise driver_failed()
-        return self._checked_info(record.id, info)
+        info = self._checked_info(record.id, info)
+        primary = self._primary_ips.get(record.primary_ip_id)
+        if info.ipv4 is not None and primary is not None:
+            if not primary.ip and primary.assignee_id == record.id:
+                primary.ip = info.ipv4  # Resolves an outcome-unknown create.
+            elif info.ipv4 != primary.ip:
+                raise driver_failed()
+        return info
 
     def _observe(self, record):
         if record.state == "creating":
-            return VmInfo(record.id, "initializing", record.planned_ipv4)
+            return VmInfo(record.id, "initializing", self._primary_ips[record.primary_ip_id].ip or None)
         if record.state == "unresolved":
             try:
                 info = self._inspect(record)
@@ -332,28 +484,80 @@ class HetznerSimulator:
 
     def _server(self, record, info=None):
         info = info if info is not None else self._observe(record)
+        primary = self._primary_ips[record.primary_ip_id]
         return {
             "id": record.id, "name": record.name, "status": info.status,
             "labels": dict(record.labels), "location": dict(record.location),
             "datacenter": {"location": dict(record.location)},
             "server_type": dict(record.server_type), "image": dict(record.image),
-            "public_net": {"ipv4": {"id": record.primary_ip_id, "ip": info.ipv4},
-                           "ipv6": None},
+            "public_net": {"ipv4": {"id": primary.id, "ip": primary.ip or None, "blocked": False},
+                           "ipv6": None, "floating_ips": [], "firewalls": []},
+            "private_net": [], "volumes": [],
         }
 
-    def _primary_ip(self, record):
-        info = self._observe(record)
-        return {"id": record.primary_ip_id, "ip": info.ipv4, "type": "ipv4",
-                "location": dict(record.location), "auto_delete": True,
-                "assignee_type": "server", "assignee_id": record.id}
-
-    def _action(self, command, server_id, status="success"):
-        action = {"id": self._next_action, "command": command, "status": status,
-                  "progress": 100 if status == "success" else 0,
-                  "resources": [{"id": server_id, "type": "server"}], "error": None}
-        self._actions[self._next_action] = action
+    def _action(self, command, resources, *, fault=None, run=None):
+        """Create an action; `run` performs the mutation now or when a slow action completes."""
+        action_id = self._next_action
         self._next_action += 1
-        return action
+        action = {"id": action_id, "command": command, "status": "success", "progress": 100,
+                  "started": self._now(), "finished": None, "resources": resources, "error": None}
+        kind = fault["kind"] if fault else None
+        if kind == "action_error":
+            self._finish(action, error=fault["code"])
+        elif kind == "action_running":
+            action.update(status="running", progress=0)
+            self._pending[action_id] = [fault["polls"], run]
+        else:
+            if run is not None:
+                run()
+            self._finish(action)
+        self._actions[action_id] = action
+        return dict(action)
+
+    def _finish(self, action, error=None):
+        action["finished"] = self._now()
+        action["progress"] = 100
+        if error is None:
+            action["status"] = "success"
+        else:
+            action["status"] = "error"
+            action["error"] = {"code": error, "message": "Simulated action failure."}
+
+    def _advance(self, action_id):
+        pending = self._pending.get(action_id)
+        if pending is None:
+            return
+        pending[0] -= 1
+        if pending[0] > 0:
+            return
+        del self._pending[action_id]
+        action = self._actions[action_id]
+        try:
+            if pending[1] is not None:
+                pending[1]()
+            self._finish(action)
+        except ApiError as error:
+            self._finish(action, error=error.code)
+
+    def _require_capability(self, name):
+        method = getattr(self.driver, name, None)
+        if not callable(method):
+            raise unsupported()
+        return method
+
+    def _call_driver(self, function, *args):
+        try:
+            return function(*args)
+        except DriverError as error:
+            if error.outcome_unknown:
+                raise driver_failed()
+            if error.code in ("unsupported", "requires_off", "address_unavailable", "snapshot_unavailable"):
+                raise unsupported()
+            raise ApiError(422, "action_failed", "The VM driver rejected the operation.")
+        except ApiError:
+            raise
+        except Exception:
+            raise driver_failed()
 
     def list_keys(self, query):
         _only_query(query, {"name", "label_selector", "page", "per_page"})
@@ -408,13 +612,18 @@ class HetznerSimulator:
             raise invalid()
         if not payload.get("start_after_create", True):
             raise unsupported()
+        retained_id = None
         if "public_net" in payload:
-            net = _object(payload["public_net"], set(), {"enable_ipv4", "enable_ipv6"})
+            net = _object(payload["public_net"], set(), {"enable_ipv4", "enable_ipv6", "ipv4"})
             ipv4, ipv6 = net.get("enable_ipv4", True), net.get("enable_ipv6", False)
             if type(ipv4) is not bool or type(ipv6) is not bool:
                 raise invalid()
             if not ipv4 or ipv6:
                 raise unsupported()
+            if net.get("ipv4") is not None:
+                if type(net["ipv4"]) is not int or net["ipv4"] < 1:
+                    raise invalid()
+                retained_id = net["ipv4"]
         if not isinstance(payload["location"], str) or not isinstance(payload["server_type"], str):
             raise invalid()
         location = next((item for item in catalog.LOCATIONS if item["name"] == payload["location"]), None)
@@ -428,76 +637,119 @@ class HetznerSimulator:
         image_ref = payload["image"]
         if type(image_ref) not in (str, int):
             raise invalid()
-        image = next((item for item in catalog.IMAGES
-                      if (str(item["id"]) == str(image_ref) or item["name"] == image_ref)
-                      and item["architecture"] == size["architecture"]), None)
-        if image is None or size["disk"] < image["disk_size"]:
-            raise invalid()
         key_ids = payload.get("ssh_keys", [])
         if (not isinstance(key_ids, list) or len(key_ids) > 100
                 or any(type(key) is not int or key < 1 for key in key_ids)
                 or len(set(key_ids)) != len(key_ids)):
             raise invalid()
         with self._lock:
+            snapshot = next((item for item in self._images.values()
+                             if str(item.id) == str(image_ref)), None)
+            if snapshot is not None:
+                if snapshot.status != "available":
+                    raise ApiError(409, "conflict", "Snapshot is not available.")
+                if snapshot.architecture != size["architecture"] or size["disk"] < snapshot.disk_size:
+                    raise invalid()
+                image, system_name = snapshot.response(), snapshot.source["name"]
+            else:
+                image = next((item for item in catalog.IMAGES
+                              if (str(item["id"]) == str(image_ref) or item["name"] == image_ref)
+                              and item["architecture"] == size["architecture"]), None)
+                if image is None or size["disk"] < image["disk_size"]:
+                    raise invalid()
+                system_name = image["name"]
+            retained = None
+            if retained_id is not None:
+                retained = self._primary_ips.get(retained_id)
+                if retained is None:
+                    raise missing()
+                if retained.assignee_id is not None:
+                    raise ApiError(409, "conflict", "Primary IP is already assigned.")
+                if retained.location["name"] != location["name"]:
+                    raise invalid()
             if any(record.name == name for record in self._servers.values()):
                 raise conflict()
             if any(key_id not in self._keys for key_id in key_ids):
                 raise missing()
-            server_id, ip_id = self._next_server, self._next_ip
+            server_id = self._next_server
             self._next_server += 1
-            self._next_ip += 1
+            if retained is None:
+                ip_id = self._next_ip
+                self._next_ip += 1
+            else:
+                ip_id = retained.id
             record = ServerRecord(server_id, name, location, size, image, labels, ip_id)
-            self._servers[server_id] = record
-            self._primary_ips[ip_id] = server_id
             record.state = "creating"
-            planned = getattr(self.driver, "planned_ipv4", None)
-            if planned is not None:
-                try:
-                    record.planned_ipv4 = self._checked_info(server_id, VmInfo(
-                        server_id, "initializing", planned(server_id))).ipv4
-                except Exception:
-                    record.planned_ipv4 = None
             request = VmCreateRequest(
-                server_id, name, size["name"], location["name"], image["name"],
+                server_id, name, size["name"], location["name"], system_name,
                 size["architecture"], size["cores"], size["memory"] * 1024, size["disk"],
-                tuple(self._keys[key_id].public_key for key_id in key_ids), user_data)
-            action = self._action("create_server", server_id, "running")
-            response = {"server": self._server(record), "action": dict(action)}
+                tuple(self._keys[key_id].public_key for key_id in key_ids), user_data,
+                snapshot_id=snapshot.id if snapshot is not None else None,
+                ipv4=retained.ip if retained is not None else None)
+            self._servers[server_id] = record
+            if retained is not None:
+                retained.assignee_id = server_id
+            else:
+                planned = getattr(self.driver, "planned_ipv4", None)
+                address = ""
+                if callable(planned):
+                    try:
+                        address = self._checked_info(server_id, VmInfo(
+                            server_id, "initializing", planned(server_id))).ipv4 or ""
+                    except Exception:
+                        address = ""
+                # Without a planned address the IP stays null until the driver reports it.
+                self._primary_ips[ip_id] = PrimaryIpRecord(ip_id, address, dict(location), self._now(),
+                                                            assignee_id=server_id)
+            action = self._actions[self._action("create_server", [{"id": server_id, "type": "server"}])["id"]]
+            action.update(status="running", progress=0, finished=None)
+            response = {"server": self._server(record), "action": dict(action),
+                        "next_actions": [], "root_password": None}
             started = self.create_runner(lambda: self._complete_create(record, request, action))
             if isinstance(started, threading.Thread):
-                self._pending = [thread for thread in self._pending if thread.is_alive()] + [started]
+                self._create_threads = [thread for thread in self._create_threads
+                                        if thread.is_alive()] + [started]
             return response
 
     def _complete_create(self, record, request, action):
         """Runs the driver create outside the API lock and settles the create action."""
-        outcome = "unresolved"
+        outcome, code, info = "unresolved", "action_failed", None
         try:
             info = self._checked_info(record.id, self.driver.create(request))
-            current = self._inspect(record)
-            if (info.status != "off" and current.status != "off"
-                    and record.planned_ipv4 in (None, current.ipv4)):
-                outcome = "ready"
         except DriverError as error:
             if not error.outcome_unknown:
                 outcome = "failed"
+                if error.code in ("unsupported", "snapshot_unavailable", "address_unavailable"):
+                    code = "unsupported_operation"
         except Exception:
             pass
         with self._lock:
-            action["progress"] = 100
+            primary = self._primary_ips[record.primary_ip_id]
+            if info is not None and info.status != "off" and info.ipv4 is not None:
+                if not primary.ip:
+                    primary.ip = info.ipv4
+                try:
+                    if info.ipv4 == primary.ip and self._inspect(record).status != "off":
+                        outcome = "ready"
+                except ApiError:
+                    pass
             if outcome == "ready":
                 record.state = "ready"
-                action["status"] = "success"
+                self._finish(action)
                 return
-            action["status"] = "error"
-            action["error"] = {"code": "action_failed", "message": "The VM driver could not create the server."}
+            self._finish(action, error=code)
+            action["error"]["message"] = "The VM driver could not create the server."
             if outcome == "failed":
                 del self._servers[record.id]
-                del self._primary_ips[record.primary_ip_id]
+                if request.ipv4 is not None:
+                    primary.assignee_id = None
+                else:
+                    del self._primary_ips[primary.id]
             else:
                 record.state = "unresolved"
 
     def wait_for_creates(self, timeout=None):
-        for thread in list(self._pending):
+        for thread in list(self._create_threads):
             thread.join(timeout)
 
     def get_server(self, server_id):
@@ -521,37 +773,176 @@ class HetznerSimulator:
             except Exception:
                 raise driver_failed()
             del self._servers[server_id]
-            del self._primary_ips[record.primary_ip_id]
-            return {"action": self._action("delete_server", server_id)}
+            primary = self._primary_ips.get(record.primary_ip_id)
+            if primary is not None:
+                primary.assignee_id = None
+                if primary.auto_delete:
+                    del self._primary_ips[primary.id]
+                    release = getattr(self.driver, "release_ipv4", None)
+                    if callable(release) and primary.ip:
+                        self._call_driver(release, primary.ip)
+            return {"action": self._action("delete_server", [{"id": server_id, "type": "server"}])}
 
-    def get_primary_ip(self, ip_id):
-        with self._lock:
-            server_id = self._primary_ips.get(ip_id)
-            if server_id is None:
-                raise missing()
-            return {"primary_ip": self._primary_ip(self._servers[server_id])}
-
-    def get_action(self, action_id):
-        with self._lock:
-            action = self._actions.get(action_id)
-            if action is None:
-                raise missing()
-            return {"action": action}
-
-
-def _catalog_list(field_name, query):
-    allowed = {"name", "page", "per_page"}
-    if field_name == "images":
-        allowed |= {"type", "architecture"}
-    _only_query(query, allowed)
-    items = list(getattr(catalog, field_name.upper()))
-    if field_name == "images":
-        if query.get("type") != "system":
+    def server_action(self, server_id, command, payload, fault=None):
+        if command not in POWER_COMMANDS + ("create_image",):
             raise unsupported()
+        if command in POWER_COMMANDS and payload not in (None, {}):
+            raise invalid()
+        with self._lock:
+            record = self._servers.get(server_id)
+            if record is None:
+                raise missing()
+            if record.state == "creating":
+                raise locked()
+            resources = [{"id": server_id, "type": "server"}]
+            if command == "create_image":
+                return self._create_image(record, payload or {}, resources, fault)
+            power = self._require_capability("power")
+            expected = "off" if command in ("shutdown", "poweroff") else "running"
+
+            def run():
+                current = self._inspect(record)
+                if command != "reboot" and current.status == expected:
+                    return
+                if current.status == "initializing":
+                    raise ApiError(409, "conflict", "Server is still initializing.")
+                info = self._checked_info(server_id, self._call_driver(power, server_id, command))
+                if info.status != expected:
+                    raise driver_failed()
+                self._inspect(record)
+
+            return {"action": self._action(command, resources, fault=fault, run=run)}
+
+    def _create_image(self, record, payload, resources, fault):
+        _object(payload, set(), {"type", "description", "labels"})
+        if payload.get("type", "snapshot") != "snapshot":
+            raise unsupported()
+        description = payload.get("description", "")
+        if not isinstance(description, str) or len(description) > 1024:
+            raise invalid()
+        labels = _labels(payload.get("labels") or {})
+        create = self._require_capability("snapshot_create")
+        architecture = record.server_type["architecture"]
+        source = next((item for item in catalog.IMAGES if item["architecture"] == architecture
+                       and item["name"] == record.image.get("name")), None) or next(
+            item for item in catalog.IMAGES if item["architecture"] == architecture)
+        image = ImageRecord(self._next_image, description, labels, architecture,
+                            record.server_type["disk"], source,
+                            {"id": record.id, "name": record.name}, self._now())
+        self._next_image += 1
+
+        def run():
+            info = self._call_driver(create, record.id, image.id)
+            if not isinstance(info, SnapshotInfo) or info.snapshot_id != image.id:
+                raise driver_failed()
+            image.status, image.image_size = "available", round(float(info.size_gib), 2)
+
+        if fault is None or fault["kind"] != "action_error":
+            self._images[image.id] = image
+        try:
+            action = self._action("create_image", resources, fault=fault, run=run)
+        except ApiError:
+            self._images.pop(image.id, None)
+            raise
+        return {"image": image.response(), "action": action}
+
+    def list_images(self, query):
+        _only_query(query, {"name", "type", "architecture", "label_selector", "page", "per_page"})
+        kind = query.get("type")
+        if kind not in (None, "system", "snapshot"):
+            raise unsupported()
+        with self._lock:
+            items = []
+            if kind in (None, "system"):
+                items.extend(dict(item) for item in catalog.IMAGES)
+            if kind in (None, "snapshot"):
+                items.extend(image.response() for image in self._images.values())
         if "architecture" in query:
             if query["architecture"] not in ("x86", "arm"):
                 raise invalid()
             items = [item for item in items if item["architecture"] == query["architecture"]]
+        return _pagination(_filter(items, query, labels=True), "images", query)
+
+    def get_image(self, image_id):
+        with self._lock:
+            image = self._images.get(image_id)
+            if image is not None:
+                return {"image": image.response()}
+        system = next((item for item in catalog.IMAGES if item["id"] == image_id), None)
+        if system is None:
+            raise missing()
+        return {"image": dict(system)}
+
+    def delete_image(self, image_id):
+        with self._lock:
+            image = self._images.get(image_id)
+            if image is None:
+                if any(item["id"] == image_id for item in catalog.IMAGES):
+                    raise ApiError(403, "forbidden", "System images cannot be deleted.")
+                raise missing()
+            if image.status != "available":
+                raise ApiError(409, "conflict", "Snapshot is still being created.")
+            self._call_driver(self._require_capability("snapshot_delete"), image_id)
+            del self._images[image_id]
+
+    def get_primary_ip(self, ip_id):
+        with self._lock:
+            primary = self._primary_ips.get(ip_id)
+            if primary is None:
+                raise missing()
+            return {"primary_ip": primary.response()}
+
+    def update_primary_ip(self, ip_id, payload):
+        _object(payload, set(), {"auto_delete"})
+        if "auto_delete" in payload and type(payload["auto_delete"]) is not bool:
+            raise invalid()
+        with self._lock:
+            primary = self._primary_ips.get(ip_id)
+            if primary is None:
+                raise missing()
+            if not primary.ip:
+                raise driver_failed()
+            if "auto_delete" in payload:
+                primary.auto_delete = payload["auto_delete"]
+            return {"primary_ip": primary.response()}
+
+    def delete_primary_ip(self, ip_id):
+        with self._lock:
+            primary = self._primary_ips.get(ip_id)
+            if primary is None:
+                raise missing()
+            if primary.assignee_id is not None:
+                raise unsupported()
+            release = getattr(self.driver, "release_ipv4", None)
+            if callable(release) and primary.ip:
+                self._call_driver(release, primary.ip)
+            del self._primary_ips[ip_id]
+
+    def assign_primary_ip(self, ip_id, payload):
+        _object(payload, {"assignee_id"}, {"assignee_id", "assignee_type"})
+        if (type(payload["assignee_id"]) is not int or payload["assignee_id"] < 1
+                or payload.get("assignee_type", "server") != "server"):
+            raise invalid()
+        with self._lock:
+            primary = self._primary_ips.get(ip_id)
+            if primary is None or payload["assignee_id"] not in self._servers:
+                raise missing()
+            if primary.assignee_id != payload["assignee_id"]:
+                # Moving an address onto an existing VM is not supported by the drivers.
+                raise unsupported()
+            return {"action": self._action("assign_primary_ip", [{"id": ip_id, "type": "primary_ip"}])}
+
+    def get_action(self, action_id):
+        with self._lock:
+            if action_id not in self._actions:
+                raise missing()
+            self._advance(action_id)
+            return {"action": dict(self._actions[action_id])}
+
+
+def _catalog_list(field_name, query):
+    _only_query(query, {"name", "page", "per_page"})
+    items = list(getattr(catalog, field_name.upper()))
     return _pagination(_filter(items, query), field_name, query)
 
 
@@ -566,6 +957,20 @@ def _unique_pairs(pairs):
 
 def _reject_json_constant(value):
     raise ValueError()
+
+
+CONTROL_FAULTS = "/__vps-sim/faults"
+
+
+class InjectedFault(Exception):
+    def __init__(self, error, headers):
+        super().__init__(error.code)
+        self.error = error
+        self.headers = headers
+
+
+class DropConnection(Exception):
+    pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -584,9 +989,11 @@ class Handler(BaseHTTPRequestHandler):
         return (len(headers) == 1
                 and hmac.compare_digest(headers[0].encode("utf-8"), ("Bearer " + TOKEN).encode("ascii")))
 
-    def _respond(self, status, value=None):
+    def _respond(self, status, value=None, headers=()):
         body = b"" if value is None else json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         self.send_response(status)
+        for name, header in headers:
+            self.send_header(name, header)
         if value is not None:
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -597,8 +1004,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD" and body:
             self.wfile.write(body)
 
-    def _error(self, error):
-        self._respond(error.status, {"error": {"code": error.code, "message": error.message}})
+    def _error(self, error, headers=()):
+        self._respond(error.status, {"error": {"code": error.code, "message": error.message}}, headers)
 
     def send_error(self, code, message=None, explain=None):
         if code == 501 and hasattr(self, "headers"):
@@ -678,17 +1085,52 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             raise invalid()
         parts = path.split("/")
-        if len(parts) < 3 or parts[:2] != ["", "v1"]:
-            raise unsupported()
         api = self.server.simulator
         method = self.command
+        if path == CONTROL_FAULTS:
+            _only_query(query, set())
+            if method == "GET":
+                self._no_body()
+                return 200, api.list_faults()
+            if method == "POST":
+                return 201, api.add_faults(self._body())
+            if method == "DELETE":
+                self._no_body()
+                api.clear_faults()
+                return 204, None
+            raise unsupported()
+        if len(parts) < 3 or parts[:2] != ["", "v1"]:
+            raise unsupported()
         if method in ("GET", "DELETE"):
             self._no_body()
+        fault = api.take_fault(method, path)
+        if fault is not None:
+            if fault["kind"] == "http":
+                status = fault["status"]
+                headers = (("RateLimit-Limit", "3600"), ("RateLimit-Remaining", "0"),
+                           ("RateLimit-Reset", str(EPOCH + 3600))) if status == 429 else ()
+                raise InjectedFault(ApiError(status, HTTP_FAULTS[status], "Injected simulator fault."), headers)
+            if fault["kind"] == "delay":
+                time.sleep(fault["seconds"])
+            elif fault["kind"] == "outcome_unknown":
+                try:
+                    self._route(api, method, parts, query, None)
+                except ApiError:
+                    pass
+                if fault["close"]:
+                    raise DropConnection()
+                raise ApiError(504, "timeout", "Injected outcome-unknown fault; reconcile before retrying.")
+            else:
+                return self._route(api, method, parts, query, fault)
+        return self._route(api, method, parts, query, None)
 
+    def _route(self, api, method, parts, query, fault):
         if len(parts) == 3:
             resource = parts[2]
-            if method == "GET" and resource in ("locations", "server_types", "datacenters", "images"):
+            if method == "GET" and resource in ("locations", "server_types", "datacenters"):
                 return 200, _catalog_list(resource, query)
+            if method == "GET" and resource == "images":
+                return 200, api.list_images(query)
             if method == "GET" and resource == "pricing":
                 _only_query(query, set())
                 return 200, {"pricing": catalog.PRICING}
@@ -706,7 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
                     return 201, api.create_server(self._body())
         if len(parts) == 4:
             resource = parts[2]
-            if resource in ("ssh_keys", "servers", "primary_ips", "actions"):
+            if resource in ("ssh_keys", "servers", "primary_ips", "actions", "images"):
                 _only_query(query, set())
                 resource_id = _resource_id(parts[3])
                 if resource == "ssh_keys":
@@ -720,20 +1162,48 @@ class Handler(BaseHTTPRequestHandler):
                         return 200, api.get_server(resource_id)
                     if method == "DELETE":
                         return 200, api.delete_server(resource_id)
-                if resource == "primary_ips" and method == "GET":
-                    return 200, api.get_primary_ip(resource_id)
+                if resource == "primary_ips":
+                    if method == "GET":
+                        return 200, api.get_primary_ip(resource_id)
+                    if method == "PUT":
+                        return 200, api.update_primary_ip(resource_id, self._body())
+                    if method == "DELETE":
+                        api.delete_primary_ip(resource_id)
+                        return 204, None
+                if resource == "images":
+                    if method == "GET":
+                        return 200, api.get_image(resource_id)
+                    if method == "DELETE":
+                        api.delete_image(resource_id)
+                        return 204, None
                 if resource == "actions" and method == "GET":
                     return 200, api.get_action(resource_id)
         if len(parts) == 5 and parts[2:4] == ["servers", "actions"] and method == "GET":
             _only_query(query, set())
             return 200, api.get_action(_resource_id(parts[4]))
+        if len(parts) == 6 and parts[4] == "actions" and method == "POST":
+            _only_query(query, set())
+            resource_id = _resource_id(parts[3])
+            if parts[2] == "servers":
+                payload = self._body() if self._has_body() else None
+                return 201, api.server_action(resource_id, parts[5], payload, fault)
+            if parts[2] == "primary_ips" and parts[5] == "assign":
+                return 201, api.assign_primary_ip(resource_id, self._body())
         raise unsupported()
+
+    def _has_body(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        return bool(self.headers.get_all("Transfer-Encoding", [])) or (bool(lengths) and lengths != ["0"])
 
     def _handle(self):
         self.close_connection = True
         try:
             status, value = self._dispatch()
             self._respond(status, value)
+        except InjectedFault as fault:
+            self._error(fault.error, fault.headers)
+        except DropConnection:
+            pass
         except ApiError as error:
             self._error(error)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):

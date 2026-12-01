@@ -77,12 +77,7 @@ public sealed class VpsSimHetznerContractTests
         Assert.NotNull(primaryIp);
         Assert.Equal(created.Ipv4Address, primaryIp.Ipv4Address);
         Assert.Equal("fsn1", primaryIp.Region);
-        var unsupportedAddress = await Assert.ThrowsAsync<ProviderApiException>(
-            () => client.EnsureSurvivesServerDeletionAsync(primaryIpId));
-        Assert.Equal(HttpStatusCode.NotImplemented, unsupportedAddress.StatusCode);
-        var unsupportedSnapshots = await Assert.ThrowsAsync<ProviderApiException>(
-            () => client.ListSnapshotsAsync(new Dictionary<string, string>(), CancellationToken.None));
-        Assert.Equal(HttpStatusCode.NotImplemented, unsupportedSnapshots.StatusCode);
+        Assert.Empty(await client.ListSnapshotsAsync(new Dictionary<string, string>(), CancellationToken.None));
 
         await client.DeleteServerAsync(created.Id);
         Assert.False((await client.GetServerStatusAsync(created.Id)).IsRunning);
@@ -96,6 +91,97 @@ public sealed class VpsSimHetznerContractTests
         Assert.Equal(HttpStatusCode.Unauthorized, authentication.StatusCode);
         Assert.False((authentication.ResponseBody ?? "").Contains("synthetic-wrong-token"),
             "Error response exposed a credential.");
+    }
+
+    [Fact]
+    public async Task ProductionSleepAndWakeFlowRetainsAddressAndRestoresSnapshot()
+    {
+        await using var simulator = await SimulatorProcess.StartAsync();
+        using var http = NewHttpClient(simulator.BaseUri);
+        var client = new HetznerClient(http, new HetznerOptions { ApiToken = Token, BaseUrl = simulator.BaseUri.ToString() });
+        using var api = NewAuthenticatedClient(simulator.BaseUri);
+        var key = await client.RegisterSshKeyAsync("sim-sleep", PublicKey(200));
+        var labels = new Dictionary<string, string> { ["managed-by"] = "selfrun", ["selfrun-environment"] = "env-1" };
+        var created = await client.CreateServerAsync(new CreateServerRequest(
+            "sim-sleeper", "cx23", "fsn1", [key.Id], "#cloud-config\n", labels, Image: "ubuntu-24.04"));
+        await WaitForRunningAsync(api, created.Id);
+
+        // Sleep: retain the address, stop, snapshot, then delete the server.
+        var address = await client.RetainServerAddressAsync(created.Id);
+        Assert.Equal(created.Ipv4Address, address.Ipv4Address);
+        await client.PowerOffAsync(created.Id, CancellationToken.None);
+        Assert.Equal("off", (await client.GetServerStatusAsync(created.Id)).Status);
+        var snapshot = await client.CreateSnapshotAsync(created.Id, "sleep env-1", labels, CancellationToken.None);
+        Assert.True(snapshot.IsAvailable);
+        Assert.Equal("sleep env-1", snapshot.Description);
+        Assert.Equal(snapshot.Id, Assert.Single(await client.ListSnapshotsAsync(labels, CancellationToken.None)).Id);
+        await client.DeleteServerAsync(created.Id);
+        var retained = await client.GetRetainedAddressAsync(address.Id);
+        Assert.NotNull(retained);
+        Assert.Equal(address.Ipv4Address, retained.Ipv4Address);
+        Assert.True(await client.RequiresOfflineAssignmentAsync(address.Id, address.Ipv4Address, created.Id));
+
+        // Wake: restore the snapshot onto the retained address and verify assignment.
+        var restoreLabels = new Dictionary<string, string>(labels) { ["selfrun-restore-operation"] = "wake-1" };
+        var restored = await client.CreateServerFromSnapshotAsync(new CreateServerRequest(
+            "sim-sleeper-wake", "cx23", "fsn1", [key.Id], "#cloud-config\n", restoreLabels,
+            RetainedAddressId: address.Id), snapshot.Id, address.Id, CancellationToken.None);
+        Assert.Equal(address.Ipv4Address, restored.Ipv4Address);
+        await WaitForRunningAsync(api, restored.Id);
+        Assert.Equal(restored.Id, (await client.FindRestoredServerAsync("sim-sleeper-wake", "wake-1", CancellationToken.None))!.Id);
+        Assert.False(await client.RequiresOfflineAssignmentAsync(address.Id, address.Ipv4Address, restored.Id));
+        await client.AssignRetainedAddressAsync(address.Id, restored.Id);
+        await client.PowerOnAsync(restored.Id, CancellationToken.None);
+        Assert.True((await client.GetServerStatusAsync(restored.Id)).IsRunning);
+
+        await client.DeleteSnapshotAsync(snapshot.Id, CancellationToken.None);
+        Assert.Null(await client.GetSnapshotAsync(snapshot.Id, CancellationToken.None));
+        Assert.Empty(await client.ListSnapshotsAsync(labels, CancellationToken.None));
+        await client.DeleteServerAsync(restored.Id);
+        await client.ReleaseRetainedAddressAsync(address.Id);
+        Assert.Null(await client.GetRetainedAddressAsync(address.Id));
+    }
+
+    [Fact]
+    public async Task InjectedFaultsSurfaceThroughProductionClient()
+    {
+        await using var simulator = await SimulatorProcess.StartAsync();
+        using var retrying = new HttpClient(new ResilientHttpRetryHandler(
+            new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false }, 2, TimeSpan.FromMilliseconds(10)))
+        { BaseAddress = simulator.BaseUri, Timeout = TimeSpan.FromSeconds(10) };
+        var client = new HetznerClient(retrying, new HetznerOptions { ApiToken = Token, BaseUrl = simulator.BaseUri.ToString() });
+        using var api = NewAuthenticatedClient(simulator.BaseUri);
+        var created = await client.CreateServerAsync(new CreateServerRequest(
+            "sim-faults", "cx23", "fsn1", [], "#cloud-config\n", Image: "ubuntu-24.04"));
+        await WaitForRunningAsync(api, created.Id);
+
+        await AddFaultsAsync(api,
+            new { method = "GET", path = "/v1/servers/*", kind = "http", status = 429, times = 2 },
+            new { method = "POST", path = "/v1/servers/*/actions/create_image", kind = "action_running", polls = 1 },
+            new { method = "POST", path = "/v1/servers/*/actions/poweron", kind = "action_error", code = "server_error" });
+        Assert.True((await client.GetServerStatusAsync(created.Id)).IsRunning);
+
+        await client.PowerOffAsync(created.Id, CancellationToken.None);
+        var snapshot = await client.CreateSnapshotAsync(created.Id, "slow", new Dictionary<string, string>(), CancellationToken.None);
+        Assert.True(snapshot.IsAvailable);
+        var failed = await Assert.ThrowsAsync<ProviderApiException>(() => client.PowerOnAsync(created.Id, CancellationToken.None));
+        Assert.Equal("server_error", failed.ProviderErrorCode);
+        Assert.Equal("off", (await client.GetServerStatusAsync(created.Id)).Status);
+
+        var fired = (await api.GetFromJsonAsync<JsonElement>("/__vps-sim/faults")).GetProperty("fired");
+        Assert.Equal(4, fired.GetArrayLength());
+        await AddFaultsAsync(api, new { method = "DELETE", path = "/v1/servers/*", kind = "outcome_unknown" });
+        // The delete applies, answers 504, and the retried DELETE reconciles through 404.
+        await client.DeleteServerAsync(created.Id);
+        Assert.Equal("not_found", (await client.GetServerStatusAsync(created.Id)).Status);
+        fired = (await api.GetFromJsonAsync<JsonElement>("/__vps-sim/faults")).GetProperty("fired");
+        Assert.Equal("outcome_unknown", fired[4].GetProperty("kind").GetString());
+    }
+
+    private static async Task AddFaultsAsync(HttpClient api, params object[] faults)
+    {
+        using var response = await api.PostAsJsonAsync("/__vps-sim/faults", new { faults });
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }
 
     [Theory]

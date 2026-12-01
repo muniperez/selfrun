@@ -20,6 +20,10 @@ class VmCreateRequest:
     disk_gib: int
     ssh_public_keys: Tuple[str, ...] = field(repr=False)
     user_data: Optional[str] = field(repr=False)
+    # Optional lifecycle inputs: the API-owned snapshot to restore the root disk
+    # from, and a retained IPv4 previously reported by this driver.
+    snapshot_id: Optional[int] = None
+    ipv4: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,15 @@ class DriverError(Exception):
         self.outcome_unknown = outcome_unknown
 
 
+PowerOperation = Literal["shutdown", "poweroff", "poweron", "reboot"]
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    snapshot_id: int
+    size_gib: float
+
+
 class VmDriver(Protocol):
     def create(self, request: VmCreateRequest) -> VmInfo:
         ...
@@ -47,6 +60,24 @@ class VmDriver(Protocol):
         ...
 
 
+class VmLifecycleDriver(VmDriver, Protocol):
+    """Optional power, root-snapshot and retained-address capabilities.
+
+    The API checks for each method and fails unsupported calls explicitly."""
+
+    def power(self, server_id: int, operation: PowerOperation) -> VmInfo:
+        ...
+
+    def snapshot_create(self, server_id: int, snapshot_id: int) -> SnapshotInfo:
+        ...
+
+    def snapshot_delete(self, snapshot_id: int) -> None:
+        ...
+
+    def release_ipv4(self, ipv4: str) -> None:
+        ...
+
+
 class FakeVmDriver:
     """A deterministic fake; no processes, VMs, network, or disk writes."""
 
@@ -54,6 +85,8 @@ class FakeVmDriver:
         self._lock = RLock()
         self._vms: Dict[int, VmInfo] = {}
         self._requests: Dict[int, VmCreateRequest] = {}
+        self._snapshots: Dict[int, int] = {}
+        self._retained: set = set()
 
     def create(self, request: VmCreateRequest) -> VmInfo:
         if (
@@ -71,12 +104,26 @@ class FakeVmDriver:
             raise DriverError("invalid_request")
         if request.server_id > 131070:
             raise DriverError("capacity")
+        if request.snapshot_id is not None and (type(request.snapshot_id) is not int or request.snapshot_id < 1):
+            raise DriverError("invalid_request")
         with self._lock:
             if request.server_id in self._vms:
                 raise DriverError("already_exists")
-            info = VmInfo(request.server_id, "running", self._address(request.server_id))
+            if request.snapshot_id is not None:
+                source = self._snapshots.get(request.snapshot_id)
+                if source is None or request.disk_gib < source:
+                    raise DriverError("snapshot_unavailable")
+            if request.ipv4 is not None:
+                if request.ipv4 not in self._retained or any(
+                        vm.ipv4 == request.ipv4 for vm in self._vms.values()):
+                    raise DriverError("address_unavailable")
+                ip = request.ipv4
+            else:
+                ip = self._address(request.server_id)
+            info = VmInfo(request.server_id, "running", ip)
             self._vms[request.server_id] = info
             self._requests[request.server_id] = request
+            self._retained.add(ip)
             return info
 
     def planned_ipv4(self, server_id: int) -> Optional[str]:
@@ -95,6 +142,44 @@ class FakeVmDriver:
         with self._lock:
             self._vms.pop(server_id, None)
             self._requests.pop(server_id, None)
+
+    def power(self, server_id: int, operation: str) -> VmInfo:
+        with self._lock:
+            vm = self._vms.get(server_id)
+            if vm is None:
+                raise DriverError("not_found")
+            if operation in ("shutdown", "poweroff"):
+                info = VmInfo(server_id, "off", None)
+            elif operation == "poweron":
+                info = VmInfo(server_id, "running", self._requests[server_id].ipv4 or self._address(server_id))
+            elif operation == "reboot":
+                if vm.status != "running":
+                    raise DriverError("not_running")
+                info = vm
+            else:
+                raise DriverError("unsupported")
+            self._vms[server_id] = info
+            return info
+
+    def snapshot_create(self, server_id: int, snapshot_id: int) -> SnapshotInfo:
+        with self._lock:
+            if server_id not in self._vms:
+                raise DriverError("not_found")
+            if type(snapshot_id) is not int or snapshot_id < 1 or snapshot_id in self._snapshots:
+                raise DriverError("invalid_request")
+            disk = self._requests[server_id].disk_gib
+            self._snapshots[snapshot_id] = disk
+            return SnapshotInfo(snapshot_id, float(disk) / 4)
+
+    def snapshot_delete(self, snapshot_id: int) -> None:
+        with self._lock:
+            self._snapshots.pop(snapshot_id, None)
+
+    def release_ipv4(self, ipv4: str) -> None:
+        with self._lock:
+            if any(vm.ipv4 == ipv4 for vm in self._vms.values()):
+                raise DriverError("address_in_use")
+            self._retained.discard(ipv4)
 
     def inspect_request(self, server_id: int) -> Optional[VmCreateRequest]:
         """Test-only access to the in-memory bootstrap request."""
