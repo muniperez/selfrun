@@ -131,8 +131,9 @@ for one continuous sleep/wake and redeploy/rollback validation.
 `vps-sim run backup-restore` runs `seed-deploy`, then backs up, verifies and
 restores the control plane through the real on-host
 `local_source.py maintenance <operation>` path
-([#540](https://github.com/muniperez/selfrun/issues/540)). It is implemented
-and unit-tested with fakes but **not live-validated**. It is opt-in and
+([#540](https://github.com/muniperez/selfrun/issues/540)). It passed one
+live Mac run (`daef53`, 328.8s, source `9837ba3`), including the fenced
+restore, `restore-confirm` and verified teardown. It is opt-in and
 experimental. The `prerequisites` step requires a harness run context and the
 `local-maintenance` source capability before any VM starts.
 
