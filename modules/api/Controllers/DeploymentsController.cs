@@ -95,7 +95,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost]
-    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, CancellationToken cancellationToken)
+    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var ownershipError = await VerifyTargetOwnershipAsync(db, request.AppId, request.ApplicationId, request.EnvironmentId, cancellationToken);
@@ -244,6 +244,8 @@ public sealed class DeploymentsController : ControllerBase
                 deployment = preparation;
             }
             deployment.Domain = defaultBindings.FirstOrDefault()?.Hostname;
+            await sleepPolicy.RequestWakeForDeploymentAsync(
+                appRecord, deployment.Id, principal.ToActorIdentity(), cancellationToken);
             // T50: API is a fast queue gateway. The deployment stays Queued and
             // selfrun-worker claims it via PostgreSQL SKIP LOCKED. No GitHub dispatch.
             var enqueue = await deploymentOrchestrator.EnqueueAsync(appRecord.Organization, appRecord, deployment, request.PostgresPassword, desiredServices, defaultBindings, cancellationToken);
@@ -280,6 +282,8 @@ public sealed class DeploymentsController : ControllerBase
         catch (DeploymentNumberExhaustedException) { return EndpointResults.DeploymentNumberExhausted(); }
         catch (ProviderCatalogException ex)
         { return EndpointResults.Problem(ex.Code, ex.Message, StatusCodes.Status400BadRequest); }
+        catch (EnvironmentSleepException ex)
+        { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }
         catch (SecretStoreUnavailableException)
         { return EndpointResults.Problem("secret_store_unavailable", "Provider credentials are temporarily unavailable.", StatusCodes.Status503ServiceUnavailable); }
         catch (DbUpdateException)

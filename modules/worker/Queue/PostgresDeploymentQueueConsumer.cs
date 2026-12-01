@@ -87,6 +87,14 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                           AND active.id <> d.id
                           AND (active.ownership_token IS NOT NULL
                                OR lower(active.status) IN ('waitingforbuild', 'waiting_for_build', 'dispatching', 'provisioning', 'deploying', 'verifying')))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM environment_power_operations power
+                        WHERE power.environment_id = d.app_id
+                          AND power.status NOT IN ('completed', 'failed', 'cancelled'))
+                      AND NOT EXISTS (
+                        SELECT 1 FROM environment_sleep_settings sleep_settings
+                        WHERE sleep_settings.environment_id = d.app_id
+                          AND sleep_settings.power_state <> 'awake')
                     ORDER BY d.created_at ASC, d.id ASC
                     FOR UPDATE OF d, a SKIP LOCKED
                     LIMIT 1")
@@ -108,6 +116,14 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                     .ToListAsync(cancellationToken);
 
                 deployment = queuedDeployments
+                    .Where(candidate => !dbContext.EnvironmentPowerOperations.Any(power =>
+                        power.EnvironmentId == candidate.AppId &&
+                        power.Status != EnvironmentPowerOperationStatuses.Completed &&
+                        power.Status != EnvironmentPowerOperationStatuses.Failed &&
+                        power.Status != EnvironmentPowerOperationStatuses.Cancelled))
+                    .Where(candidate => !dbContext.EnvironmentSleepSettings.Any(settings =>
+                        settings.EnvironmentId == candidate.AppId &&
+                        settings.PowerState != EnvironmentPowerStates.Awake))
                     .Where(candidate => !dbContext.Deployments.Any(active =>
                         active.AppId == candidate.AppId && active.Id != candidate.Id &&
                         (active.OwnershipToken != null ||

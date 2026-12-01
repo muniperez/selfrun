@@ -36,6 +36,54 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
         Assert.Null(await CreateConsumer().TryClaimNextDeploymentAsync(default));
     }
 
+    [Fact]
+    public async Task ActiveWakeBlocksDeploymentClaimUntilWakeCompletes()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("wake-gates-deployment");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = app.Id,
+                PowerState = EnvironmentPowerStates.Asleep,
+                StateChangedAt = DateTimeOffset.UtcNow
+            });
+            db.Deployments.Add(CreateDeployment(
+                "dep-wake-gate", org.Id, app.Id, DeploymentStatus.Queued, DateTimeOffset.UtcNow));
+            db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+            {
+                Id = "wake-gate",
+                OrganizationId = org.Id,
+                EnvironmentId = app.Id,
+                Kind = "wake",
+                Trigger = "deployment",
+                DeploymentId = "dep-wake-gate",
+                Status = EnvironmentPowerOperationStatuses.Queued,
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var consumer = CreateConsumer();
+        Assert.Null(await consumer.TryClaimNextDeploymentAsync(default));
+        await using (var db = _harness.CreateDbContext())
+        {
+            var wake = await db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-gate");
+            wake.Status = EnvironmentPowerOperationStatuses.Completed;
+            wake.CompletedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+        Assert.Null(await consumer.TryClaimNextDeploymentAsync(default));
+        await using (var db = _harness.CreateDbContext())
+        {
+            (await db.EnvironmentSleepSettings.SingleAsync(x => x.EnvironmentId == app.Id)).PowerState =
+                EnvironmentPowerStates.Awake;
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal("dep-wake-gate", (await consumer.TryClaimNextDeploymentAsync(default))!.Id);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

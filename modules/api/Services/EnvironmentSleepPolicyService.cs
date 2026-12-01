@@ -301,7 +301,12 @@ public sealed class EnvironmentSleepPolicyService(
                 x.Status != EnvironmentPowerOperationStatuses.Cancelled)
             .SingleOrDefaultAsync(ct);
         if (currentWake is not null)
+        {
+            if (settings is not null)
+                settings.KeepAwakeUntil = Max(settings.KeepAwakeUntil ?? timeProvider.GetUtcNow(),
+                    timeProvider.GetUtcNow().AddMinutes(keepAwake));
             return currentWake;
+        }
 
         var currentSleep = await db.EnvironmentPowerOperations
             .Where(x => x.EnvironmentId == env.Id &&
@@ -330,10 +335,16 @@ public sealed class EnvironmentSleepPolicyService(
         }
 
         if (settings.PowerState == EnvironmentPowerStates.Sleeping && currentSleep is not null)
+        {
+            settings.KeepAwakeUntil = timeProvider.GetUtcNow().AddMinutes(keepAwake);
             return AddOperation(env, "wake", actor);
+        }
 
         if (settings.PowerState == EnvironmentPowerStates.SleepFailed && currentSleep is not null)
+        {
+            settings.KeepAwakeUntil = timeProvider.GetUtcNow().AddMinutes(keepAwake);
             return AddOperation(env, "wake", actor);
+        }
 
         if (settings.PowerState is EnvironmentPowerStates.Sleeping or EnvironmentPowerStates.Waking)
         {
@@ -356,7 +367,57 @@ public sealed class EnvironmentSleepPolicyService(
             throw new EnvironmentSleepException("environment_power_busy",
                 "A power operation is already in progress for this environment.");
 
+        settings.KeepAwakeUntil = timeProvider.GetUtcNow().AddMinutes(keepAwake);
         return AddOperation(env, "wake", actor);
+    }
+
+    public async Task<EnvironmentPowerOperation?> RequestWakeForDeploymentAsync(
+        SelfrunApp env, string deploymentId, ActorIdentity actor, CancellationToken ct)
+    {
+        var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(
+            x => x.EnvironmentId == env.Id, ct);
+        if (settings is null || settings.PowerState == EnvironmentPowerStates.Awake)
+            return null;
+
+        var activeWake = await db.EnvironmentPowerOperations.SingleOrDefaultAsync(x =>
+            x.EnvironmentId == env.Id &&
+            x.Kind == "wake" &&
+            x.Status != EnvironmentPowerOperationStatuses.Completed &&
+            x.Status != EnvironmentPowerOperationStatuses.Failed &&
+            x.Status != EnvironmentPowerOperationStatuses.Cancelled, ct);
+        if (activeWake is not null)
+        {
+            if (activeWake.DeploymentId is not null && activeWake.DeploymentId != deploymentId)
+                throw new EnvironmentSleepException("environment_power_busy",
+                    "Another deployment already owns the active wake operation.");
+            activeWake.DeploymentId = deploymentId;
+            activeWake.UpdatedAt = timeProvider.GetUtcNow();
+            return activeWake;
+        }
+
+        var activeSleep = await db.EnvironmentPowerOperations.AnyAsync(x =>
+            x.EnvironmentId == env.Id &&
+            x.Kind == "sleep" &&
+            x.Status != EnvironmentPowerOperationStatuses.Completed &&
+            x.Status != EnvironmentPowerOperationStatuses.Failed &&
+            x.Status != EnvironmentPowerOperationStatuses.Cancelled, ct);
+        if ((settings.PowerState is EnvironmentPowerStates.Sleeping or EnvironmentPowerStates.SleepFailed) &&
+            !activeSleep)
+            throw new EnvironmentSleepException("environment_power_busy",
+                "The environment is changing power state without an active sleep operation.");
+        if (settings.PowerState is not (EnvironmentPowerStates.Asleep or EnvironmentPowerStates.Sleeping or
+            EnvironmentPowerStates.SleepFailed or EnvironmentPowerStates.WakeFailed))
+            throw new EnvironmentSleepException("environment_wake_failed",
+                "The environment is not in a state that can be woken.");
+
+        if (!activeSleep && !await db.EnvironmentSnapshots.AnyAsync(x =>
+                x.EnvironmentId == env.Id &&
+                x.Status == EnvironmentSnapshotStatuses.Current &&
+                x.ProviderImageId != null, ct))
+            throw new EnvironmentSleepException("snapshot_failed",
+                "The current environment snapshot is unavailable.");
+
+        return AddOperation(env, "wake", actor, "deployment", deploymentId);
     }
 
     public static EnvironmentPowerOperationResponse ToResponse(EnvironmentPowerOperation operation) =>
@@ -590,7 +651,8 @@ public sealed class EnvironmentSleepPolicyService(
         }
     }
 
-    private EnvironmentPowerOperation AddOperation(SelfrunApp env, string kind, ActorIdentity actor)
+    private EnvironmentPowerOperation AddOperation(
+        SelfrunApp env, string kind, ActorIdentity actor, string? trigger = null, string? deploymentId = null)
     {
         var now = timeProvider.GetUtcNow();
         var operation = new EnvironmentPowerOperation
@@ -599,11 +661,12 @@ public sealed class EnvironmentSleepPolicyService(
             OrganizationId = env.OrganizationId,
             EnvironmentId = env.Id,
             Kind = kind,
-            Trigger = actor.IsApiKey ? "manual_cli" : "manual_dashboard",
+            Trigger = trigger ?? (actor.IsApiKey ? "manual_cli" : "manual_dashboard"),
             ActorJson = JsonSerializer.Serialize(new { actor.UserId, actor.ApiKeyId, actor.OrganizationId }),
             Status = EnvironmentPowerOperationStatuses.Queued,
             CreatedAt = now,
-            UpdatedAt = now
+            UpdatedAt = now,
+            DeploymentId = deploymentId
         };
         db.EnvironmentPowerOperations.Add(operation);
         return operation;

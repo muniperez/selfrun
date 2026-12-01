@@ -1,6 +1,7 @@
 using System.Data;
 using System.Net;
 using System.Text.Json;
+using System.Net.Sockets;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -12,6 +13,7 @@ using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Common.Services;
+using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Power;
@@ -23,6 +25,9 @@ public sealed class EnvironmentPowerOptions
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(20);
     public TimeSpan SnapshotTimeout { get; set; } = TimeSpan.FromHours(1);
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(2);
+    public TimeSpan ServerReadyTimeout { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan DnsPropagationTimeout { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan HealthCheckTimeout { get; set; } = TimeSpan.FromSeconds(60);
     public int SnapshotDeleteAttempts { get; set; } = 3;
 }
 
@@ -38,7 +43,10 @@ public sealed class EnvironmentPowerProcessor(
     TimeProvider clock,
     ILogger<EnvironmentPowerProcessor>? logger = null,
     MaintenanceParticipant? maintenance = null,
-    ILoggerFactory? loggerFactory = null)
+    ILoggerFactory? loggerFactory = null,
+    IServerHostKeyProbe? hostKeyProbe = null,
+    HttpClient? healthClient = null,
+    IOptions<DeploymentPipelineOptions>? pipelineOptions = null)
 {
     private const string Quiesce = "quiesce";
     private const string PowerOff = "power_off";
@@ -48,10 +56,18 @@ public sealed class EnvironmentPowerProcessor(
     private const string DeleteServer = "delete_server";
     private const string Finish = "finish";
     private const string Rollback = "rollback";
+    private const string RestoreServer = "restore_server";
+    private const string AttachVolumes = "attach_volumes";
+    private const string StartServices = "start_services";
+    private const string PublishDns = "publish_dns";
+    private const string FinishWake = "finish_wake";
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly EnvironmentPowerOptions options = powerOptions.Value;
     private readonly MaintenanceParticipant authority = maintenance ?? MaintenanceParticipant.CreateLocal("worker", clock);
+    private readonly IServerHostKeyProbe hostKeyProbe = hostKeyProbe ?? new SshNetServerHostKeyProbe();
+    private readonly HttpClient healthClient = healthClient ?? new HttpClient();
+    private readonly string sshPublicKey = pipelineOptions?.Value.SshPublicKey ?? string.Empty;
 
     public async Task<bool> ProcessNextAsync(CancellationToken cancellationToken)
     {
@@ -143,22 +159,32 @@ public sealed class EnvironmentPowerProcessor(
             {
                 operation = await db.EnvironmentPowerOperations.FromSqlInterpolated($"""
                     SELECT power.* FROM environment_power_operations power
-                    WHERE power.kind = 'sleep'
+                    WHERE power.kind IN ('sleep', 'wake')
                       AND (
                         power.status = 'queued'
                         OR (power.status IN ('running', 'cancelling')
                             AND (power.lease_expires_at IS NULL OR power.lease_expires_at <= {now}))
                       )
                       AND (
-                        power.step NOT IN ('quiesce', 'rollback')
-                        AND power.step IS NOT NULL
+                        power.kind = 'sleep'
+                        OR (power.kind = 'wake' AND NOT EXISTS (
+                          SELECT 1 FROM deployments deployment
+                          WHERE deployment.app_id = power.environment_id
+                            AND deployment.id <> COALESCE(power.deployment_id, '')
+                            AND (deployment.ownership_token IS NOT NULL
+                              OR lower(deployment.status::text) IN
+                                ('waitingforbuild', 'waiting_for_build', 'dispatching',
+                                 'provisioning', 'deploying', 'verifying'))
+                        ))
+                      )
+                      AND (
+                        power.kind = 'sleep'
                         OR NOT EXISTS (
-                        SELECT 1 FROM deployments deployment
-                        WHERE deployment.app_id = power.environment_id
-                          AND (deployment.ownership_token IS NOT NULL
-                            OR lower(deployment.status::text) IN
-                              ('queued', 'waitingforbuild', 'waiting_for_build', 'dispatching',
-                               'provisioning', 'deploying', 'verifying'))
+                          SELECT 1 FROM environment_power_operations sleep
+                          WHERE sleep.environment_id = power.environment_id
+                            AND sleep.kind = 'sleep'
+                            AND sleep.status NOT IN ('completed', 'failed', 'cancelled')
+                        )
                       )
                       AND NOT EXISTS (
                         SELECT 1 FROM database_operations operation
@@ -184,7 +210,7 @@ public sealed class EnvironmentPowerProcessor(
             else
             {
                 var candidates = (await db.EnvironmentPowerOperations
-                    .Where(x => x.Kind == "sleep" &&
+                    .Where(x => (x.Kind == "sleep" || x.Kind == "wake") &&
                         (x.Status == EnvironmentPowerOperationStatuses.Queued ||
                          x.Status == EnvironmentPowerOperationStatuses.Running ||
                          x.Status == EnvironmentPowerOperationStatuses.Cancelling))
@@ -196,8 +222,16 @@ public sealed class EnvironmentPowerProcessor(
                 operation = null;
                 foreach (var candidate in candidates)
                 {
-                    var candidatePreCommit = candidate.Step is null or Quiesce or Rollback;
-                    if (!candidatePreCommit || !await HasConflictingWorkAsync(candidate.EnvironmentId, ct))
+                    var mayRun = candidate.Kind == "sleep"
+                        ? true
+                        : !await db.EnvironmentPowerOperations.AnyAsync(x =>
+                                x.EnvironmentId == candidate.EnvironmentId &&
+                                x.Kind == "sleep" &&
+                                x.Status != EnvironmentPowerOperationStatuses.Completed &&
+                                x.Status != EnvironmentPowerOperationStatuses.Failed &&
+                                x.Status != EnvironmentPowerOperationStatuses.Cancelled, ct) &&
+                          !await HasConflictingWorkAsync(candidate.EnvironmentId, candidate.DeploymentId, ct);
+                    if (mayRun)
                     {
                         operation = candidate;
                         break;
@@ -219,13 +253,37 @@ public sealed class EnvironmentPowerProcessor(
                     x.Id == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
             var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(
                 x => x.EnvironmentId == operation.EnvironmentId, ct);
-            var preCommit = operation.Step is null or Quiesce;
+            var isSleep = operation.Kind == "sleep";
+            if (!isSleep && settings?.PowerState == EnvironmentPowerStates.Awake)
+            {
+                var nowAwake = clock.GetUtcNow();
+                operation.Status = EnvironmentPowerOperationStatuses.Completed;
+                operation.Step = "completed";
+                operation.CompletedAt = nowAwake;
+                operation.OwnershipToken = null;
+                operation.LeaseExpiresAt = null;
+                operation.UpdatedAt = nowAwake;
+                settings.LastActivityAt = nowAwake;
+                settings.KeepAwakeUntil = operation.DeploymentId is null
+                    ? settings.KeepAwakeUntil
+                    : nowAwake.AddMinutes(240);
+                settings.LastErrorCode = null;
+                settings.LastErrorMessage = null;
+                settings.StateChangedAt = nowAwake;
+                await authority.EnsureCommitAuthorityAsync(db, ct);
+                await db.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
+                return;
+            }
+            var preCommit = isSleep && (operation.Step is null or Quiesce or PowerOff);
             var applicationDeleting = app?.ApplicationId is { } applicationId &&
                 await db.Applications.AnyAsync(x => x.Id == applicationId && x.DeletionStatus != null, ct);
             var invalid = app is null || settings is null ||
-                (preCommit && (app.DeletionStatus is not null || applicationDeleting ||
-                    app.EnvironmentKind == EnvironmentKinds.Internal ||
-                    settings.PowerState is not (EnvironmentPowerStates.Awake or EnvironmentPowerStates.Sleeping or EnvironmentPowerStates.SleepFailed) ||
+                (app.DeletionStatus is not null || applicationDeleting) ||
+                (isSleep && (app!.EnvironmentKind == EnvironmentKinds.Internal ||
+                    (preCommit && (settings!.PowerState is not (EnvironmentPowerStates.Awake or EnvironmentPowerStates.Sleeping or EnvironmentPowerStates.SleepFailed) ||
+                    !await IsEligibleAtClaimAsync(operation, settings, ct))))) ||
+                (!isSleep && (settings!.PowerState is not (EnvironmentPowerStates.Asleep or EnvironmentPowerStates.Waking or EnvironmentPowerStates.WakeFailed) ||
                     !await IsEligibleAtClaimAsync(operation, settings, ct)));
             if (invalid && preCommit && app is not null && settings is not null)
             {
@@ -278,15 +336,21 @@ public sealed class EnvironmentPowerProcessor(
             if (invalid)
             {
                 operation.Status = EnvironmentPowerOperationStatuses.Failed;
-                operation.ErrorCode = "environment_sleep_ineligible";
-                operation.ErrorMessage = "The environment is no longer eligible for sleep.";
+                operation.ErrorCode = operation.Kind == "wake"
+                    ? "environment_wake_failed"
+                    : "environment_sleep_ineligible";
+                operation.ErrorMessage = operation.Kind == "wake"
+                    ? "The environment is no longer eligible for wake."
+                    : "The environment is no longer eligible for sleep.";
                 operation.CompletedAt = now;
                 operation.OwnershipToken = null;
                 operation.LeaseExpiresAt = null;
                 operation.UpdatedAt = now;
                 if (settings is not null)
                 {
-                    settings.PowerState = EnvironmentPowerStates.SleepFailed;
+                    settings.PowerState = operation.Kind == "wake"
+                        ? EnvironmentPowerStates.WakeFailed
+                        : EnvironmentPowerStates.SleepFailed;
                     settings.LastErrorCode = operation.ErrorCode;
                     settings.LastErrorMessage = operation.ErrorMessage;
                     settings.StateChangedAt = now;
@@ -308,9 +372,11 @@ public sealed class EnvironmentPowerProcessor(
             claimedOperation.OwnershipToken = ownerToken;
             claimedOperation.LeaseExpiresAt = now + options.LeaseDuration;
             claimedOperation.AttemptCount++;
-            claimedOperation.Step ??= Quiesce;
+            claimedOperation.Step ??= claimedOperation.Kind == "sleep" ? Quiesce : RestoreServer;
             claimedOperation.UpdatedAt = now;
-            claimedSettings.PowerState = EnvironmentPowerStates.Sleeping;
+            claimedSettings.PowerState = claimedOperation.Kind == "sleep"
+                ? EnvironmentPowerStates.Sleeping
+                : EnvironmentPowerStates.Waking;
             claimedSettings.StateChangedAt = now;
             if (claimedOperation.Step != Rollback)
             {
@@ -329,6 +395,31 @@ public sealed class EnvironmentPowerProcessor(
     private async Task<bool> IsEligibleAtClaimAsync(
         EnvironmentPowerOperation operation, EnvironmentSleepSettings settings, CancellationToken ct)
     {
+        if (operation.Kind == "wake")
+        {
+            if (settings.AddressMode is not (EnvironmentAddressModes.Dynamic or EnvironmentAddressModes.Retained))
+                return false;
+            if (!await db.EnvironmentSnapshots.AnyAsync(x =>
+                x.EnvironmentId == operation.EnvironmentId &&
+                x.OrganizationId == operation.OrganizationId &&
+                x.Status == EnvironmentSnapshotStatuses.Current &&
+                x.ProviderImageId != null, ct))
+                return false;
+            if (settings.AddressMode == EnvironmentAddressModes.Retained &&
+                !await db.EnvironmentRetainedAddresses.AnyAsync(x =>
+                    x.EnvironmentId == operation.EnvironmentId &&
+                    x.OrganizationId == operation.OrganizationId &&
+                    (x.State == EnvironmentRetainedAddressStates.Assigned ||
+                     x.State == EnvironmentRetainedAddressStates.Unassigned), ct))
+                return false;
+            return !await HasConflictingWorkAsync(
+                operation.EnvironmentId, operation.DeploymentId, ct);
+        }
+        if (operation.Kind != "sleep")
+            return false;
+        var preCommit = operation.Step is null or Quiesce or PowerOff;
+        if (!preCommit)
+            return true;
         if (settings.AddressMode is not (EnvironmentAddressModes.Dynamic or EnvironmentAddressModes.Retained))
             return false;
         if (settings.AddressMode == EnvironmentAddressModes.Retained &&
@@ -348,14 +439,10 @@ public sealed class EnvironmentPowerProcessor(
                  !managedDomains.Value.Contains(x.Hostname))))
             return false;
 
-        if (!await HasConflictingWorkAsync(operation.EnvironmentId, ct))
-        {
-            var preCommit = operation.Step is null or Quiesce or PowerOff;
-            return !preCommit ||
-                (settings.KeepAwakeUntil is not { } keepAwake || keepAwake <= clock.GetUtcNow()) &&
-                (operation.Trigger != "idle" || IsIdleDue(operation, settings));
-        }
-        return false;
+        if (await HasConflictingWorkAsync(operation.EnvironmentId, ct))
+            return false;
+        return (settings.KeepAwakeUntil is not { } keepAwake || keepAwake <= clock.GetUtcNow()) &&
+            (operation.Trigger != "idle" || IsIdleDue(operation, settings));
     }
 
     private bool IsIdleDue(EnvironmentPowerOperation operation, EnvironmentSleepSettings settings)
@@ -371,9 +458,12 @@ public sealed class EnvironmentPowerProcessor(
         return clock.GetUtcNow() >= dueAt;
     }
 
-    private async Task<bool> HasConflictingWorkAsync(string appId, CancellationToken ct)
+    private async Task<bool> HasConflictingWorkAsync(
+        string appId, CancellationToken ct) => await HasConflictingWorkAsync(appId, null, ct);
+
+    private async Task<bool> HasConflictingWorkAsync(string appId, string? exceptDeploymentId, CancellationToken ct)
     {
-        if (await db.Deployments.AnyAsync(x => x.AppId == appId &&
+        if (await db.Deployments.AnyAsync(x => x.AppId == appId && x.Id != exceptDeploymentId &&
             (x.OwnershipToken != null ||
              x.Status == DeploymentStatus.Queued ||
              x.Status == DeploymentStatus.WaitingForBuild ||
@@ -397,6 +487,11 @@ public sealed class EnvironmentPowerProcessor(
     private async Task ExecuteAsync(ClaimedOperation operation, CancellationToken ct)
     {
         var state = await ReadOperationAsync(operation, ct);
+        if (state.Kind == "wake")
+        {
+            await ExecuteWakeAsync(operation, state.Step, ct);
+            return;
+        }
         switch (state.Step)
         {
             case Quiesce:
@@ -452,6 +547,662 @@ public sealed class EnvironmentPowerProcessor(
             default:
                 throw new InvalidOperationException("The sleep operation contains an unknown worker step.");
         }
+    }
+
+    private async Task ExecuteWakeAsync(ClaimedOperation operation, string? step, CancellationToken ct)
+    {
+        switch (step)
+        {
+            case null:
+            case RestoreServer:
+                await RestoreServerAsync(operation, ct);
+                await SaveStepAsync(operation, AttachVolumes, ct);
+                goto case AttachVolumes;
+            case AttachVolumes:
+                await AttachWakeVolumesAsync(operation, ct);
+                await SaveStepAsync(operation, StartServices, ct);
+                goto case StartServices;
+            case StartServices:
+                await StartRestoredServicesAsync(operation, ct);
+                await SaveStepAsync(operation, PublishDns, ct);
+                goto case PublishDns;
+            case PublishDns:
+                await PublishWakeDnsAndCheckHealthAsync(operation, ct);
+                await SaveStepAsync(operation, FinishWake, ct);
+                goto case FinishWake;
+            case FinishWake:
+                await FinishWakeAsync(operation, ct);
+                return;
+            default:
+                throw new InvalidOperationException("The wake operation contains an unknown worker step.");
+        }
+    }
+
+    private async Task RestoreServerAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        var context = await LoadWakeEnvironmentAsync(operation, ct);
+        var snapshot = await context.Snapshots.GetSnapshotAsync(
+            Required(context.Snapshot.ProviderImageId, "Current snapshot image ID is missing."), ct)
+            ?? throw new InvalidOperationException("The current provider snapshot no longer exists.");
+        VerifySnapshotOwnership(snapshot, SnapshotLabels(new ClaimedOperation(
+            context.Snapshot.Id, operation.OrganizationId, operation.EnvironmentId, operation.OwnerToken)));
+        if (!snapshot.IsAvailable)
+            throw new InvalidOperationException("The current provider snapshot is not available.");
+
+        var server = context.Server ?? await CreatePendingWakeServerAsync(context, operation, ct);
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["managed-by"] = "selfrun",
+            ["customer"] = context.Organization.Slug,
+            ["app"] = context.App.Slug,
+            ["env"] = "production"
+        };
+        var discovered = await context.Provider.FindServerAsync(context.Snapshot.ServerName, ct);
+        ProviderServerInfo restored;
+        if (discovered is not null)
+        {
+            VerifyWakeServerOwnership(context, discovered);
+            if (server.ProviderServerId is not null && server.ProviderServerId != discovered.Id)
+                throw new InvalidOperationException("A different provider server now owns the environment name.");
+            restored = discovered;
+        }
+        else
+        {
+            if (server.BootstrapStatus == "restore_attempted")
+                throw new InvalidOperationException(
+                    "The restore allocation outcome is unresolved; refusing to create a duplicate server.");
+            var secret = await DecryptEnrollmentSecretAsync(server, ct);
+            try
+            {
+                var request = new CreateServerRequest(
+                    context.Snapshot.ServerName,
+                    context.Snapshot.Sku,
+                    context.Snapshot.Region,
+                    ParseSshReferencesFromPlacement(context.Snapshot.PlacementJson),
+                    BuildWakeCloudInit(context.Organization.Slug, context.App.Slug,
+                        sshPublicKey, ServerHostKeyEnrollment.CloudInitScript(server.Id, secret)),
+                    labels,
+                    [$"selfrun-customer-{context.Organization.Slug}",
+                     $"selfrun-app-{context.App.Slug}", "selfrun-env-production"],
+                    Hostname: ManagedServerName.ForHostname(context.Organization.Slug, context.App.Slug));
+                server.BootstrapStatus = "restore_attempted";
+                server.UpdatedAt = clock.GetUtcNow();
+                await SaveWakeServerAsync(operation, server, ct);
+                await EnsureOwnedAsync(operation, ct);
+                try
+                {
+                    restored = await context.Snapshots.CreateServerFromSnapshotAsync(
+                        request, snapshot.Id, context.Address?.ProviderAddressId, ct);
+                }
+                catch (ProviderApiException error) when (
+                    DefaultProviderErrorClassifier.IsDefiniteAllocationRejection(error))
+                {
+                    server.BootstrapStatus = "wake_pending";
+                    await SaveWakeServerAsync(operation, server, ct);
+                    throw;
+                }
+            }
+            finally
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret);
+            }
+            VerifyWakeServerOwnership(context, restored);
+        }
+
+        if (context.Server is { Status: "active", BootstrapStatus: "ready", ProviderServerId: not null } &&
+            !(await context.Provider.GetServerStatusAsync(restored.Id, ct)).IsRunning)
+        {
+            await EnsureOwnedAsync(operation, ct);
+            await context.Snapshots.PowerOnAsync(restored.Id, ct);
+        }
+        var ready = await WaitForRestoredServerReadyAsync(context, restored, ct);
+        var ipAddress = ready.Ipv4Address;
+        if (context.Address is not null)
+        {
+            var address = context.AddressProvider
+                ?? throw new InvalidOperationException("The provider does not support retained addresses.");
+            await EnsureOwnedAsync(operation, ct);
+            await address.AssignRetainedAddressAsync(context.Address.ProviderAddressId, ready.Id, ct);
+            var verified = await address.GetRetainedAddressAsync(context.Address.ProviderAddressId, ct);
+            if (verified is null || verified.Id != context.Address.ProviderAddressId ||
+                verified.Ipv4Address != context.Address.Ipv4)
+                throw new InvalidOperationException("The retained address could not be verified on the restored server.");
+            ipAddress = verified.Ipv4Address;
+        }
+
+        await PersistRestoredServerAsync(context, operation, server, ready, ipAddress, ct);
+        await EnrollRestoredHostKeyAsync(operation, server.Id, ipAddress, ct);
+    }
+
+    private async Task<ServerInstance> CreatePendingWakeServerAsync(
+        WakeContext context, ClaimedOperation operation, CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        var instanceId = Guid.NewGuid().ToString("N");
+        var secret = ServerHostKeyEnrollment.CreateSecret();
+        string encryptedSecret;
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            encryptedSecret = scope.ServiceProvider.GetRequiredService<SecretEncryptionService>()
+                .Encrypt(Convert.ToHexString(secret));
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret);
+        }
+
+        var previous = context.RetiredServer;
+        var server = new ServerInstance
+        {
+            Id = instanceId,
+            OrganizationId = operation.OrganizationId,
+            AppId = operation.EnvironmentId,
+            ProviderAccountId = context.Account.Id,
+            PlanId = previous.PlanId,
+            Provider = context.Snapshot.Provider,
+            Region = context.Snapshot.Region,
+            Sku = context.Snapshot.Sku,
+            Status = "provisioning",
+            BootstrapStatus = "wake_pending",
+            HostKeyEnrollmentSecret = encryptedSecret,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        db.ServerInstances.Add(server);
+        await SaveOwnedAsync(operation, ct);
+        return server;
+    }
+
+    private async Task AttachWakeVolumesAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        var context = await LoadWakeEnvironmentAsync(operation, ct);
+        var server = context.Server
+            ?? throw new InvalidOperationException("The restored server registration is missing.");
+        var serverId = Required(server.ProviderServerId, "Restored server provider ID is missing.");
+        var volumeIds = ParseVolumeIds(context.Snapshot.PlacementJson);
+        if (volumeIds.Count == 0)
+            return;
+
+        var accountClient = context.Provider as IStorageVolumeProvider
+            ?? throw new InvalidOperationException("The provider cannot reattach durable volumes.");
+        var volumes = await db.AppStorageVolumes.Where(x =>
+            x.AppId == operation.EnvironmentId && x.ProviderVolumeId != null &&
+            volumeIds.Contains(x.ProviderVolumeId)).ToListAsync(ct);
+        if (volumes.Count != volumeIds.Count)
+            throw new InvalidOperationException("Snapshot volume placement does not match the retained storage records.");
+        foreach (var volume in volumes)
+        {
+            if (volume.OrganizationId != operation.OrganizationId ||
+                volume.ProviderAccountId != context.Account.Id ||
+                !string.Equals(volume.Provider, context.Snapshot.Provider, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("A retained volume belongs to another provider account.");
+            var providerVolume = await accountClient.GetVolumeAsync(
+                Required(volume.ProviderVolumeId, "Retained volume ID is missing."), ct)
+                ?? throw new InvalidOperationException("A retained provider volume no longer exists.");
+            if (providerVolume.Name != AppStorageService.VolumeName(operation.EnvironmentId, volume.Name) ||
+                providerVolume.ServerId is not null && providerVolume.ServerId != serverId)
+                throw new InvalidOperationException("Retained volume ownership or attachment could not be verified.");
+            if (providerVolume.ServerId is null)
+            {
+                await EnsureOwnedAsync(operation, ct);
+                await accountClient.AttachVolumeAsync(providerVolume.Id, serverId, ct);
+            }
+            var attached = await accountClient.GetVolumeAsync(providerVolume.Id, ct);
+            if (attached?.ServerId != serverId)
+                throw new InvalidOperationException("Provider did not confirm the retained volume attachment.");
+        }
+
+        var mountTargets = volumes.Select(x => x.ProviderVolumeId)
+            .Where(x => x is not null)
+            .Select(x => $"/var/lib/selfrun/customer-storage/{x}")
+            .ToArray();
+        var mountCommand = "sudo mount -a && " +
+            string.Join(" && ", mountTargets.Select(path =>
+                $"mountpoint -q {Quote(path)}"));
+        await EnsureOwnedAsync(operation, ct);
+        var result = await ssh.ExecuteCommandAsync(
+            new SshTarget(server.Id, Required(server.IpAddress, "Restored server address is missing."),
+                server.HostKeyFingerprint),
+            sshOptions.Value.Username,
+            GetPrivateKey(),
+            mountCommand,
+            (_, _) => Task.CompletedTask,
+            ct);
+        if (result != 0)
+            throw new InvalidOperationException("Retained volumes could not be mounted on the restored server.");
+    }
+
+    private async Task StartRestoredServicesAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        var context = await LoadWakeEnvironmentAsync(operation, ct);
+        var server = context.Server
+            ?? throw new InvalidOperationException("The restored server registration is missing.");
+        await EnsureOwnedAsync(operation, ct);
+        var compose = $"/opt/selfrun/apps/{context.App.Slug}/app.compose.json";
+        var project = $"selfrun-{context.App.Slug}";
+        var result = await ssh.ExecuteCommandAsync(
+            new SshTarget(server.Id, Required(server.IpAddress, "Restored server address is missing."),
+                server.HostKeyFingerprint),
+            sshOptions.Value.Username,
+            GetPrivateKey(),
+            $"docker compose -p {Quote(project)} -f {Quote(compose)} up -d --wait --wait-timeout 60 && " +
+            "sudo systemctl start selfrun-agent.service && " +
+            "sudo systemctl is-active --quiet selfrun-agent.service",
+            (_, _) => Task.CompletedTask,
+            ct);
+        if (result != 0)
+            throw new InvalidOperationException("Services did not start successfully on the restored server.");
+    }
+
+    private async Task PublishWakeDnsAndCheckHealthAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        var context = await LoadWakeEnvironmentAsync(operation, ct);
+        var server = context.Server
+            ?? throw new InvalidOperationException("The restored server registration is missing.");
+        var domains = await db.Domains.AsNoTracking().Where(x =>
+            x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status != DomainBindingService.StatusDisabled).ToListAsync(ct);
+        foreach (var domain in domains)
+        {
+            var managed = domain.Kind == DomainBindingService.KindSelfrunSubdomain &&
+                managedDomains.Value.Contains(domain.Hostname);
+            if (context.Settings.AddressMode == EnvironmentAddressModes.Dynamic &&
+                (!managedDomains.Value.ManageDnsRecords || !managed))
+                throw new InvalidOperationException("Dynamic address mode contains a hostname not managed by Selfrun.");
+            if (managed && managedDomains.Value.ManageDnsRecords)
+            {
+                await EnsureOwnedAsync(operation, ct);
+                await dns.UpsertDnsRecordAsync(domain.Hostname, server.IpAddress!, ct);
+            }
+            await dns.WaitForPropagationAsync(
+                domain.Hostname, server.IpAddress!, options.DnsPropagationTimeout, ct);
+        }
+        var managedDomainIds = domains
+            .Where(x => x.Kind == DomainBindingService.KindSelfrunSubdomain &&
+                managedDomains.Value.Contains(x.Hostname))
+            .Select(x => x.Id).ToArray();
+        if (managedDomainIds.Length > 0)
+        {
+            await EnsureOwnedAsync(operation, ct);
+            db.ChangeTracker.Clear();
+            var bindings = await db.Domains.Where(x =>
+                managedDomainIds.Contains(x.Id) &&
+                x.Status != DomainBindingService.StatusDisabled).ToListAsync(ct);
+            foreach (var binding in bindings)
+            {
+                binding.TargetIp = server.IpAddress;
+                binding.DnsStatus = DomainBindingService.DnsVerified;
+                binding.UpdatedAt = clock.GetUtcNow();
+            }
+            await SaveOwnedAsync(operation, ct);
+        }
+
+        var latestDeploymentId = await db.Deployments.AsNoTracking()
+            .Where(x => x.AppId == operation.EnvironmentId && x.Status == DeploymentStatus.Succeeded)
+            .OrderByDescending(x => x.CreatedAt)
+            .Select(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (latestDeploymentId is null)
+            return;
+        var services = await db.DeploymentServices.AsNoTracking()
+            .Where(x => x.DeploymentId == latestDeploymentId && x.Public)
+            .ToListAsync(ct);
+        foreach (var service in services)
+        {
+            var healthPath = string.IsNullOrWhiteSpace(service.HealthPath) ? "/health" : service.HealthPath;
+            if (!healthPath.StartsWith('/'))
+                healthPath = "/" + healthPath;
+            var hostnames = domains.Where(x => x.ServiceName == service.Name)
+                .Select(x => x.Hostname).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            foreach (var hostname in hostnames)
+                await WaitForWakeHealthAsync($"https://{hostname}{healthPath}", ct);
+        }
+    }
+
+    private async Task WaitForWakeHealthAsync(string url, CancellationToken ct)
+    {
+        var deadline = clock.GetUtcNow() + options.HealthCheckTimeout;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var response = await healthClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                if ((int)response.StatusCode is >= 200 and < 500)
+                    return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (HttpRequestException)
+            {
+            }
+            if (clock.GetUtcNow() >= deadline)
+                throw new TimeoutException("An environment service did not pass its health check after wake.");
+            await Task.Delay(options.PollInterval, clock, ct);
+        }
+    }
+
+    private async Task FinishWakeAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(
+            x => x.EnvironmentId == operation.EnvironmentId, ct);
+        var servers = await db.ServerInstances.Where(x =>
+            x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
+        if (servers.Count != 1 || string.IsNullOrWhiteSpace(servers[0].HostKeyFingerprint) ||
+            string.IsNullOrWhiteSpace(servers[0].ProviderServerId))
+            throw new InvalidOperationException("Wake cannot finish before server registration and host-key enrollment.");
+        var snapshotExists = await db.EnvironmentSnapshots.AnyAsync(x =>
+            x.EnvironmentId == operation.EnvironmentId &&
+            x.Status == EnvironmentSnapshotStatuses.Current &&
+            x.ProviderImageId != null, ct);
+        if (!snapshotExists)
+            throw new InvalidOperationException("Wake cannot finish without its current snapshot.");
+
+        var now = clock.GetUtcNow();
+        settings.PowerState = EnvironmentPowerStates.Awake;
+        settings.StateChangedAt = now;
+        settings.LastActivityAt = now;
+        settings.LastErrorCode = null;
+        settings.LastErrorMessage = null;
+        var operationRow = await GetOwnedOperationForUpdateAsync(operation, ct);
+        operationRow.Status = EnvironmentPowerOperationStatuses.Completed;
+        operationRow.Step = "completed";
+        operationRow.ErrorCode = null;
+        operationRow.ErrorMessage = null;
+        operationRow.CompletedAt = now;
+        operationRow.OwnershipToken = null;
+        operationRow.LeaseExpiresAt = null;
+        operationRow.UpdatedAt = now;
+        db.AuditEvents.Add(new AuditEvent
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            OrganizationId = operation.OrganizationId,
+            AppId = operation.EnvironmentId,
+            Actor = "worker",
+            Action = "environment.woke",
+            Details = operation.Id,
+            CreatedAt = now
+        });
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private async Task<WakeContext> LoadWakeEnvironmentAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        var app = await db.Apps.AsNoTracking().SingleAsync(x =>
+            x.Id == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
+        var organization = await db.Organizations.AsNoTracking().SingleAsync(
+            x => x.Id == operation.OrganizationId, ct);
+        var settings = await db.EnvironmentSleepSettings.AsNoTracking().SingleAsync(
+            x => x.EnvironmentId == operation.EnvironmentId, ct);
+        var snapshots = await db.EnvironmentSnapshots.AsNoTracking().Where(x =>
+            x.EnvironmentId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status == EnvironmentSnapshotStatuses.Current).ToListAsync(ct);
+        if (snapshots.Count != 1 || string.IsNullOrWhiteSpace(snapshots[0].ProviderImageId))
+            throw new InvalidOperationException("The environment does not have exactly one current provider snapshot.");
+        var snapshot = snapshots[0];
+        if (snapshot.AddressMode != settings.AddressMode)
+            throw new InvalidOperationException("Environment address mode changed since the current snapshot was created.");
+        var retired = await db.ServerInstances.AsNoTracking().Where(x =>
+            x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status == ServerInstance.RetiredStatus)
+            .OrderByDescending(x => x.UpdatedAt)
+            .FirstOrDefaultAsync(ct)
+            ?? throw new InvalidOperationException("The prior server placement required to restore the snapshot is missing.");
+        var activeRows = await db.ServerInstances.AsNoTracking().Where(x =>
+            x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
+        if (activeRows.Count > 1)
+            throw new InvalidOperationException("The environment has multiple active server registrations.");
+        var runtimeRows = await db.RuntimeServers.AsNoTracking().Where(x =>
+            x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId).ToListAsync(ct);
+        if (runtimeRows.Count != 1 || runtimeRows[0].ProviderAccountId != snapshot.ProviderAccountId ||
+            !string.Equals(runtimeRows[0].Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Runtime server placement does not match the current snapshot.");
+        var account = await db.ProviderAccounts.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.Id == snapshot.ProviderAccountId && x.OrganizationId == operation.OrganizationId, ct)
+            ?? throw new InvalidOperationException("Snapshot provider account does not belong to its organization.");
+        if (!account.Enabled || !Enum.TryParse<CloudProvider>(snapshot.Provider, true, out var providerType) ||
+            account.ProviderType != providerType || !Enum.IsDefined(providerType))
+            throw new InvalidOperationException("Snapshot provider account is disabled or its provider type is invalid.");
+        var client = await providerClients.CreateAsync(operation.OrganizationId, account.Id, ct);
+        if (client.Provider != providerType || client is not IVpsProviderSnapshotClient snapshotClient)
+            throw new InvalidOperationException("The registered provider does not expose snapshot restore operations.");
+        var address = settings.AddressMode == EnvironmentAddressModes.Retained
+            ? await db.EnvironmentRetainedAddresses.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.EnvironmentId == operation.EnvironmentId &&
+                x.OrganizationId == operation.OrganizationId &&
+                x.State != EnvironmentRetainedAddressStates.Released, ct)
+            : null;
+        if (settings.AddressMode == EnvironmentAddressModes.Retained &&
+            (address is null || address.ProviderAccountId != account.Id ||
+             !string.Equals(address.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase) ||
+             address.State is not (EnvironmentRetainedAddressStates.Assigned or EnvironmentRetainedAddressStates.Unassigned)))
+            throw new InvalidOperationException("The retained address is unavailable for wake.");
+        if (activeRows.SingleOrDefault() is { ProviderAccountId: var activeAccount } current &&
+            (activeAccount != account.Id ||
+             !string.Equals(current.Provider, snapshot.Provider, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("Restored server account differs from its snapshot placement.");
+        var addressClient = client as IVpsProviderAddressClient;
+        if (address is not null && addressClient is null)
+            throw new InvalidOperationException("The registered provider does not expose retained-address operations.");
+
+        return new WakeContext(app, organization, settings, snapshot, retired, activeRows.SingleOrDefault(),
+            client, snapshotClient, addressClient, address, account);
+    }
+
+    private async Task PersistRestoredServerAsync(
+        WakeContext context, ClaimedOperation operation, ServerInstance server,
+        ProviderServerInfo restored, string ipAddress, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        var shared = await db.ServerInstances.AsNoTracking().AnyAsync(x =>
+                x.Id != server.Id && x.Status != ServerInstance.RetiredStatus && x.IpAddress == ipAddress, ct) ||
+            await db.ServerInstances.AsNoTracking().AnyAsync(x =>
+                x.Id != server.Id && x.ProviderAccountId == context.Account.Id &&
+                x.Provider.ToLower() == context.Snapshot.Provider.ToLower() &&
+                x.ProviderServerId == restored.Id, ct) ||
+            await db.RuntimeServers.AsNoTracking().AnyAsync(x =>
+                (x.AppId != operation.EnvironmentId || x.OrganizationId != operation.OrganizationId) &&
+                x.ProviderAccountId == context.Account.Id &&
+                x.Provider.ToLower() == context.Snapshot.Provider.ToLower() &&
+                x.ProviderServerId == restored.Id, ct);
+        if (shared)
+            throw new InvalidOperationException("The restored server address is already registered to another environment.");
+        db.ChangeTracker.Clear();
+        var trackedServer = await db.ServerInstances.SingleAsync(x =>
+            x.Id == server.Id && x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId, ct);
+        var runtime = await db.RuntimeServers.SingleAsync(x =>
+            x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
+        if (trackedServer.ProviderServerId is not null && trackedServer.ProviderServerId != restored.Id)
+            throw new InvalidOperationException("Restored server ID differs from the persisted wake registration.");
+        trackedServer.ProviderServerId = restored.Id;
+        trackedServer.IpAddress = ipAddress;
+        trackedServer.Status = "active";
+        trackedServer.BootstrapStatus = "enrolling_host_key";
+        trackedServer.UpdatedAt = clock.GetUtcNow();
+        runtime.ProviderServerId = restored.Id;
+        runtime.UpdatedAt = clock.GetUtcNow();
+        if (context.Address is not null)
+        {
+            var retained = await db.EnvironmentRetainedAddresses.SingleAsync(x =>
+                x.Id == context.Address.Id, ct);
+            retained.State = EnvironmentRetainedAddressStates.Assigned;
+        }
+        await SaveOwnedAsync(operation, ct);
+    }
+
+    private async Task EnrollRestoredHostKeyAsync(
+        ClaimedOperation operation, string serverInstanceId, string ipAddress, CancellationToken ct)
+    {
+        var server = await db.ServerInstances.AsNoTracking().SingleAsync(
+            x => x.Id == serverInstanceId && x.AppId == operation.EnvironmentId, ct);
+        if (server.HostKeyFingerprint is not null)
+            return;
+        var protectedSecret = Required(server.HostKeyEnrollmentSecret, "Host-key enrollment secret is missing.");
+        byte[] secret;
+        await using (var scope = scopes.CreateAsyncScope())
+        {
+            secret = Convert.FromHexString(scope.ServiceProvider.GetRequiredService<SecretEncryptionService>()
+                .Decrypt(protectedSecret));
+        }
+        var deadline = clock.GetUtcNow() + options.ServerReadyTimeout;
+        try
+        {
+            while (clock.GetUtcNow() < deadline)
+            {
+                ct.ThrowIfCancellationRequested();
+                var observation = await hostKeyProbe.ObserveAsync(
+                    ipAddress, 22, TimeSpan.FromSeconds(10), ct);
+                var fingerprint = ServerHostKeyEnrollment.Verify(serverInstanceId, secret, observation);
+                if (fingerprint is not null)
+                {
+                    await EnsureOwnedAsync(operation, ct);
+                    db.ChangeTracker.Clear();
+                    var tracked = await db.ServerInstances.SingleAsync(
+                        x => x.Id == serverInstanceId && x.AppId == operation.EnvironmentId, ct);
+                    if (tracked.HostKeyFingerprint is not null && tracked.HostKeyFingerprint != fingerprint)
+                        throw new InvalidOperationException("Restored server already has a different host-key pin.");
+                    tracked.HostKeyFingerprint = fingerprint;
+                    tracked.HostKeyVerifiedAt = clock.GetUtcNow();
+                    tracked.HostKeyEnrollmentSecret = null;
+                    tracked.BootstrapStatus = "ready";
+                    tracked.UpdatedAt = clock.GetUtcNow();
+                    await SaveOwnedAsync(operation, ct);
+                    return;
+                }
+                await Task.Delay(options.PollInterval, clock, ct);
+            }
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret);
+        }
+        throw new TimeoutException("Restored server did not prove its SSH host key before the enrollment deadline.");
+    }
+
+    private async Task<byte[]> DecryptEnrollmentSecretAsync(ServerInstance server, CancellationToken ct)
+    {
+        var encrypted = Required(server.HostKeyEnrollmentSecret, "Host-key enrollment secret is missing.");
+        await using var scope = scopes.CreateAsyncScope();
+        var plaintext = scope.ServiceProvider.GetRequiredService<SecretEncryptionService>().Decrypt(encrypted);
+        ct.ThrowIfCancellationRequested();
+        return Convert.FromHexString(plaintext);
+    }
+
+    private async Task SaveWakeServerAsync(
+        ClaimedOperation operation, ServerInstance server, CancellationToken ct)
+    {
+        await EnsureOwnedAsync(operation, ct);
+        db.ChangeTracker.Clear();
+        var tracked = await db.ServerInstances.SingleAsync(x =>
+            x.Id == server.Id && x.AppId == operation.EnvironmentId, ct);
+        tracked.BootstrapStatus = server.BootstrapStatus;
+        tracked.UpdatedAt = clock.GetUtcNow();
+        await SaveOwnedAsync(operation, ct);
+    }
+
+    private async Task<ProviderServerInfo> WaitForRestoredServerReadyAsync(
+        WakeContext context, ProviderServerInfo server, CancellationToken ct)
+    {
+        var deadline = clock.GetUtcNow() + options.ServerReadyTimeout;
+        var current = server;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var status = await context.Provider.GetServerStatusAsync(current.Id, ct);
+            if (status.IsRunning && !string.IsNullOrWhiteSpace(status.Ipv4Address))
+                return new ProviderServerInfo(current.Id, current.Name, status.Ipv4Address!,
+                    status.Status, status.Ipv6Address, current.Labels);
+            if (clock.GetUtcNow() >= deadline)
+                throw new TimeoutException("Restored provider server did not become ready.");
+            await Task.Delay(options.PollInterval, clock, ct);
+        }
+    }
+
+    private static IReadOnlyList<string> ParseSshReferencesFromPlacement(string placementJson)
+    {
+        using var document = JsonDocument.Parse(placementJson);
+        return document.RootElement.TryGetProperty("sshKeyReferences", out var references) &&
+            references.ValueKind == JsonValueKind.Array
+            ? references.EnumerateArray().Select(x => x.GetString() ??
+                throw new InvalidDataException("Snapshot SSH key reference is invalid.")).ToArray()
+            : [];
+    }
+
+    private static IReadOnlyList<string> ParseVolumeIds(string placementJson)
+    {
+        using var document = JsonDocument.Parse(placementJson);
+        return document.RootElement.TryGetProperty("volumeIds", out var volumes) &&
+            volumes.ValueKind == JsonValueKind.Array
+            ? volumes.EnumerateArray().Select(x => x.GetString() ??
+                throw new InvalidDataException("Snapshot volume ID is invalid.")).ToArray()
+            : [];
+    }
+
+    private static string BuildWakeCloudInit(
+        string organizationSlug, string appSlug, string? sshPublicKey, string enrollmentScript)
+    {
+        var lines = new List<string>
+        {
+            "#cloud-config",
+            "package_update: false",
+            "package_upgrade: false",
+            "ssh_deletekeys: true",
+            "ssh_genkeytypes: [ed25519]",
+            $"hostname: {ManagedServerName.ForHostname(organizationSlug, appSlug)}",
+            "users:",
+            "  - default",
+            "  - name: selfrun",
+            "    groups: sudo",
+            "    shell: /bin/bash",
+            "    sudo: ALL=(ALL) NOPASSWD:ALL",
+            "    lock_passwd: true"
+        };
+        if (!string.IsNullOrWhiteSpace(sshPublicKey))
+        {
+            lines.Add("    ssh_authorized_keys:");
+            lines.Add($"      - {sshPublicKey.Trim()}");
+        }
+        lines.Add("write_files:");
+        lines.Add($"  - path: {ServerHostKeyEnrollment.ScriptPath}");
+        lines.Add("    owner: root:root");
+        lines.Add("    permissions: '0700'");
+        lines.Add("    content: |");
+        lines.AddRange(enrollmentScript.Split('\n')
+            .Select(line => line.Length == 0 ? "" : "      " + line));
+        lines.Add("runcmd:");
+        lines.Add($"  - python3 {ServerHostKeyEnrollment.ScriptPath}; rm -f {ServerHostKeyEnrollment.ScriptPath}");
+        return string.Join('\n', lines);
+    }
+
+    private static void VerifyWakeServerOwnership(WakeContext context, ProviderServerInfo discovered)
+    {
+        var ownership = new ProviderOwnershipEvidence(
+            context.Organization.Slug,
+            context.App.Slug,
+            "production",
+            context.Organization.Id,
+            context.Account.Id,
+            context.App.Id);
+        var descriptor = BuiltInProviderDescriptors.ForBuiltIn(context.Provider.Provider);
+        if (!ProviderOwnershipVerifier.VerifyDiscoveredServer(
+                descriptor, discovered, context.Snapshot.ServerName, ownership))
+            throw new InvalidOperationException("Provider restore server ownership could not be verified.");
     }
 
     private async Task QuiesceAsync(ClaimedOperation operation, CancellationToken ct)
@@ -1002,12 +1753,16 @@ public sealed class EnvironmentPowerProcessor(
             current.Status is not (EnvironmentPowerOperationStatuses.Running or EnvironmentPowerOperationStatuses.Cancelling))
             return;
 
-        var code = FailureCode(current.Step, error);
-        var message = FailureMessage(current.Step, code);
-        logger?.LogWarning("Sleep operation {OperationId} failed at {Step} ({FailureType}, {ErrorCode}).",
-            operation.Id, current.Step, error.GetType().Name, code);
+        var code = current.Kind == "wake"
+            ? WakeFailureCode(current.Step, error)
+            : FailureCode(current.Step, error);
+        var message = current.Kind == "wake"
+            ? WakeFailureMessage(current.Step, code)
+            : FailureMessage(current.Step, code);
+        logger?.LogWarning("Environment {Kind} operation {OperationId} failed at {Step} ({FailureType}, {ErrorCode}).",
+            current.Kind, operation.Id, current.Step, error.GetType().Name, code);
 
-        if (current.Step is null or Quiesce)
+        if (current.Kind == "sleep" && (current.Step is null or Quiesce))
         {
             await BeginRollbackAsync(operation, code, message, cancelled: false, ct);
             try
@@ -1023,7 +1778,7 @@ public sealed class EnvironmentPowerProcessor(
             return;
         }
 
-        if (current.Step == Snapshot)
+        if (current.Kind == "sleep" && current.Step == Snapshot)
         {
             await MarkFailedSnapshotAsync(operation, ct);
             await BeginRollbackAsync(operation, "snapshot_failed",
@@ -1075,15 +1830,17 @@ public sealed class EnvironmentPowerProcessor(
         operationRow.OwnershipToken = null;
         operationRow.LeaseExpiresAt = null;
         operationRow.UpdatedAt = now;
-        settings.PowerState = EnvironmentPowerStates.SleepFailed;
+        settings.PowerState = operationRow.Kind == "wake"
+            ? EnvironmentPowerStates.WakeFailed
+            : EnvironmentPowerStates.SleepFailed;
         settings.StateChangedAt = now;
         settings.LastErrorCode = code;
         settings.LastErrorMessage = message;
         await authority.EnsureCommitAuthorityAsync(db, ct);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        logger?.LogWarning("Sleep operation {OperationId} remains queued at {Step} after {FailureType}.",
-            operation.Id, operationRow.Step, error.GetType().Name);
+        logger?.LogWarning("Environment {Kind} operation {OperationId} remains queued at {Step} after {FailureType}.",
+            operationRow.Kind, operation.Id, operationRow.Step, error.GetType().Name);
     }
 
     private async Task MarkSnapshotDeletedAsync(ClaimedOperation operation, string rowId, CancellationToken ct)
@@ -1270,7 +2027,7 @@ public sealed class EnvironmentPowerProcessor(
         await EnsureOwnedAsync(operation, ct);
         var row = await db.EnvironmentPowerOperations.AsNoTracking()
             .SingleAsync(x => x.Id == operation.Id, ct);
-        return new OperationState(row.Step, row.Status, row.Trigger, row.ErrorCode);
+        return new OperationState(row.Kind, row.Step, row.Status, row.Trigger, row.ErrorCode);
     }
 
     private async Task EnsureOwnedAsync(ClaimedOperation operation, CancellationToken ct)
@@ -1348,6 +2105,32 @@ public sealed class EnvironmentPowerProcessor(
         _ => $"Sleep could not complete at step '{step ?? "claim"}' ({code}); retrying safely."
     };
 
+    private static string WakeFailureCode(string? step, Exception error)
+    {
+        if (error is SshHostKeyTrustException trust)
+            return trust.FailureCode;
+        if (error is ProviderCatalogException catalog)
+            return catalog.Code;
+        if (step == RestoreServer && error is ProviderApiException { StatusCode: HttpStatusCode.NotFound })
+            return "snapshot_failed";
+        if (step == PublishDns)
+            return "environment_dns_publish_failed";
+        if (step == AttachVolumes)
+            return "storage_attach_failed";
+        if (step == StartServices)
+            return "environment_health_failed";
+        return "environment_wake_failed";
+    }
+
+    private static string WakeFailureMessage(string? step, string code) => step switch
+    {
+        RestoreServer => "The snapshot restore did not complete; the snapshot was retained and retry will safely adopt any discovered server.",
+        AttachVolumes => "Durable volumes could not be reattached; the restored server and snapshot were retained.",
+        StartServices => "Services did not become healthy; the restored server and snapshot were retained.",
+        PublishDns => "Environment DNS or service health checks did not pass; retrying the same wake operation.",
+        _ => $"Wake could not complete at step '{step ?? "claim"}' ({code}); retrying safely."
+    };
+
     private string GetPrivateKey()
     {
         var value = sshOptions.Value.PrivateKeyContent;
@@ -1382,7 +2165,7 @@ public sealed class EnvironmentPowerProcessor(
     private sealed record ClaimedOperation(
         string Id, string OrganizationId, string EnvironmentId, string OwnerToken);
 
-    private sealed record OperationState(string? Step, string Status, string Trigger, string? ErrorCode);
+    private sealed record OperationState(string Kind, string? Step, string Status, string Trigger, string? ErrorCode);
 
     private sealed record EnvironmentContext(
         SelfrunApp App,
@@ -1395,4 +2178,17 @@ public sealed class EnvironmentPowerProcessor(
         EnvironmentRetainedAddress? Address,
         ProviderAccount Account,
         string ServerName);
+
+    private sealed record WakeContext(
+        SelfrunApp App,
+        Organization Organization,
+        EnvironmentSleepSettings Settings,
+        EnvironmentSnapshot Snapshot,
+        ServerInstance RetiredServer,
+        ServerInstance? Server,
+        IVpsProviderClient Provider,
+        IVpsProviderSnapshotClient Snapshots,
+        IVpsProviderAddressClient? AddressProvider,
+        EnvironmentRetainedAddress? Address,
+        ProviderAccount Account);
 }

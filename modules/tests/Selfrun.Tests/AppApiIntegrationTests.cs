@@ -351,6 +351,56 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DeploymentAdmissionJoinsOneWakeOperationAndLinksItsDeployment()
+    {
+        var seed = await SeedAsync("org_deploy_wakes", "app_deploy_wakes", DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.EnvironmentSleepSettings.Add(new EnvironmentSleepSettings
+            {
+                EnvironmentId = seed.AppId,
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                PowerState = EnvironmentPowerStates.Asleep,
+                StateChangedAt = now
+            });
+            db.EnvironmentSnapshots.Add(new EnvironmentSnapshot
+            {
+                Id = "deploy-wake-snapshot",
+                EnvironmentId = seed.AppId,
+                OrganizationId = seed.OrganizationId,
+                Provider = "Hetzner",
+                ProviderAccountId = $"provider_{seed.OrganizationId}_Hetzner",
+                ProviderImageId = "synthetic-image",
+                Region = "nbg1",
+                Sku = "cx23",
+                ServerName = "selfrun-deploy-wakes",
+                AddressMode = EnvironmentAddressModes.Dynamic,
+                Status = EnvironmentSnapshotStatuses.Current,
+                CreatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var response = await client.PostAsJsonAsync("/api/deployments", new CreateDeploymentRequest(
+            seed.AppId, "none", null,
+            [new DeploymentServiceRequest("web", "example/web:1", 8080, true, "/", "/health")]));
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var created = (await response.Content.ReadFromJsonAsync<DeploymentCreateResponse>())!;
+
+        await using var verifyScope = _factory.Services.CreateAsyncScope();
+        var verifyDb = verifyScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var wake = await verifyDb.EnvironmentPowerOperations.SingleAsync(x =>
+            x.EnvironmentId == seed.AppId && x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, wake.Status);
+        Assert.Equal("deployment", wake.Trigger);
+        Assert.Equal(created.Id, wake.DeploymentId);
+    }
+
+    [Fact]
     public async Task AsleepCustomDomainVerificationReturnsWakeHintConflict()
     {
         var seed = await SeedAsync("org_sleep_guard", "app_sleep_guard", DateTimeOffset.UtcNow);
