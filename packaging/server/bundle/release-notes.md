@@ -1,11 +1,14 @@
 # Selfrun server 1.0.0 preparation — not a qualified server release
 
-The selected companion CLI is **1.0.4**. Eventual tags `server-v1.0.0` and
-`v1.0.4` must select the same eventual canonical `main` SHA. CLI 1.0.4 is an
-intentional reset from historical 4.x, not a SemVer upgrade. It replaces the
-initial CLI 1.0.0 decision because `v1.0.0` through `v1.0.3` already exist;
-historical tags and assets remain immutable. Use exact tags, never repository
-`latest`. This document does not announce signed or published artifacts.
+The selected companion CLI is the **new 1.0.0**. Eventual tags `server-v1.0.0`
+and `v1.0.0` must select the same eventual canonical `main` SHA. CLI 1.0.0 is an
+operator-selected reset from historical 4.x, not a SemVer upgrade, superseding
+the interim CLI 1.0.4 selection. The operator separately authorized historical
+CLI tag/release/asset cleanup; it must finish before the new tag can be created.
+This preparation neither performs nor proves that cleanup. An old `v1.0.0`
+tag is not this candidate. Use exact tags, never repository `latest`. The new
+CLI is not yet available or published by this preparation; these notes do not
+announce signed artifacts.
 
 ## Source scope and qualification limits
 

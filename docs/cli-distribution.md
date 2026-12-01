@@ -2,25 +2,29 @@
 
 The dedicated `cli-release.yml` source implementation restores future CLI
 binary publication. **No new binaries were published or qualified by this
-change.** Historical releases remain immutable and are not retroactively
-authenticated by the new workflow. CLI `v*` and server `server-v*` are distinct;
-neither installer uses repository-wide `latest`.
+change.** Historical artifacts are not retroactively authenticated by the new
+workflow, which refuses to replace existing release assets. CLI `v*` and server
+`server-v*` are distinct; neither installer uses repository-wide `latest`.
 
-## Prepared server 1.0.0 and CLI 1.0.4
+## Prepared server 1.0.0 and CLI 1.0.0
 
-The selected pair is **server `server-v1.0.0` and CLI `v1.0.4`**, pending
-publication approval and release qualification. Both eventual tags must select
-the **same eventual canonical `main` commit**, including the reviewed release
-preparation changes, not merely two compatible-looking version numbers.
+The selected pair is **server `server-v1.0.0` and new CLI `v1.0.0`**, pending
+historical CLI cleanup, publication approval and release qualification. Both
+eventual tags must select the **same eventual canonical `main` commit**,
+including the reviewed release preparation changes, not merely two
+compatible-looking version numbers.
 Protocol 1 and exact-source compatibility remain unchanged; no CLI version
 interval is introduced.
 
-CLI 1.0.4 is an **intentional version reset from historical CLI 4.x**, not a
-SemVer upgrade. It replaces the initial CLI 1.0.0 selection: `v1.0.0` through
-`v1.0.3` already exist and must never be moved, deleted or reused. Existing
-releases are not authenticated or replaced by this preparation. Select the
-exact newly signed CLI tag only after publication; neither `latest` nor
-choosing the largest version number identifies this candidate. No automatic
+CLI 1.0.0 is an **intentional version reset from historical CLI 4.x**, not a
+SemVer upgrade. This confirmed operator decision supersedes the interim CLI
+1.0.4 selection. The operator separately authorized removal of historical CLI
+tags, releases and assets before creating the new `v1.0.0`; this preparation
+neither performs nor establishes completion of that cleanup. While an old
+`v1.0.0` tag remains, it is not this candidate and must not be used as such.
+The new CLI is not yet available or published by this preparation.
+Select the exact newly signed CLI tag only after publication; neither `latest`
+nor choosing the largest version number identifies this candidate. No automatic
 downgrade is added.
 
 The CLI release workflow takes its version from `RELEASE_TAG` and passes

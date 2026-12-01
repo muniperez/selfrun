@@ -65,12 +65,13 @@ With the project configured, your agent can run `selfrun deploy --environment <n
 
 ### Self-host Selfrun
 
-Server **1.0.0** and CLI **1.0.4** are being prepared from the same source
+Server **1.0.0** and CLI **1.0.0** are being prepared from the same source
 revision; this is not a signed release announcement or live qualification.
-CLI 1.0.4 is an intentional version reset from historical 4.x releases, not a
-SemVer upgrade. Historical tags remain immutable. See the
+CLI 1.0.0 is an intentional version reset from historical 4.x releases, not a
+SemVer upgrade. Separately authorized historical CLI cleanup must finish before
+the new tag can be created; an old `v1.0.0` tag is not this candidate. See the
 [release scope and limitations](packaging/server/bundle/release-notes.md) and
-[exact CLI selection policy](docs/cli-distribution.md#prepared-server-100-and-cli-104).
+[exact CLI selection policy](docs/cli-distribution.md#prepared-server-100-and-cli-100).
 
 Run **`selfrun seed`** to set up a dedicated Ubuntu VPS. Use a [CLI test build for your computer](docs/stateless-seed.md#download-a-candidate) or [publish the CLI from a clean clone](docs/stateless-seed.md#publish-from-a-clone), including from your own local commit. The candidate runs without Python, Git, or .NET installed on your workstation. These are **test installations**: a signed server release is pending. Do not treat a historical CLI release as this candidate.
 
