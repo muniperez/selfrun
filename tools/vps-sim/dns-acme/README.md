@@ -61,25 +61,13 @@ operator-pinned local-source bundle before its inventory is hashed. See
 the test ACME directory. Pinned Caddy then obtains certificates for the API and
 console through real HTTP-01 validation.
 
-## Application proxies: not implemented
+## Application proxies: experimental
 
-Application servers do not use the control-plane bundle. In
-`ResolveProvisionServerStep.BuildCloudInit`, cloud-init installs the
-distribution's unpinned `caddy` package. It writes
-`/etc/caddy/Caddyfile` as only `import /opt/selfrun/caddy/apps/*.caddy`.
-`scripts/github-actions/selfrun-deploy/remote-deploy.sh` overwrites the same
-file on each deploy and validates candidates with a generated import-only
-Caddyfile. A scoped test path therefore needs all of the following:
-
-- an explicit worker option that signed builds reject
-- packaged compose or environment wiring that the installer currently filters
-- an authenticated way to distribute the directory CA to each application host
-- matching global options in both cloud-init and `remote-deploy.sh`, including
-  its validation copy
-- confirmation that sleep/wake (`BuildWakeCloudInit`) keeps it
-
-That work overlaps the API/worker emulator routing in #485. It needs its own
-signed-path negative tests, so this fixture does not provide it.
+The simulator-only worker path configures the test ACME directory and its
+directory CA in app-server cloud-init; the deployment script preserves the
+test Caddy global options. This is separate from the control-plane bundle.
+Application certificate issuance has not passed in a complete live product
+scenario. See [local-e2e status](../../../docs/local-e2e.md#local-e2e-scenarios).
 
 ## Harness seam on the Lima network
 
@@ -141,10 +129,12 @@ server instead of stopping at NXDOMAIN. The live Docker check of the dummy
 link is pending. An earlier attempt using a networkd `.netdev` did not create
 the link.
 
-Gaps: the guests' system trust for the issuing root is not handled here; the
-scenarios step `test-ca-trust` trusts it on `r` and the seed target and, through
-`LimaRun.set_test_ca`, on provider VMs created afterwards. Application-proxy ACME (#485) is
-still separate.
+Guest system trust for the issuing root is not handled by this seam. The
+scenario's `test-ca-trust` step installs it on `r` and the seed target and,
+through `LimaRun.set_test_ca`, configures provider VMs created afterwards.
+This later-guest trust path is implemented but has not yet been verified live.
+In the `0b10435` live run, runtime-agent enrollment failed before application
+certificate issuance.
 
 ## Not verified here
 

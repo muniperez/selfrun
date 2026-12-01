@@ -135,8 +135,9 @@ fixture's internal networks are not used by Lima guests.
 `LimaRun.set_test_ca(pem)` likewise adds one validated PEM certificate (the
 run's Pebble issuing root) to the system trust of VMs created afterwards
 through the same vendor-data, so provider-created app guests (the runtime
-agent) verify the test-CA control API. Host trust, provider user-data and TLS
-verification are unchanged.
+agent) can verify the test-CA control API. Host trust, provider user-data and
+TLS verification are unchanged. This guest trust path is implemented but has
+not yet been verified live.
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
 `limactl stop --force`, and `poweron`/`reboot` start the instance through the
@@ -150,6 +151,7 @@ and retained addresses live only in the run home and are removed with it.
 The emulator runs these actions in the background and reports
 `stopping`/`starting` meanwhile.
 
-Volumes, networks, Windows, full Selfrun enrollment, application deployment,
-and signed-path changes are not implemented. `restart_for_validation` is only a
-smoke helper.
+Provider volumes and networks are not implemented, and Windows is not
+validated. The driver alone does not establish a full Selfrun deployment;
+the experimental product scenarios have not passed live end to end.
+`restart_for_validation` is only a smoke helper.

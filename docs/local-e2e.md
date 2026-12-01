@@ -4,8 +4,8 @@ Selfrun changes are checked in three tiers. The local end-to-end tier
 (local-e2e) runs on the [local VPS simulator](specs/local-vps-simulator.md).
 It uses an emulated Hetzner API and disposable local Ubuntu VMs, so it needs no
 provider account. It is still in development under
-[#467](https://github.com/muniperez/selfrun/issues/467). Until its scenarios
-are implemented and their reliability and runtime are measured, it is
+[#467](https://github.com/muniperez/selfrun/issues/467). Experimental product
+scenarios are implemented but have not yet passed end to end; local-e2e is
 not a required check. A local-e2e pass is never provider qualification.
 
 ## Choose a tier
@@ -13,7 +13,7 @@ not a required check. A local-e2e pass is never provider qualification.
 | Tier | What it runs | When to use it |
 | --- | --- | --- |
 | Unit and contract | `dotnet test`, dashboard tests and the simulator's Python tests. See [Develop from source](../README.md#develop-from-source) and [simulator tests](#simulator-tests). | Every change. |
-| local-e2e | Selfrun's real seed, installer, worker and deploy paths against the emulator and local Lima VMs. Only the scenarios marked available below run today. | Orchestration scenarios listed as available below. Prefer it to a live VPS for those scenarios. |
+| local-e2e | Selfrun's real seed, installer, worker and deploy paths against the emulator and local Lima VMs. | Prefer it to a live VPS for verified scenarios below; experimental scenarios are not required checks. |
 | Live provider | A real provider account, public DNS, real certificates and a real VPS. This includes the staging deployment in the [independent validation](../AGENTS.md#independent-validation-and-final-merge) step. | Only the cases listed under [Live provider required](#live-provider-required). |
 
 ### local-e2e scenarios
@@ -21,13 +21,17 @@ not a required check. A local-e2e pass is never provider qualification.
 | Scenario | Status |
 | --- | --- |
 | Fresh VM lifecycle: raw cloud-init user data, first boot, reboot, stop/start, authenticated SSH, run isolation and cleanup | Available as an opt-in smoke ([LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup)). |
-| Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Application-proxy certificates are not implemented. |
-| Seed an exact local source revision and deploy an ARM64 sample | Pending, [#474](https://github.com/muniperez/selfrun/issues/474). |
+| Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Application-proxy test ACME is implemented experimentally, but application certificates have not passed the full scenario. |
+| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); no complete live pass. |
 | Rollback, migration, upgrade, backup and restore | Pending, [#474](https://github.com/muniperez/selfrun/issues/474). The local-source maintenance path from [#483](https://github.com/muniperez/selfrun/issues/483) has not been run on a VM. |
-| Sleep/wake with snapshots and retained IPs | Pending, [#475](https://github.com/muniperez/selfrun/issues/475). The emulator returns 501 for snapshots, power actions and retained IPs. |
+| Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); no complete live pass. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
 
-The harness's `vps-sim run smoke` scenario runner is not implemented yet. It
-exits with code 3 and names the issues it depends on.
+At revision `0b10435`, a live Mac run passed seed installation, control-plane
+health and owner setup, and reached app deployment, but failed runtime-agent
+enrollment. Neither complete seed/deploy (including app HTTPS and persistence)
+nor product sleep/wake has passed live. See [#474](https://github.com/muniperez/selfrun/issues/474)
+for sanitized run evidence. The later app-guest issuing-root trust fix is
+implemented but has not yet been verified live.
 
 ### Live provider required
 
@@ -134,13 +138,16 @@ tools/vps-sim/vps-sim --checkout "$MAIN" down --run-id ID --purge
 the same result as JSON. `up --isolation-only` creates only the run directory,
 its private `LIMA_HOME` and its manifest, and prints the run ID.
 
-Full `up`, `run smoke`, `shell` and `proxy` are pending. They exit with code 3
-and name the issues they depend on: the runner VM ([#487](https://github.com/muniperez/selfrun/issues/487)),
-a simulator-enabled runner CLI ([#468](https://github.com/muniperez/selfrun/issues/468)),
-the scenario runner ([#472](https://github.com/muniperez/selfrun/issues/472))
-and the scenarios ([#474](https://github.com/muniperez/selfrun/issues/474)).
-Until then, run these opt-in VM checks. They create disposable synthetic VMs
-and can download the pinned Ubuntu image:
+Full `up` starts a foreground runner and test DNS/ACME; it requires
+`--runner-cli` with a Linux ARM64 simulator-enabled CLI. `run seed-deploy`
+and `run sleep-wake` create their own runs and build or accept a runner CLI:
+see the [scenario instructions](../tools/vps-sim/scenarios/README.md).
+These are experimental, resource-intensive VM runs, not established passes.
+`run smoke` (which requires `--run-id`), `shell` and `proxy` remain
+unimplemented and exit 3 when their prerequisites are present.
+
+These opt-in VM checks create disposable synthetic VMs and can download the
+pinned Ubuntu image:
 
 ```sh
 python3 -B tools/vps-sim/lima_smoke.py --owner "$MAIN" --run --harness
@@ -159,9 +166,13 @@ deletion fails or an identity does not match, it leaves the rest in place and
 exits with code 4. Fix the cause and run `down` again.
 
 Before running `down`, make sure the run's processes have exited and every VM
-create has a known outcome. Teardown cannot yet protect a VM create that timed
-out. See [LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup). Never delete
-another run's home, prune Docker or Lima state, or kill processes by name.
+create has a known outcome. The driver journals mutations and teardown refuses
+in-flight or unresolved operations and uncertain prior deletions. A timeout
+does not prove absence; there is no automatic reconciliation. Retain the exact
+home, manifest and ownership metadata until the operation and its descendants
+are verified and the outcome is known. See
+[LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup). Never delete another
+run's home, prune Docker or Lima state, or kill processes by name.
 
 The Docker DNS/ACME fixture has its own teardown:
 `python3 -B tools/vps-sim/dns-acme/fixture.py down --state .local/artifacts/vps-sim/dns-acme/RUN`.
@@ -172,6 +183,7 @@ The Docker DNS/ACME fixture has its own teardown:
 python3 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py'
 python3 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/harness/tests
 python3 -B -m unittest discover -s tools/vps-sim/dns-acme -p 'test_*.py'
+python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
 ```
 
 These create no VMs. The .NET emulator contract tests are in the
