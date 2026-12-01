@@ -152,12 +152,12 @@ def inspect_host(seed, base=pathlib.Path("/"), owner=0, run=subprocess.run, acqu
                     name = labels.get("com.docker.compose.service")
                     status = container.get("State", {})
                     assert name not in services
-                    if name == "dashboard":
-                        services[name] = (status.get("Status") == "exited" and status.get("Running") is False
-                                          and type(status.get("ExitCode")) is int and status["ExitCode"] == 0)
-                    else:
-                        services[name] = status.get("Running") is True and (name in ("worker", "caddy")
-                            or status.get("Health", {}).get("Status") == "healthy")
+                    running = status.get("Running") is True and (name in ("worker", "caddy")
+                        or status.get("Health", {}).get("Status") == "healthy")
+                    published = (name == "dashboard" and status.get("Status") == "exited"
+                                 and status.get("Running") is False and type(status.get("ExitCode")) is int
+                                 and status["ExitCode"] == 0)
+                    services[name] = running or published
         if state is None:
             return {"state": "preparing" if bound else "empty", "progress": "prepared" if prepared else "pending",
                     "prepared": prepared, "identity": identity}

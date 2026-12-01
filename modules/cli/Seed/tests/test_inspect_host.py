@@ -198,6 +198,18 @@ class InspectorTests(unittest.TestCase):
         self.containers[5]["State"]["ExitCode"] = 1
         self.assertEqual("unavailable", self.observe()["health"], "Failed publication must block readiness.")
 
+    def test_legacy_dashboard_allows_https_checks_only_when_healthy(self):
+        self.install()
+        for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
+            self.containers.append({
+                "Config": {"Labels": {"com.docker.compose.project": "selfrun",
+                                      "com.docker.compose.project.working_dir": "/opt/selfrun/bundle",
+                                      "com.docker.compose.service": name}},
+                "State": {"Status": "running", "Running": True, "Health": {"Status": "healthy"}}})
+        self.assertEqual("pending", self.observe()["health"])
+        self.containers[5]["State"]["Health"]["Status"] = "unhealthy"
+        self.assertEqual("unavailable", self.observe()["health"])
+
 
 class ProviderLayoutTests(unittest.TestCase):
     """Synthetic dpkg database, real package-manager queries and real file modes."""
