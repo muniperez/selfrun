@@ -586,26 +586,71 @@ def _owner(state: SeedDeployState, command: str, extra: str = "", timeout: float
     raise StepFailed("owner.py {} failed (exit {}): {}".format(command, result.returncode, lines[-1:] or ""))
 
 
+APP_DIR = WORKDIR + "/app"
+APP_DEPLOY_LOG, APP_DEPLOY_EXIT = WORKDIR + "/app-deploy.log", WORKDIR + "/app-deploy.exit"
+APP_DATA_PATH = "/cgi-bin/value"
+APP_DOCKERFILE = """FROM busybox:1.37
+COPY www /www
+RUN chmod 0755 /www/cgi-bin/value
+EXPOSE 8080
+CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
+"""
+# BusyBox httpd hands PUT to CGI with the body on stdin. /data/sqlite is the app's SQLite bind mount on the server disk.
+APP_VALUE_CGI = r"""#!/bin/sh
+f=/data/sqlite/vps-sim-value
+case "$REQUEST_METHOD" in
+PUT) if head -c "${CONTENT_LENGTH:-0}" >"$f.tmp" && mv "$f.tmp" "$f" && sync; then
+       printf 'Status: 204 No Content\r\n\r\n'
+     else
+       printf 'Status: 500 Internal Server Error\r\n\r\n'
+     fi ;;
+GET) if [ -f "$f" ]; then printf 'Content-Type: text/plain\r\n\r\n'; cat "$f"; else printf 'Status: 404 Not Found\r\n\r\n'; fi ;;
+*) printf 'Status: 405 Method Not Allowed\r\n\r\n' ;;
+esac
+"""
+
+
+def app_source(marker: str, application_id: str, slug: str) -> Dict[str, bytes]:
+    """The test app: BusyBox httpd serving `marker` at `/` and the value CGI, built on the app server."""
+    config = ("app: {}\nappId: {}\ndatabase: sqlite\nservices:\n  web:\n    sourcePath: .\n    buildMode: source\n"
+              "    port: 8080\n    public: true\n    path: /\n    healthPath: /\n").format(slug, application_id)
+    return {"selfrun.yml": config.encode(), "Dockerfile": APP_DOCKERFILE.encode(),
+            "www/index.html": (marker + "\n").encode(), "www" + APP_DATA_PATH: APP_VALUE_CGI.encode()}
+
+
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
-    """Provider, arm64 plan, app and BusyBox image through the API; the worker creates the app server
-    through the emulator. The app hostnames are published in the test zone once the API reports their
-    target IP, then the page is fetched over HTTPS trusting the test root."""
+    """Provider, arm64 plan and app through the API, then `selfrun deploy` (source build mode; seed installs have
+    no managed image publication) from `r`. The worker creates the app server through the emulator and builds the
+    image there. The app hostnames are published in the test zone once the API reports their target IP, then the
+    page and a PUT/GET round trip on the data path are checked over HTTPS trusting the test root."""
     state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
     marker = "vps-sim app " + state.seed_id[:12]
     started = time.monotonic()
-    deployed = _owner(state, "deploy", "--credential-file {w}/seed/credential --region {r} --sku {s} "
-                      "--marker {m}".format(w=WORKDIR, r=REGION, s=SIZE, m=shlex.quote(marker)), timeout=900)
-    evidence: Dict[str, Any] = {k: deployed.get(k) for k in (
-        "applicationId", "environmentId", "planId", "manifestDigest", "imageBytes", "deploymentNumber")}
-    evidence["publish_seconds"] = round(time.monotonic() - started, 1)
-    status_args = "--deployment {} --environment {} --organization {}".format(
-        shlex.quote(str(deployed["deploymentNumber"])), shlex.quote(deployed["environmentId"]),
-        shlex.quote(deployed["organizationId"]))
+    prepared = _owner(state, "prepare", "--credential-file {w}/seed/credential --region {r} --sku {s}".format(
+        w=WORKDIR, r=REGION, s=SIZE))
+    evidence: Dict[str, Any] = {k: prepared.get(k) for k in ("applicationId", "environmentId", "planName")}
+    for name, data in app_source(marker, prepared["applicationId"], prepared["applicationSlug"]).items():
+        state.runner.upload(data, APP_DIR + "/" + name, mode="0755" if name.startswith("www/cgi-bin/") else "0644")
+    git = "git -c user.name=vps-sim -c user.email=vps-sim@example.com"
+    deploy = ("cd {d} && SELFRUN_API_URL={api} SELFRUN_TOKEN=\"$(cat {t})\" NO_COLOR=1 {w}/bin/selfrun deploy "
+              "--environment {e} </dev/null >{log} 2>&1; echo $? >{x}").format(
+                  d=APP_DIR, api=shlex.quote("https://api." + DOMAIN), t=shlex.quote(OWNER_DIR + "/api-token"),
+                  w=WORKDIR, e=shlex.quote(prepared["environmentName"]), log=APP_DEPLOY_LOG, x=APP_DEPLOY_EXIT)
+    launched = state.runner.sh("set -e; umask 077; cd {d}; rm -f {x}; [ -d .git ] || git init -q -b main .; {g} add -A; "
+                               "{g} commit -qm 'vps-sim app' || true; nohup setsid bash -c {c} >/dev/null 2>&1 </dev/null &"
+                               .format(d=APP_DIR, x=APP_DEPLOY_EXIT, g=git, c=shlex.quote(deploy)), timeout=120)
+    if launched.returncode != 0:
+        raise StepFailed("could not start selfrun deploy on r (exit {})".format(launched.returncode))
+    status_args = "--environment {} --organization {}".format(
+        shlex.quote(prepared["environmentId"]), shlex.quote(prepared["organizationId"]))
     published: Dict[str, str] = {}
     deadline = time.monotonic() + 1800
     report: Dict[str, Any] = {}
+    cli_exit: Optional[str] = None
     while True:
         report = _owner(state, "status", status_args, timeout=120)
+        if cli_exit is None:
+            cli_exit = state.runner.sh("cat {} 2>/dev/null".format(APP_DEPLOY_EXIT), timeout=60).output.strip() or None
         wanted = {d["hostname"]: d["targetIp"] for d in report.get("domains") or [] if d.get("hostname") and d.get("targetIp")}
         if wanted and wanted != published:
             records = {DOMAIN: state.target["ipv4"], "api." + DOMAIN: state.target["ipv4"]}
@@ -615,14 +660,23 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
             evidence["dns_published_after_seconds"] = round(time.monotonic() - started, 1)
         if report.get("status") in ("succeeded", "failed", "canceled", "cancelled"):
             break
+        if report.get("status") is None and cli_exit is not None:
+            raise StepFailed("selfrun deploy exited {} before creating a deployment: {}".format(cli_exit, _deploy_log_tail(state)))
         if time.monotonic() >= deadline:
-            raise StepFailed("deployment {} still {} after 30 minutes".format(deployed["deploymentNumber"], report.get("status")))
+            raise StepFailed("deployment {} still {} after 30 minutes".format(report.get("number"), report.get("status")))
         time.sleep(10)
-    evidence.update(deploy_seconds=round(time.monotonic() - started, 1), status=report.get("status"),
-                    website_url=report.get("websiteUrl"), domains=report.get("domains"))
+    evidence.update(deploymentNumber=report.get("number"), deploy_seconds=round(time.monotonic() - started, 1),
+                    status=report.get("status"), website_url=report.get("websiteUrl"), domains=report.get("domains"))
     if report.get("status") != "succeeded":
-        raise StepFailed("deployment {} {}: {} {}".format(deployed["deploymentNumber"], report.get("status"),
+        raise StepFailed("deployment {} {}: {} {}".format(report.get("number"), report.get("status"),
                                                           report.get("failureCode"), report.get("failureMessage")))
+    wait_until = time.monotonic() + 120
+    while cli_exit is None and time.monotonic() < wait_until:
+        time.sleep(5)
+        cli_exit = state.runner.sh("cat {} 2>/dev/null".format(APP_DEPLOY_EXIT), timeout=60).output.strip() or None
+    evidence["cli_exit"] = cli_exit
+    if cli_exit != "0":
+        raise StepFailed("selfrun deploy exited {} after deployment succeeded: {}".format(cli_exit, _deploy_log_tail(state)))
     app_servers = [s for s in _emulator_servers(state) if str(s["id"]) != state.target["serverId"]]
     evidence["app_servers"] = [{"id": s["id"], "status": s.get("status"),
                                 "ipv4": ((s.get("public_net") or {}).get("ipv4") or {}).get("ip")} for s in app_servers]
@@ -634,14 +688,10 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
         raise StepFailed("app page over test-CA HTTPS did not match (exit {})".format(body.returncode))
     evidence["https_check"] = "ok"
     hostname = urllib.parse.urlsplit(url).hostname or ""
-    config_dir = WORKDIR + "/app"
-    config = ("app: {slug}\nappId: {app}\ndatabase: sqlite\nservices:\n  web:\n    port: 8080\n    public: true\n"
-              "    path: /\n    healthPath: /\n").format(slug=deployed["applicationSlug"], app=deployed["applicationId"])
-    state.runner.upload(config.encode(), config_dir + "/selfrun.yml")
-    state.app = {"config_dir": config_dir, "environment": deployed["environmentName"], "hostname": hostname,
-                 "data_path": deployed["dataPath"]}
+    state.app = {"config_dir": APP_DIR, "environment": prepared["environmentName"], "hostname": hostname,
+                 "data_path": APP_DATA_PATH}
     probe = secrets.token_hex(8)
-    data_url = shlex.quote("https://{}{}".format(hostname, deployed["dataPath"]))
+    data_url = shlex.quote("https://{}{}".format(hostname, APP_DATA_PATH))
     stored = state.runner.sh("curl -fsS --max-time 20 -X PUT --data-binary @- {}".format(data_url), timeout=60,
                              input_bytes=probe.encode())
     read = state.runner.sh("curl -fsS --max-time 20 {}".format(data_url), timeout=60)
@@ -651,6 +701,10 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     evidence["app"] = dict(state.app)
     evidence["data_roundtrip"] = "ok"
     return evidence
+
+
+def _deploy_log_tail(state: SeedDeployState):
+    return state.runner.sh("tail -n 8 {} 2>/dev/null".format(APP_DEPLOY_LOG), timeout=60).output.strip().splitlines()
 
 
 STEPS = [
