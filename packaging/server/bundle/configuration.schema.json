@@ -100,7 +100,7 @@
         }
       }
     },
-    "sourceUrl": { "type": "string", "format": "uri", "pattern": "^https://[^/@\\s]+(?:/[^\\s]*)?$" },
+    "sourceUrl": { "type": "string", "format": "uri", "pattern": "^https://[^/@?#\\s]+(?:/[^?#\\s]*)?$" },
     "recovery": {
       "type": "object",
       "additionalProperties": false,

@@ -383,6 +383,8 @@ class Authority:
 
 
 class FakeInstaller:
+    start_application_services = installer.Installer.start_application_services
+
     def __init__(self, test, manifest, state):
         self.test, self.args, self.root = test, test.args, test.root
         self.state_path = test.root / "installation.json"
@@ -436,7 +438,7 @@ class FakeInstaller:
             self.unseal_failures -= 1
             raise installer.InstallError("synthetic unseal failure")
 
-    def service_readiness(self):
+    def service_readiness(self, *, allow_legacy_dashboard=False):
         self.test.events.append(("service_readiness",))
 
     def readiness(self):
@@ -647,7 +649,8 @@ class CoordinatedMaintenanceTests(Fixture):
         expected = [("pull", "server-v0.2.0"), ("compose", "pause", "openbao"),
                          ("compose", "stop", "worker", "api", "dashboard", "kratos"), ("extract", "server-v0.2.0"),
                          ("unseal",), ("compose", "run", "--rm", "-T", "api-migrate"),
-                         ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "api", "dashboard", "worker"),
+                         ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "api", "worker"),
+                         ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "caddy"),
                          ("service_readiness",)]
         events = iter(self.events)
         self.assertTrue(all(any(event == item for event in events) for item in expected),
@@ -990,7 +993,7 @@ class StockMaintenanceInstaller(installer_tests.FixtureInstaller):
     def unseal(self, status=None):
         pass
 
-    def service_readiness(self):
+    def service_readiness(self, *, allow_legacy_dashboard=False):
         pass
 
 
