@@ -549,6 +549,21 @@ def _maintenance_previous(operation, installed, selected, previous, operation_ro
     return operation_root / "assets" / previous / "local-assets"
 
 
+def _maintenance_overlays(args, installed):
+    test_acme = test_acme_input(args)
+    if test_acme is not None:
+        protected_input(args.test_acme_directory_ca, "Test ACME inputs must have protected root-owned ancestors.")
+    test_hetzner = test_hetzner_input(args)
+    if installed is not None:
+        require(("testAcme" in installed) == (test_acme is not None)
+                and installed.get("testAcme") == (test_acme[0] if test_acme else None),
+                "Restate the installed test-only ACME identity exactly.")
+        require(("testHetzner" in installed) == (test_hetzner is not None)
+                and installed.get("testHetzner") == test_hetzner,
+                "Restate the installed test-only Hetzner identity exactly.")
+    return test_acme, test_hetzner
+
+
 def _local_maintenance_installer(shared, args, host, native, output):
     class LocalMaintenanceInstaller(shared.Installer):
         artifact_trust = TRUST
@@ -608,6 +623,7 @@ def maintain(args):
             installed = read_json(root / "installation.json")
         shared_args.previous_assets_dir = _maintenance_previous(
             operation, installed, args.sha256, args.previous_source_sha256, operation_root)
+        test_acme, test_hetzner = _maintenance_overlays(args, installed)
         anonymous = output / "anonymous"
         anonymous.mkdir(mode=0o700, exist_ok=True)
         require(not any(anonymous.iterdir()), "Anonymous Docker configuration must remain empty.")
@@ -619,7 +635,8 @@ def maintain(args):
             images = read_json(output / "images.json")
             verify_images(images, native, metadata["sourceRevision"])
         # Re-derived from the pinned source and image IDs; existing assets must be byte-identical.
-        manifest = package_native(source, shared_args.assets_dir, metadata, images, args.sha256, native, release)
+        manifest = package_native(source, shared_args.assets_dir, metadata, images, args.sha256, native, release,
+                                  test_acme, test_hetzner)
         installer = _local_maintenance_installer(shared, shared_args, host, native, output)
         require(installer.manifest["bundle"] == manifest["bundle"]
                 and installer.manifest["sourceArchiveSha256"] == args.sha256,
@@ -634,6 +651,13 @@ def maintain(args):
             raise shared.InstallError(f"Failed: {detail} Original operation, volumes and credentials retained.") from error
     print(json.dumps({**result, "artifactTrust": TRUST, "sourceArchiveSha256": args.sha256}, sort_keys=True))
     return 0 if result["state"] in shared.SUCCESS_STATES else 2
+
+
+class SingleOccurrence(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error("{} may only be specified once".format(option_string))
+        setattr(namespace, self.dest, values)
 
 
 def main():
@@ -668,6 +692,10 @@ def main():
     maintenance.add_argument("--recovery-dir", type=Path, required=True)
     maintenance.add_argument("--public-address", action="append", required=True)
     maintenance.add_argument("--previous-source-sha256")
+    maintenance.add_argument("--test-acme-directory", action=SingleOccurrence)
+    maintenance.add_argument("--test-acme-directory-ca", type=Path, action=SingleOccurrence)
+    maintenance.add_argument("--test-acme-directory-ca-sha256", action=SingleOccurrence)
+    maintenance.add_argument("--test-hetzner-api", action=SingleOccurrence)
     for name in ("--backup-dir", "--archive", "--recipients-file", "--identity-file", "--output-dir"):
         maintenance.add_argument(name, type=Path)
     maintenance.add_argument("--keep", type=int)

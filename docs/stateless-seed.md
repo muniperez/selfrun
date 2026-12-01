@@ -225,6 +225,30 @@ retained images before fencing. `restore` requires the exact source that
 created the backup. Scheduled units, `stop` and `remove` are unavailable.
 Neither path transitions between local-source and signed authority.
 
+For a disposable simulator installation created with test overlays, restate
+the **original independently reviewed** values on every local-source
+maintenance operation, including backup, verification and restore:
+
+```sh
+--test-acme-directory "$test_acme_directory" \
+--test-acme-directory-ca "$test_acme_directory_ca" \
+--test-acme-directory-ca-sha256 "$test_acme_directory_ca_sha256" \
+--test-hetzner-api "$test_hetzner_api"
+```
+
+Supply only the overlays used at installation; all three ACME options are
+required together. The CA must be a canonical, protected root-owned file and
+its explicit SHA256 must match its bytes. The endpoint must be the original
+canonical private simulator endpoint. Missing, changed or repeated options
+are rejected, as are assets differing from the reconstructed inventory.
+On a replacement host, supply the independently recorded values, not values
+extracted from a backup. Restore still authenticates the backup against the
+exact selected source and bundle before changing the installation. These
+options do not apply to signed-release maintenance or authorize an upgrade
+of a test-overlay installation. This interface must exist in the exact
+reviewed source used to install and maintain the fixture; it does not retrofit
+older source archives.
+
 An explicitly reviewed `--refresh-partial-source` on local `plan`/`apply` can
 repair source defects **only while phase is `prepared`, before any OpenBao
 initialization**. It binds the previous source hash/revision, requires identical

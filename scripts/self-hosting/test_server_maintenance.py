@@ -1108,6 +1108,17 @@ class LocalSourceMaintenanceTests(CoordinatedFixture):
             self.run_operation("restore", archive=archive, confirm_replace_live=self.state["installationId"])
         self.assertEqual([], self.authority_ops())
 
+    def test_local_restore_rejects_different_bundle_before_fencing(self):
+        archive = Path(self.run_operation("backup")["archive"])
+        self.authority.calls.clear()
+        self.events.clear()
+        self.runtime.manifest = self.old_manifest | {
+            "bundle": self.old_manifest["bundle"] | {"sha256": "e" * 64}}
+        with self.assertRaisesRegex(installer.InstallError, "exact release"):
+            self.run_operation("restore", archive=archive, confirm_replace_live=self.state["installationId"])
+        self.assertEqual([], self.authority_ops())
+        self.assertEqual([], self.events)
+
     def test_local_mode_refuses_signed_installation_and_schedules(self):
         for key in maintenance.AUTHORITY_FIELDS:
             self.state.pop(key)

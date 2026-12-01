@@ -653,3 +653,195 @@ class TestHetznerTests(unittest.TestCase):
                          "--recovery-dir", "/unused", "--public-address", "203.0.113.1",
                          "--test-hetzner-api", self.ENDPOINT])
         self.assertEqual(2, error.exception.code)
+
+
+class MaintenanceOverlayTests(unittest.TestCase):
+    DIRECTORY = TestAcmeTests.DIRECTORY
+    ENDPOINT = TestHetznerTests.ENDPOINT
+    setUp = TestAcmeTests.setUp
+    certificate = TestAcmeTests.certificate
+    options = TestAcmeTests.options
+
+    def fixture(self, with_overlays=True):
+        sha = "d" * 64
+        self.fixture_number = getattr(self, "fixture_number", 0) + 1
+        operation = self.base / ("operation-" + str(self.fixture_number))
+        assets = operation / "assets" / sha
+        assets.mkdir(parents=True, exist_ok=True)
+        metadata = {"serverVersion": "0.0.1-local.1", "sourceRevision": "a" * 40,
+                    "cliCompatibility": {"protocolVersion": 1, "minimumVersion": None,
+                                         "maximumExclusiveVersion": None, "sourceRevisions": ["a" * 40]}}
+        images = {name: "sha256:" + str(index) * 64
+                  for index, name in enumerate(("api", "dashboard", "worker"), 1)}
+        acme_enabled, hetzner_enabled = (with_overlays if isinstance(with_overlays, tuple)
+                                         else (with_overlays, with_overlays))
+        acme = local.test_acme_input(self.options()) if acme_enabled else None
+        hetzner = {"baseUrl": self.ENDPOINT} if hetzner_enabled else None
+        manifest = local.package_native(ROOT, assets / "local-assets", metadata, images, sha, "linux/arm64",
+                                        self.release, acme, hetzner)
+        installed = {"artifactTrust": local.TRUST, "sourceArchiveSha256": sha}
+        installed.update({key: manifest[key] for key in ("testAcme", "testHetzner") if key in manifest})
+        output = assets / "source/.local/artifacts/local-seed"
+        output.mkdir(parents=True)
+        (output / "images.json").write_text(json.dumps(images))
+        args = argparse.Namespace(
+            maintenance_operation="backup", source_archive=assets / "source.tar.gz", sha256=sha,
+            tag="server-v0.0.1-local.1", config=operation / "config.json",
+            recovery_dir=self.base / "recovery", public_address=["192.168.64.10"], previous_source_sha256=None,
+            test_acme_directory=self.DIRECTORY if acme_enabled else None,
+            test_acme_directory_ca=self.ca if acme_enabled else None,
+            test_acme_directory_ca_sha256=local.digest(self.ca) if acme_enabled else None,
+            test_hetzner_api=self.ENDPOINT if hetzner_enabled else None,
+            backup_dir=None, archive=None, recipients_file=None, identity_file=None, output_dir=None,
+            keep=None, confirm_backup_id=None, at=None, drain_timeout=1800, confirm_replace_live=None,
+            confirm_operation_id=None, keep_fenced=False)
+        return args, installed, metadata, images, manifest
+
+    @contextlib.contextmanager
+    def maintenance(self, installed, metadata, images, manifest):
+        shared = local.module("overlay_maintenance_installer", ROOT / "packaging/server/bundle/server_install.py")
+        installer = mock.Mock(manifest=manifest, state=None)
+        installer.execute.return_value = {"state": "backup_saved"}
+        original_exists, original_read, original_package = Path.exists, local.read_json, local.package_native
+        root = Path("/opt/selfrun")
+
+        def exists(path):
+            return installed is not None if path == root else original_exists(path)
+
+        def read(path):
+            return installed if path == root / "installation.json" else original_read(path)
+
+        def package(_source, *args):
+            return original_package(ROOT, *args)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(local.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(local, "_maintenance_source", return_value=metadata))
+            stack.enter_context(mock.patch.object(local, "module", side_effect=[shared, self.release]))
+            stack.enter_context(mock.patch.object(local.platform, "machine", return_value="aarch64"))
+            stack.enter_context(mock.patch.object(local, "_local_host"))
+            stack.enter_context(mock.patch.object(shared, "installation_lock", return_value=contextlib.nullcontext()))
+            stack.enter_context(mock.patch.object(shared, "protected"))
+            stack.enter_context(mock.patch.object(local, "protected_input"))
+            stack.enter_context(mock.patch.object(Path, "exists", exists))
+            stack.enter_context(mock.patch.object(local, "read_json", side_effect=read))
+            stack.enter_context(mock.patch.object(local, "package_native", side_effect=package))
+            verify = stack.enter_context(mock.patch.object(local, "verify_images"))
+            build = stack.enter_context(mock.patch.object(local, "build_images", return_value=images))
+            swap = stack.enter_context(mock.patch.object(local, "build_swap"))
+            stack.enter_context(mock.patch.object(local, "_local_maintenance_installer", return_value=installer))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            yield installer, verify, build, swap
+
+    def test_exact_overlay_and_default_assets_are_reproduced_for_each_operation(self):
+        for overlays in ((True, True), (False, False), (True, False), (False, True)):
+            for operation in ("backup", "verify-backup", "restore"):
+                with self.subTest(overlays=overlays, operation=operation):
+                    args, installed, metadata, images, manifest = self.fixture(overlays)
+                    args.maintenance_operation = operation
+                    with self.maintenance(installed, metadata, images, manifest) as (installer, _, _, _):
+                        self.assertEqual(0, local.maintain(args))
+                        installer.execute.assert_called_once_with()
+
+    def test_changed_missing_or_ambiguous_installed_overlays_fail_before_docker_and_fencing(self):
+        args, installed, metadata, images, manifest = self.fixture()
+        cases = [
+            {"test_acme_directory": None, "test_acme_directory_ca": None, "test_acme_directory_ca_sha256": None},
+            {"test_acme_directory_ca": None},
+            {"test_acme_directory": self.DIRECTORY.replace("14000", "14001")},
+            {"test_acme_directory_ca_sha256": "e" * 64},
+            {"test_hetzner_api": None},
+            {"test_hetzner_api": self.ENDPOINT.replace("18480", "18481")},
+        ]
+        other_ca = self.certificate("other-directory-ca", True)
+        cases.append({"test_acme_directory_ca": other_ca, "test_acme_directory_ca_sha256": local.digest(other_ca)})
+        for operation in ("backup", "verify-backup", "restore"):
+            for changed in cases:
+                with self.subTest(operation=operation, changed=changed):
+                    candidate = argparse.Namespace(**(vars(args) | changed | {"maintenance_operation": operation}))
+                    with self.maintenance(installed, metadata, images, manifest) as (installer, verify, build, swap):
+                        with self.assertRaises(ValueError):
+                            local.maintain(candidate)
+                        installer.execute.assert_not_called()
+                        verify.assert_not_called()
+                        build.assert_not_called()
+                        swap.assert_not_called()
+        for changed in ({"testAcme": None}, {"testHetzner": None}, {"artifactTrust": "signed"}):
+            with self.subTest(installed=changed):
+                with self.maintenance(installed | changed, metadata, images, manifest) as (installer, _, build, _):
+                    with self.assertRaises(ValueError):
+                        local.maintain(args)
+                    installer.execute.assert_not_called()
+                    build.assert_not_called()
+
+    def test_matching_inputs_do_not_override_altered_inventory(self):
+        args, installed, metadata, images, manifest = self.fixture()
+        bundle = args.source_archive.parent / "local-assets" / manifest["bundle"]["name"]
+        bundle.write_bytes(b"tampered")
+        for operation in ("backup", "verify-backup", "restore"):
+            args.maintenance_operation = operation
+            with self.subTest(operation=operation):
+                with self.maintenance(installed, metadata, images, manifest) as (installer, _, _, _):
+                    with self.assertRaisesRegex(ValueError, "Existing local assets differ"):
+                        local.maintain(args)
+                    installer.execute.assert_not_called()
+        self.assertEqual(b"tampered", bundle.read_bytes())
+
+    def test_unexpected_overlays_on_default_installation_fail_before_mutation(self):
+        args, installed, metadata, images, manifest = self.fixture(False)
+        for operation in ("backup", "verify-backup", "restore"):
+            for changed in ({"test_acme_directory": self.DIRECTORY, "test_acme_directory_ca": self.ca,
+                             "test_acme_directory_ca_sha256": local.digest(self.ca)},
+                            {"test_hetzner_api": self.ENDPOINT}):
+                candidate = argparse.Namespace(**(vars(args) | changed | {"maintenance_operation": operation}))
+                with self.subTest(operation=operation, changed=changed):
+                    with self.maintenance(installed, metadata, images, manifest) as (installer, verify, build, swap):
+                        with self.assertRaisesRegex(ValueError, "Restate the installed"):
+                            local.maintain(candidate)
+                        installer.execute.assert_not_called()
+                        verify.assert_not_called()
+                        build.assert_not_called()
+                        swap.assert_not_called()
+
+    def test_fresh_restore_accepts_explicit_overlays_for_authenticated_backup_checks(self):
+        args, _, metadata, images, manifest = self.fixture()
+        args.maintenance_operation = "restore"
+        with self.maintenance(None, metadata, images, manifest) as (installer, _, _, _):
+            installer.execute.return_value = {"state": "restored_fenced"}
+            self.assertEqual(2, local.maintain(args))
+            installer.execute.assert_called_once_with()
+
+    def test_ca_path_requires_protected_root_owned_ancestors(self):
+        args, installed, _, _, _ = self.fixture()
+        with LocalSourceTests.root_owned(self, writable=self.ca.parent):
+            with self.assertRaisesRegex(ValueError, "root-owned"):
+                local._maintenance_overlays(args, installed)
+
+    def test_maintenance_rejects_repeated_overlay_flags(self):
+        command = ["local_source.py", "maintenance", "backup", "--source-archive", "/unused/source.tar.gz",
+                   "--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
+                   "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
+                   "--public-address", "192.168.64.10"]
+        for flag, value in (("--test-acme-directory", self.DIRECTORY),
+                            ("--test-acme-directory-ca", str(self.ca)),
+                            ("--test-acme-directory-ca-sha256", local.digest(self.ca)),
+                            ("--test-hetzner-api", self.ENDPOINT)):
+            with self.subTest(flag=flag), mock.patch.object(sys, "argv", command + [flag, value, flag, value]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                local.main()
+            self.assertEqual(2, error.exception.code)
+
+    def test_maintenance_parses_explicit_overlay_options(self):
+        command = ["local_source.py", "maintenance", "verify-backup", "--source-archive", "/unused/source.tar.gz",
+                   "--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
+                   "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
+                   "--public-address", "192.168.64.10", "--test-acme-directory", self.DIRECTORY,
+                   "--test-acme-directory-ca", str(self.ca), "--test-acme-directory-ca-sha256", local.digest(self.ca),
+                   "--test-hetzner-api", self.ENDPOINT]
+        with mock.patch.object(sys, "argv", command), mock.patch.object(local, "maintain", return_value=0) as run, \
+                mock.patch.object(local.os, "umask"):
+            self.assertEqual(0, local.main())
+        args = run.call_args.args[0]
+        self.assertEqual((self.DIRECTORY, self.ca, local.digest(self.ca), self.ENDPOINT),
+                         (args.test_acme_directory, args.test_acme_directory_ca,
+                          args.test_acme_directory_ca_sha256, args.test_hetzner_api))
