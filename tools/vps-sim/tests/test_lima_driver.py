@@ -209,6 +209,22 @@ class LimaDriverTests(unittest.TestCase):
         run.close()
         self.assertFalse(home.exists())
 
+    def test_test_resolver_applies_only_to_later_vms_and_stays_in_run_subnet(self):
+        run = self.new()
+        first = run.create("before", ssh_public_keys=[public_key(9)])
+        self.assertFalse((run.home / ".s" / first["id"] / "resolver.json").exists())
+        run.delete(first["id"])
+        with self.assertRaises(driver.DriverError):
+            run.set_test_resolver("10.0.0.5", "vps-sim.example.com")
+        with self.assertRaises(driver.DriverError):
+            run.set_test_resolver(str(run.subnet.network_address + 5), "bad domain")
+        run.set_test_resolver(str(run.subnet.network_address + 5), "vps-sim.example.com")
+        second = run.create("after", ssh_public_keys=[public_key(9)])
+        self.assertEqual({"address": str(run.subnet.network_address + 5), "domain": "vps-sim.example.com"},
+                         json.loads((run.home / ".s" / second["id"] / "resolver.json").read_text()))
+        run.set_test_resolver(None, None)
+        self.assertIsNone(run.test_resolver)
+
     def test_unsafe_names_and_unsupported_features_do_not_mutate(self):
         run = self.new()
         calls = len(self.runner.calls)
@@ -735,6 +751,17 @@ class LimaSeedTests(unittest.TestCase):
         (self.state / "instance.json").write_text(json.dumps({"run_id": self.run_id, "instance": self.instance_id}))
         (self.state / "enrollment").write_bytes(self.secret)
         (self.instance / "ssh.known_hosts").write_text("")
+
+    def test_vendor_data_routes_only_the_test_zone_when_a_resolver_is_set(self):
+        plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()
+        routed = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1),
+                                       {"address": "192.168.167.5", "domain": "vps-sim.example.com"}).decode()
+        hook = base64.b64decode(routed.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
+        self.assertNotIn("resolved.conf.d", plain)
+        self.assertIn("DNS=192.168.167.5\\nDomains=~vps-sim.example.com\\n", hook)
+        for bad in ({"address": "192.168.167.5", "domain": "x'; reboot"}, {"address": "::1", "domain": "a.example"}):
+            with self.assertRaises((lima_seed.SeedError, ValueError)):
+                lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1), bad)
 
     def test_proof_authenticates_the_actual_key_before_pinning(self):
         key = public_key(1)

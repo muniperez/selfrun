@@ -46,6 +46,9 @@ class RunContext:
     log: Callable[[str], None]
     record: Callable[[Dict], None]
     extras: Dict[str, str] = field(default_factory=dict)
+    # Set by `create_driver` and the #487 runner; the DNS/ACME seam runs on the runner.
+    driver: Optional[object] = None
+    runner: Optional[object] = None
 
 
 @dataclass(frozen=True)
@@ -107,7 +110,8 @@ def require(what: str, seams: Sequence[Seam], **kwargs) -> None:
 
 
 def create_driver(context: RunContext, tools_dir: Optional[str] = None):
-    return _load(LIMA_DRIVER, tools_dir)(context)
+    context.driver = _load(LIMA_DRIVER, tools_dir)(context)
+    return context.driver
 
 
 def start_runner(context: RunContext, runner_cli: str, emulator_url: str, tools_dir: Optional[str] = None):

@@ -5,9 +5,11 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -18,6 +20,7 @@ from email.mime.text import MIMEText
 PROTOCOL = "selfrun-lima-enroll-v1"
 USER = "simops"
 UID = 52161
+RESOLVER_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 
 
 class SeedError(RuntimeError):
@@ -110,7 +113,7 @@ def accept_proof(state, instance_dir, message):
     atomic_write(state / "verified", b"verified\n")
 
 
-def vendor_data(run_id, instance, port, secret, lima_public_key):
+def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None):
     if len(secret) != 32 or not 1 <= port <= 65535:
         raise SeedError("Invalid private enrollment setup")
     public_key = base64.b64encode(lima_public_key.encode("ascii")).decode("ascii")
@@ -165,6 +168,19 @@ cat > /var/lib/cloud/scripts/per-boot/00-selfrun-lima <<'SELFRUN_BOOT_EOF'
 {boot_script}SELFRUN_BOOT_EOF
 chmod 700 /var/lib/cloud/scripts/per-boot/00-selfrun-lima
 """.format(user=USER, uid=UID, public_key=public_key, enrollment=enrollment, boot_script=boot_script)
+    if resolver is not None:
+        address = str(ipaddress.IPv4Address(resolver["address"]))
+        domain = resolver["domain"]
+        if not RESOLVER_DOMAIN.fullmatch(domain):
+            raise SeedError("Invalid test resolver domain")
+        # Route only the test zone to the run's test DNS; public names keep the
+        # network's resolver, so package installs still work.
+        hook += """\
+install -d -m 755 /etc/systemd/resolved.conf.d
+printf '[Resolve]\\nDNS={address}\\nDomains=~{domain}\\n' > /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf
+chmod 644 /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf
+systemctl --no-block try-reload-or-restart systemd-resolved.service || true
+""".format(address=address, domain=domain)
     message = MIMEMultipart()
     message.attach(MIMEText("#cloud-config\ndisable_root: false\n", "cloud-config", "utf-8"))
     message.attach(MIMEText(hook, "cloud-boothook", "utf-8"))
@@ -204,6 +220,8 @@ def prepare_iso(home, instance, state, port, env):
     public_keys = json.loads((state / "ssh-keys.json").read_text(encoding="utf-8"))
     lima_key = (home / "_config" / "user.pub").read_text(encoding="ascii").strip()
     secret = (state / "enrollment").read_bytes()
+    resolver_path = state / "resolver.json"
+    resolver = json.loads(resolver_path.read_text(encoding="utf-8")) if resolver_path.is_file() else None
     image = state / "patched.iso"
     extracted = state / "iso-tree"
     if image.exists() or extracted.exists():
@@ -224,7 +242,7 @@ def prepare_iso(home, instance, state, port, env):
         }
         (extracted / "meta-data").write_bytes(json.dumps(nocloud).encode("ascii"))
         (extracted / "vendor-data").write_bytes(
-            vendor_data(metadata["run_id"], instance, port, secret, lima_key)
+            vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver)
         )
         _run([
             "/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",

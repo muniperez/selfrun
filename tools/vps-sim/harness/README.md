@@ -87,7 +87,7 @@ creates any run state.
 | Hetzner emulator | #482 | `components.start_emulator(driver)` serves `hetzner.LoopbackServer("127.0.0.1", 0, driver)` and returns `.url` (`http://127.0.0.1:PORT/v1/`) and `.close()` |
 | VM driver | #487 | `tools/vps-sim/lima_driver.py: create_run_driver(context) -> driver.VmDriver`, as specified in `driver.py` |
 | Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url)`; `shell` will use it |
-| DNS/ACME | #471 | `tools/vps-sim/dns-acme/seam.py: start_for_run(context)` returns a handle with `close()`; `proxy` and `up` require it |
+| DNS/ACME | #471 | `tools/vps-sim/dns-acme/seam.py: start_for_run(context)` returns a handle with `close()`, `directory_url`, `directory_ca`, `issuer_root`, `set_records()` and `verify_root()`; it needs `context.driver` and `context.runner` (start the runner first); `proxy` and `up` require it |
 | Runner CLI | #468 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with `-p:EnableVpsSimulator=true` |
 | API/worker routing | #485 | required by `run smoke` |
 

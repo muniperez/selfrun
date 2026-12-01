@@ -317,6 +317,21 @@ class LimaRun:
         self.identity = (info.st_dev, info.st_ino)
         self._thread_lock = threading.RLock()
         self._closed = False
+        self.test_resolver = None
+
+    def set_test_resolver(self, address, domain):
+        """Route `domain` lookups of VMs created afterwards to the run's test DNS.
+
+        Only guest systemd-resolved is configured, through private vendor-data; the
+        host's DNS and the provider user-data are untouched. None clears it."""
+        if address is None:
+            self.test_resolver = None
+            return
+        ip = ipaddress.ip_address(address)
+        if ip.version != 4 or ip not in self.subnet or not isinstance(domain, str) \
+                or not lima_seed.RESOLVER_DOMAIN.fullmatch(domain):
+            raise DriverError("Invalid test resolver")
+        self.test_resolver = {"address": str(ip), "domain": domain}
 
     @classmethod
     def new(cls, product_root, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
@@ -596,6 +611,8 @@ class LimaRun:
                 _write_json(state / "instance.json", meta)
                 _write_new(state / "user-data", data)
                 _write_json(state / "ssh-keys.json", keys)
+                if self.test_resolver is not None:
+                    _write_json(state / "resolver.json", self.test_resolver)
                 _write_new(state / "enrollment", secrets.token_bytes(32))
                 config = {
                     "vmType": "vz", "arch": "aarch64", "cpus": cpus,
@@ -670,7 +687,8 @@ class LimaRun:
             raise DriverError("The running NoCloud seed was not prepared by this driver")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
 
-    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180):
+    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180,
+             input_bytes=None):
         state, _ = self._state(instance)
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
         item = self._instance_inventory(instance)
@@ -688,7 +706,8 @@ class LimaRun:
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10",
             "-i", str(key), "-p", str(port), user + "@127.0.0.1",
         ] + list(command)
-        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed)
+        return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,
+                               input_bytes=input_bytes)
 
     def _inspect(self, instance):
         state, meta = self._state(instance)

@@ -81,35 +81,62 @@ Caddyfile. A scoped test path therefore needs all of the following:
 That work overlaps the API/worker emulator routing in #485. It needs its own
 signed-path negative tests, so this fixture does not provide it.
 
-## Harness seam: deliberately absent
+## Harness seam on the Lima network
 
-The #472 harness (`tools/vps-sim/harness`) loads
-`tools/vps-sim/dns-acme/seam.py: start_for_run(context)`. This directory has
-no `seam.py`, so `vps-sim up`/`proxy` still fail early with
-`not yet implemented … #471`. An implementation would conflict with two
-harness contracts:
+`seam.py: start_for_run(context)` runs the same `dns_server.py` and the pinned
+Pebble on the run's Lima user-v2 network, inside the runner VM `r` (#487). It
+creates no VM, so the manifest needs no new kind; `vps-sim down` removes the
+services with `r`. It requires `context.driver.run` and `context.runner`
+(`ipv4` plus `root(command, input_bytes=None, timeout=180, allowed=(0,))`), so
+the harness must start the runner before this seam.
 
-- `RunStore.record` accepts only `lima-instance`, `lima-network`, `process`,
-  `directory` and `disk-image`. This fixture creates Docker containers and
-  networks, which `vps-sim down` could not tear down from the manifest.
-- Docker `--internal` networks have no external route, so Lima `vz` guests on
-  the user-v2 network `n` cannot reach them. This follows from the network
-  type and has not been tested. Pebble must reach guests' ports 80 and 443,
-  and guests must resolve through this DNS.
+- Pebble comes from the pinned multi-arch index (the same digest as the
+  Docker fixture), then the pinned `linux/arm64` manifest, then the binary,
+  which is checked against a pinned SHA-256. It runs natively on arm64 with no
+  Docker in the guest.
+- Both run as systemd units (`selfrun-vps-dns.service`,
+  `selfrun-vps-pebble.service`, user `vpsacme`, `Restart=no`) under
+  `/opt/selfrun-vps-dnsacme`. DNS listens on `RUNNER_IPV4:53` over UDP and
+  TCP. The ACME directory listens on `RUNNER_IPV4:14000`. The management API
+  listens only on the runner's `127.0.0.1:15000`. Do not reuse these ports on
+  `r`.
+- The directory transport CA is generated in the guest, and its key never
+  leaves it. The CA certificate and the issuing root are read over the
+  runner's pinned root SSH. The root is fetched in the guest with `curl
+  --cacert` against the directory CA. Both are saved under
+  `<run>/dns-acme/` with their hashes in `dns-acme.json`. `verify_root()`
+  fails if Pebble's systemd invocation changed or the root changed.
+- `set_records({name: ipv4})` replaces participant A records. Only names
+  inside `vps-sim.example.com` and canonical IPv4 addresses are accepted, and
+  the ACME name cannot be overridden.
+- After start, the seam calls `LimaRun.set_test_resolver`. VMs created later
+  get a private vendor-data boothook that writes the systemd-resolved
+  drop-in `/etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf`. The drop-in
+  sets `DNS=RUNNER_IPV4` and `Domains=~vps-sim.example.com`, so only the test
+  zone is routed there. Host DNS and provider user-data are not changed. VMs
+  created earlier are not affected.
+- `close()` clears the resolver for later VMs and stops both units.
 
-A working seam needs a Lima-side placement, such as `dns_server.py` and pinned
-Pebble running in the runner VM `r` or in a ≤5-byte service instance. It also
-needs either a recorded `lima-instance`/`process` resource or a new
-manifest kind. That design must be agreed with #472 and #487. `dns_server.py`,
-the Pebble configuration and the root binding in `fixture.py` do not depend on
-Docker. A seam can reuse them.
+`lima_check.py --checkout MAIN_CHECKOUT --run` is the opt-in live check. It
+uses two VMs: `r` and one participant. Until #487's runner lands, it uses a
+stand-in `r` with the same interface. It checks guest-to-guest DNS over
+53/udp+tcp, ACME on 14000, that management port 15000 is refused, a real
+HTTP-01 issuance through the participant's port 80, and HTTPS on the
+participant's port 443, verified with the issuing root and rejected with
+public roots. It also checks the root binding and that a Pebble restart
+invalidates the root. Evidence is written to the run directory as
+`dns-acme-live.json`.
+
+Gaps: Docker containers inside a guest copy the upstream resolvers, not the
+resolved stub, so container DNS is not configured for the test zone.
+Application-proxy ACME (#485) is still separate.
 
 ## Not verified here
 
 The fixture runs on one Docker host. It does not prove the following:
 
-- Lima guest routing or Pebble reaching guest challenge ports
-- DNS in guest or `systemd-resolved` and guest-container resolver namespaces
+- guest-container resolver namespaces (Lima guest routing and guest
+  `systemd-resolved` are covered by `lima_check.py`, not by this fixture)
 - an actual seeded Selfrun stack or browser flow
 - application certificates
 - custom-domain DoH

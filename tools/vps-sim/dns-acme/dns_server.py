@@ -42,7 +42,7 @@ def answer(query, records):
     return header + query[12:cursor + 4] + body
 
 
-def serve(records):
+def serve(records, address="0.0.0.0"):
     class Udp(socketserver.BaseRequestHandler):
         def handle(self):
             data, sock = self.request
@@ -71,7 +71,7 @@ def serve(records):
     class TcpServer(socketserver.ThreadingTCPServer):
         daemon_threads = allow_reuse_address = True
 
-    udp, tcp = UdpServer(("0.0.0.0", 53), Udp), TcpServer(("0.0.0.0", 53), Tcp)
+    udp, tcp = UdpServer((address, 53), Udp), TcpServer((address, 53), Tcp)
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     print("test DNS listening on UDP/TCP 53 for", len(records), "names", flush=True)
     udp.serve_forever()
@@ -79,4 +79,4 @@ def serve(records):
 
 if __name__ == "__main__":
     with open(os.environ.get("DNS_RECORDS_FILE", "/fixture/records.json")) as source:
-        serve(json.load(source))
+        serve(json.load(source), os.environ.get("DNS_BIND_ADDRESS", "0.0.0.0"))

@@ -108,16 +108,15 @@ settled and reconcile the owned state; there is no automatic harness
 reconciliation for an ambiguous create yet.
 
 The #472 `start_runner` seam is deliberately **absent**, so full `vps-sim up`
-still fails early. The #471 DNS/Pebble fixture's Docker internal networks have
-no published ports; their reachability from Lima guests and Pebble's challenge
-path to guests have not been established. A runner/service placement or
-explicit forwards, guest/container DNS configuration, and scoped CA trust
-remain integration work. The observed guest-to-host loopback TCP path used
-for enrollment does not establish DNS/ACME reachability.
-The harness starts DNS/ACME before the runner and does not yet define a runner
-command/transfer API; the simulator CLI override also requires a literal
-guest-loopback endpoint. These seams need an agreed placement and authenticated
-forward rather than assuming that a host or Docker address is directly usable.
+still fails early. Test DNS and Pebble for Lima guests run inside the runner
+VM `r` through `dns-acme/seam.py` (see `dns-acme/README.md`), on `r`'s
+private user-v2 address. `LimaRun.set_test_resolver(address, domain)` makes
+VMs created afterwards route only that zone to it through a systemd-resolved
+drop-in in private vendor-data. The address must be in the run subnet and the
+domain must be a valid name. Host DNS is unchanged. The harness must start
+the runner before DNS/ACME, and must start participants after DNS/ACME. The
+Docker fixture's internal networks are not used by Lima guests. Container DNS
+inside guests and scoped CA trust for seeded stacks remain integration work.
 
 Snapshots, volumes, retained IPs, provider power actions, Windows, full
 Selfrun enrollment, application deployment, and signed-path changes are not
