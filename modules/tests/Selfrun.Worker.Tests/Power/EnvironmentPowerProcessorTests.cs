@@ -1483,11 +1483,14 @@ public sealed partial class EnvironmentPowerProcessorTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task WakeReconcilesPersistentlyMissingAcknowledgedServerWithoutRedispatch(bool throwsNotFound)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task WakeReconcilesPersistentlyMissingAcknowledgedServerWithoutRedispatch(
+        bool retainedAddress, bool throwsNotFound)
     {
-        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        await using var fixture = await CreateFixture(retainedAddress: retainedAddress, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         await EnqueueWakeAsync(fixture);
         var polls = 0;
@@ -1507,7 +1510,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
         Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
         Assert.Equal(fixture.Provider.ServerId, operation.RestoreProviderServerId);
-        Assert.Equal("provider_restore_reconciliation_required", operation.ErrorCode);
+        Assert.Equal("provider_restore_server_unavailable", operation.ErrorCode);
         Assert.Contains(fixture.Provider.ServerId, operation.ErrorMessage);
         Assert.Equal(EnvironmentPowerStates.WakeFailed,
             (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
@@ -1542,21 +1545,174 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task WakeContinuesAfterBriefMissingOrProviderError(bool retainedAddress, bool providerError)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: retainedAddress, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            if (++polls == 1)
+            {
+                if (providerError)
+                    throw new ProviderApiException("temporary", HttpStatusCode.ServiceUnavailable, fixture.Provider.Provider);
+                return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+            }
+            return Task.FromResult(new ProviderServerStatus(id, "running", fixture.Provider.ServerIp, IsRunning: true));
+        };
+        var processor = CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(30));
+        Assert.True(await processor.ProcessNextAsync(default));
+        if (retainedAddress && providerError)
+        {
+            fixture.Db.ChangeTracker.Clear();
+            var pending = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+            Assert.Equal(EnvironmentPowerOperationStatuses.Queued, pending.Status);
+            Assert.Equal("provider_restore_outcome_ambiguous", pending.ErrorCode);
+            Assert.Equal(EnvironmentPowerStates.Waking,
+                (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+            pending.RestoreReconcileAfter = DateTimeOffset.UtcNow.AddSeconds(-1);
+            await fixture.Db.SaveChangesAsync();
+            Assert.True(await processor.ProcessNextAsync(default));
+        }
+        fixture.Db.ChangeTracker.Clear();
+        var completed = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, completed.Status);
+        Assert.True(polls >= 2);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
     [Fact]
-    public async Task WakeContinuesWhenMissingServerBecomesVisibleWithinGracePeriod()
+    public async Task WakeRetriesTransientAddressErrorAfterAcknowledgementWithoutFailingEarly()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var attempts = 0;
+        fixture.Provider.BeforeAssignAddress = () =>
+        {
+            if (++attempts == 1)
+                throw new ProviderApiException("temporary", HttpStatusCode.ServiceUnavailable, fixture.Provider.Provider);
+            return Task.CompletedTask;
+        };
+        var processor = CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(30));
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var row = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, row.Status);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, row.RestoreDispatchState);
+        Assert.Equal("provider_restore_outcome_ambiguous", row.ErrorCode);
+        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
+        Assert.Equal(EnvironmentPowerStates.Waking, settings.PowerState);
+        Assert.Null(settings.LastErrorCode);
+        row.RestoreReconcileAfter = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await fixture.Db.SaveChangesAsync();
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ReclaimedAcknowledgedWakeWaitsForBriefMissingServer(bool retainedAddress, bool providerError)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: retainedAddress, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        using var cancellation = new CancellationTokenSource();
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            cancellation.Cancel();
+            return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+        };
+        var processor = CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(30));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processor.ProcessNextAsync(cancellation.Token));
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending", EnvironmentRestoreDispatchStates.Acknowledged);
+        fixture.Provider.RestoreVisible = false;
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            if (++polls == 1)
+                return providerError
+                    ? throw new ProviderApiException("temporary", HttpStatusCode.ServiceUnavailable, fixture.Provider.Provider)
+                    : Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+            using var observer = fixture.Harness.CreateDbContext();
+            Assert.Equal(EnvironmentPowerStates.Waking, observer.EnvironmentSleepSettings.Single().PowerState);
+            return Task.FromResult(new ProviderServerStatus(id, "running", fixture.Provider.ServerIp, IsRunning: true));
+        };
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var row = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, row.Status);
+        Assert.True(polls >= 2);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Fact]
+    public async Task ReclaimedMissingServerUsesNewGraceDespiteOldDispatch()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: true, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        using var cancellation = new CancellationTokenSource();
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            cancellation.Cancel();
+            return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+        };
+        var processor = CreateWakeProcessor(fixture);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processor.ProcessNextAsync(cancellation.Token));
+        await PersistExpiredWakeClaimAsync(fixture, "restore_pending", EnvironmentRestoreDispatchStates.Acknowledged);
+        fixture.Provider.RestoreVisible = false;
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            polls++;
+            return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+        };
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var row = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.True(polls >= 2);
+        Assert.Equal("provider_restore_server_unavailable", row.ErrorCode);
+        Assert.Contains(fixture.Provider.ServerId, row.ErrorMessage);
+        Assert.Equal(EnvironmentPowerStates.WakeFailed, (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Fact]
+    public async Task WakeResetsMissingGraceWhenExactServerReappears()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         await EnqueueWakeAsync(fixture);
         var polls = 0;
-        fixture.Provider.RestoreStatus = (id, _) => Task.FromResult(++polls == 1
-            ? new ProviderServerStatus(id, "not_found", null, IsRunning: false)
-            : new ProviderServerStatus(id, "running", fixture.Provider.ServerIp, IsRunning: true));
-
-        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            polls++;
+            return Task.FromResult(polls switch
+            {
+                1 or 3 => new ProviderServerStatus(id, "not_found", null, IsRunning: false),
+                2 => new ProviderServerStatus(id, "starting", null, IsRunning: false),
+                _ => new ProviderServerStatus(id, "running", fixture.Provider.ServerIp, IsRunning: true)
+            });
+        };
+        Assert.True(await CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(30)).ProcessNextAsync(default));
+        Assert.Equal(4, polls);
         fixture.Db.ChangeTracker.Clear();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        var row = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, row.Status);
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }
 
@@ -2435,7 +2591,7 @@ public sealed partial class EnvironmentPowerProcessorTests
     private static EnvironmentWakeProcessor CreateWakeProcessor(
         Fixture fixture, IServiceScopeFactory? scopeFactory = null,
         CustomDomainVerificationService? customDomainVerification = null,
-        IServerHostKeyProbe? hostKeyProbe = null) =>
+        IServerHostKeyProbe? hostKeyProbe = null, TimeSpan? missingTimeout = null) =>
         new(
             fixture.Db,
             new FakeAccountClientFactory(fixture.Provider),
@@ -2449,7 +2605,7 @@ public sealed partial class EnvironmentPowerProcessorTests
                 SnapshotTimeout = TimeSpan.FromSeconds(1),
                 PollInterval = TimeSpan.FromMilliseconds(1),
                 RestoreDiscoveryTimeout = TimeSpan.FromMilliseconds(2),
-                RestoreMissingServerTimeout = TimeSpan.FromMilliseconds(10),
+                RestoreMissingServerTimeout = missingTimeout ?? TimeSpan.FromMilliseconds(10),
                 SshReadyTimeout = TimeSpan.FromSeconds(1),
                 SnapshotDeleteAttempts = 1
             }),
@@ -2641,6 +2797,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         public Func<Task>? AfterSnapshotCreated { get; set; }
         public Func<Task>? BeforeSnapshotDeleted { get; set; }
         public Func<Task>? BeforeRestoreCreation { get; set; }
+        public Func<Task>? BeforeAssignAddress { get; set; }
         public Func<string, CancellationToken, Task<ProviderServerStatus>>? RestoreStatus { get; set; }
         public Action? BeforeGetVolume { get; set; }
         public CreateServerRequest? LastRestoreRequest { get; private set; }
@@ -2831,6 +2988,8 @@ public sealed partial class EnvironmentPowerProcessorTests
         public async Task AssignRetainedAddressAsync(string addressId, string serverId, CancellationToken cancellationToken = default)
         {
             Events.Add("assign_address");
+            if (BeforeAssignAddress is not null)
+                await BeforeAssignAddress();
             if (AddressAdapter is not null)
             {
                 await AddressAdapter.AssignRetainedAddressAsync(addressId, serverId, cancellationToken);

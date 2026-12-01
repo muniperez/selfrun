@@ -178,7 +178,12 @@ public sealed class EnvironmentWakeProcessor(
             if (app is null || app.DeletionStatus is not null || settings is null ||
                 (settings.PowerState is not (EnvironmentPowerStates.Asleep or
                     EnvironmentPowerStates.SleepFailed or EnvironmentPowerStates.WakeFailed) &&
-                 !(settings.PowerState == EnvironmentPowerStates.Waking && expiredLeaseReclaim)) ||
+                 !(settings.PowerState == EnvironmentPowerStates.Waking &&
+                   (expiredLeaseReclaim ||
+                    operation.Status == EnvironmentPowerOperationStatuses.Queued &&
+                    operation.Step == RestorePending &&
+                    operation.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged &&
+                    operation.ErrorCode == "provider_restore_outcome_ambiguous"))) ||
                 !await db.EnvironmentSnapshots.AnyAsync(x => x.EnvironmentId == operation.EnvironmentId &&
                     x.OrganizationId == operation.OrganizationId &&
                     x.Status == EnvironmentSnapshotStatuses.Current && x.ProviderImageId != null, ct))
@@ -299,21 +304,14 @@ public sealed class EnvironmentWakeProcessor(
         if (dispatch.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged &&
             !string.IsNullOrWhiteSpace(dispatch.RestoreProviderServerId))
         {
-            try
-            {
-                var serverStatus = await context.Provider.GetServerStatusAsync(dispatch.RestoreProviderServerId, ct);
-                if (serverStatus.Id == dispatch.RestoreProviderServerId && serverStatus.Status != "not_found")
-                {
-                    existing = new ProviderServerInfo(
-                        serverStatus.Id, context.Snapshot.ServerName, serverStatus.Ipv4Address ?? string.Empty,
-                        serverStatus.Status);
-                    acknowledgedByCreateResponse = true;
-                }
-            }
-            catch (ProviderApiException error) when (error.StatusCode == HttpStatusCode.NotFound)
-            {
-                // Continue with operation-tag discovery; an acknowledged create is never repeated.
-            }
+            var serverStatus = await WaitForServerObservationAsync(
+                context, dispatch.RestoreProviderServerId, null, requireReady: false, ct);
+            if (serverStatus is null)
+                return await DeferRestoreReconciliationAsync(operation, ct, acknowledgedGraceElapsed: true);
+            existing = new ProviderServerInfo(
+                serverStatus.Id, context.Snapshot.ServerName, serverStatus.Ipv4Address ?? string.Empty,
+                serverStatus.Status);
+            acknowledgedByCreateResponse = true;
         }
 
         existing ??= await context.Snapshots.FindRestoredServerAsync(
@@ -464,9 +462,9 @@ public sealed class EnvironmentWakeProcessor(
             }
         }
 
-        var status = await WaitForServerReadyAsync(context, server, retainedIpv4, ct);
+        var status = await WaitForServerObservationAsync(context, server.Id, retainedIpv4, requireReady: true, ct);
         if (status is null)
-            return await DeferRestoreReconciliationAsync(operation, ct);
+            return await DeferRestoreReconciliationAsync(operation, ct, acknowledgedGraceElapsed: true);
         if (retainedIpv4 is not null)
             status = status with { Ipv4Address = retainedIpv4 };
 
@@ -518,6 +516,16 @@ public sealed class EnvironmentWakeProcessor(
         var row = await db.EnvironmentPowerOperations.SingleAsync(x => x.Id == operation.Id, ct);
         if (row.RestoreProviderServerId is not null && row.RestoreProviderServerId != providerServerId)
             throw new InvalidOperationException("The restore operation is already bound to a different provider server.");
+        if (row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged &&
+            row.ErrorCode is "provider_restore_server_unavailable" or "provider_restore_outcome_ambiguous")
+        {
+            var settings = await db.EnvironmentSleepSettings.SingleAsync(
+                x => x.EnvironmentId == operation.EnvironmentId, ct);
+            settings.PowerState = EnvironmentPowerStates.Waking;
+            settings.StateChangedAt = clock.GetUtcNow();
+            settings.LastErrorCode = null;
+            settings.LastErrorMessage = null;
+        }
         row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Acknowledged;
         row.RestoreProviderServerId = providerServerId;
         row.RestoreReconcileAfter = null;
@@ -551,7 +559,7 @@ public sealed class EnvironmentWakeProcessor(
     }
 
     private async Task<bool> DeferRestoreReconciliationAsync(
-        ClaimedOperation operation, CancellationToken ct)
+        ClaimedOperation operation, CancellationToken ct, bool acknowledgedGraceElapsed = false)
     {
         await EnsureOwnedAsync(operation, ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
@@ -563,9 +571,13 @@ public sealed class EnvironmentWakeProcessor(
         var legacyAmbiguous = row.RestoreDispatchState is null && row.Step == RestorePending;
         if (row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Dispatching || legacyAmbiguous)
             row.RestoreDispatchState = EnvironmentRestoreDispatchStates.Ambiguous;
+        var acknowledged = row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged;
         var beyondDiscoveryPeriod = row.RestoreDispatchedAt is { } dispatchedAt &&
             now >= dispatchedAt + options.RestoreDiscoveryTimeout;
-        var code = legacyAmbiguous
+        var code = acknowledged
+            ? acknowledgedGraceElapsed || row.ErrorCode == "provider_restore_server_unavailable"
+                ? "provider_restore_server_unavailable" : "provider_restore_outcome_ambiguous"
+            : legacyAmbiguous
             ? "provider_restore_legacy_ambiguous"
             : beyondDiscoveryPeriod
             ? "provider_restore_reconciliation_required"
@@ -573,8 +585,8 @@ public sealed class EnvironmentWakeProcessor(
         var tag = $"selfrun-restore-{operation.Id}";
         var message = legacyAmbiguous
             ? $"Wake operation {operation.Id} was left at restore_pending without durable dispatch evidence by an older worker. Its provider create outcome cannot be proven. Selfrun will not create or adopt a name-only server; inspect the provider for the expected restore and reconcile manually while preserving the snapshot."
-            : row.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged
-            ? $"The provider acknowledged restored server {row.RestoreProviderServerId}, but it is not currently visible. No second create will be sent; inspect that exact provider server ID and reconcile wake operation {operation.Id}."
+            : acknowledged
+            ? $"The provider acknowledged restored server {row.RestoreProviderServerId}, but its restore could not be verified or completed. No second create will be sent; inspect that exact provider server ID and reconcile wake operation {operation.Id}."
             : $"The restore request may have been accepted, but no server with operation tag {tag} is visible. Selfrun will continue exact-tag discovery and will not send another create. If unresolved, inspect the provider account for this tag and reconcile operation {operation.Id}; the current snapshot and restore intent are retained.";
         if (beyondDiscoveryPeriod && row.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged)
             message = $"Automatic restore reconciliation is unresolved beyond the discovery interval. No second create will be sent. Inspect the provider account for tag {tag}, reconcile wake operation {operation.Id}, and retain the current snapshot and restore intent.";
@@ -587,16 +599,18 @@ public sealed class EnvironmentWakeProcessor(
         row.LeaseExpiresAt = null;
         row.RestoreReconcileAfter = now + options.PollInterval;
         row.UpdatedAt = now;
-        settings.PowerState = EnvironmentPowerStates.WakeFailed;
+        var transientAcknowledged = acknowledged && code == "provider_restore_outcome_ambiguous";
+        settings.PowerState = transientAcknowledged ? EnvironmentPowerStates.Waking : EnvironmentPowerStates.WakeFailed;
         settings.StateChangedAt = now;
-        settings.LastErrorCode = code;
-        settings.LastErrorMessage = message;
+        settings.LastErrorCode = transientAcknowledged ? null : code;
+        settings.LastErrorMessage = transientAcknowledged ? null : message;
         await authority.EnsureCommitAuthorityAsync(db, ct);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        logger?.LogWarning(
-            "Wake operation {OperationId} is waiting for exact provider restore reconciliation; no new create will be sent.",
-            operation.Id);
+        if (!transientAcknowledged)
+            logger?.LogWarning(
+                "Wake operation {OperationId} is waiting for exact provider restore reconciliation; no new create will be sent.",
+                operation.Id);
         return false;
     }
 
@@ -796,8 +810,8 @@ public sealed class EnvironmentWakeProcessor(
         }
     }
 
-    private async Task<ProviderServerStatus?> WaitForServerReadyAsync(
-        WakeContext context, ProviderServerInfo server, string? ipv4Fallback, CancellationToken ct)
+    private async Task<ProviderServerStatus?> WaitForServerObservationAsync(
+        WakeContext context, string serverId, string? ipv4Fallback, bool requireReady, CancellationToken ct)
     {
         var deadline = clock.GetUtcNow() + options.SshReadyTimeout;
         DateTimeOffset? missingSince = null;
@@ -807,13 +821,23 @@ public sealed class EnvironmentWakeProcessor(
             ProviderServerStatus? status;
             try
             {
-                status = await context.Provider.GetServerStatusAsync(server.Id, ct);
+                status = await context.Provider.GetServerStatusAsync(serverId, ct);
             }
-            catch (ProviderApiException error) when (error.StatusCode == HttpStatusCode.NotFound)
+            catch (ProviderApiException error) when (
+                error.StatusCode is null or HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests ||
+                (int)error.StatusCode >= 500)
             {
                 status = null;
             }
-            if (status is not null && status.Id != server.Id)
+            catch (HttpRequestException error) when (error is not ProviderApiException)
+            {
+                status = null;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                status = null;
+            }
+            if (status is not null && status.Id != serverId)
                 throw new InvalidOperationException("The provider returned a different server identity during restore.");
             var now = clock.GetUtcNow();
             if (status is null || status.Status == "not_found")
@@ -824,10 +848,11 @@ public sealed class EnvironmentWakeProcessor(
             }
             else
                 missingSince = null;
-            if (status is not null && status.Status != "not_found" && status.IsRunning &&
-                (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback)))
+            if (status is not null && status.Status != "not_found" &&
+                (!requireReady || status.IsRunning &&
+                 (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback))))
                 return status;
-            if (now >= deadline)
+            if (status is not null && status.Status != "not_found" && now >= deadline)
                 throw new TimeoutException("The restored provider server did not become ready.");
             await Task.Delay(options.PollInterval, clock, ct);
         }
@@ -1267,6 +1292,13 @@ public sealed class EnvironmentWakeProcessor(
             current.LeaseExpiresAt is null || current.LeaseExpiresAt <= clock.GetUtcNow() ||
             current.Status != EnvironmentPowerOperationStatuses.Running)
             return;
+
+        if (current.Step == RestorePending &&
+            current.RestoreDispatchState == EnvironmentRestoreDispatchStates.Acknowledged)
+        {
+            await DeferRestoreReconciliationAsync(operation, ct);
+            return;
+        }
 
         var reconciliationPending = current.Step == RestorePending &&
             current.RestoreDispatchState is

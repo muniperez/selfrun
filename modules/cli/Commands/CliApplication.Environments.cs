@@ -269,7 +269,7 @@ public sealed partial class CliApplication
             }
             if (action == "wake" && matchesOperation && sleep.State == "wake_failed" &&
                 sleep.LastError is { } reconciliationError &&
-                reconciliationError.Code.StartsWith("provider_restore_", StringComparison.Ordinal))
+                reconciliationError.Code is "provider_restore_server_unavailable" or "provider_restore_reconciliation_required")
             {
                 return WriteEnvironmentPowerFailure(action, reconciliationError.Code, reconciliationError.Message);
             }
