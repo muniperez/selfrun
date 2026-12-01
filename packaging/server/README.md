@@ -3,6 +3,16 @@
 This is the **server** release channel for Selfrun. Use the same exact source
 revision to build the CLI for a server release.
 
+The prepared pair is **server `server-v1.0.0` and new CLI `v1.0.0`**. Both eventual
+tags must select the same eventual canonical `main` SHA containing these
+changes. CLI 1.0.0 is an intentional reset from historical 4.x, superseding the
+interim CLI 1.0.4 selection. Separately authorized historical CLI tag/release
+cleanup must complete before creating the new CLI tag; an old `v1.0.0` is not
+this candidate. This preparation does not perform or prove that cleanup.
+See [exact CLI delivery](../../docs/cli-distribution.md).
+Prepared metadata is not evidence of signed publication, a supported upgrade
+path, or completed live qualification. See the [release notes](bundle/release-notes.md).
+
 The [maintenance implementation](../../docs/server-maintenance.md) provides
 coordinated backup, upgrade, restore and transfer through the durable
 maintenance authority, plus independent OpenBao recovery-dependency archives.
@@ -40,7 +50,7 @@ until all of these are present in the selected source revision:
   supporting scripts/configuration. Only regular files/directories are allowed.
   Keep operator secrets and generated execution output out of these assets.
 - `packaging/server/release.json` supplies the server version, schema versions,
-  dependency digests and CLI source policy. The current prerelease permits the
+  dependency digests and CLI source policy. The prepared release permits the
   Selfrun CLI built from the exact server release source revision. See the
   [public candidate handoff](../../docs/public-candidate-handoff.md) for the
   remaining live qualification steps.
@@ -191,6 +201,29 @@ environment must permit `server-v*` tags. The job requests `packages: write`,
 `contents: write` and `id-token: write`.
 
 ## Focused checks and remaining evidence
+
+### Local preparation preflight
+
+From a clean checkout of the reviewed candidate commit, this validates source
+metadata and bundle handoffs only; it does not create tags, contact registries,
+sign, publish, pull images or deploy:
+
+```sh
+python3 -B scripts/server-release/release.py preflight \
+  --root . --config packaging/server/release.json \
+  --payload packaging/server/bundle --tag server-v1.0.0 \
+  --source "$(git rev-parse HEAD)"
+```
+
+After integration, record the final canonical `main` SHA and recheck that both
+selected tag names are unused before requesting separate publication approval.
+Do not substitute the preparation branch's parent SHA. Release-environment
+approvals/tag restrictions, real signed inventories/provenance, anonymous image
+pulls and live acceptance remain separate gates; a successful local preflight
+does not satisfy them. Do not run the real publication verifier as a local-only
+preflight: it performs registry verification and can pull images.
+
+### Contract tests
 
 From the repository root:
 

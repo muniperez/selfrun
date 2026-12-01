@@ -1,7 +1,39 @@
-# Maintenance source implementation — not a qualified server release
+# Selfrun server 1.0.0 preparation — not a qualified server release
 
-No version, tested CLI range, dependency digest or upgrade path is assigned by
-this document. The integration owner supplies actual tested release metadata.
+The selected companion CLI is the **new 1.0.0**. Eventual tags `server-v1.0.0`
+and `v1.0.0` must select the same eventual canonical `main` SHA. CLI 1.0.0 is an
+operator-selected reset from historical 4.x, not a SemVer upgrade, superseding
+the interim CLI 1.0.4 selection. The operator separately authorized historical
+CLI tag/release/asset cleanup; it must finish before the new tag can be created.
+This preparation neither performs nor proves that cleanup. An old `v1.0.0`
+tag is not this candidate. Use exact tags, never repository `latest`. The new
+CLI is not yet available or published by this preparation; these notes do not
+announce signed artifacts.
+
+## Source scope and qualification limits
+
+- The source includes application hosting/deployment, CLI/dashboard management,
+  database and durable-storage workflows, and sleeping-environment controls
+  integrated by PR #411. Source presence is not live acceptance evidence.
+- Server targets are `linux/amd64` and `linux/arm64`; CLI targets are `linux-x64`,
+  `linux-arm64`, `osx-arm64` and `win-x64`. Native clean-machine qualification
+  remains separate from cross-publishing or synthetic contract checks.
+- Protocol 1 and exact-source CLI compatibility remain in force. No tested CLI
+  version interval or supported upgrade path is assigned by these notes.
+  Dependency digests, schemas and migration are supplied by release metadata,
+  not inferred from the version number.
+- Hosted candidate (#39) and shared password/session/recovery authentication
+  (#44) acceptance are tracked separately; this preparation does not establish
+  their completion. Sleeping-feature validation is not all-product release
+  qualification or proof of a uniform signed 1.0.0 bundle.
+- Sleeping per-step crash-matrix coverage (#458) and Actions live wake (#459)
+  are deferred. Managed DNS live qualification is deferred; DigitalOcean and
+  Vultr snapshot qualification remains gated.
+- Signed publication, exact workflow/source provenance, registry visibility,
+  provider/server-architecture lifecycles and live maintenance qualification
+  require their own authorized evidence. Local tests do not complete them.
+
+## Maintenance source implementation
 
 The installer dispatches signed, inventory-checked maintenance code under its
 persistent installation lock. `upgrade` and `restore` run the selected
