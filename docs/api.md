@@ -9,6 +9,10 @@ API routes and identity aliases. Clients and server must be updated together.
 - `/api/apps/{applicationId}/environments` lists/creates its environments.
 - `/api/apps/{applicationId}/environments/{environmentId}` reads/updates/deletes
   one environment, with ownership and lifecycle checks.
+- `GET /api/apps/{applicationId}/environment-power-summary` returns
+  `{ environmentId, state }` entries for the app's visible environments. It
+  requires `apps:read` for API keys and does not check sleep readiness or DNS.
+  An environment with no saved sleep settings has state `awake`.
 - The environment response includes its sleep policy and power state. The same
   route accepts revision-checked `sleep.policy` updates; manual operations use
   `POST /api/apps/{applicationId}/environments/{environmentId}/sleep` and
@@ -59,6 +63,49 @@ Docker Registry, OTLP, OpenBao, Loki and provider version identifiers belong to
 those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
+
+## Deployment detail
+
+`GET /api/deployments/{number}/events` and `/logs` accept an inclusive ISO 8601
+`since` timestamp for deployment events and build logs. Incremental deployment
+streams return at most 1,000 rows, in timestamp and ID order. To continue a
+full page, set `since` and `afterId` to the last row's timestamp and ID; use
+that exclusive position only within the current poll. Deduplicate rows by ID
+across polls, including rows that share the same timestamp.
+
+Logs also include runtime output observed from five minutes before deployment
+creation until two minutes after completion (or two minutes after the current
+time for active deployments). A regular read includes the newest 500 runtime
+rows in that window. `runtimeSince` reads the newest 2,000 at or after the
+given timestamp minus two minutes, still within the deployment window. Replay
+can recover delayed samples within that overlap, subject to the row cap.
+Incremental log rows carry a `runtime` boolean so clients can track the two
+streams separately. A log continuation with `afterId` and no `runtimeSince`
+returns only the deployment stream. `limit` can lower each incremental cap.
+
+Without either timestamp the response is an array with the original fields and
+the full deployment event or build log history. Logs can opt into the `runtime`
+boolean on a full read with `includeRuntimeFlag=true`. The dashboard keeps the
+newest 500 runtime rows separately from deployment history, replaces that tail
+when the incremental runtime cap is hit, and refreshes it with one full read
+after seeing a terminal status.
+
+## Deployment history
+
+`GET /api/deployments` returns an array of the latest 100 deployments. Legacy
+`all=true` is capped at 200. For older history, use `GET /api/deployments/page`
+with the same organization and optional app, application or environment scope.
+It returns `{ deployments, nextCursor }`; `limit` defaults to 100 and is
+clamped to 1–200. Pass `nextCursor` as `before` with the same scope to continue,
+or stop when it is `null`. Deployments are ordered by creation time, then ID,
+both descending.
+
+Pages are not a snapshot. A head refresh discovers newer deployments; records
+inserted late behind a previously traversed boundary may require reloading.
+The dashboard refreshes only the first page and keeps older loaded rows while
+the new page overlaps them. A disjoint head with more results restarts paging
+from the new first page.
+Dashboard search, filters, counts and sorts apply to the loaded rows.
 
 ## Runtime log ingestion
 
@@ -147,6 +194,13 @@ The dashboard uses credentialed requests only to its configured API origin.
 Session cookies are Secure, HttpOnly and host-only. Session and CSRF secrets are
 not stored in browser storage. `/api/me` retains its existing organization
 membership response for both browser users and authorized machine credentials.
+
+Browser authentication always checks the local session. The API can reuse a
+successful Kratos check for up to 30 seconds, including during an outage. Local
+sign-out and revocation are immediate; revocation performed directly in Kratos
+may take up to 30 seconds to be reflected. If the local session is valid but
+Kratos is unavailable and has no valid cached result, authentication returns
+`503 auth_unavailable`.
 
 | Route | Behavior |
 | --- | --- |

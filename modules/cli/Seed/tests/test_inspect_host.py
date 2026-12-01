@@ -180,18 +180,35 @@ class InspectorTests(unittest.TestCase):
 
     def test_stale_ready_metadata_never_means_live_ready_or_auto_unseal_after_reboot(self):
         self.install()
-        for i, name in enumerate(("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy")):
+        for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
             self.containers.append({
                 "Config": {"Labels": {"com.docker.compose.project": "selfrun",
                                       "com.docker.compose.project.working_dir": "/opt/selfrun/bundle",
                                       "com.docker.compose.service": name}},
-                "State": {"Running": True, "Health": {"Status": "unhealthy" if name == "openbao" else "healthy"}}})
+                "State": ({"Status": "exited", "Running": False, "ExitCode": 0} if name == "dashboard"
+                          else {"Running": True, "Health": {"Status": "unhealthy" if name == "openbao" else "healthy"}})})
         result = self.observe()
         self.assertEqual("ready", result["progress"])
         self.assertEqual("unavailable", result["health"])
         self.assertEqual("unavailable", result["openBao"])
         self.assertEqual(["ps", "-aq"], self.commands[0])
         self.assertEqual("inspect", self.commands[1][0])
+        self.containers[1]["State"]["Health"]["Status"] = "healthy"
+        self.assertEqual("pending", self.observe()["health"], "Successful publication allows HTTPS checks.")
+        self.containers[5]["State"]["ExitCode"] = 1
+        self.assertEqual("unavailable", self.observe()["health"], "Failed publication must block readiness.")
+
+    def test_legacy_dashboard_allows_https_checks_only_when_healthy(self):
+        self.install()
+        for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
+            self.containers.append({
+                "Config": {"Labels": {"com.docker.compose.project": "selfrun",
+                                      "com.docker.compose.project.working_dir": "/opt/selfrun/bundle",
+                                      "com.docker.compose.service": name}},
+                "State": {"Status": "running", "Running": True, "Health": {"Status": "healthy"}}})
+        self.assertEqual("pending", self.observe()["health"])
+        self.containers[5]["State"]["Health"]["Status"] = "unhealthy"
+        self.assertEqual("unavailable", self.observe()["health"])
 
 
 class ProviderLayoutTests(unittest.TestCase):

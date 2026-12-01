@@ -51,6 +51,41 @@ internal static class SqliteHistoricalUpgrade
     internal static bool IsEnvironmentPowerTable(string table) => table is
         "environment_sleep_settings" or "environment_power_operations" or "environment_snapshots" or "environment_retained_addresses";
 
+    // EF cannot model SQLite expression indexes. Install them on both the
+    // reference and the database after recognizing/upgrading its base schema.
+    internal static Task AddPerformanceIndexesAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken) =>
+        ExecuteAsync(connection, transaction, $$"""
+            CREATE INDEX ix_runtime_status_snapshots_server_observed
+                ON runtime_status_snapshots (runtime_server_id, {{RuntimeSnapshotOrdering.SqliteObserved}});
+            CREATE INDEX ix_runtime_status_snapshots_server_received
+                ON runtime_status_snapshots (runtime_server_id, {{RuntimeSnapshotOrdering.SqliteReceived}});
+            CREATE INDEX ix_environment_power_operations_display_history
+                ON environment_power_operations (organization_id, environment_id,
+                    unixepoch(substr(updated_at, 1, 19) || substr(updated_at, -6)) DESC,
+                    CASE WHEN substr(updated_at, 20, 1) = '.' THEN CAST('0.' || substr(updated_at, 21, 7) AS REAL) ELSE 0 END DESC,
+                    unixepoch(substr(created_at, 1, 19) || substr(created_at, -6)) DESC,
+                    CASE WHEN substr(created_at, 20, 1) = '.' THEN CAST('0.' || substr(created_at, 21, 7) AS REAL) ELSE 0 END DESC,
+                    id COLLATE BINARY DESC);
+            CREATE INDEX ix_deployments_organization_paging
+                ON deployments (organization_id, {{UtcTicks("created_at")}} DESC, id COLLATE BINARY DESC);
+            CREATE INDEX ix_deployments_app_paging
+                ON deployments (organization_id, app_id, {{UtcTicks("created_at")}} DESC, id COLLATE BINARY DESC);
+            CREATE INDEX ix_runtime_log_records_app_observed_ticks
+                ON runtime_log_records (app_id, {{UtcTicks("observed_at")}}, id COLLATE BINARY);
+            CREATE INDEX ix_deployment_logs_created_ticks
+                ON deployment_logs (deployment_id, {{UtcTicks("created_at")}}, id COLLATE BINARY);
+            CREATE INDEX ix_deployment_events_created_ticks
+                ON deployment_events (deployment_id, {{UtcTicks("created_at")}}, id COLLATE BINARY);
+            """, cancellationToken);
+
+    private static string UtcTicks(string column) => $"""
+        (unixepoch(substr({column}, 1, 19) || substr({column}, -6)) * 10000000 +
+            CASE WHEN substr({column}, 20, 1) = '.' THEN
+                CAST(substr(substr({column}, 21, length({column}) - 26) || '0000000', 1, 7) AS INTEGER)
+            ELSE 0 END)
+        """;
+
     internal static async Task EnsureWorkspacesRetiredAsync(
         SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
     {

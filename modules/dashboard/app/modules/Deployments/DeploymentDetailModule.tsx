@@ -41,7 +41,6 @@ export function DeploymentDetailModule() {
   } = useDeploymentDetail(scope.ref);
   const deployment = snapshot?.deployment;
   const events = snapshot?.events ?? [];
-  const activities = snapshot?.activities ?? [];
   const logs = snapshot?.logs ?? [];
   useEffect(() => {
     setAppName(null);
@@ -71,12 +70,6 @@ export function DeploymentDetailModule() {
       source: (item) => item.source,
       content: (item) => item.content,
     },
-    (item) => item.id,
-  );
-  const activityCollection = useRecordCollection(
-    `${scopeKey}:activities`,
-    activities,
-    { name: (item) => item.name, status: (item) => item.status },
     (item) => item.id,
   );
   const filteredLogs = logCollection.records;
@@ -150,7 +143,6 @@ export function DeploymentDetailModule() {
         <TabsList className="h-auto max-w-full justify-start overflow-x-auto">
           <TabsTrigger value="progress">Progress</TabsTrigger>
           <TabsTrigger value="services">Services</TabsTrigger>
-          <TabsTrigger value="activities">Activities</TabsTrigger>
           <TabsTrigger value="logs">Logs</TabsTrigger>
         </TabsList>
         <TabsContent value="progress" className="space-y-4">
@@ -163,60 +155,6 @@ export function DeploymentDetailModule() {
         </TabsContent>
         <TabsContent value="services">
           <DeploymentServicesTable services={deployment.services} />
-        </TabsContent>
-        <TabsContent value="activities">
-          <CollectionToolbar
-            label="activities"
-            {...activityCollection.toolbar}
-            onRefresh={() => handleRefresh()}
-            loading={isRefreshing}
-          />
-          <Card>
-            <CardContent className="space-y-3 pt-4">
-              {activities.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  No console activities recorded yet.
-                </p>
-              ) : null}
-              {activityCollection.records.map((activity) => (
-                <div
-                  className="rounded-md border border-border p-3 text-sm"
-                  key={activity.id}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="font-medium">{activity.name}</div>
-                      <div className="text-xs text-muted-foreground">
-                        {activity.conclusion
-                          ? `${activity.status} / ${activity.conclusion}`
-                          : activity.status}
-                      </div>
-                    </div>
-                    {activity.completedAt ? (
-                      <span className="text-xs text-muted-foreground">
-                        {formatDate(activity.completedAt)}
-                      </span>
-                    ) : null}
-                  </div>
-                  {activity.steps.length > 0 ? (
-                    <div className="mt-3 grid gap-2">
-                      {activity.steps.map((step) => (
-                        <div
-                          className="flex items-center justify-between gap-3 rounded-md bg-muted px-3 py-2 text-xs"
-                          key={`${activity.id}-${step.number}`}
-                        >
-                          <span>{step.name}</span>
-                          <span className="text-muted-foreground">
-                            {step.conclusion ?? step.status}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              ))}
-            </CardContent>
-          </Card>
         </TabsContent>
         <TabsContent value="logs">
           <Card>

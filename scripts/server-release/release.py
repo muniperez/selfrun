@@ -210,7 +210,7 @@ def preflight(root, config, payload, tag, source):
             "T41 handoff missing: worker must publish and package both linux-x64 and linux-arm64 agents.")
     dashboard = (root / "modules/dashboard/Dockerfile").read_text()
     require(not re.search(r"^\s*ARG\s+VITE_", dashboard, re.M),
-            "T41 handoff missing: dashboard must use public startup configuration, not VITE build arguments.")
+            "Dashboard must use public runtime configuration, not VITE build arguments.")
     return value
 
 

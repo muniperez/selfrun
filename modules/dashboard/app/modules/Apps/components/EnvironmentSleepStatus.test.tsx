@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup } from "@testing-library/react";
-import { sleepEnvironment, wakeEnvironment } from "@/api/applicationsApi";
+import { getEnvironment, sleepEnvironment, wakeEnvironment } from "@/api/applicationsApi";
 import type { ApplicationEnvironment } from "@/models/application";
 import { EnvironmentSleepStatus } from "./EnvironmentSleepStatus";
 
 vi.mock("@/api/applicationsApi", () => ({
+  getEnvironment: vi.fn(),
   sleepEnvironment: vi.fn(),
   wakeEnvironment: vi.fn(),
 }));
@@ -75,7 +76,8 @@ describe("EnvironmentSleepStatus", () => {
   });
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    vi.mocked(getEnvironment).mockImplementation(async (applicationId, id) => ({ ...environment("sleeping"), applicationId, id }));
     vi.mocked(sleepEnvironment).mockResolvedValue({ operation: { ...operation, kind: "sleep" } });
     vi.mocked(wakeEnvironment).mockResolvedValue({ operation });
   });
@@ -84,26 +86,31 @@ describe("EnvironmentSleepStatus", () => {
     vi.useFakeTimers();
     const sleeping = environment("sleeping");
     sleeping.sleep!.operation = { ...operation, kind: "sleep", status: "running" };
+    vi.mocked(getEnvironment).mockResolvedValue(sleeping);
     const onRefresh = vi.fn().mockResolvedValue(undefined);
     const props = { applicationId: "app_1", applicationName: "Sample", onRefresh };
     const { rerender } = render(<EnvironmentSleepStatus {...props} environment={sleeping} />);
 
     for (let count = 1; count <= 3; count++) {
       await act(() => vi.advanceTimersByTimeAsync(3_000));
-      expect(onRefresh).toHaveBeenCalledTimes(count);
+      expect(getEnvironment).toHaveBeenCalledTimes(count);
+      expect(onRefresh).not.toHaveBeenCalled();
       rerender(<EnvironmentSleepStatus {...props} environment={{ ...sleeping }} />);
     }
 
-    rerender(<EnvironmentSleepStatus {...props} environment={environment("asleep")} />);
+    vi.mocked(getEnvironment).mockResolvedValueOnce(environment("asleep"));
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
     expect(screen.getByRole("button", { name: "Wake" })).toBeInTheDocument();
     await act(() => vi.advanceTimersByTimeAsync(12_000));
-    expect(onRefresh).toHaveBeenCalledTimes(3);
+    expect(getEnvironment).toHaveBeenCalledTimes(4);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("waits for a slow refresh and uses the latest callback without overlapping", async () => {
+  it("waits for a slow status read and uses the latest full refresh callback on settle", async () => {
     vi.useFakeTimers();
-    let finish!: () => void;
-    const onRefresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    let finish!: (value: ApplicationEnvironment) => void;
+    vi.mocked(getEnvironment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const onRefresh = vi.fn();
     const latestRefresh = vi.fn().mockResolvedValue(undefined);
     const props = { applicationId: "app_1", applicationName: "Sample", environment: environment("waking") };
     const { rerender } = render(<EnvironmentSleepStatus {...props} onRefresh={onRefresh} />);
@@ -111,10 +118,12 @@ describe("EnvironmentSleepStatus", () => {
     await act(() => vi.advanceTimersByTimeAsync(3_000));
     rerender(<EnvironmentSleepStatus {...props} onRefresh={latestRefresh} />);
     await act(() => vi.advanceTimersByTimeAsync(9_000));
-    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(getEnvironment).toHaveBeenCalledTimes(1);
+    expect(onRefresh).not.toHaveBeenCalled();
     expect(latestRefresh).not.toHaveBeenCalled();
 
-    await act(async () => finish());
+    await act(async () => finish(environment("waking")));
+    vi.mocked(getEnvironment).mockResolvedValueOnce(environment("awake"));
     await act(() => vi.advanceTimersByTimeAsync(2_999));
     expect(latestRefresh).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(1));
@@ -125,7 +134,8 @@ describe("EnvironmentSleepStatus", () => {
     vi.useFakeTimers();
     const queued = environment("awake");
     queued.sleep!.operation = { ...operation, kind: "sleep" };
-    const onRefresh = vi.fn().mockRejectedValueOnce(new Error("Temporarily offline")).mockResolvedValue(undefined);
+    const onRefresh = vi.fn();
+    vi.mocked(getEnvironment).mockRejectedValueOnce(new Error("Temporarily offline")).mockResolvedValue(queued);
     render(
       <EnvironmentSleepStatus
         applicationId="app_1"
@@ -136,30 +146,30 @@ describe("EnvironmentSleepStatus", () => {
     );
 
     await act(() => vi.advanceTimersByTimeAsync(9_000));
-    expect(onRefresh).toHaveBeenCalledTimes(3);
+    expect(getEnvironment).toHaveBeenCalledTimes(3);
+    expect(onRefresh).not.toHaveBeenCalled();
     expect(screen.getByText("Sleeping request queued…")).toBeInTheDocument();
   });
 
-  it.each(["awake", "asleep", "sleep_failed", "wake_failed"])("stops polling when an in-flight refresh reaches %s", async (state) => {
+  it.each(["awake", "asleep", "sleep_failed", "wake_failed"])("stops polling when a status read reaches %s", async (state) => {
     vi.useFakeTimers();
-    let finish!: () => void;
-    const onRefresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
     const props = { applicationId: "app_1", applicationName: "Sample", onRefresh };
-    const { rerender } = render(<EnvironmentSleepStatus {...props} environment={environment("sleeping")} />);
-    await act(() => vi.advanceTimersByTimeAsync(3_000));
-
     const terminal = environment(state);
     terminal.sleep!.operation = { ...operation, status: state.endsWith("_failed") ? "failed" : "succeeded" };
-    rerender(<EnvironmentSleepStatus {...props} environment={terminal} />);
-    await act(async () => finish());
-    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    vi.mocked(getEnvironment).mockResolvedValueOnce(terminal);
+    render(<EnvironmentSleepStatus {...props} environment={environment("sleeping")} />);
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    await act(() => vi.advanceTimersByTimeAsync(9_000));
+    expect(getEnvironment).toHaveBeenCalledTimes(1);
     expect(onRefresh).toHaveBeenCalledTimes(1);
   });
 
   it.each([false, true])("cancels polling on unmount (refresh in flight: %s)", async (inFlight) => {
     vi.useFakeTimers();
-    let finish!: () => void;
-    const onRefresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    let finish!: (value: ApplicationEnvironment) => void;
+    const onRefresh = vi.fn();
+    vi.mocked(getEnvironment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const { unmount } = render(
       <EnvironmentSleepStatus
         applicationId="app_1"
@@ -170,16 +180,18 @@ describe("EnvironmentSleepStatus", () => {
     );
     if (inFlight) await act(() => vi.advanceTimersByTimeAsync(3_000));
     unmount();
-    if (inFlight) await act(async () => finish());
+    if (inFlight) await act(async () => finish(environment("awake")));
     await act(() => vi.advanceTimersByTimeAsync(12_000));
-    expect(onRefresh).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+    expect(getEnvironment).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+    expect(onRefresh).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each(["application", "environment"])("retires the old poll loop on %s change even while active", async (scope) => {
     vi.useFakeTimers();
-    let finish!: () => void;
-    const oldRefresh = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    let finish!: (value: ApplicationEnvironment) => void;
+    const oldRefresh = vi.fn();
+    vi.mocked(getEnvironment).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const newRefresh = vi.fn().mockResolvedValue(undefined);
     const props = { applicationId: "app_1", applicationName: "Sample", environment: environment("waking") };
     const { rerender } = render(<EnvironmentSleepStatus {...props} onRefresh={oldRefresh} />);
@@ -194,11 +206,18 @@ describe("EnvironmentSleepStatus", () => {
       />,
     );
     await act(() => vi.advanceTimersByTimeAsync(6_000));
+    expect(getEnvironment).toHaveBeenCalledTimes(1);
     expect(newRefresh).not.toHaveBeenCalled();
-    await act(async () => finish());
-    await act(() => vi.advanceTimersByTimeAsync(6_000));
-    expect(oldRefresh).toHaveBeenCalledTimes(1);
-    expect(newRefresh).toHaveBeenCalledTimes(2);
+    await act(async () => finish(environment("awake")));
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    expect(getEnvironment).toHaveBeenCalledTimes(3);
+    expect(getEnvironment).toHaveBeenLastCalledWith(
+      scope === "application" ? "app_2" : "app_1",
+      scope === "environment" ? "env_2" : "env_1",
+      expect.any(AbortSignal),
+    );
+    expect(oldRefresh).not.toHaveBeenCalled();
+    expect(newRefresh).not.toHaveBeenCalled();
   });
 
   it("polls an accepted pending request repeatedly only after the action refresh settles", async () => {
@@ -221,9 +240,11 @@ describe("EnvironmentSleepStatus", () => {
     });
     await act(() => vi.advanceTimersByTimeAsync(9_000));
     expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(getEnvironment).not.toHaveBeenCalled();
     await act(async () => finish());
     await act(() => vi.advanceTimersByTimeAsync(6_000));
-    expect(onRefresh).toHaveBeenCalledTimes(3);
+    expect(getEnvironment).toHaveBeenCalledTimes(2);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(sleepEnvironment).toHaveBeenCalledTimes(1);
     expect(screen.getByText("Sleeping request queued…")).toBeInTheDocument();
   });

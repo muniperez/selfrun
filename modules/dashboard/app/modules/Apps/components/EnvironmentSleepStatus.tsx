@@ -9,7 +9,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { sleepEnvironment, wakeEnvironment } from "@/api/applicationsApi";
+import { getEnvironment, sleepEnvironment, wakeEnvironment } from "@/api/applicationsApi";
+import { usePolling } from "@/core/hooks/usePolling";
 import type { ApplicationEnvironment, EnvironmentSleep } from "@/models/application";
 
 type Props = {
@@ -19,8 +20,23 @@ type Props = {
   onRefresh: () => Promise<void>;
 };
 
+function hasPendingOperation(sleep: ApplicationEnvironment["sleep"], pending: EnvironmentSleep["operation"]) {
+  const preventedByWake = pending?.kind === "sleep" &&
+    sleep?.state === "awake" && sleep.operation == null &&
+    sleep.keepAwakeUntil != null && Date.parse(sleep.keepAwakeUntil) > Date.now();
+  return Boolean(pending && sleep?.operation?.id !== pending.id && !preventedByWake);
+}
+
+function isTransitioning(sleep: ApplicationEnvironment["sleep"], pending: EnvironmentSleep["operation"]) {
+  const status = sleep?.operation?.status;
+  return hasPendingOperation(sleep, pending) || status === "queued" || status === "running" ||
+    sleep?.state === "sleeping" || sleep?.state === "waking";
+}
+
 export function EnvironmentSleepStatus({ applicationId, applicationName, environment, onRefresh }: Props) {
-  const sleep = environment.sleep;
+  const key = JSON.stringify([environment.organizationId, applicationId, environment.id]);
+  const [sample, setSample] = useState<{ key: string; source: ApplicationEnvironment; sleep: ApplicationEnvironment["sleep"] }>();
+  const sleep = sample?.key === key && sample.source === environment ? sample.sleep : environment.sleep;
   const [dialog, setDialog] = useState<"sleep" | "wake" | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,15 +69,9 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
   }, [sleep]);
 
   useEffect(() => {
-    const queuedSleepPreventedByWake =
-      pendingOperation?.kind === "sleep" &&
-      sleep?.state === "awake" &&
-      sleep.operation == null &&
-      sleep.keepAwakeUntil != null &&
-      Date.parse(sleep.keepAwakeUntil) > Date.now();
-    if (pendingOperation && (sleep?.operation?.id === pendingOperation.id || queuedSleepPreventedByWake))
+    if (pendingOperation && !hasPendingOperation(sleep, pendingOperation))
       setPendingOperation(null);
-  }, [pendingOperation, sleep?.operation?.id, sleep?.state, sleep?.keepAwakeUntil]);
+  }, [pendingOperation, sleep]);
 
   useEffect(() => {
     actionScope.current = Symbol();
@@ -73,7 +83,7 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
     return () => {
       actionScope.current = null;
     };
-  }, [applicationId, environment.id]);
+  }, [key]);
 
   const operation = sleep?.operation ?? pendingOperation;
   const activeOperation = operation && ["queued", "running"].includes(operation.status);
@@ -82,27 +92,14 @@ export function EnvironmentSleepStatus({ applicationId, applicationName, environ
     : activeOperation
       ? operation.kind === "sleep" ? "sleeping" : "waking"
       : sleep?.state;
-  const shouldPoll = !busy && Boolean(pendingOperation || activeOperation || sleep?.state === "sleeping" || sleep?.state === "waking");
-
-  useEffect(() => {
-    if (!shouldPoll) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        await refresh();
-      } catch {
-        // A transient refresh failure must not stop progress polling.
-      } finally {
-        if (!cancelled) timer = setTimeout(() => void poll(), 3_000);
-      }
-    }
-    timer = setTimeout(() => void poll(), 3_000);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [applicationId, environment.id, refresh, shouldPoll]);
+  usePolling(async (signal) => {
+    // The scoped environment read is the endpoint that includes sleep progress.
+    const next = await getEnvironment(applicationId, environment.id, signal);
+    if (signal.aborted || next.id !== environment.id || next.applicationId !== applicationId ||
+        next.organizationId !== environment.organizationId) return;
+    setSample({ key, source: environment, sleep: next.sleep });
+    if (!isTransitioning(next.sleep, pendingOperation)) await refresh();
+  }, { intervalMs: 3_000, enabled: !busy && isTransitioning(sleep, pendingOperation), immediate: false, key });
 
   if (!sleep) return null;
 

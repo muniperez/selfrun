@@ -31,6 +31,9 @@ The present server
 candidate is unpublished/unqualified: missing/unverified assets fail before
 creation. IP-only access is explicitly deferred.
 
+On the packaged host, `docker compose ps -a` should show `dashboard` exited
+with status 0. It publishes the static build once; Caddy serves the console.
+
 ## Instances
 
 The CLI has no default hosted instance. The first command needing a connection

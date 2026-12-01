@@ -146,11 +146,45 @@ def run(command, *, input=None, allowed=(0,), env=None):
     return result.stdout
 
 
+def unambiguous_web_hostname(value):
+    # Browsers interpret a numeric final label as an IPv4 address, not DNS.
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", value.removesuffix(".").rsplit(".", 1)[-1]):
+        return True
+    try:
+        return str(ipaddress.IPv4Address(value)) == value
+    except ValueError:
+        return False
+
+
 def hostname(value):
     require(isinstance(value, str) and len(value) <= 253 and "." in value
             and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-                    for label in value.split(".")), "Use lowercase fully-qualified DNS hostnames.")
+                    for label in value.split("."))
+            and unambiguous_web_hostname(value), "Use lowercase fully-qualified DNS hostnames.")
     return value
+
+
+def dashboard_source_url(config):
+    value = config.get("sourceUrl", "https://github.com/muniperez/selfrun")
+    require(isinstance(value, str) and not re.search(r"[\x00-\x20\x7f\\?#]", value), "Invalid HTTPS source URL.")
+    try:
+        source = urllib.parse.urlsplit(value)
+        require(source.scheme == "https" and source.hostname and source.username is None, "Invalid HTTPS source URL.")
+        host = source.hostname
+        if ":" in host:
+            require("%" not in host, "Invalid HTTPS source URL.")
+            host = f"[{ipaddress.IPv6Address(host)}]"
+        else:
+            host = host.encode("idna").decode("ascii").lower()
+            require(unambiguous_web_hostname(host)
+                    and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                            for label in host.removesuffix(".").split(".")), "Invalid HTTPS source URL.")
+        port = source.port
+        path = urllib.parse.quote(source.path or "/", safe="/%:@!$&'()*+,;=")
+    except ValueError as error:
+        raise InstallError("Invalid HTTPS source URL.") from error
+    authority = host if port in (None, 443) else f"{host}:{port}"
+    return f"https://{authority}{path}"
 
 
 def configuration(path):
@@ -192,11 +226,7 @@ def configuration(path):
             require(isinstance(google["credentialsFile"], str) and google["credentialsFile"]
                     and Path(google["credentialsFile"]).is_absolute(),
                     "Google OIDC credentialsFile must be an absolute protected path.")
-    if "sourceUrl" in value:
-        require(isinstance(value["sourceUrl"], str), "sourceUrl must be an HTTPS string.")
-        source = urllib.parse.urlsplit(value["sourceUrl"])
-        require(source.scheme == "https" and source.hostname and not source.username
-                and not source.password and not source.fragment, "Invalid HTTPS source URL.")
+    dashboard_source_url(value)
     if "portalSessions" in value:
         portal_sessions(value)
     if "passkeys" in value:
@@ -500,7 +530,7 @@ def https_json(url, *, no_store=False):
                 "Readiness endpoint did not return JSON success.")
         if no_store:
             require("no-store" in response.headers.get("Cache-Control", "").lower(),
-                    "HTTPS setup transport must be no-store.")
+                    "HTTPS readiness endpoint must be no-store.")
         return json.loads(response.read(65537))
 
 
@@ -803,7 +833,7 @@ class Installer:
             "API_HOSTNAME": self.config["apiHostname"], "CONSOLE_HOSTNAME": self.config["consoleHostname"],
             "APP_DOMAIN": self.config["appDomain"],
             "MANAGE_DNS_RECORDS": str(self.config.get("manageDnsRecords", False)).lower(),
-            "SELFRUN_SOURCE_URL": self.config.get("sourceUrl", "https://github.com/muniperez/selfrun"),
+            "SELFRUN_SOURCE_URL": dashboard_source_url(self.config),
             "SELFRUN_INSTALLATION_ID": self.state["installationId"],
             "SELFRUN_SECRETS_DIR": str(self.root / "secrets"),
             "SELFRUN_HOST_ID": self.host_id(),
@@ -985,18 +1015,29 @@ class Installer:
             self.bootstrap("prepare", "setup-token-initial")
         self.save(phase="initialized")
 
+    def start_application_services(self):
+        self.compose("up", "-d", "--wait", "--wait-timeout", "180", "api", "worker")
+        # Include Caddy in the wait so Compose knows dashboard is a one-shot dependency.
+        self.compose("up", "-d", "--wait", "--wait-timeout", "180", "caddy")
+
     def activate(self):
-        self.compose("up", "-d", "--wait", "--wait-timeout", "180", "api", "dashboard", "worker")
-        self.compose("up", "-d", "caddy")
+        self.start_application_services()
         self.save(phase="awaiting_dns_tls")
 
-    def service_readiness(self):
+    def service_readiness(self, *, allow_legacy_dashboard=False):
         output = self.compose("ps", "--all", "--format", "json").decode().strip()
         values = json.loads(output) if output.startswith("[") else [json.loads(line) for line in output.splitlines()]
         require(isinstance(values, list), "Unexpected Compose readiness response.")
         services = {value["Service"]: value for value in values}
         for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
             service = services.get(name)
+            if name == "dashboard":
+                completed = (service and service.get("State") == "exited"
+                             and type(service.get("ExitCode")) is int and service["ExitCode"] == 0)
+                legacy = (allow_legacy_dashboard and service and service.get("State") == "running"
+                          and service.get("Health") == "healthy")
+                require(completed or legacy, "Dashboard asset publisher did not exit successfully.")
+                continue
             require(service and service.get("State") == "running",
                     f"Required service {name} is not running; this is not ready.")
             if name not in ("worker", "caddy"):
@@ -1014,16 +1055,15 @@ class Installer:
                         "HTTPS application health check failed.")
             instance = https_json(self.config["apiUrl"] + "/api/instance")
             remote = https_json(self.config["apiUrl"] + "/api/account/setup", no_store=True)
-            dashboard = https_json(self.config["consoleUrl"] + "/runtime-config.json")
+            dashboard = https_json(self.config["consoleUrl"] + "/runtime-config.json", no_store=True)
             if self.smtp_courier:
                 capabilities = https_json(self.config["apiUrl"] + "/api/account/capabilities", no_store=True)
                 require(capabilities.get("emailRecovery") is True and capabilities.get("password") is True,
                         "HTTPS API email recovery capability differs from this opted-in installation.")
-            require(dashboard.get("apiBaseUrl") == self.config["apiUrl"]
-                    and dashboard.get("appDomain") == self.config["appDomain"]
-                    and dashboard.get("auth") == {
-                        "origin": self.config["apiUrl"],
-                        "capabilitiesUrl": self.config["apiUrl"] + "/api/account/capabilities"},
+            api_url = self.config["apiUrl"]
+            require(dashboard == {"apiBaseUrl": api_url, "appDomain": self.config["appDomain"],
+                                  "sourceUrl": dashboard_source_url(self.config),
+                                  "auth": {"origin": api_url, "capabilitiesUrl": api_url + "/api/account/capabilities"}},
                     "HTTPS dashboard runtime configuration differs from this installation.")
             with urllib.request.build_opener(NoRedirect()).open(self.config["consoleUrl"] + "/setup", timeout=15) as response:
                 require(response.status == 200 and response.headers.get_content_type() == "text/html",

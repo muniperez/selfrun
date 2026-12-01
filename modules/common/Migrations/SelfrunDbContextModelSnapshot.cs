@@ -1692,9 +1692,13 @@ namespace Selfrun.Common.Migrations
                         .HasDatabaseName("ux_environment_power_operations_active_kind")
                         .HasFilter("status NOT IN ('completed', 'failed', 'cancelled')");
 
-                    b.HasIndex("OrganizationId", "EnvironmentId");
-
                     b.HasIndex("Status", "LeaseExpiresAt", "UpdatedAt");
+
+                    b.HasIndex("OrganizationId", "EnvironmentId", "UpdatedAt", "CreatedAt", "Id")
+                        .IsDescending(false, false, true, true, true)
+                        .HasDatabaseName("ix_environment_power_operations_display_history");
+
+                    NpgsqlIndexBuilderExtensions.UseCollation(b.HasIndex("OrganizationId", "EnvironmentId", "UpdatedAt", "CreatedAt", "Id"), new[] { null, null, null, null, "C" });
 
                     b.ToTable("environment_power_operations", null, t =>
                         {
@@ -3650,6 +3654,14 @@ namespace Selfrun.Common.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("AppId", "ReceivedAt");
+
+                    b.HasIndex("RuntimeServerId", "ObservedAt", "Id")
+                        .IsDescending(false, true, true)
+                        .HasDatabaseName("ix_runtime_status_snapshots_server_observed");
+
+                    b.HasIndex("RuntimeServerId", "ReceivedAt", "Id")
+                        .IsDescending(false, true, true)
+                        .HasDatabaseName("ix_runtime_status_snapshots_server_received");
 
                     b.ToTable("runtime_status_snapshots", (string)null);
                 });

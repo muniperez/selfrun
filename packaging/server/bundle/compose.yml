@@ -303,17 +303,9 @@ services:
 
   dashboard:
     image: ${SELFRUN_DASHBOARD_IMAGE:?set SELFRUN_DASHBOARD_IMAGE}
-    restart: unless-stopped
-    environment:
-      SELFRUN_API_URL: ${API_URL:?set API_URL}
-      SELFRUN_APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN}
-      SELFRUN_SOURCE_URL: ${SELFRUN_SOURCE_URL:-https://github.com/muniperez/selfrun}
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health"]
-      interval: 10s
-      timeout: 3s
-      retries: 12
-      start_period: 5s
+    restart: "no"
+    volumes:
+      - dashboard-assets:/srv/dashboard
     networks: [private]
 
   worker:
@@ -352,19 +344,23 @@ services:
     environment:
       API_HOSTNAME: ${API_HOSTNAME:?set API_HOSTNAME}
       CONSOLE_HOSTNAME: ${CONSOLE_HOSTNAME:?set CONSOLE_HOSTNAME}
+      API_URL: ${API_URL:?set API_URL}
+      APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN}
+      SELFRUN_SOURCE_URL: ${SELFRUN_SOURCE_URL:-https://github.com/muniperez/selfrun}
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - dashboard-assets:/srv/dashboard:ro
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
       api:
         condition: service_healthy
       dashboard:
-        condition: service_healthy
+        condition: service_completed_successfully
     networks: [private]
 
 secrets:
@@ -404,6 +400,8 @@ volumes:
       device: tmpfs
       o: size=1m,mode=0750
   artifacts:
+    labels: *installation-labels
+  dashboard-assets:
     labels: *installation-labels
   caddy-data:
     labels: *installation-labels

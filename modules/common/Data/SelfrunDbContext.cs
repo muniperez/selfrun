@@ -71,7 +71,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         ConfigureGitHubApps(modelBuilder);
-        ConfigureEnvironmentPower(modelBuilder);
+        ConfigureEnvironmentPower(modelBuilder, Database.IsNpgsql());
         modelBuilder.Entity<MaintenanceAuthorityRecord>(entity =>
         {
             entity.ToTable("maintenance_authority", table => table.HasCheckConstraint(
@@ -669,6 +669,15 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
         {
             entity.ToTable("runtime_status_snapshots");
             entity.HasIndex(x => new { x.AppId, x.ReceivedAt });
+            if (Database.IsNpgsql())
+            {
+                entity.HasIndex(x => new { x.RuntimeServerId, x.ObservedAt, x.Id })
+                    .HasDatabaseName("ix_runtime_status_snapshots_server_observed")
+                    .IsDescending(false, true, true);
+                entity.HasIndex(x => new { x.RuntimeServerId, x.ReceivedAt, x.Id })
+                    .HasDatabaseName("ix_runtime_status_snapshots_server_received")
+                    .IsDescending(false, true, true);
+            }
             entity.Property(x => x.OrganizationId).HasColumnName("organization_id");
             entity.Property(x => x.AppId).HasColumnName("app_id");
             entity.Property(x => x.RuntimeServerId).HasColumnName("runtime_server_id");

@@ -32,6 +32,7 @@ namespace Selfrun.Tests;
 
 public sealed class AppApiIntegrationTests : IAsyncLifetime
 {
+    private const string DashboardCorsOrigin = "https://dashboard.example.test";
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
     private AppApiFactory? _factory;
 
@@ -44,6 +45,20 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         await db.Database.EnsureCreatedAsync();
+    }
+
+    [Fact]
+    public async Task DashboardCorsPreflightReturnsTenMinuteMaxAge()
+    {
+        using var client = _factory!.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Options, "/api/me");
+        request.Headers.Add("Origin", DashboardCorsOrigin);
+        request.Headers.Add("Access-Control-Request-Method", "GET");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal("600", Assert.Single(response.Headers.GetValues("Access-Control-Max-Age")));
     }
 
     [Fact]
@@ -2347,12 +2362,13 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal([today + ".1", today + ".2"], listed!.Select(x => x.Number).Order(StringComparer.Ordinal));
         var detail = (await client.GetFromJsonAsync<DeploymentResponse>(pending.StatusUrl))!;
         Assert.Equal((pending.Id, pending.Number), (detail.Id, detail.Number));
-        // The logs route is not exercised here: its runtime-log DateTimeOffset filter is PostgreSQL-only.
-        foreach (var action in new[] { "/events", "/activities" })
+        foreach (var action in new[] { "/events", "/activities", "/logs" })
         {
             using var routed = await client.GetAsync(DeploymentPath(first.OrganizationId, pending.Number, action));
-            Assert.True(routed.IsSuccessStatusCode, action + ": " + await routed.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, routed.StatusCode);
         }
+        Assert.Empty((await client.GetFromJsonAsync<DeploymentActivityResponse[]>(
+            DeploymentPath(first.OrganizationId, pending.Number, "/activities")))!);
 
         Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/deployments/{pending.Number}")).StatusCode);
         foreach (var malformed in new[] { pending.Id, today + ".01", today + ".0", "+" + today + ".1", today + ".1 ", "99999999.1" })
@@ -3110,7 +3126,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     ["ServerRelease:ManifestPath"] = releaseMetadataPath,
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
-                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:"
+                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
+                    ["Cors:AllowedOrigins:0"] = DashboardCorsOrigin
                 });
             });
 

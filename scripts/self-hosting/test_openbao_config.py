@@ -48,9 +48,11 @@ class OpenBaoConfigurationTests(unittest.TestCase):
                 self.assertEqual({"caddy"}, {name for name, service in services.items() if service.get("ports")})
                 self.assertEqual({80, 443}, {port["target"] for port in services["caddy"]["ports"]})
                 self.assertEqual(
-                    {"SELFRUN_API_URL", "SELFRUN_APP_DOMAIN", "SELFRUN_SOURCE_URL"},
-                    services["dashboard"]["environment"].keys(),
+                    {"API_HOSTNAME", "CONSOLE_HOSTNAME", "API_URL", "APP_DOMAIN", "SELFRUN_SOURCE_URL"},
+                    services["caddy"]["environment"].keys(),
                 )
+                self.assertNotIn("environment", services["dashboard"])
+                self.assertEqual("service_completed_successfully", services["caddy"]["depends_on"]["dashboard"]["condition"])
                 self.assertEqual("service_healthy", services["worker"]["depends_on"]["api"]["condition"])
                 self.assertEqual("service_completed_successfully", services["api"]["depends_on"]["api-migrate"]["condition"])
                 self.assertEqual("service_completed_successfully", services["kratos"]["depends_on"]["kratos-migrate"]["condition"])

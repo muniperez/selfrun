@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { matchRoutes, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { SetupModule } from "./SetupModule";
 import { completeSetup, getSetupStatus } from "../../api/setupApi";
 import { AuthContext } from "../../core/auth/AuthProvider";
@@ -153,8 +153,8 @@ describe("setup navigation boundary", () => {
       <GuestArea><p>Ordinary sign in</p></GuestArea>
     </MemoryRouter></AuthContext.Provider>);
     expect(screen.getByText("Ordinary sign in")).toBeInTheDocument();
-    expect(routes.find((route) => route.path === "/setup")?.element).toBeTruthy();
+    expect(matchRoutes(routes, "/setup")?.at(-1)?.route.path).toBe("/setup");
     expect(dashboardRoutes.setup.layout).toBe("standalone");
-    expect(routes.flatMap((route) => route.children ?? []).find((route) => route.path === "/getting-started")?.element).toBeTruthy();
+    expect(matchRoutes(routes, "/getting-started")?.at(-1)?.route.path).toBe("/getting-started");
   });
 });
