@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import time
 from typing import Any, Dict, List, Optional
@@ -163,10 +164,16 @@ def step_package_source(state: SeedDeployState) -> Dict[str, Any]:
     python = state.context.python
     if not python:
         raise StepFailed("no Python >= 3.10 with hashlib.file_digest; run `vps-sim doctor`")
+    # The packager only writes under the packaged tree's own ignored .local/artifacts/.
+    staging = _private_dir(os.path.join(state.source_root, ".local", "artifacts", "vps-sim-source",
+                                        state.context.run_id))
+    staged = os.path.join(staging, "source.tar.gz")
+    if os.path.exists(staged):
+        os.remove(staged)
     out_dir = _private_dir(os.path.join(state.context.run_dir, "source"))
     output = os.path.join(out_dir, "source.tar.gz")
     result = state.host.run([python, "-B", os.path.join(state.source_root, "scripts/self-hosting/local_source.py"),
-                             "package", "--root", state.source_root, "--version", LOCAL_VERSION, "--output", output],
+                             "package", "--root", state.source_root, "--version", LOCAL_VERSION, "--output", staged],
                             env=_host_env(state), timeout=900, cwd=state.source_root)
     if not result.ok:
         raise StepFailed("local_source.py package failed (exit {}): {}".format(
@@ -175,6 +182,8 @@ def step_package_source(state: SeedDeployState) -> Dict[str, Any]:
         descriptor = json.loads(result.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         raise StepFailed("local_source.py package printed no descriptor")
+    shutil.move(staged, output)
+    os.rmdir(staging)
     sha = _sha256_file(output)
     if descriptor.get("sha256") != sha:
         raise StepFailed("packaged archive hash differs from the packager descriptor")
