@@ -136,8 +136,11 @@ fixture's internal networks are not used by Lima guests.
 run's Pebble issuing root) to the system trust of VMs created afterwards
 through the same vendor-data, so provider-created app guests (the runtime
 agent) can verify the test-CA control API. Host trust, provider user-data and
-TLS verification are unchanged. This guest trust path is implemented but has
-not yet been verified live.
+TLS verification are unchanged. Live run `d6c906` at `78953c9` verified
+normal HTTPS from the app guest to the API and app, and runtime-agent
+registration. Worker-container health verification failed separately because
+its trust store lacked the issuing root; see
+[local-e2e status](../../docs/local-e2e.md#local-e2e-scenarios).
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
 `limactl stop --force`, and `poweron`/`reboot` start the instance through the

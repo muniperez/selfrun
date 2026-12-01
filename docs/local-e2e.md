@@ -26,12 +26,14 @@ not a required check. A local-e2e pass is never provider qualification.
 | Rollback, migration, upgrade, backup and restore | Pending, [#474](https://github.com/muniperez/selfrun/issues/474). The local-source maintenance path from [#483](https://github.com/muniperez/selfrun/issues/483) has not been run on a VM. |
 | Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); no complete live pass. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
 
-At revision `0b10435`, a live Mac run passed seed installation, control-plane
-health and owner setup, and reached app deployment, but failed runtime-agent
-enrollment. Neither complete seed/deploy (including app HTTPS and persistence)
-nor product sleep/wake has passed live. See [#474](https://github.com/muniperez/selfrun/issues/474)
-for sanitized run evidence. The later app-guest issuing-root trust fix is
-implemented but has not yet been verified live.
+Live Mac run `d6c906` at revision `78953c9` passed seed installation,
+control-plane health and owner setup. The app guest verified HTTPS to the API
+and app with normal TLS, and the runtime agent registered, confirming the
+guest issuing-root trust path. Deployment then failed worker health
+verification with `PartialChain`: the worker container lacked the issuing
+root. Neither complete seed/deploy nor product sleep/wake has passed live;
+persistence and sleep/wake steps were not reached. See
+[#474](https://github.com/muniperez/selfrun/issues/474) for sanitized evidence.
 
 ### Live provider required
 
