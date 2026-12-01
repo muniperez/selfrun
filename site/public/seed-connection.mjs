@@ -53,6 +53,14 @@ export function validateConnection(config) {
   return errors;
 }
 
+export function validateGeneration(config, artifactSource) {
+  const errors = validateConnection(config);
+  if (artifactSource === "local-source" && !/^server-v\d+\.\d+\.\d+-local\.[A-Za-z0-9.-]+$/.test(config.serverVersion)) {
+    errors.serverVersion = "TEST local-source requires server-vX.Y.Z-local.NAME, for example server-v1.2.3-local.reviewed. Use the reviewed version matching your source SHA.";
+  }
+  return errors;
+}
+
 function assertValid(config) {
   const errors = validateConnection(config);
   if (Object.keys(errors).length) throw new Error(Object.entries(errors).map(([key, value]) => `${key}: ${value}`).join("\n"));

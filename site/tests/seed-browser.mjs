@@ -60,16 +60,43 @@ try {
     assert.equal(await page.locator("#provider").inputValue(), "hetzner");
     assert.equal(await page.locator("#seedId").inputValue(), id);
     assert.equal(await page.locator("#initialCreationIntent").isChecked(), true);
+    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
+    assert.equal(await page.locator("#seed-output").isVisible(), true);
     await page.locator("#artifact-source").selectOption("local-source");
+    assert.equal(await page.locator("#seed-output").isVisible(), false);
+    assert.equal(await page.locator("#connection-output").inputValue(), "");
+    assert.equal(await page.locator("#workflow-output").inputValue(), "");
+    assert.match(await page.locator("#version-help").textContent(), /server-vX\.Y\.Z-local\.NAME/);
+    assert.equal(await page.locator("#seedId").inputValue(), id);
+    for (const version of ["server-v1.2.3-test.1", "server-v1.2.3"]) {
+      await page.locator("#serverVersion").fill(version);
+      await page.getByRole("button", { name: "Generate connection & workflow" }).click();
+      assert.equal(await page.locator("#seed-output").isVisible(), false);
+      assert.equal(await page.locator("#workflow-output").inputValue(), "");
+      assert.equal(await page.locator("#serverVersion").getAttribute("aria-invalid"), "true");
+      assert.match(await page.locator("#serverVersion-error").textContent(), /server-vX\.Y\.Z-local\.NAME/);
+      assert.equal(await page.locator("#seedId").inputValue(), id);
+      if (version === "server-v1.2.3") {
+        await page.evaluate(() => scrollTo(0, 0));
+        await page.screenshot({ path: `${artifacts}/${prefix ? "project" : "root"}-source-version-error.png`, fullPage: true });
+      }
+    }
+    await page.locator("#artifact-source").selectOption("signed");
+    await page.getByRole("button", { name: "Generate connection & workflow" }).click();
+    assert.equal(await page.locator("#seed-output").isVisible(), true);
+    assert.match(await page.locator("#workflow-output").inputValue(), /artifact_source: signed/);
+    await page.locator("#artifact-source").selectOption("local-source");
+    await page.locator("#serverVersion").fill("server-v1.2.3-local.reviewed");
     await page.getByRole("button", { name: "Generate connection & workflow" }).click();
     assert.match(await page.locator("#workflow-output").inputValue(), /artifact_source: local-source/);
+    assert.equal(await page.locator("#seedId").inputValue(), id);
 
     // Both clipboard-denied/manual copy and trusted existing-target continuation.
     await context.clearPermissions();
     await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async () => { throw new Error("denied"); } }, configurable: true }));
     await page.getByRole("button", { name: "Copy connection string", exact: true }).click();
     assert.match(await page.locator("#output-status").textContent(), /Clipboard unavailable/);
-    assert.equal(await page.locator("#connection-output").evaluate(input => input.selectionEnd - input.selectionStart), connection.length);
+    assert.equal(await page.locator("#connection-output").evaluate(input => input.selectionEnd - input.selectionStart), (await page.locator("#connection-output").inputValue()).length);
     await page.locator("#initialCreationIntent").uncheck();
     await page.getByText("Existing target & independent host trust", { exact: true }).click();
     await page.locator("#serverId").fill("123-abc");
@@ -116,7 +143,7 @@ try {
     await context.close();
   }
   assert.deepEqual(failures, []);
-  console.log("PASS: root/project hosting; desktop/320/360/390px; encoding/import/identity; clipboard/fallback; labels/keyboard; no data requests or storage.");
+  console.log("PASS: root/project hosting; desktop/320/360/390px; source/version validation and mode-switch invalidation; encoding/import/stable identity; clipboard/fallback; labels/keyboard; no data requests or storage.");
 } finally {
   await browser.close();
 }

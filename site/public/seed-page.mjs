@@ -1,4 +1,4 @@
-import { connectionKeys, creationIntent, newSeedId, validateConnection, encodeConnection, parseConnection, callerWorkflow } from "./seed-connection.mjs";
+import { connectionKeys, creationIntent, newSeedId, validateGeneration, encodeConnection, parseConnection, callerWorkflow } from "./seed-connection.mjs";
 
 const form = document.getElementById("seed-form");
 const output = document.getElementById("seed-output");
@@ -68,12 +68,20 @@ function readConfig() {
 
 form.addEventListener("input", invalidateOutput);
 form.addEventListener("change", invalidateOutput);
+field("artifact-source").addEventListener("change", () => {
+  clearErrors();
+  const localSource = field("artifact-source").value === "local-source";
+  field("serverVersion").placeholder = localSource ? "server-v1.2.3-local.reviewed" : "server-vMAJOR.MINOR.PATCH";
+  field("version-help").textContent = localSource
+    ? "TEST mode requires server-vX.Y.Z-local.NAME, for example server-v1.2.3-local.reviewed. Choose the reviewed package version matching your exact source SHA; a plain version or -test.1 is not supported."
+    : "Enter a reviewed version. A signed V1 release is not asserted available. Verify the exact signed release assets independently.";
+});
 form.addEventListener("submit", event => {
   event.preventDefault();
   invalidateOutput();
   clearErrors();
   const config = readConfig();
-  const errors = validateConnection(config);
+  const errors = validateGeneration(config, field("artifact-source").value);
   if (Object.keys(errors).length) return showErrors(errors);
   field("connection-output").value = encodeConnection(config);
   field("workflow-output").value = callerWorkflow(field("artifact-source").value);
