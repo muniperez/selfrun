@@ -49,6 +49,18 @@ public sealed class SeedPortableTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Ordinary_seed_entrypoints_reject_the_unavailable_simulator_target_flag(bool portable)
+    {
+        var args = portable
+            ? new[] { "seed", "plan", "--vps-simulator-ipv4", "192.168.64.10" }
+            : new[] { "seed", "--vps-simulator-ipv4", "192.168.64.10" };
+        Assert.Equal(2, await Application().RunAsync(args, default));
+        Assert.False(Directory.Exists(home));
+    }
+
+    [Theory]
     [InlineData("absent", "unknown", null, "new_seed")]
     [InlineData("empty", "pending", null, "continue_partial")]
     [InlineData("preparing", "prepared", null, "continue_partial")]

@@ -76,6 +76,12 @@ provider or prove that a real provider implements the simulated behavior.
 - ARM64 support is specific to the images under test; arbitrary user-supplied
   images may require a different architecture. Do not silently use emulation
   or claim that all applications run on ARM64.
+- The private-IPv4 local-source DNS policy is an internally tested prerequisite,
+  not an available installer or CLI mode. Issue
+  [#484](https://github.com/muniperez/selfrun/issues/484) remains open until the
+  simulator-only build binds an independently pinned provider-created target,
+  reviewed source, approval, and resume identity. Ordinary local-source and
+  signed installers still reject private addresses.
 
 ## Test tiers
 

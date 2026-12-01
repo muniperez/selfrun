@@ -1,8 +1,13 @@
+import argparse
+import contextlib
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import socket
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -95,6 +100,155 @@ class LocalSourceTests(unittest.TestCase):
             with self.assertRaises(installer.InstallError):
                 installer.Host().resources(self.base, self.base, {"bundleBytes": 1})
             installer.Host().resources(self.base, self.base, {"bundleBytes": 1}, reserved_memory_bytes=256 * 1024**2)
+
+    def preflight_fixture(self, simulator_ipv4=None, addresses=None):
+        shared = local.module("dns_installer_fixture", ROOT / "packaging/server/bundle/server_install.py")
+        host = local._local_host(shared, simulator_ipv4=simulator_ipv4)
+        assets, recovery = self.base / "dns-assets", self.base / "dns-recovery"
+        assets.mkdir(mode=0o700, exist_ok=True)
+        recovery.mkdir(mode=0o700, exist_ok=True)
+        config = self.base / "dns-config.json"
+        config.write_text(json.dumps({
+            "apiUrl": "https://api.console.vps-sim.example.com",
+            "consoleUrl": "https://console.vps-sim.example.com",
+            "apiHostname": "api.console.vps-sim.example.com",
+            "consoleHostname": "console.vps-sim.example.com",
+            "appDomain": "apps.vps-sim.example.com",
+        }))
+        (assets / "bundle.tar.gz").write_bytes(b"fixture")
+        (assets / "server-manifest.json").write_text(json.dumps({
+            "releaseTag": "server-v0.0.1-local.1", "serverVersion": "0.0.1-local.1",
+            "sourceRevision": "a" * 40, "images": {}, "dependencies": {},
+            "configurationSchemaVersion": 1, "identitySchemaVersion": 1,
+            "applicationMigration": "fixture",
+            "bundle": {"name": "bundle.tar.gz", "sha256": "b" * 64}, "files": {},
+            "artifactTrust": local.TRUST, "sourceArchiveSha256": "c" * 64,
+        }))
+        args = argparse.Namespace(tag="server-v0.0.1-local.1", assets_dir=assets, root=self.base / "install",
+                                  config=config, recovery_dir=recovery,
+                                  public_address=["192.168.64.10"] if addresses is None else addresses,
+                                  command="install", token_output_name=None, defer_dns=True, sha256="c" * 64)
+        # Host ownership and Docker are fixture-only; the actual installer preflight and DNS policy run.
+        with mock.patch.object(shared, "protected"):
+            subject = local._local_installer(shared, args, host, "linux/arm64", {"sourceRevision": "a" * 40}, self.base)
+        return shared, host, subject
+
+    def run_preflight(self, shared, host, subject, answers):
+        def resolve(name, port, *, type):
+            value = answers[name]
+            if isinstance(value, Exception):
+                raise value
+            return [(socket.AF_INET6 if ":" in address else socket.AF_INET, type, 0, "",
+                     (address, port, 0, 0) if ":" in address else (address, port))
+                    for address in value]
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(shared, "protected"))
+            stack.enter_context(mock.patch.object(host, "tools", return_value={"DockerRootDir": str(self.base)}))
+            stack.enter_context(mock.patch.object(host, "resources"))
+            stack.enter_context(mock.patch.object(host, "conflicts", return_value=set()))
+            stack.enter_context(mock.patch.object(host, "ports"))
+            resolver = stack.enter_context(mock.patch.object(shared.socket, "getaddrinfo", side_effect=resolve))
+            result = subject.preflight()
+            return result, resolver.call_count
+
+    @staticmethod
+    def dns_answers(api, console):
+        return {"api.console.vps-sim.example.com": api, "console.vps-sim.example.com": console}
+
+    def test_explicit_private_pin_reaches_real_local_source_preflight(self):
+        for address in ("10.0.2.15", "172.16.0.1", "172.31.255.254", "192.168.64.10"):
+            with self.subTest(address=address):
+                shared, host, subject = self.preflight_fixture(address, [address])
+                result, calls = self.run_preflight(shared, host, subject,
+                                                   self.dns_answers([address], [address]))
+                self.assertEqual("preflight_passed", result["state"])
+                self.assertEqual(2, calls)
+                self.assertFalse(subject.root.exists())
+
+    def test_ordinary_local_source_rejects_private_ipv4_even_with_simulator_environment(self):
+        with mock.patch.dict(os.environ, {"SELFRUN_VPS_SIM_HETZNER_API": "http://127.0.0.1:12345/v1/",
+                                          "SELFRUN_VPS_SIM_PRIVATE_IP": "192.168.64.10",
+                                          "SELFRUN_VPS_SIMULATOR": "true"}):
+            shared, host, subject = self.preflight_fixture()
+            with self.assertRaisesRegex(shared.InstallError, "public"):
+                self.run_preflight(shared, host, subject,
+                                   self.dns_answers(["192.168.64.10"], ["192.168.64.10"]))
+            self.assertFalse(subject.root.exists())
+
+    def test_ordinary_local_source_keeps_public_dns_preflight(self):
+        shared, host, subject = self.preflight_fixture(addresses=["8.8.8.8"])
+        result, calls = self.run_preflight(shared, host, subject,
+                                           self.dns_answers(["8.8.8.8"], ["8.8.8.8"]))
+        self.assertEqual("preflight_passed", result["state"])
+        self.assertEqual(2, calls)
+
+    def test_simulator_pin_is_only_a_canonical_private_ipv4_and_must_match_the_recorded_target(self):
+        shared = local.module("invalid_dns_installer_fixture", ROOT / "packaging/server/bundle/server_install.py")
+        for invalid in ("", "127.0.0.1", "0.0.0.0", "169.254.1.1", "192.0.2.1",
+                        "100.64.0.1", "8.8.8.8", "::1", "192.168.064.10"):
+            with self.subTest(pin=invalid), self.assertRaises(shared.InstallError):
+                local._local_host(shared, simulator_ipv4=invalid)
+        for addresses in ([], ["192.168.64.11"], ["192.168.64.10", "192.168.64.11"],
+                          ["192.168.64.10", "192.168.64.10"], ["::ffff:192.168.64.10"]):
+            with self.subTest(addresses=addresses):
+                shared, host, subject = self.preflight_fixture("192.168.64.10", addresses)
+                with self.assertRaises(shared.InstallError):
+                    self.run_preflight(shared, host, subject,
+                                       self.dns_answers(["192.168.64.10"], ["192.168.64.10"]))
+                self.assertFalse(subject.root.exists())
+
+    def test_simulator_preflight_rejects_unexpected_a_and_aaaa_answers(self):
+        for api, console in ((["192.168.64.11"], ["192.168.64.10"]),
+                             (["192.168.64.10"], ["192.168.64.10", "192.168.64.11"]),
+                             (["192.168.64.10", "::1"], ["192.168.64.10"]),
+                             (["192.168.64.10"], ["192.168.64.10", "::ffff:192.168.64.10"]),
+                             (socket.gaierror(), ["192.168.64.11"])):
+            with self.subTest(api=api, console=console):
+                shared, host, subject = self.preflight_fixture("192.168.64.10")
+                with self.assertRaises(shared.InstallError):
+                    self.run_preflight(shared, host, subject, self.dns_answers(api, console))
+                self.assertFalse(subject.root.exists())
+
+    def test_missing_dns_remains_deferred_without_claiming_readiness(self):
+        shared, host, subject = self.preflight_fixture("192.168.64.10")
+        result, calls = self.run_preflight(shared, host, subject,
+                                           self.dns_answers(socket.gaierror(), ["192.168.64.10"]))
+        self.assertEqual("awaiting_dns_tls", result["state"])
+        self.assertEqual(2, calls)
+        self.assertFalse(subject.root.exists())
+
+    def test_preflight_resume_rejects_changed_archive_or_recorded_target(self):
+        shared, host, subject = self.preflight_fixture("192.168.64.10")
+        with mock.patch.object(shared, "protected"):
+            subject.initialize_state()
+        state_path = subject.root / "installation.json"
+        original = state_path.read_bytes()
+        answers = self.dns_answers(["192.168.64.10"], ["192.168.64.10"])
+        self.assertEqual("preflight_passed", self.run_preflight(shared, host, subject, answers)[0]["state"])
+
+        subject.args.sha256 = "d" * 64
+        with mock.patch.object(shared, "protected"), mock.patch.object(host, "tools") as tools:
+            with self.assertRaisesRegex(ValueError, "artifact authority"):
+                subject.preflight()
+            tools.assert_not_called()
+        subject.args.sha256 = "c" * 64
+        subject.args.public_address = ["192.168.64.11"]
+        with mock.patch.object(shared, "protected"), mock.patch.object(host, "tools") as tools:
+            with self.assertRaisesRegex(shared.InstallError, "Resume must use"):
+                subject.preflight()
+            tools.assert_not_called()
+        self.assertEqual(original, state_path.read_bytes())
+
+    def test_simulator_flags_are_not_accepted_by_the_local_source_entrypoint(self):
+        arguments = ["local_source.py", "install", "--archive", "/unused/source.tar.gz",
+                     "--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
+                     "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
+                     "--public-address", "192.168.64.10", "--vps-simulator-ipv4", "192.168.64.10"]
+        with mock.patch.object(sys, "argv", arguments), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                local.main()
+        self.assertEqual(2, error.exception.code)
 
     def test_local_package_pins_content_ids_and_refuses_changed_replay(self):
         release = local.module("local_release_fixture", ROOT / "scripts/server-release/release.py")

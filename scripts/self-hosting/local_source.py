@@ -276,6 +276,69 @@ def refresh_partial(installer, manifest, expected_previous, shared):
     shared.sync_directory(installer.root)
 
 
+def _local_host(shared, *, simulator_ipv4=None):
+    # No install option exposes this policy until simulator provenance, source,
+    # approval and resume identity can be bound by the simulator-only CLI.
+    pinned = None
+    if simulator_ipv4 is not None:
+        try:
+            pinned = shared.ipaddress.IPv4Address(simulator_ipv4)
+        except (ValueError, TypeError) as error:
+            raise shared.InstallError("Pin a canonical RFC 1918 simulator IPv4 address.") from error
+        shared.require(str(pinned) == simulator_ipv4 and any(
+            pinned in shared.ipaddress.IPv4Network(network)
+            for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
+            "Pin a canonical RFC 1918 simulator IPv4 address.")
+
+    class LocalHost(shared.Host):
+        def tools(self):
+            return super().tools(require_cosign=False)
+
+        def resources(self, root, docker_root, manifest):
+            # Nominal 2-GiB VPSes reserve some RAM for the kernel/hypervisor.
+            return super().resources(root, docker_root, manifest, reserved_memory_bytes=256 * 1024**2)
+
+        def dns(self, config, addresses):
+            if pinned is None:
+                return super().dns(config, addresses)
+            shared.require(addresses == [str(pinned)], "Simulator target differs from the pinned IPv4.")
+            ready = True
+            for hostname in (config["apiHostname"], config["consoleHostname"]):
+                try:
+                    records = shared.socket.getaddrinfo(hostname, 443, type=shared.socket.SOCK_STREAM)
+                except shared.socket.gaierror:
+                    ready = False
+                    continue
+                try:
+                    resolved = {shared.ipaddress.ip_address(record[4][0]) for record in records}
+                except (ValueError, IndexError, TypeError) as error:
+                    raise shared.InstallError("Invalid simulator DNS answer.") from error
+                shared.require(not resolved or resolved == {pinned},
+                               "Simulator DNS contains an address other than the pinned IPv4.")
+                ready = ready and bool(resolved)
+            return ready
+
+    return LocalHost()
+
+
+def _local_installer(shared, args, host, native, metadata, output):
+    class LocalInstaller(shared.Installer):
+        def load_state(self, manifest=None):
+            super().load_state(manifest)
+            if self.state:
+                require(self.state.get("artifactTrust") == TRUST
+                        and self.state.get("sourceArchiveSha256") == args.sha256,
+                        "Installed artifact authority differs from this approved local source.")
+
+        def pull_verified_images(self):
+            verify_images(self.manifest["images"], native, metadata["sourceRevision"])
+            for reference in self.manifest["dependencies"].values():
+                # No operator registry credentials or floating product images.
+                shared.run(["docker", "--config", str(output / "anonymous"), "pull", "--platform", native, reference])
+
+    return LocalInstaller(args, host)
+
+
 def install(args):
     require(os.geteuid() == 0, "Dedicated-host installation requires root.")
     require(args.archive.is_absolute() and args.archive == args.archive.resolve(), "Use a canonical source archive.")
@@ -295,33 +358,11 @@ def install(args):
     operation_root = args.config.parent
     local_assets = args.archive.parent / "local-assets"
 
-    class LocalHost(shared.Host):
-        def tools(self):
-            return super().tools(require_cosign=False)
-
-        def resources(self, root, docker_root, manifest):
-            # Nominal 2-GiB VPSes reserve some RAM for the kernel/hypervisor.
-            return super().resources(root, docker_root, manifest, reserved_memory_bytes=256 * 1024**2)
-
-    class LocalInstaller(shared.Installer):
-        def load_state(self, manifest=None):
-            super().load_state(manifest)
-            if self.state:
-                require(self.state.get("artifactTrust") == TRUST
-                        and self.state.get("sourceArchiveSha256") == args.sha256,
-                        "Installed artifact authority differs from this approved local source.")
-
-        def pull_verified_images(self):
-            verify_images(self.manifest["images"], native, metadata["sourceRevision"])
-            for reference in self.manifest["dependencies"].values():
-                # No operator registry credentials or floating product images.
-                shared.run(["docker", "--config", str(output / "anonymous"), "pull", "--platform", native, reference])
-
     args.root = Path("/opt/selfrun")
     args.assets_dir = local_assets
     args.command, args.defer_dns = "install", True
     args.token_output_name = None
-    host = LocalHost()
+    host = _local_host(shared)
     with shared.installation_lock(args.root):
         info = host.tools()
         host.resources(args.root, info["DockerRootDir"], {"bundleBytes": args.archive.stat().st_size})
@@ -357,7 +398,7 @@ def install(args):
         if args.previous_source_sha256 is not None:
             previous_installer.args.assets_dir = local_assets
             refresh_partial(previous_installer, manifest, args.previous_source_sha256, shared)
-        installer = LocalInstaller(args, host)
+        installer = _local_installer(shared, args, host, native, metadata, output)
         result = installer.execute()
     print(json.dumps({**result, "artifactTrust": TRUST, "sourceArchiveSha256": args.sha256}, sort_keys=True))
     return 0 if result["state"] in shared.SUCCESS_STATES else 2
