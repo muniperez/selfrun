@@ -811,6 +811,7 @@ class CliScenarioTests(unittest.TestCase):
             manifest = {"run_id": "abcdef", "checkout": tmp, "run_dir": {"path": run_dir},
                         "lima_home": {"path": tmp + "/a"}, "network": "n"}
             store = mock.Mock(host=FakeHost())
+            store.cleanup_guard.return_value = contextlib.nullcontext()
             store.create.return_value = manifest
             store.teardown.return_value = mock.Mock(ok=True, removed=["directory lima-home"], failures=[])
             passed = mock.Mock(failed=False, facts={})

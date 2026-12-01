@@ -72,6 +72,18 @@ The default network name `user-v2` would need 107 bytes at the same home.
   and leave remaining resources in place. There is no automatic reconciliation
   of an uncertain outcome. Output is kept unless you pass `--purge`. There is
   no prune, name-pattern matching or default Lima home.
+- `RunStore.record(snapshot, resource)` is the cross-process resource-add
+  transaction. It takes `.manifest.lock`, reloads and validates the current
+  private manifest and the snapshot's run/home identities, requires an
+  `isolated` run with no removal in progress, rejects duplicate resource
+  identities, and writes/fsyncs the updated manifest before returning. A caller
+  may retain a snapshot for identity only; it must not write it back. There is
+  no public whole-manifest save or resource-state reconciliation interface.
+  Driver resource recording may hold Lima's `.lock` before taking the manifest
+  lock. Teardown takes the guest lock, then Lima's lock **nonblocking**, then
+  the manifest lock, and reloads again before acting; this avoids waiting for
+  Lima while holding the guest lock. Never take the guest lock while holding
+  only the manifest lock.
 - `up --registry-disk-gib N` mounts a run-scoped sparse APFS image at
   `<run>/registry` (`hdiutil`, `-nobrowse`). Use it when the data volume is
   below the registry free-space rule. `down` detaches only the device backed by
@@ -80,6 +92,36 @@ The default network name `user-v2` would need 107 bytes at the same home.
   private-key blocks, `Authorization`/Bearer values, `*token*`, `*secret*`,
   `*password*` and `user_data` assignments, and cloud-init bodies. Do not pass
   real credentials.
+
+### Guest maintenance guard (incomplete)
+
+The internal `RunStore.record_guest_intent` writes a private, run-bound journal
+before a future guarded operation. The journal stores only a generated ID, an
+allowlisted operation and allowlisted local observations; it stores no command,
+output, keys or credentials. Intent and cleanup use the same persistent,
+run-scoped lock. A journal of **any** contents, including a corrupt file or
+symlink, prevents `down`, purge, automatic scenario teardown and registered
+closers. An untrusted or corrupt lock also prevents cleanup.
+
+This is **not an execution or recovery interface**. Recording an intent does
+not authorize starting maintenance. No guarded guest maintenance operation is
+available yet, and there is no clear or reconciliation command. Local success
+observations, timeouts, disconnects, absent PIDs and a later maintenance
+`status` do not establish that the specific operation finished. Never remove
+or edit the journal to bypass it. If one exists, retain the exact run for
+investigation.
+
+The current emulator is in the scenario process: skipping closers preserves it
+only while that process survives, not after a crash. Before enabling guest
+maintenance, integrate the independently supervised, verified run-owned
+collaborator from #547, then add a protected operation-specific durable guest
+completion receipt and a verified maintenance/authority outcome under this
+lock. A failed, fenced, interrupted or ambiguous operation must remain
+guarded until supported reconciliation proves it safe. #540 remains blocked.
+Supervisor **startup** must also be journaled before an independently running
+child can initialize Lima: the existing teardown check can see an empty home
+before the driver's `.lock` exists. The manifest transaction alone does not
+close that startup/crash race or prove the supervisor survived.
 
 ## Component seams
 

@@ -97,22 +97,26 @@ def _supervise(store: RunStore, manifest, log: RunLog, args) -> int:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
+    runner = dns = None
     try:
         runner = components.start_runner(context, args.runner_cli, emulator.url)
         context.runner = runner
-        try:
-            dns = components.start_dns_acme(context)
-            try:
-                log("run {} is up".format(manifest["run_id"]))
-                stop.wait()
-            finally:
-                dns.close()
-        finally:
-            runner.close()
+        dns = components.start_dns_acme(context)
+        log("run {} is up".format(manifest["run_id"]))
+        stop.wait()
     finally:
-        emulator.close()
-        log("supervisor stopped; remove recorded resources with `vps-sim down --run-id {}`".format(
-            manifest["run_id"]))
+        with store.cleanup_guard(manifest["run_id"]):
+            try:
+                if dns is not None:
+                    dns.close()
+            finally:
+                try:
+                    if runner is not None:
+                        runner.close()
+                finally:
+                    emulator.close()
+                    log("supervisor stopped; remove recorded resources with `vps-sim down --run-id {}`".format(
+                        manifest["run_id"]))
     return EXIT_OK
 
 
@@ -164,14 +168,20 @@ def _run_scenario(host: Host, args, module) -> int:
     try:
         result = framework.run_scenario(scenario, state, log=log, evidence_path=evidence, meta=meta, until=args.until)
     finally:
-        failures = state.closers.close_all(log, keep=bool(args.keep))
-        if args.keep:
-            log("keeping run {}; remove with `vps-sim down --run-id {}`".format(manifest["run_id"], manifest["run_id"]))
-            teardown = {"ok": not failures, "kept": True, "failures": failures}
-        else:
-            outcome = store.teardown(manifest["run_id"])
-            teardown = {"ok": outcome.ok and not failures, "removed": outcome.removed,
-                        "failures": failures + outcome.failures}
+        try:
+            with store.cleanup_guard(manifest["run_id"]):
+                failures = state.closers.close_all(log, keep=bool(args.keep))
+                if args.keep:
+                    log("keeping run {}; remove with `vps-sim down --run-id {}`".format(
+                        manifest["run_id"], manifest["run_id"]))
+                    teardown = {"ok": not failures, "kept": True, "failures": failures}
+                else:
+                    outcome = store.teardown(manifest["run_id"])
+                    teardown = {"ok": outcome.ok and not failures, "removed": outcome.removed,
+                                "failures": failures + outcome.failures}
+        except RunError as error:
+            log("cleanup blocked: {}".format(error))
+            teardown = {"ok": False, "kept": True, "failures": [str(error)]}
         if result is not None:
             result.teardown = teardown
             framework.final_evidence(evidence, result, meta)

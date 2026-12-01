@@ -16,6 +16,7 @@ import secrets
 import shutil
 import signal
 import stat
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Mapping, Optional
@@ -33,6 +34,11 @@ SLOT_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 RUNS_RELATIVE = "vps-sim"
 MANIFEST = "manifest.json"
 LOG = "harness.log"
+GUEST_LOCK = ".guest-operation.lock"
+MANIFEST_LOCK = ".manifest.lock"
+GUEST_JOURNAL = "guest-operation.json"
+GUEST_OPERATIONS = frozenset(("backup", "verify-backup", "restore", "restore-confirm"))
+GUEST_OBSERVATIONS = frozenset(("returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected"))
 
 
 class RunError(Exception):
@@ -54,12 +60,16 @@ def _write_private(path: str, data: str) -> None:
     tmp = "{}.tmp-{}".format(path, secrets.token_hex(4))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, data.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def child_env(base: Mapping[str, str], manifest: Mapping) -> Dict[str, str]:
@@ -91,6 +101,7 @@ class RunStore:
         self.log = log or RunLog()
         self.clock = clock
         self.sleep = sleep
+        self._guest_locks = threading.local()
 
     @property
     def runs_root(self) -> str:
@@ -122,18 +133,19 @@ class RunStore:
             "resources": [],
             "state": "creating",
         }
-        self.save(manifest)
-        try:
-            home = self._allocate_lima_home(run_id)
-        except Exception:
-            manifest["state"] = "failed"
-            self.save(manifest)
-            raise
-        manifest["lima_home"] = dict(path=home, **_identity(home))
-        manifest["resources"].append({"kind": "directory", "role": "lima-home", "path": home,
-                                      **_identity(home), "state": "present"})
-        manifest["state"] = "isolated"
-        self.save(manifest)
+        _write_private(self.manifest_path(run_id), json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        with self._manifest_lock(run_id):
+            try:
+                home = self._allocate_lima_home(run_id)
+            except Exception:
+                manifest["state"] = "failed"
+                self._save_locked(manifest)
+                raise
+            manifest["lima_home"] = dict(path=home, **_identity(home))
+            manifest["resources"].append({"kind": "directory", "role": "lima-home", "path": home,
+                                          **_identity(home), "state": "present"})
+            manifest["state"] = "isolated"
+            self._save_locked(manifest)
         return manifest
 
     def _allocate_run_dir(self):
@@ -168,23 +180,54 @@ class RunStore:
 
     # -- manifest -------------------------------------------------------
 
-    def save(self, manifest: Mapping) -> None:
+    def _save_locked(self, manifest: Mapping) -> None:
+        if (manifest["run_id"], MANIFEST_LOCK) not in getattr(self._guest_locks, "held", set()):
+            raise RunError("manifest write requires the run's manifest lock")
         _write_private(self.manifest_path(manifest["run_id"]), json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        fd = os.open(self._verify_run_dir(manifest), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def load(self, run_id: str) -> Dict:
         path = self.manifest_path(run_id)
         try:
-            info = os.lstat(path)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
             raise RunError("no manifest for run {}".format(run_id))
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise RunError("manifest for run {} is not a regular file owned by this user".format(run_id))
-        with open(path, encoding="utf-8") as handle:
-            manifest = json.load(handle)
+        except OSError as error:
+            raise RunError("manifest for run {} is unavailable".format(run_id)) from error
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                info = os.fstat(handle.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 2 * 1024 * 1024):
+                    raise RunError("manifest for run {} is not private and owned".format(run_id))
+
+                def unique(pairs):
+                    result = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise ValueError("duplicate property")
+                        result[key] = value
+                    return result
+
+                manifest = json.load(handle, object_pairs_hook=unique)
+        except (ValueError, UnicodeError) as error:
+            raise RunError("manifest for run {} is invalid".format(run_id)) from error
+        if not isinstance(manifest, dict):
+            raise RunError("manifest for run {} is invalid".format(run_id))
         if manifest.get("schema") != SCHEMA or manifest.get("run_id") != run_id:
             raise RunError("manifest for run {} is invalid".format(run_id))
         if manifest.get("checkout") != self.checkout.root:
             raise RunError("run {} belongs to another checkout".format(run_id))
+        if (manifest.get("state") not in ("creating", "isolated", "failed", "teardown-incomplete", "down")
+                or not isinstance(manifest.get("run_dir"), dict)
+                or not isinstance(manifest.get("resources"), list)
+                or any(not isinstance(item, dict) or item.get("state") not in ("present", "removing", "removed")
+                       for item in manifest["resources"])):
+            raise RunError("manifest for run {} is invalid".format(run_id))
         return manifest
 
     def list_runs(self) -> List[Dict]:
@@ -201,6 +244,19 @@ class RunStore:
 
     def record(self, manifest: Dict, resource: Dict) -> None:
         """Record an owned resource before (or atomically with) creating it."""
+        run_id = manifest["run_id"]
+        with self._manifest_lock(run_id):
+            current = self.load(run_id)
+            if (current.get("state") != "isolated" or current.get("run_dir") != manifest.get("run_dir")
+                    or current.get("lima_home") != manifest.get("lima_home")
+                    or any(item.get("state") != "present" for item in current["resources"])):
+                raise RunError("run changed or is not available for recording resources")
+            self._record_locked(current, resource)
+            self._save_locked(current)
+            # Existing in-process callers retain a snapshot for path/identity checks.
+            manifest["resources"] = current["resources"]
+
+    def _record_locked(self, manifest: Dict, resource: Dict) -> None:
         kind = resource.get("kind")
         if kind in ("lima-instance", "lima-network") and not LIMA_NAME.match(resource.get("name", "")):
             raise RunError("unsafe Lima resource name")
@@ -217,20 +273,162 @@ class RunStore:
                 raise RunError("guest endpoint needs a safe Lima instance, role and URL")
         if kind not in ("lima-instance", "lima-network", "process", "directory", "disk-image", "guest-endpoint"):
             raise RunError("unknown resource kind")
+        identity = {"lima-instance": ("name",), "lima-network": ("name",), "process": ("pid",),
+                    "directory": ("path",), "disk-image": ("image",), "guest-endpoint": ("instance", "role")}[kind]
+        if any(item.get("kind") == kind and all(item.get(key) == resource.get(key) for key in identity)
+               for item in manifest["resources"]):
+            raise RunError("resource is already recorded")
         manifest["resources"].append(dict(resource, state="present"))
-        self.save(manifest)
 
     # -- teardown -------------------------------------------------------
 
-    def teardown(self, run_id: str, purge: bool = False) -> TeardownResult:
-        manifest = self.load(run_id)
+    def _verify_run_dir(self, manifest: Mapping) -> str:
+        record = manifest.get("run_dir") or {}
+        path = record.get("path", "")
+        if path != self.run_dir(manifest["run_id"]):
+            raise RunError("recorded run directory is unexpected")
         try:
-            with self._teardown_guard(manifest):
-                current = self.load(run_id)
-                if current.get("lima_home") != manifest.get("lima_home"):
-                    raise RunError("LIMA_HOME changed while starting teardown")
-                self._check_unresolved(current)
-                return self._teardown_owned(current, purge)
+            info = os.lstat(path)
+        except OSError as error:
+            raise RunError("run directory is unavailable") from error
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or (info.st_dev, info.st_ino) != (record.get("dev"), record.get("ino"))):
+            raise RunError("run directory identity or permissions changed")
+        return path
+
+    @contextlib.contextmanager
+    def _run_lock(self, run_id: str, name: str, *, blocking: bool):
+        run_id = validate_run_id(run_id)
+        held = getattr(self._guest_locks, "held", None)
+        if held is None:
+            held = self._guest_locks.held = set()
+        key = (run_id, name)
+        if key in held:
+            yield
+            return
+        if name == GUEST_LOCK and (run_id, MANIFEST_LOCK) in held:
+            raise RunError("guest-operation lock must precede the manifest lock")
+        manifest = self.load(run_id)
+        directory = self._verify_run_dir(manifest)
+        path = os.path.join(directory, name)
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            raise RunError("cannot safely open the run lock") from error
+        locked = False
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+                raise RunError("run lock is not private and owned")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                locked = True
+            except BlockingIOError as error:
+                raise RunError("a guest-operation or teardown is in progress") from error
+            current = self.load(run_id)
+            self._verify_run_dir(current)
+            link = os.lstat(path)
+            if ((link.st_dev, link.st_ino) != (info.st_dev, info.st_ino)
+                    or current.get("run_dir") != manifest.get("run_dir")):
+                raise RunError("run lock or run identity changed")
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.remove(key)
+        except OSError as error:
+            raise RunError("run lock or run identity is unavailable") from error
+        finally:
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _guest_lock(self, run_id: str):
+        return self._run_lock(run_id, GUEST_LOCK, blocking=False)
+
+    def _manifest_lock(self, run_id: str):
+        return self._run_lock(run_id, MANIFEST_LOCK, blocking=True)
+
+    def _guest_journal_path(self, run_id: str) -> str:
+        return os.path.join(self._verify_run_dir(self.load(run_id)), GUEST_JOURNAL)
+
+    def record_guest_intent(self, run_id: str, operation: str) -> str:
+        """Record an intent, not permission to execute a guest operation.
+
+        No guarded execution is available until the independent collaborator
+        supervisor and a verified receipt/reconciliation protocol are integrated.
+        """
+        if operation not in GUEST_OPERATIONS:
+            raise RunError("unsupported guarded guest operation")
+        with self._guest_lock(run_id):
+            manifest = self.load(run_id)
+            if manifest.get("state") != "isolated" or any(
+                    resource.get("state") != "present" for resource in manifest["resources"]):
+                raise RunError("run is not available for a guest operation")
+            path = self._guest_journal_path(run_id)
+            operation_id = secrets.token_hex(16)
+            payload = json.dumps({"schema": 1, "run_id": run_id, "operation_id": operation_id,
+                                  "operation": operation, "observations": []}, sort_keys=True) + "\n"
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            except OSError as error:
+                raise RunError("guest-operation journal already exists or is inaccessible") from error
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError as error:
+                raise RunError("guest-operation intent could not be durably recorded; retain the run") from error
+            return operation_id
+
+    def observe_guest_operation(self, run_id: str, operation_id: str, observation: str) -> None:
+        """Record only a non-secret local observation; it is never a guest completion receipt."""
+        if not re.fullmatch(r"[0-9a-f]{32}", str(operation_id)) or observation not in GUEST_OBSERVATIONS:
+            raise RunError("invalid guest-operation observation")
+        with self._guest_lock(run_id):
+            path = self._guest_journal_path(run_id)
+            record = self._read_private_json(path)
+            if (set(record) != {"schema", "run_id", "operation_id", "operation", "observations"}
+                    or record["schema"] != 1 or record["run_id"] != run_id or record["operation_id"] != operation_id
+                    or not isinstance(record["operation"], str) or record["operation"] not in GUEST_OPERATIONS
+                    or not isinstance(record["observations"], list)
+                    or any(not isinstance(value, str) or value not in GUEST_OBSERVATIONS
+                           for value in record["observations"])
+                    or len(record["observations"]) >= 32):
+                raise RunError("invalid or mismatched guest-operation journal")
+            record["observations"].append(observation)
+            _write_private(path, json.dumps(record, sort_keys=True) + "\n")
+            directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+
+    @contextlib.contextmanager
+    def cleanup_guard(self, run_id: str):
+        """Serialize cleanup with guest intents and fail closed on any journal."""
+        with self._guest_lock(run_id):
+            if os.path.lexists(self._guest_journal_path(run_id)):
+                raise RunError("guest maintenance outcome is unresolved; retain the run and its collaborators")
+            yield
+
+    def teardown(self, run_id: str, purge: bool = False) -> TeardownResult:
+        try:
+            with self.cleanup_guard(run_id):
+                manifest = self.load(run_id)
+                with self._teardown_guard(manifest):
+                    with self._manifest_lock(run_id):
+                        current = self.load(run_id)
+                        if current.get("lima_home") != manifest.get("lima_home"):
+                            raise RunError("LIMA_HOME changed while starting teardown")
+                        self._check_unresolved(current)
+                        return self._teardown_owned(current, purge)
         except RunError as error:
             return TeardownResult([], [str(error)])
 
@@ -348,16 +546,16 @@ class RunStore:
             try:
                 if resource.get("kind") in ("process", "lima-instance", "lima-network", "disk-image"):
                     resource["state"] = "removing"
-                    self.save(manifest)
+                    self._save_locked(manifest)
                 self._remove(manifest, resource, env)
             except RunError as error:
                 result.failures.append("{}: {}".format(label, error))
                 continue
             resource["state"] = "removed"
             result.removed.append(label)
-            self.save(manifest)
+            self._save_locked(manifest)
         manifest["state"] = "down" if result.ok else "teardown-incomplete"
-        self.save(manifest)
+        self._save_locked(manifest)
         if result.ok and purge:
             self._remove_run_dir(manifest)
             result.removed.append("run directory")

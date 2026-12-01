@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: MPL-2.0
+import contextlib
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import unittest
+from unittest import mock
+
+from support import FakeHost, scratch_dir
+from harness import cli, runs
+from harness.checkout import Checkout
+from harness.system import Result
+from scenarios.framework import Closers, Scenario, Step
+
+
+class GuestOperationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = scratch_dir()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        os.makedirs(os.path.join(self.root, ".local", "artifacts"))
+        self.host = FakeHost({("git", "-C", self.root, "check-ignore"): Result(0),
+                              ("git", "-C"): Result(0, self.root + "\n")})
+        patcher = mock.patch.object(runs.sockets, "planned_socket_paths", return_value=("", []))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.store = runs.RunStore(self.host, Checkout(self.root))
+        self.run = self.store.create({})
+        self.id = self.run["run_id"]
+        self.path = os.path.join(self.run["run_dir"]["path"], runs.GUEST_JOURNAL)
+
+    def test_intent_precedes_operation_and_every_observation_retains_guard(self):
+        operation_id = self.store.record_guest_intent(self.id, "restore")
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        for observation in ("returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected"):
+            self.store.observe_guest_operation(self.id, operation_id, observation)
+            outcome = self.store.teardown(self.id, purge=True)
+            self.assertFalse(outcome.ok)
+            self.assertIn("unresolved", outcome.failures[0])
+            self.assertEqual([], outcome.removed)
+        with open(self.path) as source:
+            record = json.load(source)
+        self.assertEqual(["returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected"],
+                         record["observations"])
+        self.assertEqual("restore", record["operation"])
+        self.assertTrue(os.path.isdir(self.run["lima_home"]["path"]))
+
+    def test_intent_is_not_authority_to_execute_or_clear(self):
+        operation_id = self.store.record_guest_intent(self.id, "backup")
+        for value in ("arbitrary secret input", "completed", "maintenance_idle"):
+            with self.subTest(value=value), self.assertRaises(runs.RunError):
+                self.store.observe_guest_operation(self.id, operation_id, value)
+        self.assertFalse(hasattr(self.store, "clear_guest_operation"))
+        self.assertFalse(hasattr(self.store, "execute_guest_operation"))
+        self.assertFalse(self.store.teardown(self.id).ok)
+
+    def test_interrupted_write_leaves_guard_even_when_intent_creation_raises(self):
+        with mock.patch.object(runs.os, "fsync", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(runs.RunError, "retain the run"):
+                self.store.record_guest_intent(self.id, "restore")
+        self.assertTrue(os.path.lexists(self.path))
+        self.assertFalse(self.store.teardown(self.id).ok)
+
+    def test_corrupt_unowned_or_symlink_journal_never_allows_cleanup(self):
+        for kind in ("corrupt", "unprotected", "symlink"):
+            with self.subTest(kind=kind):
+                if os.path.lexists(self.path):
+                    os.unlink(self.path)
+                if kind == "symlink":
+                    os.symlink(self.store.manifest_path(self.id), self.path)
+                else:
+                    with open(self.path, "w") as target:
+                        target.write("{")
+                    os.chmod(self.path, 0o644 if kind == "unprotected" else 0o600)
+                self.assertFalse(self.store.teardown(self.id, purge=True).ok)
+                with self.assertRaises(runs.RunError):
+                    self.store.observe_guest_operation(self.id, "a" * 32, "returned-success")
+                self.assertTrue(os.path.lexists(self.path))
+
+    def test_unowned_journal_and_unprotected_lock_fail_closed(self):
+        operation_id = self.store.record_guest_intent(self.id, "backup")
+        journal_stat = os.stat(self.path)
+        original_fstat = os.fstat
+
+        def fake_fstat(fd):
+            info = original_fstat(fd)
+            if (info.st_dev, info.st_ino) == (journal_stat.st_dev, journal_stat.st_ino):
+                values = list(info)
+                values[4] = os.getuid() + 1
+                return os.stat_result(values)
+            return info
+
+        with mock.patch.object(runs.os, "fstat", side_effect=fake_fstat), self.assertRaises(runs.RunError):
+            self.store.observe_guest_operation(self.id, operation_id, "returned-success")
+        lock = os.path.join(self.run["run_dir"]["path"], runs.GUEST_LOCK)
+        os.chmod(lock, 0o644)
+        self.assertFalse(self.store.teardown(self.id).ok)
+
+    def test_mismatched_run_or_operation_never_replaces_intent(self):
+        operation_id = self.store.record_guest_intent(self.id, "backup")
+        with open(self.path, "rb") as source:
+            before = source.read()
+        with self.assertRaises(runs.RunError):
+            self.store.observe_guest_operation(self.id, "f" * 32, "returned-success")
+        with self.assertRaises(runs.RunError):
+            self.store.record_guest_intent(self.id, "restore")
+        with open(self.path, "rb") as source:
+            self.assertEqual(before, source.read())
+        self.assertNotEqual(operation_id, "f" * 32)
+
+    def test_malformed_observation_is_rejected_without_clearing_guard(self):
+        operation_id = self.store.record_guest_intent(self.id, "backup")
+        with open(self.path, "w") as target:
+            json.dump({"schema": 1, "run_id": self.id, "operation_id": operation_id,
+                       "operation": "backup", "observations": [{}]}, target)
+        with self.assertRaises(runs.RunError):
+            self.store.observe_guest_operation(self.id, operation_id, "returned-success")
+        self.assertFalse(self.store.teardown(self.id).ok)
+
+    def test_concurrent_intents_and_cleanup_are_serialized(self):
+        other = runs.RunStore(self.host, Checkout(self.root))
+        with self.store.cleanup_guard(self.id):
+            with self.assertRaisesRegex(runs.RunError, "in progress"):
+                other.record_guest_intent(self.id, "backup")
+        barrier = threading.Barrier(2)
+        results = []
+
+        def reserve(store):
+            barrier.wait()
+            try:
+                results.append(store.record_guest_intent(self.id, "backup"))
+            except runs.RunError:
+                results.append(None)
+
+        threads = [threading.Thread(target=reserve, args=(store,)) for store in (self.store, other)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(1, sum(result is not None for result in results))
+        self.assertFalse(other.teardown(self.id).ok)
+
+    def test_manifest_updates_from_independent_processes_never_drop_records(self):
+        source = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from harness.runs import RunStore
+from harness.checkout import Checkout
+from harness.system import Host
+store = RunStore(Host(), Checkout(sys.argv[2]))
+snapshot = store.load(sys.argv[3])
+for i in range(20):
+    store.record(snapshot, {"kind": "guest-endpoint", "instance": "r",
+                            "role": sys.argv[4] + str(i), "url": "http://192.168.1.1:1234/"})
+"""
+        tools = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+        children = [subprocess.Popen([sys.executable, "-B", "-c", source, tools, self.root, self.id, prefix],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    for prefix in ("a", "b")]
+        for child in children:
+            output, error = child.communicate(timeout=30)
+            self.assertEqual(0, child.returncode, (output, error))
+        current = self.store.load(self.id)
+        endpoints = [entry for entry in current["resources"] if entry["kind"] == "guest-endpoint"]
+        self.assertEqual(40, len(endpoints))
+        self.assertEqual({prefix + str(i) for prefix in ("a", "b") for i in range(20)},
+                         {entry["role"] for entry in endpoints})
+
+    def test_record_reloads_stale_snapshot_and_rejects_duplicate_or_down_run(self):
+        stale = self.store.load(self.id)
+        another = self.store.load(self.id)
+        one = {"kind": "guest-endpoint", "instance": "r", "role": "first", "url": "http://192.168.1.1:1234/"}
+        two = one | {"role": "second"}
+        self.store.record(stale, one)
+        self.store.record(another, two)
+        self.assertEqual(["first", "second"], [item["role"] for item in self.store.load(self.id)["resources"]
+                                                if item["kind"] == "guest-endpoint"])
+        with self.assertRaisesRegex(runs.RunError, "already recorded"):
+            self.store.record(stale, one)
+        self.assertFalse(hasattr(self.store, "save"))
+        # An empty separate run can be torn down; a stale writer cannot resurrect it.
+        empty = self.store.create({})
+        snapshot = self.store.load(empty["run_id"])
+        self.assertTrue(self.store.teardown(empty["run_id"]).ok)
+        with self.assertRaises(runs.RunError):
+            self.store.record(snapshot, one)
+
+    def test_guest_lock_cannot_be_taken_under_manifest_lock(self):
+        with self.store._manifest_lock(self.id):
+            with self.assertRaisesRegex(runs.RunError, "must precede"):
+                with self.store._guest_lock(self.id):
+                    self.fail("inverted lock ordering was accepted")
+
+    def test_record_waits_for_teardown_and_cannot_resurrect_run(self):
+        other = runs.RunStore(self.host, Checkout(self.root))
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        outcomes = []
+        original_remove = self.store._remove
+
+        def delayed_remove(*args):
+            entered.set()
+            if not release.wait(5):
+                raise runs.RunError("test timed out")
+            return original_remove(*args)
+
+        def tear_down():
+            outcomes.append(self.store.teardown(self.id))
+
+        def record():
+            try:
+                other.record(self.run, {"kind": "guest-endpoint", "instance": "r", "role": "relay",
+                                        "url": "http://192.168.1.1:1234/"})
+            except runs.RunError as error:
+                outcomes.append(error)
+            finally:
+                finished.set()
+
+        with mock.patch.object(self.store, "_remove", side_effect=delayed_remove):
+            teardown = threading.Thread(target=tear_down)
+            teardown.start()
+            self.assertTrue(entered.wait(5))
+            writer = threading.Thread(target=record)
+            writer.start()
+            try:
+                self.assertFalse(finished.wait(0.1))
+            finally:
+                release.set()
+                teardown.join(5)
+                writer.join(5)
+        self.assertFalse(teardown.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertTrue(any(isinstance(value, runs.TeardownResult) and value.ok for value in outcomes))
+        self.assertTrue(any(isinstance(value, runs.RunError) for value in outcomes))
+        self.assertEqual("down", self.store.load(self.id)["state"])
+
+    def test_cleanup_can_complete_when_no_guest_intent_exists(self):
+        result = self.store.teardown(self.id, purge=True)
+        self.assertTrue(result.ok, result.failures)
+        self.assertFalse(os.path.exists(self.run["run_dir"]["path"]))
+
+    def test_scenario_interrupt_keeps_all_closers_and_blocks_automatic_teardown(self):
+        store, events = self.store, []
+
+        class Module:
+            @staticmethod
+            def build():
+                def start(state):
+                    store.record_guest_intent(state.context.run_id, "restore")
+                    raise KeyboardInterrupt()
+                return Scenario("guard-test", [Step("guarded", start)])
+
+            class State:
+                def __init__(self, *, context, **_kwargs):
+                    self.context = context
+                    self.closers = Closers()
+                    self.closers.add("emulator", lambda: events.append("emulator"))
+                    self.closers.add("forward", lambda: events.append("forward"))
+                    self.closers.add("dns", lambda: events.append("dns"), guest=True)
+
+        args = mock.Mock(checkout=self.root, source=self.root, runner_cli=None, until=None,
+                         scenario="guard-test", keep=False)
+        report = mock.Mock(failed=False, facts={})
+        with mock.patch.object(cli.doctor, "run_doctor", return_value=report), \
+                mock.patch.object(cli, "_store", return_value=store), \
+                mock.patch.object(store, "create", return_value=self.run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                cli._run_scenario(self.host, args, Module)
+        self.assertEqual([], events)
+        self.assertTrue(os.path.lexists(self.path))
+        self.assertTrue(os.path.isdir(self.run["lima_home"]["path"]))
+        self.assertFalse(store.teardown(self.id).ok)
+
+    def test_up_supervisor_preserves_collaborators_when_guard_is_present(self):
+        self.store.record_guest_intent(self.id, "restore")
+        context = mock.Mock()
+        runner, dns, emulator = mock.Mock(), mock.Mock(), mock.Mock(url="http://127.0.0.1:1234/v1/")
+        stop = mock.Mock()
+        with mock.patch.object(cli, "_context", return_value=context), \
+                mock.patch.object(components := cli.components, "create_driver", return_value=mock.Mock()), \
+                mock.patch.object(components, "start_emulator", return_value=emulator), \
+                mock.patch.object(components, "start_runner", return_value=runner), \
+                mock.patch.object(components, "start_dns_acme", return_value=dns), \
+                mock.patch.object(cli.threading, "Event", return_value=stop), \
+                mock.patch.object(cli.signal, "signal"), \
+                mock.patch.object(self.store, "process_fingerprint", return_value="fixture"):
+            with self.assertRaisesRegex(runs.RunError, "unresolved"):
+                cli._supervise(self.store, self.run, lambda _: None, mock.Mock(runner_cli="/fixture"))
+        dns.close.assert_not_called()
+        runner.close.assert_not_called()
+        emulator.close.assert_not_called()

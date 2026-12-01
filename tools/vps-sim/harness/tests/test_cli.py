@@ -122,6 +122,7 @@ class CliTests(unittest.TestCase):
         context = mock.Mock()
         context.runner = None
         store = mock.Mock()
+        store.cleanup_guard.return_value = contextlib.nullcontext()
         store.process_fingerprint.return_value = "supervisor fingerprint"
         runner = mock.Mock()
         runner.close.side_effect = lambda: events.append("runner-close")
@@ -156,6 +157,7 @@ class CliTests(unittest.TestCase):
         context = mock.Mock()
         runner, emulator = mock.Mock(), mock.Mock(url="http://127.0.0.1:1234/v1/")
         store = mock.Mock()
+        store.cleanup_guard.return_value = contextlib.nullcontext()
         with mock.patch.object(cli, "_context", return_value=context), \
              mock.patch.object(components, "create_driver", return_value=mock.Mock()), \
              mock.patch.object(components, "start_emulator", return_value=emulator), \
