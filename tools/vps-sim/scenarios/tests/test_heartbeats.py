@@ -81,6 +81,27 @@ class HeartbeatTests(unittest.TestCase):
                     self.assertEqual(self.run_step(action).status, expected)
                 self.assert_stopped()
 
+    def test_interruption_after_thread_start_stops_worker(self):
+        ran_step = threading.Event()
+        original_start = threading.Thread.start
+
+        def interrupted_start(thread):
+            original_start(thread)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(threading.Thread, "start", interrupted_start):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_step(lambda _: ran_step.set())
+        self.assertFalse(ran_step.is_set())
+        self.assert_stopped()
+
+    def test_start_failure_preserves_original_exception(self):
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("cannot start")):
+            result = self.run_step(lambda _: self.fail("step should not run"))
+        self.assertEqual(result.status, framework.FAILED)
+        self.assertEqual(result.records[0].detail, "cannot start")
+        self.assert_stopped()
+
     def test_completion_waits_for_in_flight_log(self):
         logging = threading.Event()
         release_log = threading.Event()

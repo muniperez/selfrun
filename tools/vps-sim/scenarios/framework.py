@@ -192,7 +192,7 @@ class _StepHeartbeat:
         self._log = log
         self._stop = threading.Event()
         self._started = time.monotonic()
-        self._thread = threading.Thread(target=self._run, name="scenario-step-heartbeat")
+        self._thread = threading.Thread(target=self._run, name="scenario-step-heartbeat", daemon=True)
 
     def _run(self) -> None:
         while not self._stop.wait(_HEARTBEAT_INTERVAL):
@@ -204,7 +204,16 @@ class _StepHeartbeat:
                 pass
 
     def __enter__(self):
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._stop.set()
+            try:
+                self._thread.join()
+            except RuntimeError:
+                # start() may have failed before the thread became joinable.
+                pass
+            raise
         return self
 
     def __exit__(self, *_args):
