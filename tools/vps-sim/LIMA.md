@@ -110,7 +110,15 @@ The `peer` case checks bidirectional TCP/SSH banners between two guests on
 the same run network; this is reachability, not peer authentication.
 
 `create_run_driver(context)` adopts a fresh #472 manifest-owned Lima home and
-records the network and each instance **before** creating them. The harness
+records the network and each instance **before** creating them. Each instance
+record carries a random `generation` that the driver also keeps in its private
+`instance.json`. After a delete, the driver verifies that both the instance
+directory and the Lima inventory entry are gone, marks that generation `deleted`
+and, still under its `.lock`, asks the harness to retire the record (see
+[harness run model](harness/README.md#run-model)). Only a retired generation
+lets a snapshot restore reuse the instance name for its retained IPv4. If the
+receipt cannot be recorded, the driver keeps the instance state and raises
+`CleanupRequired`. The harness
 owns teardown; use `vps-sim --checkout OWNER down --run-id ID` (optionally
 `--purge`) only after the run is quiescent and its VM outcomes are known.
 Standalone callers must call `LimaRun.close()`. If cleanup fails, retain that

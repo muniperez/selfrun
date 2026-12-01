@@ -10,6 +10,7 @@ tools/vps-sim/vps-sim doctor                 # host preflight; exit 1 on failure
 tools/vps-sim/vps-sim up --isolation-only    # run dir + LIMA_HOME + manifest only
 tools/vps-sim/vps-sim list
 tools/vps-sim/vps-sim down --run-id ID [--purge]
+tools/vps-sim/vps-sim guest-status | guest-reconcile --run-id ID   # guest maintenance guard, see below
 tools/vps-sim/vps-sim up | run smoke | shell | proxy --run-id ID   # seams, see below
 tools/vps-sim/vps-sim run seed-deploy [--until STEP] [--keep]     # see ../scenarios/README.md
 ```
@@ -76,7 +77,26 @@ The default network name `user-v2` would need 107 bytes at the same home.
   transaction. It takes `.manifest.lock`, reloads and validates the current
   private manifest and the snapshot's run/home identities, requires an
   `isolated` run with no removal in progress, rejects duplicate resource
-  identities, and writes/fsyncs the updated manifest before returning. A caller
+  identities, and writes/fsyncs the updated manifest before returning.
+- A Lima instance name is reused only through a **deletion receipt**. The
+  driver records each instance with a random `generation`. After `limactl
+  delete`, it verifies that the instance directory and inventory entry are
+  gone and marks that generation `deleted` in its private `instance.json`.
+  Still holding Lima's `.lock`, it calls
+  `context.record.retire_lima_instance(name, generation)`. Under the manifest
+  lock the store checks that the driver lock is held, that `.owner.json` is
+  bound to this harness run, that no Lima operation is pending, that the
+  directory is absent, and that the same generation is marked `deleted`. In
+  one fsynced write it then marks the record `removed` with a `retirement`
+  receipt containing the harness run ID, driver run ID, generation and a
+  random receipt ID. A later same-name `record` (snapshot restore at a
+  retained IPv4) needs a fresh generation and a receipt on every earlier
+  record from the same driver. It also requires the driver lock, an absent
+  directory and the driver's `allocating` state for the new generation. An
+  active, unreceipted, forged, foreign-driver or non-driver duplicate is
+  still rejected. If the receipt cannot be written, the driver keeps the
+  instance state and raises `CleanupRequired`. Restore and teardown then
+  fail closed. A caller
   may retain a snapshot for identity only; it must not write it back. There is
   no public whole-manifest save or resource-state reconciliation interface.
   Driver resource recording may hold Lima's `.lock` before taking the manifest
@@ -93,35 +113,64 @@ The default network name `user-v2` would need 107 bytes at the same home.
   `*password*` and `user_data` assignments, and cloud-init bodies. Do not pass
   real credentials.
 
-### Guest maintenance guard (incomplete)
+### Guest maintenance guard
 
-The internal `RunStore.record_guest_intent` writes a private, run-bound journal
-before a future guarded operation. The journal stores only a generated ID, an
-allowlisted operation and allowlisted local observations; it stores no command,
-output, keys or credentials. Intent and cleanup use the same persistent,
-run-scoped lock. A journal of **any** contents, including a corrupt file or
-symlink, prevents `down`, purge, automatic scenario teardown and registered
-closers. An untrusted or corrupt lock also prevents cleanup.
+Wrap every guest backup, backup verification, restore or restore confirmation
+(#540) in the harness guard. The guard is a private, run-bound journal
+(`guest-operation.json`), written and fsynced **before** the remote command
+starts:
 
-This is **not an execution or recovery interface**. Recording an intent does
-not authorize starting maintenance. No guarded guest maintenance operation is
-available yet, and there is no clear or reconciliation command. Local success
-observations, timeouts, disconnects, absent PIDs and a later maintenance
-`status` do not establish that the specific operation finished. Never remove
-or edit the journal to bypass it. If one exists, retain the exact run for
-investigation.
+```python
+from harness.runs import GuestOperationUnresolved, guest_operation
 
-The current emulator is in the scenario process: skipping closers preserves it
-only while that process survives, not after a crash. Before enabling guest
-maintenance, integrate the independently supervised, verified run-owned
-collaborator from #547, then add a protected operation-specific durable guest
-completion receipt and a verified maintenance/authority outcome under this
-lock. A failed, fenced, interrupted or ambiguous operation must remain
-guarded until supported reconciliation proves it safe. #540 remains blocked.
-Supervisor **startup** must also be journaled before an independently running
-child can initialize Lima: the existing teardown check can see an empty home
-before the driver's `.lock` exists. The manifest transaction alone does not
-close that startup/crash race or prove the supervisor survived.
+with guest_operation(state.context, "restore") as op:  # backup | verify-backup | restore | restore-confirm
+    run_remote(..., operation_id=op.operation_id)       # guest wrapper must echo this ID
+    op.confirm(read_guest_receipt(op.operation_id))     # raises unless safe
+```
+
+- `state.context` must be the harness `RunContext`. Its `record` is a
+  `RunRecorder`, so a mock or foreign context is refused.
+- The guest-side wrapper (owned by #540) writes a durable completion receipt
+  for this operation after the maintenance process has exited. The receipt is
+  exactly `{"schema": 1, "operation_id", "operation", "state": "completed",
+  "outcome": "succeeded"|"failed", "maintenance": "clear"|"fenced"}` and
+  contains no secrets.
+- Leaving the block normally after `confirm` with `succeeded` and `clear`
+  archives the journal and receipt to `guest-operations/<id>.json` and clears
+  the guard.
+- The guard is retained in these cases, with the local observation recorded:
+  an exception in the block (`timeout`, `interrupted`, `disconnected`,
+  `failed`), a `failed` or `fenced` receipt, a malformed or foreign receipt
+  (`receipt-rejected`), or leaving without `confirm` (`unconfirmed`). The
+  last three raise `GuestOperationUnresolved`.
+- While any journal exists, including a corrupt file or symlink, these fail
+  closed: `down` (with or without `--purge`), automatic scenario teardown,
+  registered closers (emulator, forwards, relays, DNS/ACME) and the `up`
+  supervisor's shutdown. The runner and collaborators stay up in the
+  scenario process. Only one guarded operation can run per run.
+
+Reconcile an uncertain operation only from the guest's receipt for that exact
+operation ID:
+
+```sh
+tools/vps-sim/vps-sim guest-status --run-id ID      # exit 4 while unresolved
+# copy the guest's receipt for OPERATION_ID to a private (0600) file, then:
+tools/vps-sim/vps-sim guest-reconcile --run-id ID --operation-id OPERATION_ID \
+  --receipt PATH [--accept-failed]
+```
+
+Reconciliation requires `state: completed` and `maintenance: clear`. A
+definite `failed` outcome is cleared only with `--accept-failed`. A `fenced`,
+running, foreign or malformed receipt is refused. A local timeout, lost SSH,
+absent PID or a later maintenance `status` is not proof. Never edit or remove
+the journal by hand. If the guest cannot produce a quiescent, clear receipt,
+retain the run.
+
+**Limitation:** the emulator and SSH forwards run inside the scenario
+process. Skipped closers keep them only while that process lives. After a
+crash the guard still blocks teardown, but the emulator's in-memory state is
+gone. Restarting a fresh emulator is not a recovery. An independently
+supervised emulator is tracked in #547.
 
 ## Component seams
 

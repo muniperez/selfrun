@@ -17,6 +17,13 @@ from harness.system import Result
 from scenarios.framework import Closers, Scenario, Step
 
 
+def receipt(operation_id, operation="restore", **changes):
+    value = {"schema": 1, "operation_id": operation_id, "operation": operation, "state": "completed",
+             "outcome": "succeeded", "maintenance": "clear"}
+    value.update(changes)
+    return value
+
+
 class GuestOperationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = scratch_dir()
@@ -49,13 +56,13 @@ class GuestOperationTests(unittest.TestCase):
         self.assertEqual("restore", record["operation"])
         self.assertTrue(os.path.isdir(self.run["lima_home"]["path"]))
 
-    def test_intent_is_not_authority_to_execute_or_clear(self):
+    def test_observations_are_allowlisted_and_never_clear_the_guard(self):
         operation_id = self.store.record_guest_intent(self.id, "backup")
         for value in ("arbitrary secret input", "completed", "maintenance_idle"):
             with self.subTest(value=value), self.assertRaises(runs.RunError):
                 self.store.observe_guest_operation(self.id, operation_id, value)
+        self.store.observe_guest_operation(self.id, operation_id, "returned-success")
         self.assertFalse(hasattr(self.store, "clear_guest_operation"))
-        self.assertFalse(hasattr(self.store, "execute_guest_operation"))
         self.assertFalse(self.store.teardown(self.id).ok)
 
     def test_interrupted_write_leaves_guard_even_when_intent_creation_raises(self):
@@ -304,3 +311,189 @@ for i in range(20):
         dns.close.assert_not_called()
         runner.close.assert_not_called()
         emulator.close.assert_not_called()
+
+
+class GuardedGuestOperationTests(unittest.TestCase):
+    setUp = GuestOperationTests.setUp
+
+    def context(self):
+        return cli._context(self.store, self.run, lambda _: None)
+
+    def journal(self):
+        with open(self.path) as source:
+            return json.load(source)
+
+    def assert_retained(self, observation):
+        self.assertTrue(os.path.lexists(self.path))
+        self.assertEqual(observation, self.journal()["observations"][-1])
+        outcome = self.store.teardown(self.id, purge=True)
+        self.assertFalse(outcome.ok)
+        self.assertIn("unresolved", outcome.failures[0])
+        self.assertTrue(os.path.isdir(self.run["lima_home"]["path"]))
+
+    def test_guard_is_durable_before_remote_execution_starts(self):
+        seen = []
+        with runs.guest_operation(self.context(), "restore") as op:
+            seen.append(self.journal())
+            self.assertFalse(self.store.teardown(self.id).ok)
+            op.confirm(receipt(op.operation_id))
+        self.assertEqual([op.operation_id], [record["operation_id"] for record in seen])
+        self.assertEqual("restore", seen[0]["operation"])
+
+    def test_definite_safe_completion_clears_guard_and_archives_receipt(self):
+        with runs.guest_operation(self.context(), "backup") as op:
+            op.confirm(receipt(op.operation_id, "backup"))
+        self.assertFalse(os.path.lexists(self.path))
+        archived = os.path.join(self.run["run_dir"]["path"], runs.GUEST_ARCHIVE, op.operation_id + ".json")
+        with open(archived) as source:
+            self.assertEqual("completed", json.load(source)["resolution"]["how"])
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(archived).st_mode))
+        self.assertTrue(self.store.teardown(self.id, purge=True).ok)
+
+    def test_timeout_interrupt_disconnect_and_failure_retain_the_guard(self):
+        cases = ((TimeoutError(), "timeout"), (subprocess.TimeoutExpired("ssh", 5), "timeout"),
+                 (KeyboardInterrupt(), "interrupted"), (ConnectionResetError(), "disconnected"),
+                 (EOFError(), "disconnected"), (RuntimeError("exit 1"), "failed"))
+        for error, observation in cases:
+            with self.subTest(error=type(error).__name__):
+                if os.path.lexists(self.path):
+                    os.unlink(self.path)
+                with self.assertRaises(type(error)):
+                    with runs.guest_operation(self.context(), "restore"):
+                        raise error
+                self.assert_retained(observation)
+
+    def test_safe_receipt_followed_by_an_error_still_retains_the_guard(self):
+        with self.assertRaises(ConnectionError):
+            with runs.guest_operation(self.context(), "restore") as op:
+                op.confirm(receipt(op.operation_id))
+                raise ConnectionError()
+        self.assert_retained("disconnected")
+
+    def test_ambiguous_return_without_receipt_retains_the_guard(self):
+        with self.assertRaisesRegex(runs.GuestOperationUnresolved, "without a verified"):
+            with runs.guest_operation(self.context(), "restore"):
+                pass
+        self.assert_retained("unconfirmed")
+
+    def test_failed_fenced_running_or_foreign_receipts_retain_the_guard(self):
+        cases = (({"outcome": "failed"}, "failed"), ({"maintenance": "fenced"}, "fenced"),
+                 ({"outcome": "failed", "maintenance": "fenced"}, "fenced"),
+                 ({"state": "running"}, "receipt-rejected"), ({"operation_id": "f" * 32}, "receipt-rejected"),
+                 ({"operation": "backup"}, "receipt-rejected"), ({"extra": "x"}, "receipt-rejected"))
+        for changes, observation in cases:
+            with self.subTest(changes=changes):
+                if os.path.lexists(self.path):
+                    os.unlink(self.path)
+                with self.assertRaises(runs.GuestOperationUnresolved):
+                    with runs.guest_operation(self.context(), "restore") as op:
+                        op.confirm(dict(receipt(op.operation_id), **changes))
+                self.assert_retained(observation)
+
+    def test_guarded_operation_requires_a_harness_run_context(self):
+        for context in (mock.Mock(), cli._context(self.store, self.run, lambda _: None).record.manifest):
+            with self.assertRaisesRegex(runs.RunError, "harness-owned"):
+                runs.guest_operation(context, "restore")
+        with self.assertRaisesRegex(runs.RunError, "unsupported"):
+            with runs.guest_operation(self.context(), "rm -rf /"):
+                self.fail("unsupported operation ran")
+        self.assertFalse(os.path.lexists(self.path))
+
+    def test_concurrent_operation_and_teardown_are_refused_while_one_is_active(self):
+        other = runs.RunStore(self.host, Checkout(self.root))
+        with self.assertRaises(KeyboardInterrupt):
+            with runs.guest_operation(self.context(), "restore") as op:
+                with self.assertRaisesRegex(runs.RunError, "already exists"):
+                    with other.guest_operation(self.id, "backup"):
+                        self.fail("second guarded operation started")
+                self.assertFalse(other.teardown(self.id).ok)
+                raise KeyboardInterrupt()
+        self.assertEqual(op.operation_id, self.journal()["operation_id"])
+        self.assert_retained("interrupted")
+
+    def test_reconciliation_requires_a_safe_receipt_for_the_exact_operation(self):
+        with self.assertRaises(TimeoutError):
+            with runs.guest_operation(self.context(), "restore") as op:
+                raise TimeoutError()
+        for bad in (receipt("f" * 32), receipt(op.operation_id, state="running"),
+                    receipt(op.operation_id, maintenance="fenced"), receipt(op.operation_id, outcome="failed")):
+            with self.subTest(receipt=bad), self.assertRaises(runs.RunError):
+                self.store.reconcile_guest_operation(self.id, op.operation_id, bad)
+            self.assertTrue(os.path.lexists(self.path))
+        with self.assertRaises(runs.RunError):
+            self.store.reconcile_guest_operation(self.id, "f" * 32, receipt("f" * 32))
+        with self.assertRaises(runs.RunError):
+            self.store.reconcile_guest_operation(self.id, op.operation_id,
+                                                 receipt(op.operation_id, maintenance="fenced"), accept_failed=True)
+        self.assertFalse(self.store.teardown(self.id).ok)
+        self.store.reconcile_guest_operation(self.id, op.operation_id, receipt(op.operation_id, outcome="failed"),
+                                             accept_failed=True)
+        self.assertFalse(os.path.lexists(self.path))
+        self.assertTrue(self.store.teardown(self.id, purge=True).ok)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "_store", return_value=self.store), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(argv), host=self.host)
+        return code, out.getvalue() + err.getvalue()
+
+    def test_manual_status_down_and_reconcile_commands_fail_closed(self):
+        with self.assertRaises(ConnectionResetError):
+            with runs.guest_operation(self.context(), "restore") as op:
+                raise ConnectionResetError()
+        code, output = self.run_cli("guest-status", "--run-id", self.id)
+        self.assertEqual(cli.EXIT_TEARDOWN, code)
+        self.assertIn(op.operation_id, output)
+        self.assertIn("disconnected", output)
+        code, output = self.run_cli("down", "--run-id", self.id, "--purge")
+        self.assertEqual(cli.EXIT_TEARDOWN, code)
+        self.assertIn("unresolved", output)
+        path = os.path.join(self.run["run_dir"]["path"], "receipt.json")
+        with open(path, "w") as target:
+            json.dump(receipt(op.operation_id), target)
+        os.chmod(path, 0o644)
+        code, output = self.run_cli("guest-reconcile", "--run-id", self.id, "--operation-id", op.operation_id,
+                                    "--receipt", path)
+        self.assertEqual(cli.EXIT_FAILED, code)
+        self.assertIn("private", output)
+        self.assertTrue(os.path.lexists(self.path))
+        os.chmod(path, 0o600)
+        code, output = self.run_cli("guest-reconcile", "--run-id", self.id, "--operation-id", op.operation_id,
+                                    "--receipt", path)
+        self.assertEqual(cli.EXIT_OK, code, output)
+        self.assertFalse(os.path.lexists(self.path))
+        self.assertEqual((cli.EXIT_OK, "run {}: no unresolved guest operation\n".format(self.id)),
+                         self.run_cli("guest-status", "--run-id", self.id))
+        self.assertEqual(cli.EXIT_OK, self.run_cli("down", "--run-id", self.id)[0])
+
+    def test_scenario_timeout_keeps_collaborators_and_skips_automatic_teardown(self):
+        store, events = self.store, []
+
+        class Module:
+            @staticmethod
+            def build():
+                def restore(state):
+                    with runs.guest_operation(state.context, "restore"):
+                        events.append("remote-start")
+                        raise TimeoutError("ssh timed out")
+                return Scenario("guard-test", [Step("restore", restore)])
+
+            class State:
+                def __init__(self, *, context, **_kwargs):
+                    self.context = context
+                    self.closers = Closers()
+                    for name in ("emulator", "forward", "relay"):
+                        self.closers.add(name, lambda name=name: events.append(name))
+
+        args = mock.Mock(checkout=self.root, source=self.root, runner_cli=None, until=None,
+                         scenario="guard-test", keep=False)
+        report = mock.Mock(failed=False, facts={})
+        with mock.patch.object(cli.doctor, "run_doctor", return_value=report), \
+                mock.patch.object(cli, "_store", return_value=store), \
+                mock.patch.object(store, "create", return_value=self.run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = cli._run_scenario(self.host, args, Module)
+        self.assertEqual(cli.EXIT_TEARDOWN, code)
+        self.assertEqual(["remote-start"], events)
+        self.assert_retained("timeout")

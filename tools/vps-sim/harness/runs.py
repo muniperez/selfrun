@@ -37,12 +37,22 @@ LOG = "harness.log"
 GUEST_LOCK = ".guest-operation.lock"
 MANIFEST_LOCK = ".manifest.lock"
 GUEST_JOURNAL = "guest-operation.json"
+GUEST_ARCHIVE = "guest-operations"
 GUEST_OPERATIONS = frozenset(("backup", "verify-backup", "restore", "restore-confirm"))
-GUEST_OBSERVATIONS = frozenset(("returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected"))
+GUEST_OBSERVATIONS = frozenset(("returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected",
+                                "unconfirmed", "receipt-rejected"))
+GUEST_RECEIPT_KEYS = frozenset(("schema", "operation_id", "operation", "state", "outcome", "maintenance"))
+TOKEN = re.compile(r"^[0-9a-f]{32}$")
+RETIREMENT_KEYS = frozenset(("schema", "harness_run_id", "driver_run_id", "generation", "evidence", "receipt",
+                             "retired_at"))
 
 
 class RunError(Exception):
     pass
+
+
+class GuestOperationUnresolved(RunError):
+    """The guarded guest operation has no verified safe outcome; its guard is retained."""
 
 
 def validate_run_id(run_id: str) -> str:
@@ -91,6 +101,89 @@ class TeardownResult:
     @property
     def ok(self) -> bool:
         return not self.failures
+
+
+def _observation_for(error: BaseException) -> str:
+    if isinstance(error, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+        return "interrupted"
+    if isinstance(error, TimeoutError) or "Timeout" in type(error).__name__:
+        return "timeout"
+    if isinstance(error, (ConnectionError, EOFError)):
+        return "disconnected"
+    return "failed"
+
+
+class GuestOperation:
+    """Handle yielded by `guest_operation`; the guard is already durable when it exists.
+
+    Pass `operation_id` to the guest-side wrapper. After the remote command returns,
+    read that wrapper's completion receipt from the guest and call `confirm(receipt)`.
+    Leaving the `with` block normally after a safe `confirm` clears the guard. Any
+    exception (timeout, interrupt, lost SSH, failure), a failed or fenced receipt, or
+    leaving without `confirm` retains the guard and the run's collaborators."""
+
+    def __init__(self, store: "RunStore", run_id: str, operation: str, operation_id: str):
+        self.store = store
+        self.run_id = run_id
+        self.operation = operation
+        self.operation_id = operation_id
+        self._receipt: Optional[Dict] = None
+
+    def confirm(self, receipt: Mapping) -> None:
+        """Accept the guest's completion receipt; raises and retains the guard unless it is safe."""
+        try:
+            verdict = self.store.check_guest_receipt(receipt, self.operation_id, self.operation)
+        except RunError:
+            with contextlib.suppress(Exception):
+                self.store.observe_guest_operation(self.run_id, self.operation_id, "receipt-rejected")
+            raise GuestOperationUnresolved("guest {} receipt was rejected; the guard is retained".format(
+                self.operation))
+        if verdict != "safe":
+            with contextlib.suppress(Exception):
+                self.store.observe_guest_operation(self.run_id, self.operation_id, verdict)
+            raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(
+                self.operation, verdict))
+        self._receipt = dict(receipt)
+
+    def _finish(self) -> None:
+        if self._receipt is None:
+            with contextlib.suppress(Exception):
+                self.store.observe_guest_operation(self.run_id, self.operation_id, "unconfirmed")
+            raise GuestOperationUnresolved("guest {} returned without a verified completion receipt; "
+                                           "the guard is retained".format(self.operation))
+        self.store.complete_guest_operation(self.run_id, self.operation_id, self._receipt)
+
+
+class RunRecorder:
+    """`RunContext.record`: records resources and exposes the run's store to components."""
+
+    def __init__(self, store: "RunStore", manifest: Dict):
+        self.store = store
+        self.manifest = manifest
+
+    @property
+    def run_id(self) -> str:
+        return self.manifest["run_id"]
+
+    def __call__(self, resource: Dict) -> None:
+        self.store.record(self.manifest, resource)
+
+    def retire_lima_instance(self, name: str, generation: str) -> bool:
+        return self.store.retire_lima_instance(self.manifest, name, generation)
+
+    def guest_operation(self, operation: str):
+        return self.store.guest_operation(self.run_id, operation)
+
+
+def guest_operation(run, operation: str):
+    """`with guest_operation(context, "restore") as op:` for a harness `RunContext` (or its recorder).
+
+    Fails if the context was not created by the harness, so no guest maintenance can run
+    unguarded."""
+    recorder = getattr(run, "record", run)
+    if not isinstance(recorder, RunRecorder) or getattr(run, "run_id", recorder.run_id) != recorder.run_id:
+        raise RunError("guest maintenance needs a harness-owned run context")
+    return recorder.guest_operation(operation)
 
 
 class RunStore:
@@ -247,19 +340,158 @@ class RunStore:
         run_id = manifest["run_id"]
         with self._manifest_lock(run_id):
             current = self.load(run_id)
-            if (current.get("state") != "isolated" or current.get("run_dir") != manifest.get("run_dir")
+            if (current.get("run_dir") != manifest.get("run_dir")
                     or current.get("lima_home") != manifest.get("lima_home")
-                    or any(item.get("state") != "present" for item in current["resources"])):
+                    or not self._available_locked(current)):
                 raise RunError("run changed or is not available for recording resources")
             self._record_locked(current, resource)
             self._save_locked(current)
             # Existing in-process callers retain a snapshot for path/identity checks.
             manifest["resources"] = current["resources"]
 
+    def recorder(self, manifest: Dict) -> "RunRecorder":
+        """The `RunContext.record` callable, with the driver's retirement and guest-operation entry points."""
+        return RunRecorder(self, manifest)
+
+    def _available_locked(self, manifest: Mapping) -> bool:
+        """An isolated run whose only non-present resources are receipted mid-run retirements."""
+        return manifest.get("state") == "isolated" and all(
+            item.get("state") == "present" or self._retired(manifest, item) for item in manifest["resources"])
+
+    def _retired(self, manifest: Mapping, item: Mapping) -> bool:
+        receipt = item.get("retirement")
+        return (item.get("kind") == "lima-instance" and item.get("state") == "removed"
+                and isinstance(receipt, dict) and set(receipt) == RETIREMENT_KEYS and receipt["schema"] == 1
+                and receipt["harness_run_id"] == manifest["run_id"]
+                and receipt["evidence"] == "lima-instance-verified-absent"
+                and isinstance(item.get("generation"), str) and TOKEN.match(item["generation"])
+                and receipt["generation"] == item["generation"]
+                and isinstance(receipt["driver_run_id"], str) and TOKEN.match(receipt["driver_run_id"])
+                and isinstance(receipt["receipt"], str) and TOKEN.match(receipt["receipt"]))
+
+    def _driver_owner(self, manifest: Mapping) -> Dict:
+        home = self._verify_lima_home(manifest)
+        owner = self._read_private_json(os.path.join(home, ".owner.json"))
+        if (owner.get("manager") != "harness" or owner.get("harness_run_id") != manifest["run_id"]
+                or owner.get("network") != manifest.get("network")
+                or not TOKEN.match(str(owner.get("run_id", "")))):
+            raise RunError("Lima driver ownership does not match the manifest")
+        return owner
+
+    def _driver_instance_state(self, manifest: Mapping, owner: Mapping, name: str) -> Dict:
+        home = self._verify_lima_home(manifest)
+        state = os.path.join(home, ".s", name)
+        info = os.lstat(state)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RunError("Lima instance state is not private and owned")
+        metadata = self._read_private_json(os.path.join(state, "instance.json"))
+        if metadata.get("run_id") != owner["run_id"] or metadata.get("instance") != name:
+            raise RunError("Lima instance ownership does not match the run")
+        return metadata
+
+    def _require_driver_lock_held(self, manifest: Mapping) -> None:
+        """The driver verifies and mutates instances only under its `.lock`; require that it is held."""
+        path = os.path.join(self._verify_lima_home(manifest), ".lock")
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        except OSError as error:
+            raise RunError("Cannot safely open the Lima driver lock") from error
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RunError("Lima driver lock is not private and owned")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            raise RunError("Lima instance retirement requires the driver's lock")
+        finally:
+            os.close(fd)
+
+    def retire_lima_instance(self, manifest: Dict, name: str, generation: str) -> bool:
+        """Atomically retire one Lima instance generation after the driver verified it is gone.
+
+        Called by the driver under its `.lock` after `limactl delete` and after verifying
+        that neither the instance directory nor Lima's inventory has the instance. The
+        store independently requires the run-bound driver ownership, the driver's
+        `deleted` mark for this exact generation, an absent instance directory and no
+        unresolved Lima operation. Only then, in one manifest transaction, the record
+        becomes `removed` with a retirement receipt that a later same-name reservation
+        must present. Returns False when no present record has this generation."""
+        if not isinstance(name, str) or not LIMA_NAME.match(name) or not isinstance(generation, str) \
+                or not TOKEN.match(generation):
+            raise RunError("invalid Lima instance retirement")
+        run_id = manifest["run_id"]
+        with self._manifest_lock(run_id):
+            current = self.load(run_id)
+            if (current.get("run_dir") != manifest.get("run_dir")
+                    or current.get("lima_home") != manifest.get("lima_home")):
+                raise RunError("run changed while retiring resources")
+            same = [item for item in current["resources"] if item.get("kind") == "lima-instance"
+                    and item.get("name") == name and item.get("state") == "present"]
+            targets = [item for item in same if item.get("generation") == generation]
+            if not targets:
+                return False
+            if not self._available_locked(current):
+                raise RunError("run is not available for retiring resources")
+            if len(same) != 1:
+                raise RunError("Lima instance name has more than one active record")
+            try:
+                home = self._verify_lima_home(current)
+                owner = self._driver_owner(current)
+                self._require_driver_lock_held(current)
+                if os.path.lexists(os.path.join(home, ".operation.json")):
+                    raise RunError("A Lima operation has an unresolved outcome; reconcile it first")
+                if os.path.lexists(os.path.join(home, name)):
+                    raise RunError("Lima instance directory still exists")
+                metadata = self._driver_instance_state(current, owner, name)
+            except OSError as error:
+                raise RunError("Lima instance deletion cannot be verified") from error
+            if metadata.get("generation") != generation or metadata.get("deleted") is not True:
+                raise RunError("the driver has not verified this instance generation as deleted")
+            targets[0]["state"] = "removed"
+            targets[0]["retirement"] = {
+                "schema": 1, "harness_run_id": run_id, "driver_run_id": owner["run_id"],
+                "generation": generation, "evidence": "lima-instance-verified-absent",
+                "receipt": secrets.token_hex(16),
+                "retired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())),
+            }
+            self._save_locked(current)
+            manifest["resources"] = current["resources"]
+            return True
+
+    def _check_instance_reuse(self, manifest: Mapping, resource: Mapping, prior: List[Mapping]) -> None:
+        """A same-name reservation needs a receipted retirement of every prior generation."""
+        generation = resource.get("generation")
+        if not isinstance(generation, str) or not TOKEN.match(generation):
+            raise RunError("resource is already recorded")
+        if any(not self._retired(manifest, item) for item in prior):
+            raise RunError("resource is already recorded")
+        if any(item.get("generation") == generation for item in manifest["resources"]
+               if item.get("kind") == "lima-instance"):
+            raise RunError("Lima instance generation is already recorded")
+        owner = self._driver_owner(manifest)
+        if any(item["retirement"]["driver_run_id"] != owner["run_id"] for item in prior):
+            raise RunError("a prior Lima instance generation was retired by another driver")
+        self._require_driver_lock_held(manifest)
+        home = self._verify_lima_home(manifest)
+        if os.path.lexists(os.path.join(home, resource["name"])):
+            raise RunError("an unreserved Lima instance directory has this name")
+        metadata = self._driver_instance_state(manifest, owner, resource["name"])
+        if metadata.get("generation") != generation or metadata.get("phase") != "allocating" \
+                or metadata.get("deleted") is not None:
+            raise RunError("the driver did not allocate this Lima instance generation")
+
     def _record_locked(self, manifest: Dict, resource: Dict) -> None:
         kind = resource.get("kind")
         if kind in ("lima-instance", "lima-network") and not LIMA_NAME.match(resource.get("name", "")):
             raise RunError("unsafe Lima resource name")
+        if set(resource) & {"state", "retirement"}:
+            raise RunError("resource state is owned by the run store")
+        if kind == "lima-instance" and "generation" in resource and not (
+                isinstance(resource["generation"], str) and TOKEN.match(resource["generation"])):
+            raise RunError("invalid Lima instance generation")
         if kind == "process" and not (isinstance(resource.get("pid"), int) and resource["pid"] > 1
                                       and isinstance(resource.get("fingerprint"), str) and resource["fingerprint"]):
             raise RunError("invalid process resource")
@@ -275,9 +507,15 @@ class RunStore:
             raise RunError("unknown resource kind")
         identity = {"lima-instance": ("name",), "lima-network": ("name",), "process": ("pid",),
                     "directory": ("path",), "disk-image": ("image",), "guest-endpoint": ("instance", "role")}[kind]
-        if any(item.get("kind") == kind and all(item.get(key) == resource.get(key) for key in identity)
-               for item in manifest["resources"]):
-            raise RunError("resource is already recorded")
+        prior = [item for item in manifest["resources"]
+                 if item.get("kind") == kind and all(item.get(key) == resource.get(key) for key in identity)]
+        if prior:
+            if kind != "lima-instance":
+                raise RunError("resource is already recorded")
+            try:
+                self._check_instance_reuse(manifest, resource, prior)
+            except OSError as error:
+                raise RunError("Lima instance reuse cannot be verified") from error
         manifest["resources"].append(dict(resource, state="present"))
 
     # -- teardown -------------------------------------------------------
@@ -343,8 +581,8 @@ class RunStore:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def _guest_lock(self, run_id: str):
-        return self._run_lock(run_id, GUEST_LOCK, blocking=False)
+    def _guest_lock(self, run_id: str, *, blocking: bool = False):
+        return self._run_lock(run_id, GUEST_LOCK, blocking=blocking)
 
     def _manifest_lock(self, run_id: str):
         return self._run_lock(run_id, MANIFEST_LOCK, blocking=True)
@@ -352,18 +590,23 @@ class RunStore:
     def _guest_journal_path(self, run_id: str) -> str:
         return os.path.join(self._verify_run_dir(self.load(run_id)), GUEST_JOURNAL)
 
-    def record_guest_intent(self, run_id: str, operation: str) -> str:
-        """Record an intent, not permission to execute a guest operation.
+    @staticmethod
+    def _fsync_directory(path: str) -> None:
+        directory_fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
-        No guarded execution is available until the independent collaborator
-        supervisor and a verified receipt/reconciliation protocol are integrated.
-        """
+    def record_guest_intent(self, run_id: str, operation: str) -> str:
+        """Durably write the guard for one guest operation before anything runs remotely.
+
+        Returns the operation ID that the guest-side wrapper must echo in its completion
+        receipt. Prefer `guest_operation`, which also records the local outcome."""
         if operation not in GUEST_OPERATIONS:
             raise RunError("unsupported guarded guest operation")
         with self._guest_lock(run_id):
-            manifest = self.load(run_id)
-            if manifest.get("state") != "isolated" or any(
-                    resource.get("state") != "present" for resource in manifest["resources"]):
+            if not self._available_locked(self.load(run_id)):
                 raise RunError("run is not available for a guest operation")
             path = self._guest_journal_path(run_id)
             operation_id = secrets.token_hex(16)
@@ -378,37 +621,145 @@ class RunStore:
                     handle.write(payload)
                     handle.flush()
                     os.fsync(handle.fileno())
-                directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                self._fsync_directory(os.path.dirname(path))
             except OSError as error:
                 raise RunError("guest-operation intent could not be durably recorded; retain the run") from error
             return operation_id
 
+    def _read_guest_journal(self, run_id: str, operation_id: str) -> Dict:
+        path = self._guest_journal_path(run_id)
+        record = self._read_private_json(path)
+        if (set(record) != {"schema", "run_id", "operation_id", "operation", "observations"}
+                or record["schema"] != 1 or record["run_id"] != run_id or record["operation_id"] != operation_id
+                or not isinstance(record["operation"], str) or record["operation"] not in GUEST_OPERATIONS
+                or not isinstance(record["observations"], list)
+                or any(not isinstance(value, str) or value not in GUEST_OBSERVATIONS
+                       for value in record["observations"])
+                or len(record["observations"]) >= 32):
+            raise RunError("invalid or mismatched guest-operation journal")
+        return record
+
     def observe_guest_operation(self, run_id: str, operation_id: str, observation: str) -> None:
         """Record only a non-secret local observation; it is never a guest completion receipt."""
-        if not re.fullmatch(r"[0-9a-f]{32}", str(operation_id)) or observation not in GUEST_OBSERVATIONS:
+        if not TOKEN.match(str(operation_id)) or observation not in GUEST_OBSERVATIONS:
             raise RunError("invalid guest-operation observation")
-        with self._guest_lock(run_id):
+        with self._guest_lock(run_id, blocking=True):
             path = self._guest_journal_path(run_id)
-            record = self._read_private_json(path)
-            if (set(record) != {"schema", "run_id", "operation_id", "operation", "observations"}
-                    or record["schema"] != 1 or record["run_id"] != run_id or record["operation_id"] != operation_id
-                    or not isinstance(record["operation"], str) or record["operation"] not in GUEST_OPERATIONS
-                    or not isinstance(record["observations"], list)
-                    or any(not isinstance(value, str) or value not in GUEST_OBSERVATIONS
-                           for value in record["observations"])
-                    or len(record["observations"]) >= 32):
-                raise RunError("invalid or mismatched guest-operation journal")
+            record = self._read_guest_journal(run_id, operation_id)
             record["observations"].append(observation)
             _write_private(path, json.dumps(record, sort_keys=True) + "\n")
-            directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+            self._fsync_directory(os.path.dirname(path))
+
+    @staticmethod
+    def check_guest_receipt(receipt: object, operation_id: str, operation: str) -> str:
+        """Validate a guest completion receipt for exactly this operation.
+
+        Returns "safe" for a quiescent, successful operation with a clear maintenance
+        fence, "failed" or "fenced" for a definite but unsafe outcome, and raises for
+        anything else (wrong operation ID, unknown values, still running)."""
+        if (not isinstance(receipt, dict) or set(receipt) != GUEST_RECEIPT_KEYS or receipt["schema"] != 1
+                or receipt["operation_id"] != operation_id or receipt["operation"] != operation):
+            raise RunError("guest completion receipt does not belong to this operation")
+        if receipt["state"] != "completed":
+            raise RunError("guest operation is not reported as completed and quiescent")
+        if receipt["outcome"] not in ("succeeded", "failed") or receipt["maintenance"] not in ("clear", "fenced"):
+            raise RunError("guest completion receipt has an unknown outcome")
+        if receipt["maintenance"] == "fenced":
+            return "fenced"
+        return "safe" if receipt["outcome"] == "succeeded" else "failed"
+
+    def _resolve_guest_locked(self, run_id: str, record: Mapping, receipt: Mapping, how: str) -> None:
+        run_dir = self._verify_run_dir(self.load(run_id))
+        archive = os.path.join(run_dir, GUEST_ARCHIVE)
+        try:
+            os.mkdir(archive, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(archive)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RunError("guest-operation archive is not private and owned")
+        resolved = dict(record, resolution={"how": how, "receipt": dict(receipt), "resolved_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock()))})
+        _write_private(os.path.join(archive, record["operation_id"] + ".json"),
+                       json.dumps(resolved, sort_keys=True) + "\n")
+        self._fsync_directory(archive)
+        os.unlink(self._guest_journal_path(run_id))
+        self._fsync_directory(run_dir)
+
+    def complete_guest_operation(self, run_id: str, operation_id: str, receipt: Mapping) -> None:
+        """Clear the guard only for a verified safe receipt; otherwise retain it and raise."""
+        with self._guest_lock(run_id, blocking=True):
+            record = self._read_guest_journal(run_id, operation_id)
             try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+                verdict = self.check_guest_receipt(receipt, operation_id, record["operation"])
+            except RunError:
+                self._append_observation_locked(run_id, record, "receipt-rejected")
+                raise
+            if verdict != "safe":
+                self._append_observation_locked(run_id, record, verdict)
+                raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(
+                    record["operation"], verdict))
+            self._resolve_guest_locked(run_id, record, receipt, "completed")
+
+    def _append_observation_locked(self, run_id: str, record: Dict, observation: str) -> None:
+        if len(record["observations"]) >= 31:
+            return
+        record["observations"].append(observation)
+        path = self._guest_journal_path(run_id)
+        _write_private(path, json.dumps(record, sort_keys=True) + "\n")
+        self._fsync_directory(os.path.dirname(path))
+
+    def read_guest_receipt(self, path: str) -> Dict:
+        """Load an operator-supplied receipt file: private, owned, small JSON object."""
+        try:
+            if os.lstat(path).st_size > 4096:
+                raise RunError("guest completion receipt is too large")
+        except OSError as error:
+            raise RunError("guest completion receipt is unavailable") from error
+        try:
+            return self._read_private_json(path)
+        except RunError as error:
+            raise RunError("guest completion receipt must be a private, owned JSON file") from error
+
+    def guest_operation_status(self, run_id: str) -> Optional[Dict]:
+        """The unresolved guard (operation, ID and local observations), or None."""
+        with self._guest_lock(run_id, blocking=True):
+            path = self._guest_journal_path(run_id)
+            if not os.path.lexists(path):
+                return None
+            record = self._read_private_json(path)
+            if not TOKEN.match(str(record.get("operation_id", ""))):
+                raise RunError("invalid guest-operation journal")
+            return self._read_guest_journal(run_id, record["operation_id"])
+
+    def reconcile_guest_operation(self, run_id: str, operation_id: str, receipt: Mapping,
+                                  accept_failed: bool = False) -> None:
+        """Operator reconciliation of an uncertain operation from its guest completion receipt.
+
+        The receipt must name this exact operation ID, report the operation completed and
+        quiescent, and report the maintenance fence clear. A definite failed outcome is
+        cleared only with `accept_failed`. A fenced or still-running operation is never
+        cleared; local timeouts, lost SSH or absent processes are not accepted as proof."""
+        with self._guest_lock(run_id, blocking=True):
+            record = self._read_guest_journal(run_id, operation_id)
+            verdict = self.check_guest_receipt(receipt, operation_id, record["operation"])
+            if verdict == "fenced" or (verdict == "failed" and not accept_failed):
+                raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(
+                    record["operation"], verdict))
+            self._resolve_guest_locked(run_id, record, receipt, "reconciled")
+
+    @contextlib.contextmanager
+    def guest_operation(self, run_id: str, operation: str):
+        """Guard one remote maintenance operation; see `GuestOperation`."""
+        handle = GuestOperation(self, run_id, operation, self.record_guest_intent(run_id, operation))
+        try:
+            yield handle
+        except BaseException as error:
+            if not isinstance(error, GuestOperationUnresolved):
+                with contextlib.suppress(Exception):
+                    self.observe_guest_operation(run_id, handle.operation_id, _observation_for(error))
+            raise
+        handle._finish()
 
     @contextlib.contextmanager
     def cleanup_guard(self, run_id: str):

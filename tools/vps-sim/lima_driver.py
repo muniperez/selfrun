@@ -741,7 +741,8 @@ class LimaRun:
             image, preferred = self._lifecycle_inputs(states, snapshot_id, ipv4, disk_gib)
             instance, state = self._allocate_instance(preferred, runner=_runner, server_id=server_id)
             meta = {"version": 1, "run_id": self.run_id, "instance": instance, "name": name,
-                    "server_id": server_id, "phase": "allocating", "disk_gib": disk_gib}
+                    "server_id": server_id, "phase": "allocating", "disk_gib": disk_gib,
+                    "generation": secrets.token_hex(16)}
             create_finished = False
             try:
                 _write_json(state / "instance.json", meta)
@@ -769,7 +770,7 @@ class LimaRun:
                 }
                 _write_json(state / "lima.yaml", config)
                 if self.record is not None:
-                    self.record({"kind": "lima-instance", "name": instance})
+                    self.record({"kind": "lima-instance", "name": instance, "generation": meta["generation"]})
                 meta["phase"] = "creating"
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 try:
@@ -1100,11 +1101,27 @@ class LimaRun:
                 raise OwnershipError("Owned instance directory is missing; reconcile manually")
             if any(item.get("name") == instance for item in self._inventory()):
                 raise CleanupRequired("Lima still reports the missing instance")
+        self._retire(instance, state, meta)
         self._transient[instance] = (meta.get("server_id"), None)
         try:
             shutil.rmtree(state)
         finally:
             self._transient.pop(instance, None)
+
+    def _retire(self, instance, state, meta):
+        """Durably mark a verified-absent generation and give the harness its deletion receipt.
+
+        A same-name restore may reuse the instance name only after this receipt. If it cannot
+        be recorded, the state entry stays and teardown and reuse both fail closed."""
+        meta["deleted"] = True
+        self._write_meta(state, meta)
+        retire = getattr(self.record, "retire_lima_instance", None)
+        if retire is None or not meta.get("generation"):
+            return
+        try:
+            retire(instance, meta["generation"])
+        except Exception as exc:
+            raise CleanupRequired("The deleted instance's harness receipt is unresolved; reconcile it") from exc
 
     # A VM left in one of these phases may still be running guest work (e.g. user-data after
     # an unreported final host key); external delete, power and snapshot requests are refused

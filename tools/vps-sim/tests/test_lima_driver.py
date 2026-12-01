@@ -1342,6 +1342,157 @@ class LimaDriverTests(unittest.TestCase):
             runner.run.inspect("r")
 
 
+class _StoreHost:
+    """Minimal harness host for RunStore: git checks pass and no other command runs."""
+
+    def run(self, argv, env=None, timeout=30, cwd=None):
+        from harness.system import Result
+        return Result(0, "") if list(argv[:2]) == ["git", "-C"] else Result(127, "", "unexpected")
+
+    def environ(self):
+        return {"PATH": "/usr/bin:/bin"}
+
+    def which(self, _name):
+        return None
+
+
+class HarnessDeletionReceiptTests(unittest.TestCase):
+    """Same-name snapshot restore against the real RunStore and LimaRun with fake Lima."""
+
+    setUpClass = classmethod(LimaDriverTests.setUpClass.__func__)
+    tearDownClass = classmethod(LimaDriverTests.tearDownClass.__func__)
+    setUp = LimaDriverTests.setUp
+
+    def harness_run(self, *, receipts=True):
+        from harness.checkout import Checkout
+        from harness.runs import RunStore
+        with mock.patch("harness.runs.sockets.planned_socket_paths", return_value=("", [])):
+            self.store = RunStore(_StoreHost(), Checkout(str(self.root)))
+            self.manifest = self.store.create({"limactl": "/fake/limactl", "python": sys.executable})
+        recorder = self.store.recorder(self.manifest)
+        record = recorder if receipts else (lambda resource: self.store.record(self.manifest, resource))
+        context = RunContext(
+            run_id=self.manifest["run_id"], checkout=str(self.root), run_dir=self.manifest["run_dir"]["path"],
+            lima_home=self.manifest["lima_home"]["path"], network="n",
+            env={"LIMA_HOME": self.manifest["lima_home"]["path"], "PATH": "/usr/bin:/bin"},
+            python=sys.executable, log=lambda _: None, record=record)
+        run = driver.LimaRun.from_context(context, runner=self.runner, limactl="/fake/limactl",
+                                          enroller_factory=FakeEnrollment)
+        self.runner.leases = {}
+        return run
+
+    def instances(self, name):
+        return [item for item in self.store.load(self.manifest["run_id"])["resources"]
+                if item["kind"] == "lima-instance" and item["name"] == name]
+
+    def sleep(self, run):
+        original = run.create("original", server_id=1)
+        run.snapshot_create(original["id"], 7)
+        run.delete(original["id"])
+        return original["id"], original["ipv4"]
+
+    def test_receipted_deletion_allows_same_name_snapshot_restore(self):
+        run = self.harness_run()
+        name, ipv4 = self.sleep(run)
+        retired = self.instances(name)
+        self.assertEqual(["removed"], [item["state"] for item in retired])
+        receipt = retired[0]["retirement"]
+        self.assertEqual(self.manifest["run_id"], receipt["harness_run_id"])
+        self.assertEqual(run.run_id, receipt["driver_run_id"])
+        self.assertEqual(retired[0]["generation"], receipt["generation"])
+        restored = run.create("restored", server_id=2, snapshot_id=7, ipv4=ipv4)
+        self.assertEqual((name, ipv4), (restored["id"], restored["ipv4"]))
+        records = self.instances(name)
+        self.assertEqual(["removed", "present"], [item["state"] for item in records])
+        self.assertNotEqual(records[0]["generation"], records[1]["generation"])
+        self.store._check_unresolved(self.store.load(self.manifest["run_id"]))
+        # The restored generation can itself be retired and the name reused again.
+        run.delete(name)
+        run.create("again", server_id=3, snapshot_id=7, ipv4=ipv4)
+        self.assertEqual(["removed", "removed", "present"], [item["state"] for item in self.instances(name)])
+
+    def test_unreceipted_deletion_keeps_rejecting_same_name_reuse(self):
+        run = self.harness_run(receipts=False)
+        name, ipv4 = self.sleep(run)
+        self.assertEqual(["present"], [item["state"] for item in self.instances(name)])
+        with self.assertRaises(driver.DriverError) as caught:
+            run.create("restored", server_id=2, snapshot_id=7, ipv4=ipv4)
+        self.assertIn("already recorded", str(caught.exception.__cause__))
+        self.assertFalse(os.path.exists(run.home / name))
+
+    def test_active_or_foreign_same_name_records_are_rejected(self):
+        run = self.harness_run()
+        info = run.create("original", server_id=1)
+        name = info["id"]
+        # Active generation: a duplicate with or without a fresh generation is refused.
+        for resource in ({"kind": "lima-instance", "name": name},
+                         {"kind": "lima-instance", "name": name, "generation": "b" * 32}):
+            with self.assertRaisesRegex(RunError, "already recorded"):
+                self.store.record(self.manifest, resource)
+        run.snapshot_create(name, 7)
+        run.delete(name)
+        # A writer that is not the driver allocating this name cannot reuse the retired name.
+        with self.assertRaises(RunError):
+            self.store.record(self.manifest, {"kind": "lima-instance", "name": name, "generation": "c" * 32})
+        with run._locked(), self.assertRaisesRegex(RunError, "cannot be verified"):
+            self.store.record(self.manifest, {"kind": "lima-instance", "name": name, "generation": "c" * 32})
+        with self.assertRaisesRegex(RunError, "owned by the run store"):
+            self.store.record(self.manifest, {"kind": "lima-instance", "name": "n9999", "state": "removed"})
+        self.assertEqual(["removed"], [item["state"] for item in self.instances(name)])
+
+    def test_forged_or_foreign_retirement_receipt_is_rejected(self):
+        run = self.harness_run()
+        name, ipv4 = self.sleep(run)
+        path = Path(self.store.manifest_path(self.manifest["run_id"]))
+        original = path.read_text()
+        for change in ("harness_run_id", "driver_run_id", "missing"):
+            with self.subTest(change=change):
+                data = json.loads(original)
+                record = next(item for item in data["resources"] if item.get("name") == name)
+                if change == "missing":
+                    del record["retirement"]
+                elif change == "harness_run_id":
+                    record["retirement"]["harness_run_id"] = "ffffff"
+                else:
+                    record["retirement"]["driver_run_id"] = "d" * 32
+                path.write_text(json.dumps(data))
+                with self.assertRaises(driver.DriverError):
+                    run.create("restored", server_id=2, snapshot_id=7, ipv4=ipv4)
+                self.assertFalse(os.path.exists(run.home / name))
+                self.assertEqual(1, len(self.instances(name)))
+        path.write_text(original)
+        run.create("restored", server_id=2, snapshot_id=7, ipv4=ipv4)
+
+    def test_retirement_requires_driver_lock_deleted_mark_and_absent_instance(self):
+        run = self.harness_run()
+        info = run.create("original", server_id=1)
+        name = info["id"]
+        generation = self.instances(name)[0]["generation"]
+        with self.assertRaisesRegex(RunError, "driver's lock"):
+            self.store.retire_lima_instance(self.manifest, name, generation)
+        with run._locked():
+            with self.assertRaisesRegex(RunError, "still exists"):
+                self.store.retire_lima_instance(self.manifest, name, generation)
+            self.assertFalse(self.store.retire_lima_instance(self.manifest, name, "e" * 32))
+        self.assertEqual(["present"], [item["state"] for item in self.instances(name)])
+
+    def test_unrecorded_receipt_fails_closed_for_reuse_and_teardown(self):
+        run = self.harness_run()
+        info = run.create("original", server_id=1)
+        name, ipv4 = info["id"], info["ipv4"]
+        run.snapshot_create(name, 7)
+        with mock.patch.object(type(self.store), "retire_lima_instance", side_effect=RunError("disk full")):
+            with self.assertRaises(driver.CleanupRequired):
+                run.delete(name)
+        self.assertFalse(os.path.exists(run.home / name))
+        self.assertTrue((run.home / ".s" / name).is_dir())
+        self.assertEqual(["present"], [item["state"] for item in self.instances(name)])
+        with self.assertRaises(driver.DriverError):
+            run.create("restored", server_id=2, snapshot_id=7, ipv4=ipv4)
+        with self.assertRaisesRegex(RunError, "unresolved"):
+            self.store._check_unresolved(self.store.load(self.manifest["run_id"]))
+
+
 class LimaSmokeTests(unittest.TestCase):
     def test_harness_setup_failure_reports_and_retains_allocated_home(self):
         manifest = {"run_id": "abc123", "lima_home": {"path": "/owned-home"}, "network": "n"}

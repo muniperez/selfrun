@@ -47,7 +47,7 @@ def _context(store: RunStore, manifest, log: RunLog) -> components.RunContext:
         run_id=manifest["run_id"], checkout=manifest["checkout"], run_dir=manifest["run_dir"]["path"],
         lima_home=manifest["lima_home"]["path"], network=manifest["network"],
         env=child_env(store.host.environ(), manifest), python=manifest.get("python"), log=log,
-        record=lambda resource: store.record(manifest, resource))
+        record=store.recorder(manifest))
 
 
 def cmd_up(host: Host, args) -> int:
@@ -222,6 +222,31 @@ def cmd_down(host: Host, args) -> int:
     return EXIT_OK
 
 
+def cmd_guest_status(host: Host, args) -> int:
+    validate_run_id(args.run_id)
+    record = _store(host, args).guest_operation_status(args.run_id)
+    if record is None:
+        print("run {}: no unresolved guest operation".format(args.run_id))
+        return EXIT_OK
+    print("run {}: unresolved guest {} operation {}; local observations: {}".format(
+        args.run_id, record["operation"], record["operation_id"], ", ".join(record["observations"]) or "none"))
+    return EXIT_TEARDOWN
+
+
+def cmd_guest_reconcile(host: Host, args) -> int:
+    validate_run_id(args.run_id)
+    store = _store(host, args)
+    manifest = store.load(args.run_id)
+    store.log = RunLog(os.path.join(manifest["run_dir"]["path"], LOG))
+    receipt = store.read_guest_receipt(args.receipt)
+    store.reconcile_guest_operation(args.run_id, args.operation_id, receipt, accept_failed=args.accept_failed)
+    store.log("run {}: guest operation {} reconciled from its completion receipt".format(
+        args.run_id, args.operation_id))
+    print("run {}: guest operation {} reconciled; `vps-sim down --run-id {}` may proceed".format(
+        args.run_id, args.operation_id, args.run_id))
+    return EXIT_OK
+
+
 def cmd_list(host: Host, args) -> int:
     for manifest in _store(host, args).list_runs():
         live = sum(1 for r in manifest["resources"] if r.get("state") != "removed")
@@ -275,6 +300,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", required=True)
     p.add_argument("--purge", action="store_true", help="also remove the run's output directory")
     p.set_defaults(func=cmd_down)
+
+    p = sub.add_parser("guest-status", help="show a run's unresolved guest maintenance operation")
+    p.add_argument("--run-id", required=True)
+    p.set_defaults(func=cmd_guest_status)
+
+    p = sub.add_parser("guest-reconcile",
+                       help="clear an uncertain guest operation from its guest completion receipt")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--operation-id", required=True)
+    p.add_argument("--receipt", required=True,
+                   help="private (0600) JSON completion receipt copied from the guest for this operation")
+    p.add_argument("--accept-failed", action="store_true",
+                   help="also clear a completed, quiescent operation that failed with a clear fence")
+    p.set_defaults(func=cmd_guest_reconcile)
 
     p = sub.add_parser("list", help="list runs in this checkout")
     p.set_defaults(func=cmd_list)
