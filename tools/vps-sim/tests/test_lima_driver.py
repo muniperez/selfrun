@@ -647,6 +647,73 @@ class LimaDriverTests(unittest.TestCase):
         simulator.delete_server(second["server"]["id"])
         run.close()
 
+    def test_tampered_or_foreign_state_fails_closed_while_another_vm_boots(self):
+        run = self.new()
+        self.runner.leases = {}
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            1, "first", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (public_key(9),), None)
+        adapter.create(request)
+        first_meta = next((run.home / ".s").iterdir()) / "instance.json"
+        booting, release = threading.Event(), threading.Event()
+        real_run = self.runner.run
+
+        def gated(argv, **kwargs):
+            if [str(arg) for arg in argv[1:2]] == ["start"]:
+                booting.set()
+                self.assertTrue(release.wait(10))
+            return real_run(argv, **kwargs)
+
+        self.runner.run = gated
+        self.addCleanup(release.set)
+        creator = threading.Thread(target=lambda: adapter.create(replace(request, server_id=2, name="second")))
+        creator.start()
+        self.assertTrue(booting.wait(10))
+        self.assertEqual(vm_contract.VmInfo(2, "initializing", None), adapter.inspect(2))
+
+        def fails_closed(server_id):
+            with self.assertRaises(vm_contract.DriverError) as caught:
+                adapter.inspect(server_id)
+            self.assertEqual(("inspect_failed", True), (caught.exception.code, caught.exception.outcome_unknown))
+
+        original = first_meta.read_bytes()
+        meta = json.loads(original)
+        first_meta.write_text(json.dumps(dict(meta, run_id="other-run")))
+        fails_closed(1)
+        fails_closed(2)
+        first_meta.write_bytes(original)
+        self.assertEqual("running", adapter.inspect(1).status)
+        # A malformed entry nobody in this process is writing is not an in-flight allocation.
+        stray = run.home / ".s" / (run.network + "ffff")
+        stray.mkdir(mode=0o700)
+        (stray / "instance.json").write_text("{")
+        fails_closed(1)
+        fails_closed(3)
+        stray.joinpath("instance.json").unlink()
+        stray.rmdir()
+        release.set()
+        creator.join(10)
+        self.assertEqual("running", adapter.inspect(2).status)
+        run.close()
+
+    def test_only_this_process_in_flight_allocation_may_be_unreadable(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        name = run.network + "abcd"
+        state = run.home / ".s" / name
+        state.mkdir(mode=0o700)
+        (state / "instance.json").write_text('{"version": 1, "run_')
+        run._transient[name] = (5, "initializing")
+        self.assertEqual(vm_contract.VmInfo(5, "initializing", None), adapter.inspect(5))
+        self.assertIsNone(adapter.inspect(6))
+        run._transient[name] = (5, None)  # Being removed after its VM was deleted.
+        self.assertIsNone(adapter.inspect(5))
+        del run._transient[name]
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.inspect(5)
+        with self.assertRaises(vm_contract.DriverError):
+            adapter.inspect(6)
+
     def test_emulator_sleep_and_wake_stop_snapshot_and_restore_on_the_retained_address(self):
         run = self.new()
         self.runner.leases = {}

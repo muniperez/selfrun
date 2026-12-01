@@ -735,6 +735,23 @@ class HetznerHttpTests(HttpTestCase):
 class HetznerLifecycleAndFaultTests(HttpTestCase):
     """Sleep/wake API surface (#475) and the test-only fault control surface (#469)."""
 
+    def test_observing_a_create_that_fails_concurrently_does_not_crash(self):
+        jobs = []
+        simulator = hetzner.HetznerSimulator(FakeVmDriver(), create_runner=jobs.append)
+        created = simulator.create_server(create_payload("doomed"))
+        record = simulator._servers[created["server"]["id"]]
+        def fail(request):
+            raise DriverError("create_failed")
+
+        simulator.driver.create = fail
+        jobs.pop()()  # The definitive failure removes the record and its Primary IP.
+        # A reader that picked the record up before the failure observes it afterwards.
+        self.assertEqual("initializing", simulator._observe(record).status)
+        with self.assertRaises(hetzner.ApiError) as missing:
+            simulator.get_server(record.id)
+        self.assertEqual(404, missing.exception.status)
+        self.assertEqual([], simulator.list_servers({})["servers"])
+
     def test_a_slow_driver_inspect_does_not_block_other_endpoints(self):
         first, _ = self.create_action("slow")
         second, created = self.create_action("fast")

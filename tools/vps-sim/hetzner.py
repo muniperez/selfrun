@@ -476,7 +476,10 @@ class HetznerSimulator:
 
     def _observe(self, record):
         if record.state == "creating":
-            return VmInfo(record.id, "initializing", self._primary_ips[record.primary_ip_id].ip or None)
+            # A failed create removes the record and its Primary IP; read both under the lock.
+            with self._lock:
+                primary = self._primary_ips.get(record.primary_ip_id)
+                return VmInfo(record.id, "initializing", primary.ip or None if primary is not None else None)
         if record.state == "unresolved":
             try:
                 info = self._inspect(record)
@@ -645,7 +648,8 @@ class HetznerSimulator:
         for _ in range(5):
             with self._lock:
                 records = [self._servers[i] for i in server_ids if i in self._servers]
-                needed = [record for record in records if record.busy_status is None and record.id not in infos]
+                needed = [record for record in records if record.busy_status is None
+                          and record.state != "creating" and record.id not in infos]
                 if not needed:
                     return [self._server(record, infos.get(record.id)) for record in records]
             for record in needed:

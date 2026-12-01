@@ -333,6 +333,9 @@ class LimaRun:
         # Depth of this process's hold on the run lock; readers use it to tell an in-flight
         # mutation (expected transitional state) from one left unresolved by a prior process.
         self._lock_depth = 0
+        # Instances whose state entry this process is writing or removing under the run lock,
+        # mapped to the status an unlocked reader may report while the entry is unreadable.
+        self._transient = {}
         self._closed = False
         self.test_resolver = None
 
@@ -618,20 +621,29 @@ class LimaRun:
             raise OwnershipError("Lima inventory does not match the owned instance")
         return item
 
-    def _allocate_instance(self, preferred=None, runner=False):
+    def _allocate_instance(self, preferred=None, runner=False, server_id=None):
+        """Creates the state entry; it stays transient until `instance.json` is written."""
+        def claim(instance, state):
+            self._transient[instance] = (server_id, "initializing")
+            try:
+                state.mkdir(mode=0o700)
+            except BaseException:
+                self._transient.pop(instance, None)
+                raise
+
         if runner:
             instance = "r"
             state = self.home / ".s" / instance
             if os.path.lexists(self.home / instance) or os.path.lexists(state):
                 raise AlreadyExists("Runner instance already exists")
-            state.mkdir(mode=0o700)
+            claim(instance, state)
             return instance, state
         if preferred is not None:
             state = self.home / ".s" / preferred
             if os.path.lexists(self.home / preferred):
                 raise AddressUnavailable("The retained address's instance name is in use")
             try:
-                state.mkdir(mode=0o700)
+                claim(preferred, state)
             except FileExistsError as exc:
                 raise AddressUnavailable("The retained address's instance name is in use") from exc
             return preferred, state
@@ -641,7 +653,7 @@ class LimaRun:
             if os.path.lexists(self.home / instance):
                 continue
             try:
-                state.mkdir(mode=0o700)
+                claim(instance, state)
                 return instance, state
             except FileExistsError:
                 continue
@@ -651,12 +663,13 @@ class LimaRun:
         return [(entry.name, *self._state(entry.name)) for entry in (self.home / ".s").iterdir()]
 
     def read_view(self):
-        """`(states, owned names, inventory, directories, mutating)` without the run lock, for read-only inspection.
+        """`(states, owned, pending, inventory, directories, mutating)` without the run lock.
 
-        A VM boot holds the run lock for minutes, so reads must not wait for it. While this
-        process mutates, a half-written or vanishing state entry is skipped; otherwise it is
-        an error as under the lock. The state listing must be unchanged across the inventory
-        read, so an inventory name is never compared with a newer or older state set."""
+        A VM boot holds the run lock for minutes, so reads must not wait for it. Only an entry
+        this process is allocating or removing right now may be unreadable; it is returned in
+        `pending` as `{name: (server_id, status)}`. Any other unreadable entry fails closed, as
+        under the lock. The state listing must be unchanged across the inventory read, so an
+        inventory name is never compared with a newer or older state set."""
         self._check_owner()
         root = self.home / ".s"
         for _ in range(5):
@@ -666,15 +679,29 @@ class LimaRun:
             before = sorted(entry.name for entry in root.iterdir())
             inventory = self._inventory()
             directories = self._instance_entries()
-            states = []
+            states, pending, vanished = [], {}, False
             for name in before:
                 try:
                     states.append((name, *self._state(name)))
+                    continue
                 except (OwnershipError, OSError, ValueError):
-                    if not mutating:
+                    transient = self._transient.get(name)
+                    if transient is not None:
+                        pending[name] = transient
+                        continue
+                # The writer may have finished between the read and the lookup; re-read once.
+                try:
+                    states.append((name, *self._state(name)))
+                except (OwnershipError, OSError, ValueError):
+                    if name in self._transient:
+                        pending[name] = self._transient.get(name, (None, None))
+                    elif os.path.lexists(root / name):
                         raise
-            if sorted(entry.name for entry in root.iterdir()) == before:
-                return states, set(before), inventory, directories, mutating
+                    else:
+                        vanished = True
+            if not vanished and sorted(entry.name for entry in root.iterdir()) == before:
+                owned = {name for name, _, _ in states} | set(pending)
+                return states, owned, pending, inventory, directories, mutating
         raise DriverError("Run state kept changing during inspection")
 
     def _instance_entries(self):
@@ -704,12 +731,13 @@ class LimaRun:
                 raise DriverError("Insufficient free disk for the requested VM and reserve")
             check_socket_paths(self.home, self.network, "r" if _runner else self.network + "0000")
             image, preferred = self._lifecycle_inputs(states, snapshot_id, ipv4, disk_gib)
-            instance, state = self._allocate_instance(preferred, runner=_runner)
+            instance, state = self._allocate_instance(preferred, runner=_runner, server_id=server_id)
             meta = {"version": 1, "run_id": self.run_id, "instance": instance, "name": name,
                     "server_id": server_id, "phase": "allocating", "disk_gib": disk_gib}
             create_finished = False
             try:
                 _write_json(state / "instance.json", meta)
+                self._transient.pop(instance, None)
                 _write_new(state / "user-data", data)
                 _write_json(state / "ssh-keys.json", keys)
                 if self.test_resolver is not None:
@@ -772,6 +800,9 @@ class LimaRun:
                 if isinstance(exc, AddressUnavailable):
                     raise
                 raise DriverError("VM creation failed; the owned instance was removed") from exc
+            finally:
+                # A partial `instance.json` left behind by a failed cleanup is no longer tolerated.
+                self._transient.pop(instance, None)
 
     def _private_subdirectory(self, name):
         path = self.home / name
@@ -1046,7 +1077,11 @@ class LimaRun:
                 raise OwnershipError("Owned instance directory is missing; reconcile manually")
             if any(item.get("name") == instance for item in self._inventory()):
                 raise CleanupRequired("Lima still reports the missing instance")
-        shutil.rmtree(state)
+        self._transient[instance] = (meta.get("server_id"), None)
+        try:
+            shutil.rmtree(state)
+        finally:
+            self._transient.pop(instance, None)
 
     def delete(self, instance):
         with self._locked():
@@ -1178,12 +1213,18 @@ class LimaVmDriver:
         if not self._valid_id(server_id):
             raise vm_contract.DriverError("invalid_request")
         try:
-            states, owned, inventory, directories, mutating = self.run.read_view()
+            states, owned, pending, inventory, directories, mutating = self.run.read_view()
             matches = [(name, state, meta) for name, state, meta in states if meta.get("server_id") == server_id]
+            in_flight = [status for pending_id, status in pending.values() if pending_id == server_id]
             if len(matches) > 1:
                 raise OwnershipError("Server ID has multiple owned instances")
             if not {item.get("name") for item in inventory}.issubset(owned) or not directories.issubset(owned):
                 raise OwnershipError("An unowned instance prevents absence verification")
+            if len(matches) + len(in_flight) > 1:
+                raise OwnershipError("Server ID has multiple owned instances")
+            if in_flight:
+                status = in_flight[0]
+                return None if status is None else vm_contract.VmInfo(server_id, status, None)
             if not matches:
                 return None
             instance, _, meta = matches[0]
