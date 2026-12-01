@@ -146,6 +146,13 @@ explicit operator-supplied SSH inputs.
 
 ## Explicit local source alternative
 
+The [reusable Actions seed workflow](github-actions.md#test-local-source-build-and-seed)
+can package an exact canonical-main SHA and build its matching CLI on a fresh
+runner with explicit `artifact_source: local-source`. Its primary configuration
+is a website-generated, non-secret `SELFRUN_SEED_CONNECTION` Environment variable,
+with provider credential and SSH key in separate Environment secrets.
+Signed server release trust remains the default; source mode is explicitly TEST.
+
 The following lower-level interface remains available for scripted callers
 that already manage their own explicit material inputs.
 
