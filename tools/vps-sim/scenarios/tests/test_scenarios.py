@@ -404,6 +404,11 @@ class SeedDeployTests(unittest.TestCase):
         secret = "A" * 48
         events = [{"createdAt": str(i), "level": "info", "message": "step {}".format(i)} for i in range(8)]
         events[-1]["message"] = ("Bearer abc.def token=xyz owner@example.com key " + secret + " " + "x " * 400)
+        quoted = {'{"password":"short-secret"}': "short-secret", '{"token": "two word-token"}': "word-token",
+                  "{'client_secret': 'a b'}": "a b", 'ctx {\\"api_key\\": \\"esc val\\"} end': "esc val",
+                  '{"credential":"x \\" y"}': "y\""}
+        for event, message in zip(events[3:7], quoted):
+            event["message"] = message
         replies = {"/api/me": {"organizations": [{"id": "org_1"}]}, "/api/deployments": [{"number": "1", "createdAt": "a"}],
                    "/api/deployments/1": {"number": "1", "status": "failed", "failureMessage": "password: hunter2"},
                    "/api/domains": [], "/api/deployments/1/events": events}
@@ -417,6 +422,10 @@ class SeedDeployTests(unittest.TestCase):
         last = report["events"][-1]["message"]
         for leaked in ("abc.def", "xyz", "owner@example.com", secret, "hunter2"):
             self.assertNotIn(leaked, last + report["failureMessage"])
+        for event, leaked in zip(report["events"][:4], quoted.values()):
+            self.assertNotIn(leaked, event["message"])
+            self.assertIn("<redacted>", event["message"])
+        self.assertTrue(report["events"][3]["message"].endswith("} end"))
         self.assertLessEqual(len(last), owner.EVENT_CHARS)
 
     def test_owner_prepare_names_plan_and_uses_sqlite(self):

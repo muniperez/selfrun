@@ -25,8 +25,10 @@ import urllib.request
 ENVIRONMENT = "production"
 EVENT_LIMIT, EVENT_CHARS = 5, 300
 _REDACT = [(re.compile(r"(?i)\b(bearer|basic)\s+\S+"), r"\1 <redacted>"),
-           (re.compile(r"(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)\b(\s*[=:]\s*)\S+"),
-            r"\1\2<redacted>"),
+           # Bare, quoted and JSON-escaped keys (`"password":"a b"`, `\\"token\\": \\"x\\"`, `secret=x`).
+           (re.compile(r"(?i)(\\?[\"']?\b[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|"
+                       r"user[_-]?data|credential|authorization)s?\\?[\"']?\s*[:=]\s*)"
+                       r"(\\\"(?:[^\\]|\\[^\"])*?\\\"|\"(?:[^\"\\]|\\.)*\"|'[^']*'|\S+)"), r"\1<redacted>"),
            (re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+"), "<email>"),
            (re.compile(r"-----BEGIN [^-]+-----.*?(-----END [^-]+-----|$)", re.S), "<pem>"),
            (re.compile(r"\b[A-Za-z0-9_\-+/=]{40,}\b"), "<opaque>")]
