@@ -557,8 +557,13 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual("available", simulator.get_image(image_id)["image"]["status"])
         self.assertEqual("success", act("poweron")[0]["status"])
         self.assertEqual("running", simulator.get_server(server["id"])["server"]["status"])
-        failed, _ = act("create_image", {"type": "snapshot"})
-        self.assertEqual(("error", "unsupported_operation"), (failed["status"], failed["error"]["code"]))
+        # Hetzner snapshots a running server too (crash-consistent); the clone leaves it running.
+        live, live_image = act("create_image", {"type": "snapshot"})
+        self.assertEqual("success", live["status"])
+        self.assertEqual(b"slept root disk",
+                         (run.home / "_snapshots" / "{}.raw".format(live_image["image"]["id"])).read_bytes())
+        self.assertEqual("running", simulator.get_server(server["id"])["server"]["status"])
+        simulator.delete_image(live_image["image"]["id"])
         self.assertEqual("success", act("reboot")[0]["status"])
         self.assertEqual("success", act("shutdown")[0]["status"])
 
@@ -601,9 +606,6 @@ class LimaDriverTests(unittest.TestCase):
         with self.assertRaises(vm_contract.DriverError) as raised:
             adapter.create(replace(request, server_id=6, ipv4=held))
         self.assertEqual("address_unavailable", raised.exception.code)
-        with self.assertRaises(vm_contract.DriverError) as raised:
-            adapter.snapshot_create(5, 3)
-        self.assertEqual("requires_off", raised.exception.code)
         with self.assertRaises(vm_contract.DriverError) as raised:
             adapter.release_ipv4(held)
         self.assertEqual("address_in_use", raised.exception.code)

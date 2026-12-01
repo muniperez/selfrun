@@ -60,10 +60,6 @@ class AlreadyExists(DriverError):
     pass
 
 
-class RequiresOff(DriverError):
-    pass
-
-
 class AddressUnavailable(DriverError):
     pass
 
@@ -783,14 +779,15 @@ class LimaRun:
         return info
 
     def snapshot_create(self, instance, snapshot_id):
-        """Clone the stopped root disk under the run home; returns allocated GiB."""
+        """Clone the root disk under the run home; returns allocated GiB.
+
+        Like a Hetzner snapshot of a running server, a running VM's clone is only
+        crash-consistent; the worker powers off first."""
         with self._locked():
             return self._snapshot_create(instance, snapshot_id)
 
     def _snapshot_create(self, instance, snapshot_id):
         _, meta = self._state(instance)
-        if self._instance_inventory(instance).get("status") != "Stopped":
-            raise RequiresOff("Lima snapshots require a stopped VM")
         source = self.home / instance / "disk"
         if source.is_symlink() or not source.is_file():
             raise DriverError("Lima root disk is missing")
@@ -799,7 +796,7 @@ class LimaRun:
         if os.path.lexists(disk) or os.path.lexists(record) or os.path.lexists(partial):
             raise AlreadyExists("Snapshot ID is already used")
         try:
-            # APFS clonefile: instant and copy-on-write, so the source VM is unaffected.
+            # APFS clonefile: atomic, instant and copy-on-write, so the source VM is unaffected.
             self.runner.run(["/bin/cp", "-c", str(source), str(partial)], env=self._env(),
                             cwd=str(self.home), timeout=600)
             os.chmod(partial, 0o600)
@@ -1110,8 +1107,6 @@ class LimaVmDriver:
                     size = self.run._snapshot_create(self._owned_instance(server_id), snapshot_id)
             except vm_contract.DriverError:
                 raise
-            except RequiresOff as exc:
-                raise vm_contract.DriverError("requires_off") from exc
             except AlreadyExists as exc:
                 raise vm_contract.DriverError("invalid_request") from exc
             except Exception as exc:

@@ -126,9 +126,10 @@ inside guests and scoped CA trust for seeded stacks remain integration work.
 
 Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
 `limactl stop --force`, and `poweron`/`reboot` start the instance through the
-same pinned enrollment path. `create_image` requires a stopped VM and
-APFS-clones (`cp -c`) its raw root `disk` to `_snapshots/<id>.raw` in the run
-home; creating from that image uses it as the Lima image location. Each
+same pinned enrollment path. `create_image` APFS-clones (`cp -c`, atomic)
+the raw root `disk` to `_snapshots/<id>.raw` in the run home. As on Hetzner, a
+running VM's snapshot is only crash-consistent; Selfrun sleep powers off and
+confirms `off` before it snapshots; creating from that image uses it as the Lima image location. Each
 create gets a new cloud-init instance-id and enrollment marker, so a restored
 disk re-runs per-instance cloud-init and enrolls its new host key. Snapshots
 and retained addresses live only in the run home and are removed with it.
@@ -136,5 +137,5 @@ The emulator runs these actions in the background and reports
 `stopping`/`starting` meanwhile.
 
 Volumes, networks, Windows, full Selfrun enrollment, application deployment,
-and signed-path changes are not implemented. Running-VM snapshots are refused
-(`requires_off`, 501). `restart_for_validation` is only a smoke helper.
+and signed-path changes are not implemented. `restart_for_validation` is only a
+smoke helper.
