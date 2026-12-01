@@ -63,15 +63,7 @@ public sealed class EnvironmentSleepPolicyService(
             ? Max(activity.AddMinutes(minutes), settings.KeepAwakeUntil)
             : null;
 
-        var operations = await db.EnvironmentPowerOperations.AsNoTracking()
-            .Where(x => x.EnvironmentId == environmentId)
-            .ToListAsync(ct);
-        var operation = operations.OrderByDescending(x => x.Kind == "wake" &&
-                x.Status is EnvironmentPowerOperationStatuses.Queued or
-                    EnvironmentPowerOperationStatuses.Running or EnvironmentPowerOperationStatuses.Cancelling)
-            .ThenByDescending(x => x.UpdatedAt)
-            .ThenByDescending(x => x.CreatedAt)
-            .ThenByDescending(x => x.Id, StringComparer.Ordinal).FirstOrDefault();
+        var operation = await EnvironmentPowerOperationSelector.ReadAsync(db, env.OrganizationId, environmentId, ct);
         if (state == EnvironmentPowerStates.Awake &&
             settings?.KeepAwakeUntil is { } keepAwakeUntil &&
             keepAwakeUntil > timeProvider.GetUtcNow() &&

@@ -14,6 +14,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Xunit.Abstractions;
 using Selfrun.Common.Providers.Dns;
 using AppDeletionProcessor = WorkerAssembly::Selfrun.Worker.Deletion.AppDeletionProcessor;
 using Selfrun.Api.Auth;
@@ -25,15 +26,17 @@ using Selfrun.Common.Services;
 
 namespace Selfrun.Tests;
 
-public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
+public sealed partial class ApplicationEnvironmentIntegrationTests(ITestOutputHelper output) : IAsyncLifetime
 {
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
+    private readonly SleepOperationReadProbe _sleepOperationReadProbe = new();
+    private readonly ITestOutputHelper _output = output;
     private ApiFactory? _factory;
 
     public async Task InitializeAsync()
     {
         await _connection.OpenAsync();
-        _factory = new ApiFactory(_connection);
+        _factory = new ApiFactory(_connection, SleepOperationProbe: _sleepOperationReadProbe);
         _factory.CreateClient().Dispose();
 
         await using var scope = _factory.Services.CreateAsyncScope();
@@ -582,9 +585,10 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
         return client;
     }
 
-    private async Task<(string OrganizationId, string ApiKeyToken)> SeedOrgWithCatalogAsync(string organizationId, DateTimeOffset now)
+    private async Task<(string OrganizationId, string ApiKeyToken)> SeedOrgWithCatalogAsync(
+        string organizationId, DateTimeOffset now, ApiFactory? factory = null)
     {
-        await using var scope = _factory!.Services.CreateAsyncScope();
+        await using var scope = (factory ?? _factory!).Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         var apiKeyTokenService = scope.ServiceProvider.GetRequiredService<IApiKeyTokenService>();
         var apiKeyToken = apiKeyTokenService.Generate();
@@ -664,7 +668,10 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
         public Task WaitForPropagationAsync(string hostname, string ipAddress, TimeSpan timeout, CancellationToken cancellationToken = default) => throw new NotImplementedException();
     }
 
-    private sealed class ApiFactory(SqliteConnection connection) : WebApplicationFactory<Program>
+    private sealed class ApiFactory(
+        SqliteConnection? connection,
+        string? PostgresConnectionString = null,
+        SleepOperationReadProbe? SleepOperationProbe = null) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -673,19 +680,24 @@ public sealed class ApplicationEnvironmentIntegrationTests : IAsyncLifetime
             {
                 configuration.AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["Database:Provider"] = "Sqlite",
+                    ["Database:Provider"] = PostgresConnectionString is null ? "Sqlite" : "Postgres",
                     ["Secrets:EncryptionKey"] = "synthetic-application-environment-test-key",
                     ["Providers:AllowLegacyConfiguration"] = "true",
                     ["ManagedDomains:Suffix"] = "app.muni.dev",
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
-                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:"
+                    ["ConnectionStrings:Selfrun"] = PostgresConnectionString ?? "Data Source=:memory:"
                 });
             });
 
             builder.ConfigureTestServices(services =>
             {
-                services.UseSharedSqliteConnection(connection);
+                if (connection is not null)
+                    services.UseSharedSqliteConnection(connection);
+                else
+                    services.RemoveSelfrunHostedServices();
+                if (SleepOperationProbe is not null)
+                    services.ConfigureDbContext<SelfrunDbContext>(options => options.AddInterceptors(SleepOperationProbe));
                 services.RemoveAll<ISecretStore>();
                 services.AddSingleton<ISecretStore, FixtureSecretStore>();
             });
