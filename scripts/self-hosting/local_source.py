@@ -367,8 +367,8 @@ def refresh_partial(installer, manifest, expected_previous, shared):
 
 
 def _local_host(shared, *, simulator_ipv4=None):
-    # No install option exposes this policy until simulator provenance, source,
-    # approval and resume identity can be bound by the simulator-only CLI.
+    # Only `install --vps-simulator-ipv4` reaches this policy; the simulator-only CLI binds
+    # the provider-reported address, source, approval and resume identity before passing it.
     pinned = None
     if simulator_ipv4 is not None:
         try:
@@ -453,7 +453,7 @@ def install(args):
     args.assets_dir = local_assets
     args.command, args.defer_dns = "install", True
     args.token_output_name = None
-    host = _local_host(shared)
+    host = _local_host(shared, simulator_ipv4=args.vps_simulator_ipv4)
     with shared.installation_lock(args.root):
         info = host.tools()
         host.resources(args.root, info["DockerRootDir"], {"bundleBytes": args.archive.stat().st_size})
@@ -647,6 +647,8 @@ def main():
     deploy.add_argument("--test-acme-directory-ca-sha256")
     # Test-only: route the API and worker to a disposable simulator's plain-HTTP Hetzner emulator.
     deploy.add_argument("--test-hetzner-api")
+    # Test-only: a disposable simulator target's exact private IPv4, also required as its --public-address.
+    deploy.add_argument("--vps-simulator-ipv4")
     maintenance = commands.add_parser("maintenance", description="Coordinated maintenance of a local-source installation.")
     maintenance.add_argument("maintenance_operation", choices=LOCAL_MAINTENANCE)
     maintenance.add_argument("--source-archive", type=Path, required=True)

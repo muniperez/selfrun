@@ -241,12 +241,19 @@ class LocalSourceTests(unittest.TestCase):
             tools.assert_not_called()
         self.assertEqual(original, state_path.read_bytes())
 
-    def test_simulator_flags_are_not_accepted_by_the_local_source_entrypoint(self):
-        arguments = ["local_source.py", "install", "--archive", "/unused/source.tar.gz",
-                     "--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
-                     "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
-                     "--public-address", "192.168.64.10", "--vps-simulator-ipv4", "192.168.64.10"]
-        with mock.patch.object(sys, "argv", arguments), contextlib.redirect_stderr(io.StringIO()):
+    def test_simulator_ipv4_is_an_explicit_install_option_only(self):
+        common = ["--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
+                  "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
+                  "--public-address", "192.168.64.10"]
+        install = ["local_source.py", "install", "--archive", "/unused/source.tar.gz", *common]
+        for extra, expected in (([], None), (["--vps-simulator-ipv4", "192.168.64.10"], "192.168.64.10")):
+            with self.subTest(extra=extra), mock.patch.object(sys, "argv", install + extra), \
+                    mock.patch.object(local, "install", return_value=0) as run, mock.patch.object(local.os, "umask"):
+                self.assertEqual(0, local.main())
+                self.assertEqual(expected, run.call_args.args[0].vps_simulator_ipv4)
+        maintenance = ["local_source.py", "maintenance", "status", "--source-archive", "/unused/source.tar.gz",
+                       *common, "--vps-simulator-ipv4", "192.168.64.10"]
+        with mock.patch.object(sys, "argv", maintenance), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as error:
                 local.main()
         self.assertEqual(2, error.exception.code)

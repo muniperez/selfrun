@@ -249,7 +249,8 @@ in the manifest and installation state. Caddy then has exactly that one issuer
 and never falls back to a public CA. Resume or refresh with different or absent
 options fails. Signed releases refuse the file, the manifest field and the
 flags, and signed maintenance upgrades refuse a `testAcme` installation.
-`selfrun seed` does not pass these options. Application proxies on
+A simulator-enabled CLI can pass these options during seeding. See
+[Simulator-only seed options](#simulator-only-seed-options). Application proxies on
 worker-provisioned servers have no equivalent option yet. Use
 [`tools/vps-sim/dns-acme`](../tools/vps-sim/dns-acme/README.md) for the test DNS
 and Pebble fixture.
@@ -276,8 +277,33 @@ The emulator is plain HTTP. This trust boundary covers only the synthetic
 `SimulatorOnly`, the Hetzner client refuses any other credential before
 sending a request. It does not relax TLS verification for other endpoints.
 Without this option, ambient `Hetzner__*` variables do not reach the services
-because the installer filters the Compose environment. `selfrun seed` does not
-pass this option.
+because the installer filters the Compose environment.
+
+### Simulator-only seed options
+
+Only a CLI built with `-p:EnableVpsSimulator=true` accepts these
+`selfrun seed plan|apply` options, and only with `--local-source`. The plan must
+also use the simulator Hetzner endpoint and the synthetic credential:
+
+- `--vps-simulator-ipv4 ADDRESS` must exactly equal the canonical RFC 1918
+  address that the simulator provider reports for the existing provider-created
+  target. It is passed on to `local_source.py install --vps-simulator-ipv4`, so
+  the private-address DNS policy applies only to that pinned target.
+- `--test-acme-directory URL` and `--test-acme-directory-ca FILE` must be
+  supplied together. The CLI accepts the CA file only if it is protected and
+  contains exactly one PEM CA certificate. It hashes and copies the file into
+  the reviewed release. During installation, it uploads the copy over the pinned
+  SSH session, verifies its SHA256 on the host and passes all three
+  `--test-acme-*` options.
+- `--test-hetzner-api URL` follows the endpoint rules above and is passed on
+  unchanged.
+
+The plan records these values with the simulator authority, so they are part of
+the approval. If any value, the emulator endpoint or the credential changes, a
+re-run plan needs a new approval. Resume refuses an installation whose recorded
+`testAcme` or `testHetzner` differs from the approved values. Default CLI builds
+reject all four options before reading inputs. Guided seed does not accept
+them.
 
 ## Protected configuration and user-owned key
 
