@@ -359,7 +359,7 @@ class ScratchMountTests(unittest.TestCase):
         self.assertEqual([], self.sys.umounts)
         interrupted = self.make_helper(stop=lambda: bool(self.sys.umounts))
         result = interrupted.prepare_delete(request)
-        self.assertEqual(("cancelled", 0, 1, True),
+        self.assertEqual(("partially_deleted", 0, 1, True),
                          (result["outcome"], result["removedEntries"], result["unmountedMounts"],
                           result["remountSuppressed"]))
         count = len(self.sys.binds)
@@ -392,7 +392,7 @@ class ScratchMountTests(unittest.TestCase):
 
         with patch.object(self.sys, "umount", side_effect=move_after_unmount):
             result = self.helper.prepare_delete(request)
-        self.assertEqual("failed", result["outcome"])
+        self.assertEqual("partially_deleted", result["outcome"])
         self.assertEqual({"target_changed": 1}, result["errors"])
         self.assertEqual(1, result["unmountedMounts"])
         self.assertFalse(self.helper.finish_delete(request)["released"])
@@ -409,6 +409,171 @@ class ScratchMountTests(unittest.TestCase):
         for stale in (dict(request, generation=4), dict(request, vmId="other-vm")):
             self.assertEqual("target_changed", self.helper.prepare_delete(stale)["refused"])
         self.assertTrue((app / "package.json").exists())
+
+    def test_interrupted_existing_marker_replace_preserves_other_repo_reconciliation(self):
+        app = self.repo("app", ["node_modules/"], files=["package.json", "node_modules/cache"])
+        other = self.repo("other", ["node_modules/"], files=["package.json"], tracked=["keep.txt"])
+        self.apply()
+        request = self.deletion_request(app)
+        self.assertTrue(self.helper.prepare_delete(request)["ready"])
+        marker = Path(self.helper.delete_marker(request))
+        original_bytes = marker.read_bytes()
+        original_dump = sm.json.dump
+
+        def interrupt(value, stream, **kwargs):
+            if value.get("target") == str(app):
+                stream.write('{"target":')
+                stream.flush()
+                raise SystemExit("Synthetic process death during marker write")
+            return original_dump(value, stream, **kwargs)
+
+        with patch.object(sm.json, "dump", side_effect=interrupt):
+            with self.assertRaises(SystemExit):
+                self.helper.prepare_delete(dict(request, jobId="new-confirmed-job"))
+        self.assertEqual(original_bytes, marker.read_bytes())
+        self.assertEqual(request["jobId"], json.loads(marker.read_text())["jobId"])
+        # A later unrelated checkout must still receive its normal mounts.
+        fresh = self.repo("fresh", ["node_modules/"], files=["package.json"])
+        self.apply(self.make_helper())
+        self.assertIn(str(fresh / "node_modules"), self.mounted())
+        self.assertIn(str(other / "node_modules"), self.mounted())
+        self.assertNotIn(str(app / "node_modules"), self.mounted())
+        self.assertEqual("x", (other / "keep.txt").read_text())
+
+    def test_normal_linux_job_path_recovers_interrupted_preparation_without_relaunch(self):
+        for boundary in ("locked", "before_marker", "after_marker", "before_unmount",
+                         "after_unmount", "after_prepared", "before_launch", "after_launch"):
+            with self.subTest(boundary=boundary):
+                app = self.repo("app-" + boundary, ["node_modules/", "dist/"],
+                                files=["package.json", "node_modules/cache", "dist/cache"])
+                other = self.repo("other-" + boundary, ["node_modules/"],
+                                  files=["package.json"], tracked=["keep.txt"])
+                self.apply()
+                request = self.deletion_request(app)
+                request["jobId"] += "-" + boundary
+                config = dict(vmId=request["vmId"], generation=request["generation"], kind="ephemeral",
+                              uid=2000, gid=2000, workspace=str(self.ws),
+                              ignoredDataAcknowledged=True, repositories=[])
+                linux = rt.Linux(config)
+                root = self.root / ("state-" + boundary)
+                runtime = rt.Runtime(config, root, adapter=linux,
+                                     git=rt.Git(allow_local=True, verification_dir=self.root / "verify"),
+                                     resources=SimpleNamespace(invalidate=lambda: None))
+                runtime.s["phase"] = "Ready"
+                original_progress = self.helper.delete_progress
+                original_write = self.helper.write_delete_json
+                original_umount = self.sys.umount
+                launches = []
+                before = len(self.sys.umounts)
+
+                def progress(payload, phase, **fields):
+                    original_progress(payload, phase, **fields)
+                    if (boundary, phase) in (("before_marker", "inhibiting"),
+                                             ("before_unmount", "unmounting"),
+                                             ("after_prepared", "prepared")):
+                        raise SystemExit("Synthetic interrupted helper")
+
+                def publish(path, value):
+                    original_write(path, value)
+                    if boundary == "after_marker" and value.get("target") == str(app):
+                        raise SystemExit("Synthetic interrupted helper")
+
+                def unmount(*args, **kwargs):
+                    original_umount(*args, **kwargs)
+                    if boundary == "after_unmount":
+                        raise SystemExit("Synthetic death before progress acknowledgement")
+
+                def subprocess_run(argv, **kwargs):
+                    self.assertIn(rt.SCRATCH_HELPER, argv)
+                    payload = json.loads(argv[-1])
+                    try:
+                        self.assertEqual((2000, 2000), (payload["uid"], payload["gid"]))
+                        value = self.helper.prepare_delete(payload) if argv[4] == "prepare-delete" else \
+                            self.helper.finish_delete(payload)
+                    except SystemExit as error:
+                        raise subprocess.TimeoutExpired(argv, kwargs["timeout"]) from error
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(value))
+
+                def launch(argv):
+                    if boundary == "before_launch":
+                        raise rt.Blocked("Synthetic lost systemd acknowledgement")
+                    launches.append(argv)
+                    payload = json.loads(argv[-1])
+                    self.assertIn("--uid=2000", argv)
+                    with patch.object(du, "CODING_UID", os.getuid()):
+                        deleted = du.run(payload)
+                    output = next(arg.split("truncate:", 1)[1] for arg in argv
+                                  if arg.startswith("--property=StandardOutput=truncate:"))
+                    rt.atomic_json(output, deleted)
+                    raise rt.Blocked("Synthetic lost successful launch acknowledgement")
+
+                start = dict(request, action="fs-job-start", mode="delete", operationId="fixture-delete")
+                held = self.helper.lock() if boundary == "locked" else None
+                try:
+                    with patch.object(linux, "filesystem_jobs_supported", return_value=True), \
+                            patch.object(linux, "filesystem_running", return_value=False), \
+                            patch.object(rt.subprocess, "run", side_effect=subprocess_run), \
+                            patch.object(rt, "run", side_effect=launch), \
+                            patch.object(self.helper, "delete_progress", side_effect=progress), \
+                            patch.object(self.helper, "write_delete_json", side_effect=publish), \
+                            patch.object(self.sys, "umount", side_effect=unmount), \
+                            patch.object(sm, "DELETE_LOCK_SECONDS", 0):
+                        result = runtime.handle(start)
+                        runtime = rt.Runtime(config, root, adapter=linux,
+                                             git=rt.Git(allow_local=True, verification_dir=self.root / "verify"),
+                                             resources=SimpleNamespace(invalidate=lambda: None))
+                        for action in ("fs-job-status", "fs-job-start"):
+                            replay = runtime.handle(dict(start, action=action))
+                            self.assertEqual(result, replay)
+                        if boundary == "after_unmount":
+                            progress_path = root / "fsjobs" / (request["jobId"] + ".prepare")
+                            saved = json.loads(progress_path.read_text())
+                            for name, replacement in (("vmId", "wrong-vm"), ("generation", 99),
+                                                      ("jobId", "wrong-job"), ("path", ["repos", "other"]),
+                                                      ("expect", dict(dev=0, ino=0)),
+                                                      ("workspace", "/wrong-workspace")):
+                                rt.atomic_json(progress_path, dict(saved, **{name: replacement}))
+                                denied = runtime.handle(dict(start, action="fs-job-status"))
+                                self.assertEqual("preparation_identity_unavailable", denied["result"]["refused"])
+                                self.assertTrue(Path(self.helper.delete_marker(request)).exists())
+                            rt.atomic_json(progress_path, saved)
+                finally:
+                    if held is not None:
+                        os.close(held)
+                value = result["result"]
+                partial = boundary in ("before_marker", "after_marker", "before_unmount",
+                                       "after_unmount", "after_prepared", "before_launch")
+                if partial:
+                    self.assertEqual("partially_deleted", value["outcome"])
+                    self.assertTrue(value["recoveryRequired"])
+                    self.assertTrue(value["remountSuppressed"])
+                    self.assertTrue((app / "package.json").exists())
+                elif boundary == "after_launch":
+                    self.assertEqual("succeeded", value["outcome"])
+                    self.assertFalse(app.exists())
+                else:
+                    self.assertIn("refused", value)
+                    self.assertTrue((app / "package.json").exists())
+                self.assertEqual(1 if boundary == "after_launch" else 0, len(launches))
+                self.assertEqual("x", (other / "keep.txt").read_text())
+                self.assertIn(str(other / "node_modules"), self.mounted())
+                if boundary == "after_unmount":
+                    self.assertTrue(value["unmountUnknown"])
+                    self.assertEqual(0, value["unmountedMounts"])
+                    self.assertEqual(before + 1, len(self.sys.umounts))
+                if boundary != "after_launch":
+                    runtime.s["phase"] = "Ready"
+                    fresh_start = dict(start, jobId=request["jobId"] + "-confirmed")
+                    with patch.object(linux, "filesystem_jobs_supported", return_value=True), \
+                            patch.object(linux, "filesystem_running", return_value=False), \
+                            patch.object(rt.subprocess, "run", side_effect=subprocess_run), \
+                            patch.object(rt, "run", side_effect=launch):
+                        # This new issuance is not an implicit retry of the interrupted job.
+                        boundary = "after_launch"
+                        deleted = runtime.handle(fresh_start)
+                        self.assertEqual("succeeded", deleted["result"]["outcome"])
+                        self.assertEqual(deleted, runtime.handle(fresh_start))
+                    self.assertFalse(app.exists())
 
     def test_ignored_outputs_mount_from_scratch_and_other_dirs_stay_untouched(self):
         app = self.repo("my app", ["node_modules/", "bin/", "obj/", "dist", "build/", "logs/"],

@@ -1447,6 +1447,9 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     [InlineData("mount_busy", "A checkout mount is busy. Finish work and fetch folder sizes again before retrying.", false)]
     [InlineData("mount_busy", "A checkout mount is busy. Finish work and fetch folder sizes again before retrying.", true)]
     [InlineData("cancelled", "Cancelled.", false)]
+    [InlineData("locked", "Checkout preparation is busy. No checkout files were deleted by this job.", false)]
+    [InlineData("preparation_interrupted", "Checkout preparation was interrupted before deletion started. Fetch folder sizes again before retrying.", false)]
+    [InlineData("preparation_identity_unavailable", "Checkout preparation identity could not be verified. Inspect the folder before a newly confirmed retry.", false)]
     public async Task CheckoutPreparationRefusalsRemainActionableAndNeverReportDeletionSuccess(string code, string message, bool detailed)
     {
         var (workspace, vm) = await SeedFilesystemReady();
@@ -1474,6 +1477,65 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Equal(message, result.ErrorMessage);
         if (detailed) Assert.Equal(1, result.Deletion!.Errors[code]);
         else Assert.Null(result.Deletion);
+    }
+
+    [Fact]
+    public async Task InterruptedCheckoutDeletionPreservesUnknownProgressAndRequiresNewConfirmation()
+    {
+        var (workspace, vm) = await SeedFilesystemReady();
+        var root = await lifecycle.StartDiskUsageScanAsync(workspace.Id, "org", vm.Id, new(1, "scan-root-0001"), "actor", default);
+        runtime.FilesystemResult = ScanResult([], 11, 22, ("repos", 900L, true, false));
+        await Processor().FilesystemNextAsync(default);
+        var repos = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, root.Id, default))
+            .DiskUsage!.Entries.Single();
+        var nested = await lifecycle.StartDiskUsageScanAsync(workspace.Id, "org", vm.Id,
+            new(1, "scan-repos-0001", repos.TargetToken), "actor", default);
+        runtime.FilesystemResult = ScanResult(["repos"], 11, 33, ("project", 700L, true, true));
+        await Processor().FilesystemNextAsync(default);
+        var project = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, nested.Id, default))
+            .DiskUsage!.Entries.Single();
+        var confirmed = new DevelopmentWorkspaceDirectoryDeletionRequest(
+            1, project.TargetToken!, project.Path, true, "delete-interrupted-01");
+        var deletion = await lifecycle.StartDirectoryDeletionAsync(workspace.Id, "org", vm.Id, confirmed, "actor", default);
+        runtime.FilesystemResult = new
+        {
+            schemaVersion = 1, mode = "delete", path = new[] { "repos", "project" }, outcome = "partially_deleted",
+            removedEntries = 0, removedBytes = 0,
+            errors = new Dictionary<string, int> { ["operation_interrupted"] = 1, ["removal_unknown"] = 1 }
+        };
+        await Processor().FilesystemNextAsync(default);
+        var result = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, deletion.Id, default));
+        Assert.Equal("partially_deleted", result.State);
+        Assert.Equal("operation_interrupted", result.ErrorCode);
+        Assert.Equal(1, result.Deletion!.Errors["removal_unknown"]);
+        Assert.Equal(deletion.Id, (await lifecycle.StartDirectoryDeletionAsync(workspace.Id, "org", vm.Id, confirmed, "actor", default)).Id);
+        Assert.Equal(1, runtime.FilesystemRequests.Count(x => x.GetProperty("jobId").GetString() == deletion.Id));
+        var stale = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => lifecycle.StartDirectoryDeletionAsync(
+            workspace.Id, "org", vm.Id, confirmed with { IdempotencyKey = "delete-stale-01" }, "actor", default));
+        Assert.Equal("workspace_folder_selection_expired", stale.Code);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        root = await lifecycle.StartDiskUsageScanAsync(workspace.Id, "org", vm.Id, new(1, "scan-root-0002"), "actor", default);
+        runtime.FilesystemResult = ScanResult([], 11, 22, ("repos", 900L, true, false));
+        await Processor().FilesystemNextAsync(default);
+        repos = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, root.Id, default))
+            .DiskUsage!.Entries.Single();
+        nested = await lifecycle.StartDiskUsageScanAsync(workspace.Id, "org", vm.Id,
+            new(1, "scan-repos-0002", repos.TargetToken), "actor", default);
+        runtime.FilesystemResult = ScanResult(["repos"], 11, 33, ("project", 700L, true, true));
+        await Processor().FilesystemNextAsync(default);
+        project = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, nested.Id, default))
+            .DiskUsage!.Entries.Single();
+        var unconfirmed = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => lifecycle.StartDirectoryDeletionAsync(
+            workspace.Id, "org", vm.Id, confirmed with
+            {
+                TargetToken = project.TargetToken!, IdempotencyKey = "delete-new-01", AcknowledgePermanentLoss = false
+            }, "actor", default));
+        Assert.Equal("workspace_deletion_not_acknowledged", unconfirmed.Code);
+        var audit = await db.AuditEvents.AsNoTracking().SingleAsync(x => x.Action == "development_workspace.folder_deletion_completed");
+        Assert.Equal(JsonValueKind.Null, JsonDocument.Parse(audit.Details).RootElement.GetProperty("removedBytes").ValueKind);
+        var retry = await lifecycle.StartDirectoryDeletionAsync(workspace.Id, "org", vm.Id,
+            confirmed with { TargetToken = project.TargetToken!, IdempotencyKey = "delete-confirmed-02" }, "actor", default);
+        Assert.NotEqual(deletion.Id, retry.Id);
     }
 
     [Fact]

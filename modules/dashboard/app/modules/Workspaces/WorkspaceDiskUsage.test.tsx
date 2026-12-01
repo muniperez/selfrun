@@ -167,6 +167,27 @@ it("shows a checkout deletion refusal without claiming success", async () => {
   expect(getFilesystemJob).not.toHaveBeenCalled();
 });
 
+it("reports interrupted deletion without claiming that unknown removal counts are zero", async () => {
+  vi.mocked(startDirectoryDeletion).mockResolvedValue(scanJob(project.path, [], {
+    id: "delete-interrupted", kind: "directory_deletion", state: "partially_deleted", diskUsage: null,
+    errorCode: "operation_interrupted",
+    errorMessage: "The checkout operation was interrupted. Fetch folder sizes and inspect what remains before a newly confirmed retry.",
+    deletion: { outcome: "partially_deleted", removedEntries: 0, removedBytes: 0,
+      errors: { operation_interrupted: 1, removal_unknown: 1 } },
+  }));
+  render(panel());
+  await openRepos();
+  fireEvent.click(screen.getByRole("button", { name: "Delete /workspace/repos/project…" }));
+  const dialog = screen.getByRole("dialog", { name: "Delete folder" });
+  fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: project.path } });
+  fireEvent.click(within(dialog).getByRole("checkbox"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete folder permanently" }));
+  expect(await screen.findByText(/Removed files and bytes could not be confirmed/)).toBeTruthy();
+  expect(screen.queryByText(/Removed 0 B in 0 items/)).toBeNull();
+  expect(screen.queryByText("Folder deleted.")).toBeNull();
+  expect(getFilesystemJob).not.toHaveBeenCalled();
+});
+
 it("cancelling the dialog sends nothing", async () => {
   render(panel());
   await openRepos();

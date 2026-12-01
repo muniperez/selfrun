@@ -176,7 +176,9 @@ function DiskUsagePanel({ workspaceId, workspaceName, organizationId, vm, ready,
     {deletion && <div role="status" className="space-y-1">
       {active(deletion) ? <p>Deleting {deletion.path}…</p>
         : <p>{outcomes[deletion.deletion?.outcome ?? deletion.state] ?? "Folder deletion finished."}
-          {deletion.deletion && ` Removed ${formatBytes(deletion.deletion.removedBytes)} in ${deletion.deletion.removedEntries.toLocaleString()} items.`}</p>}
+          {deletion.deletion && (deletion.deletion.errors.removal_unknown
+            ? " Removed files and bytes could not be confirmed."
+            : ` Removed ${formatBytes(deletion.deletion.removedBytes)} in ${deletion.deletion.removedEntries.toLocaleString()} items.`)}</p>}
       {!active(deletion) && deletion.errorMessage && <p>{deletion.errorMessage}</p>}
       {active(deletion) && <Button variant="outline" disabled={deletion.cancelRequested} onClick={() => void cancel(deletion)}>
         {deletion.cancelRequested ? "Cancelling…" : "Cancel deletion"}</Button>}

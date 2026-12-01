@@ -978,6 +978,17 @@ Lost or changed identity stays inhibited rather than guessing. The inhibition is
 `/run` and clears on VM reboot, after all old deletion processes have ended. This is not
 an atomic filesystem transaction or an undo mechanism.
 
+Marker replacement is atomic in the same protected directory; an interrupted write never
+truncates an existing inhibition or prevents unrelated checkout reconciliation. Preparation
+waits at most five seconds for the helper lock (within the caller's 30-second timeout).
+Root-only per-job progress in the runtime's `fsjobs` directory survives caller/helper death
+and binds the exact workspace, VM generation, job, path and measured target. Status/replay
+reports a pre-action refusal or recoverable partial result, explicitly identifying unknown
+unmount/removal progress; it never launches the same deletion ID again or releases inhibition
+on an unknown result. Deletion records are retained to prevent reuse after scan retention
+expires. Recovery requires a fresh scan and new explicit permanent-loss confirmation, not
+automatic retry, marker cleanup or another deletion under the old ID.
+
 **Acceptance correction for #228 / #247.** Replace the requirement that ordinary `rm -rf`
 must succeed within one watcher pass with two distinct checks on a disposable checkout:
 record the raw shell's actual exit code and remaining mounts (including `EBUSY`), then

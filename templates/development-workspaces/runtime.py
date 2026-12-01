@@ -1008,16 +1008,26 @@ class Linux:
             require(payload.get("vmId") == self.config["vmId"] and
                     payload.get("generation") == self.config["generation"] and
                     payload["workspace"] == str(self.workspace), "Stale folder job identity")
+            payload = dict(payload, progressFile=str(Path(output).with_suffix(".prepare")))
+            progress = {name: payload[name] for name in
+                        ("workspace", "path", "expect", "jobId", "vmId", "generation")}
+            atomic_json(payload["progressFile"], dict(progress, phase="waiting"))
             preparation = self.filesystem_scratch("prepare-delete", payload)
             if not preparation.get("ready"):
+                atomic_json(payload["progressFile"], dict(
+                    progress, phase="partial" if preparation.get("outcome") else "refused",
+                    result=preparation))
                 atomic_json(output, preparation)
                 return preparation
             payload = dict(payload, chain=preparation["chain"])
+            atomic_json(payload["progressFile"], dict(progress, phase="prepared", **preparation))
         writable = []
         if payload["mode"] == "delete":
             # Only the user data roots become writable; every other path stays read-only.
             writable = ["--property=ReadWritePaths=" + " ".join(
                 "-" + str(self.workspace / name) for name in FS_DELETE_ROOTS)]
+        if payload.get("progressFile"):
+            atomic_json(payload["progressFile"], dict(progress, phase="launching", **preparation))
         run(["systemd-run", "--quiet", "--collect", "--unit=" + unit,
              "--uid=" + str(self.config["uid"]), "--gid=" + str(self.config["gid"]),
              "--slice=minicloudwork.slice", "--working-directory=/",
@@ -1037,9 +1047,12 @@ class Linux:
 
     def filesystem_scratch(self, command, payload):
         request = dict(payload, uid=self.config["uid"], gid=self.config["gid"])
-        result = subprocess.run(["/usr/bin/python3", "-I", "-B", SCRATCH_HELPER, command,
-                                 "--delete-request", json.dumps(request, sort_keys=True)],
-                                capture_output=True, text=True, timeout=30)
+        try:
+            result = subprocess.run(["/usr/bin/python3", "-I", "-B", SCRATCH_HELPER, command,
+                                     "--delete-request", json.dumps(request, sort_keys=True)],
+                                    capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Blocked("Checkout mount preparation interrupted; inspect folder job status") from error
         require(result.returncode == 0, "Checkout mount preparation failed")
         try:
             value = json.loads(result.stdout)
@@ -1450,8 +1463,8 @@ class Runtime:
                 # Idempotent replay: never launch a job ID twice, even after an ambiguous launch.
                 require((record["mode"], record["path"], record.get("expect")) == (mode, path, expect),
                         "Folder job ID was reused with another request")
-                require(record.get("vmId", self.c["vmId"]) == self.c["vmId"] and
-                        record.get("generation", self.c["generation"]) == self.c["generation"],
+                require(record.get("vmId") == self.c["vmId"] and
+                        record.get("generation") == self.c["generation"],
                         "Stale folder job identity")
                 return self.filesystem_state(record, output)
             require(self.s["phase"] == "Ready" and not self.s.get("fenceOperation") and
@@ -1485,8 +1498,35 @@ class Runtime:
 
     def filesystem_state(self, record, output):
         result = dict(type="FilesystemJob", jobId=record["jobId"], mode=record["mode"])
+        require(record.get("vmId") == self.c["vmId"] and
+                record.get("generation") == self.c["generation"],
+                "Stale folder job identity")
         if self.adapter.filesystem_running(record["unit"]):
             return dict(result, state="running")
+        preparation = record.get("preparation") or {}
+        progress = None
+        if record["mode"] == "delete" and record["path"][0] == "repos":
+            progress_path = output.with_suffix(".prepare")
+            try:
+                progress = json.loads(progress_path.read_text())
+                require(isinstance(progress, dict) and all(
+                    progress.get(name) == record.get(name) for name in
+                    ("jobId", "vmId", "generation", "path", "expect")) and
+                    progress.get("workspace") == self.c["workspace"],
+                    "Folder preparation identity mismatch")
+                require(progress.get("phase") in ("waiting", "preparing", "inhibiting", "unmounting",
+                        "inhibited", "prepared", "launching", "partial", "refused") and
+                        type(progress.get("unmountedMounts", 0)) is int and
+                        progress.get("unmountedMounts", 0) >= 0 and
+                        (progress["phase"] not in ("partial", "refused") or
+                         isinstance(progress.get("result"), dict)),
+                        "Folder preparation progress unavailable")
+                preparation = progress
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, Blocked):
+                return dict(result, state="completed",
+                            result=dict(schemaVersion=1, refused="preparation_identity_unavailable"))
         try:
             with output.open("rb") as stream:
                 data = stream.read(FS_OUTPUT_LIMIT + 1)
@@ -1496,31 +1536,59 @@ class Runtime:
             if record["mode"] == "delete":
                 # The next status reports freed space instead of a cached sample.
                 self.resources.invalidate()
-                preparation = record.get("preparation") or {}
                 if preparation.get("inhibited"):
                     value["unmountedMounts"] = preparation.get("unmountedMounts", 0)
                     value["remountSuppressed"] = True
                     if value.get("refused") and value["unmountedMounts"]:
                         code = value.pop("refused")
                         value.update(mode="delete", path=record["path"],
-                                     outcome="cancelled" if code == "cancelled" else "failed",
+                                     outcome="partially_deleted", recoveryRequired=True,
                                      removedEntries=0, removedBytes=0, errors={code: 1})
                 if value.get("outcome") == "succeeded" and record["path"][0] == "repos":
                     # Launch can succeed before its acknowledgement/preparation is persisted.
                     finish = getattr(self.adapter, "filesystem_finish", None)
                     if finish is not None:
-                        value["remountSuppressed"] = not finish(record).get("released", False)
+                        try:
+                            value["remountSuppressed"] = not finish(record).get("released", False)
+                        except (Blocked, OSError):
+                            value["remountSuppressed"] = True
+                            value.setdefault("errors", {})["operation_interrupted"] = 1
                     if value.get("remountSuppressed"):
                         value["outcome"] = "partially_deleted"
-                        value.setdefault("errors", {})["target_changed" if finish is not None
-                                                       else "io_error"] = 1
+                        value["recoveryRequired"] = True
+                        if "operation_interrupted" not in value.setdefault("errors", {}):
+                            value["errors"]["target_changed" if finish is not None else "io_error"] = 1
             return dict(result, state="completed", result=value)
         except (OSError, ValueError, Blocked):
-            return dict(result, state="lost")
+            if record["mode"] != "delete":
+                return dict(result, state="lost")
+            if progress is not None and progress.get("phase") == "refused":
+                return dict(result, state="completed", result=progress["result"])
+            phase = (progress or {}).get("phase")
+            if phase in ("waiting", "preparing"):
+                return dict(result, state="completed", result=dict(
+                    schemaVersion=1, refused="preparation_interrupted"))
+            if phase == "partial":
+                return dict(result, state="completed", result=progress["result"])
+            errors = {"operation_interrupted": 1}
+            if phase == "unmounting":
+                errors["unmount_unknown"] = 1
+            if phase == "launching" or phase is None:
+                errors["removal_unknown"] = 1
+            if phase == "inhibiting":
+                errors["inhibition_unknown"] = 1
+            return dict(result, state="completed", result=dict(
+                schemaVersion=1, mode="delete", path=record["path"], outcome="partially_deleted",
+                removedEntries=0, removedBytes=0, unmountedMounts=preparation.get("unmountedMounts", 0),
+                unmountUnknown=phase == "unmounting", removalUnknown=phase == "launching" or phase is None,
+                inhibitionUnknown=phase == "inhibiting",
+                remountSuppressed=phase == "inhibiting" or preparation.get("inhibited", False),
+                recoveryRequired=True, errors=errors))
 
     def prune_filesystem_jobs(self, directory):
         for record in self.filesystem_records():
-            if self.clock() - record.get("startedAt", 0) > FS_JOB_RETENTION_SECONDS and \
+            if record["mode"] != "delete" and \
+                    self.clock() - record.get("startedAt", 0) > FS_JOB_RETENTION_SECONDS and \
                     not self.adapter.filesystem_running(record["unit"]):
                 (directory / (record["jobId"] + ".out")).unlink(missing_ok=True)
                 (directory / (record["jobId"] + ".json")).unlink(missing_ok=True)

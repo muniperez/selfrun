@@ -53,6 +53,7 @@ PRESSURE_PERCENT = 85
 PRESSURE_HYSTERESIS = 5
 GIT_SECONDS = 60
 LOCK_SECONDS = 60
+DELETE_LOCK_SECONDS = 5
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 PATH_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 MS_NOSUID, MS_NODEV, MS_REMOUNT, MS_BIND = 2, 4, 32, 4096
@@ -407,6 +408,37 @@ class Helper:
             json.dump(status, stream, sort_keys=True)
         os.replace(staging, path)
 
+    def write_delete_json(self, path, value):
+        parent, name = os.path.split(path)
+        directory = os.open(parent, DIRECTORY)
+        staging = "." + name + "." + uuid.uuid4().hex + ".pending"
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise Unsafe("delete_state_directory")
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    json.dump(value, stream, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(staging, name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                try:
+                    os.unlink(staging, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(directory)
+
+    def delete_progress(self, request, phase, **fields):
+        if request.get("progressFile") is not None:
+            value = {name: request[name] for name in
+                     ("workspace", "path", "expect", "jobId", "vmId", "generation")}
+            self.write_delete_json(request["progressFile"], dict(value, phase=phase, **fields))
+
     def load_inhibitions(self):
         self.inhibitions = []
         self.inhibition_aliases = set()
@@ -530,12 +562,14 @@ class Helper:
 
     def prepare_delete(self, request):
         """Root-only preparation; the recursive remover always runs as coding, never root."""
-        lock = self.lock()
+        lock = None
         unmounted = 0
         marker = None
         existing_marker = False
         marker_written = False
         try:
+            lock = self.lock(seconds=DELETE_LOCK_SECONDS)
+            self.delete_progress(request, "preparing", unmountedMounts=0)
             components = request["path"]
             if not isinstance(components, list) or len(components) < 2 or components[0] != "repos" or \
                     not all(valid_component(name) for name in components):
@@ -590,10 +624,8 @@ class Helper:
             existing_marker = os.path.lexists(marker)
             value = dict(target=target, repoId=identifier, chain=chain, jobId=request["jobId"],
                          vmId=request["vmId"], generation=request["generation"])
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
-                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            with os.fdopen(fd, "w") as stream:
-                json.dump(value, stream)
+            self.delete_progress(request, "inhibiting", unmountedMounts=0)
+            self.write_delete_json(marker, value)
             marker_written = True
             for row in sorted(nested, key=lambda item: -item["mountPoint"].count("/")):
                 if self.stop():
@@ -615,8 +647,12 @@ class Helper:
                     self.processes = None
                     if self.in_use(target):
                         raise Unsafe("checkout_in_use")
+                self.delete_progress(request, "unmounting", unmountedMounts=unmounted,
+                                     inhibited=True, chain=chain)
                 self.unmount_entry(current, lazy_ok=False, verify=verify)
                 unmounted += 1
+                self.delete_progress(request, "inhibited", unmountedMounts=unmounted,
+                                     inhibited=True, chain=chain)
             if self.stop():
                 raise Deferred("cancelled")
             if self.delete_chain(components) != chain:
@@ -627,7 +663,9 @@ class Helper:
             self.mount_view()
             if any(under(entry["mountPoint"], target) for entry in self.entries):
                 raise Unsafe("separate_mount")
-            return dict(ready=True, chain=chain, inhibited=True, unmountedMounts=unmounted)
+            result = dict(ready=True, chain=chain, inhibited=True, unmountedMounts=unmounted)
+            self.delete_progress(request, "prepared", **result)
+            return result
         except (Unsafe, Deferred, OSError) as error:
             code = getattr(error, "code", None) or getattr(error, "reason", None) or "io_error"
             code = "mount_busy" if code == "busy" else code
@@ -636,17 +674,25 @@ class Helper:
             if marker_written and not unmounted and not existing_marker:
                 os.unlink(marker)
             if unmounted:
-                return dict(schemaVersion=1, mode="delete", path=request["path"],
-                            outcome="cancelled" if code == "cancelled" else "failed",
-                            removedEntries=0, removedBytes=0, unmountedMounts=unmounted,
-                            errors={code: 1}, remountSuppressed=True)
-            return dict(schemaVersion=1, refused=code)
+                result = dict(schemaVersion=1, mode="delete", path=request["path"],
+                              outcome="partially_deleted", recoveryRequired=True,
+                              removedEntries=0, removedBytes=0, unmountedMounts=unmounted,
+                              errors={code: 1}, remountSuppressed=True)
+                self.delete_progress(request, "partial", result=result,
+                                     unmountedMounts=unmounted, inhibited=True)
+                return result
+            result = dict(schemaVersion=1, refused=code)
+            if existing_marker and marker_written:
+                result["remountSuppressed"] = True
+            self.delete_progress(request, "refused", result=result)
+            return result
         finally:
-            os.close(lock)
+            if lock is not None:
+                os.close(lock)
 
     def finish_delete(self, request):
         """Only successful, stopped jobs with the original parent path may release inhibition."""
-        lock = self.lock()
+        lock = self.lock(seconds=DELETE_LOCK_SECONDS)
         try:
             marker = self.delete_marker(request)
             try:

@@ -502,6 +502,14 @@ class RuntimeFilesystemJobTests(unittest.TestCase):
         self.assertEqual([True], invalidations)
         self.assertFalse((self.workspace / "repos/project").exists())
         self.assertEqual("not_found", self.request("fs-job-status", jobId="job-unknown-1")["state"])
+        write(self.workspace / "repos/project/new.bin", 10)
+        self.runtime.clock = lambda: 1000 + rt.FS_JOB_RETENTION_SECONDS + 1
+        self.runtime.prune_filesystem_jobs(self.runtime.filesystem_dir())
+        self.assertEqual(deleted, self.request("fs-job-start", jobId="job-delete-1", mode="delete",
+                                             path=["repos", "project"],
+                                             expect=dict(dev=row["dev"], ino=row["ino"])))
+        self.assertTrue((self.workspace / "repos/project/new.bin").exists())
+        self.assertEqual(2, len(self.adapter.launches))
 
     def test_one_job_at_a_time_cancel_and_freeze_stops_running_jobs(self):
         self.adapter.hold = True
@@ -569,7 +577,9 @@ class RuntimeFilesystemJobTests(unittest.TestCase):
         job = "job-delete-cancel"
         self.request("fs-job-start", jobId=job, mode="delete", path=["repos", "project"],
                      expect=identity(self.workspace / "repos/project"))
-        self.assertEqual("lost", self.request("fs-job-cancel", jobId=job)["state"])
+        interrupted = self.request("fs-job-cancel", jobId=job)
+        self.assertEqual("partially_deleted", interrupted["result"]["outcome"])
+        self.assertTrue(interrupted["result"]["recoveryRequired"])
         output = self.root / "state/fsjobs" / (job + ".out")
         output.write_text(json.dumps(dict(mode="delete", outcome="partially_deleted",
                                          removedEntries=1, errors={"permission_denied": 1})))
@@ -578,10 +588,22 @@ class RuntimeFilesystemJobTests(unittest.TestCase):
         self.assertEqual(1, result["unmountedMounts"])
         output.write_text(json.dumps(dict(schemaVersion=1, refused="target_changed")))
         result = self.request("fs-job-status", jobId=job)["result"]
-        self.assertEqual(("failed", 0, {"target_changed": 1}),
+        self.assertEqual(("partially_deleted", 0, {"target_changed": 1}),
                          (result["outcome"], result["removedEntries"], result["errors"]))
         self.assertNotIn("refused", result)
         self.assertTrue(result["remountSuppressed"])
+        output.write_text(json.dumps(dict(schemaVersion=1, mode="delete", path=["repos", "project"],
+                                         outcome="succeeded", removedEntries=12, removedBytes=700, errors={})))
+
+        def interrupted_finish(record):
+            raise rt.Blocked("Synthetic interrupted marker reconciliation")
+
+        self.adapter.filesystem_finish = interrupted_finish
+        result = self.request("fs-job-status", jobId=job)["result"]
+        self.assertEqual(("partially_deleted", 12, 700),
+                         (result["outcome"], result["removedEntries"], result["removedBytes"]))
+        self.assertEqual({"operation_interrupted": 1}, result["errors"])
+        self.assertTrue(result["recoveryRequired"])
 
 
 if __name__ == "__main__":

@@ -21,12 +21,13 @@ public sealed partial class DevelopmentWorkspaceService
     private static readonly string[] DeletableRoots = ["repos", "home", "artifacts"];
     private static readonly string[] ErrorCategories = ["permission_denied", "vanished", "separate_mount", "io_error",
         "limit_reached", "name_not_supported", "changed_during_scan", "target_changed",
-        "checkout_in_use", "scratch_delete_unsupported", "mount_busy"];
+        "checkout_in_use", "scratch_delete_unsupported", "mount_busy", "operation_interrupted",
+        "unmount_unknown", "removal_unknown", "inhibition_unknown"];
     private static readonly string[] RefusalCodes = ["invalid_path", "protected_path", "target_identity_required",
         "symbolic_link", "not_a_directory", "not_found", "permission_denied", "separate_mount", "target_changed",
         "not_owned_by_coding_user", "invalid_workspace", "unknown_mode", "refuse_root", "invalid_request",
         "vanished", "io_error", "changed_during_scan", "checkout_in_use", "scratch_delete_unsupported", "mount_busy",
-        "cancelled"];
+        "cancelled", "locked", "preparation_interrupted", "preparation_identity_unavailable"];
     private static readonly string[] UnavailableReasons = ["unreadable", "warming_up", "counters_reset",
         "no_elapsed_time", "probe_pending", "probe_timeout", "sampling_failed", "separate_device"];
     // Storage tiers (#202): which roles share a filesystem; the scratch tier holds caches and build outputs.
@@ -406,7 +407,7 @@ public sealed partial class DevelopmentWorkspaceService
             var failure = outcome == "failed"
                 ? errors.Keys.FirstOrDefault(x => x is "target_changed" or "checkout_in_use" or "scratch_delete_unsupported" or "mount_busy")
                     ?? "deletion_failed"
-                : null;
+                : errors.ContainsKey("operation_interrupted") ? "operation_interrupted" : null;
             FinishJob(job, outcome, JsonSerializer.Serialize(stored, StoredJson), failure);
         }
         catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or FormatException
@@ -427,7 +428,11 @@ public sealed partial class DevelopmentWorkspaceService
     {
         long? removed = null;
         if (job.ResultJson is not null)
-            removed = JsonSerializer.Deserialize<StoredDeletion>(job.ResultJson, StoredJson)?.RemovedBytes;
+        {
+            var deletion = JsonSerializer.Deserialize<StoredDeletion>(job.ResultJson, StoredJson);
+            if (deletion is not null && !deletion.Errors.ContainsKey("removal_unknown"))
+                removed = deletion.RemovedBytes;
+        }
         db.AuditEvents.Add(new AuditEvent
         {
             Id = ids.NewId("audit"), OrganizationId = job.OrganizationId, Actor = job.ActorId, CreatedAt = Now,
@@ -545,6 +550,10 @@ public sealed partial class DevelopmentWorkspaceService
         "checkout_in_use" => "Close processes using this checkout before deleting it.",
         "scratch_delete_unsupported" => "This image cannot safely prepare this checkout for deletion. No checkout files were deleted.",
         "mount_busy" => "A checkout mount is busy. Finish work and fetch folder sizes again before retrying.",
+        "locked" => "Checkout preparation is busy. No checkout files were deleted by this job.",
+        "preparation_interrupted" => "Checkout preparation was interrupted before deletion started. Fetch folder sizes again before retrying.",
+        "preparation_identity_unavailable" => "Checkout preparation identity could not be verified. Inspect the folder before a newly confirmed retry.",
+        "operation_interrupted" => "The checkout operation was interrupted. Fetch folder sizes and inspect what remains before a newly confirmed retry.",
         "protected_path" => "This folder is protected and cannot be deleted.",
         "not_owned_by_coding_user" => "This folder is not owned by the dev environment user, so it was not deleted.",
         "symbolic_link" or "separate_mount" => "Links and separately mounted folders are never opened or deleted.",
