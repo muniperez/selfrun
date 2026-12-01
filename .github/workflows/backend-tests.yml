@@ -5,12 +5,80 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runtime_apt_diagnostic:
+        description: Run only the disposable API runtime-base APT diagnostic (not backend validation)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  runtime-apt-diagnostic:
+    if: github.event_name == 'workflow_dispatch' && inputs.runtime_apt_diagnostic
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Compare original and HTTPS runtime-base APT sources with verification enabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'Runner image: %s %s\n' "$ImageOS" "$ImageVersion"
+          cat /etc/os-release
+          uname -m
+          docker version
+          docker pull mcr.microsoft.com/dotnet/aspnet:10.0
+          docker image inspect mcr.microsoft.com/dotnet/aspnet:10.0 \
+            --format 'ID={{.Id}} Digests={{json .RepoDigests}} OS={{.Os}} Architecture={{.Architecture}}'
+          image_id="$(docker image inspect mcr.microsoft.com/dotnet/aspnet:10.0 --format '{{.Id}}')"
+          status=0
+          for sources in original https; do
+            echo "=== Runtime APT sources: $sources ==="
+            if docker run --rm --entrypoint sh "$image_id" -c '
+              set -ex
+              id
+              test "$(id -u)" -eq 0
+              cat /etc/os-release
+              uname -m
+              for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+                [ -f "$source" ] || continue
+                if [ "$1" = https ]; then
+                  sed -i \
+                    -e "s|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g" \
+                    -e "s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g" \
+                    "$source"
+                fi
+                cat "$source"
+              done
+              apt_diagnostic() {
+                apt-get \
+                  -o Acquire::http::Timeout=10 \
+                  -o Acquire::https::Timeout=10 \
+                  -o Acquire::Retries=0 \
+                  -o APT::Update::Error-Mode=any \
+                  -o Acquire::AllowInsecureRepositories=false \
+                  -o Acquire::AllowDowngradeToInsecureRepositories=false \
+                  -o APT::Get::AllowUnauthenticated=false \
+                  -o Acquire::https::Verify-Peer=true \
+                  -o Acquire::https::Verify-Host=true \
+                  -o Debug::Acquire::gpgv=true "$@"
+              }
+              apt_diagnostic update \
+                && apt_diagnostic install -y --no-install-recommends libgssapi-krb5-2 curl \
+                && rm -rf /var/lib/apt/lists/*
+            ' selfrun-apt-diagnostic "$sources"; then
+              result=0
+            else
+              result=$?
+              status="$result"
+            fi
+            echo "Runtime APT sources $sources exit: $result"
+          done
+          exit "$status"
+
   backend-tests:
+    if: github.event_name != 'workflow_dispatch' || !inputs.runtime_apt_diagnostic
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -97,6 +165,7 @@ jobs:
           python3 scripts/verify-cli-release.py "$output/selfrun" "$version"
 
   bootstrap-arm64-tests:
+    if: github.event_name != 'workflow_dispatch' || !inputs.runtime_apt_diagnostic
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:

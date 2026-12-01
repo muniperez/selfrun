@@ -11,6 +11,24 @@ count is not readiness. The Docker-free Python readiness regression runs through
 the existing xUnit fixture runner and can also run directly with
 `python3 -B modules/tests/Selfrun.Tests/DeploymentIntegration/test_component_smoke.py`.
 
+Fixture Compose image-build failures retain both complete output streams with
+plain BuildKit progress, redacting sensitive values from the fixture environment
+and omitting command arguments. Other commands keep their bounded diagnostics;
+full build diagnostics are only for these trusted source builds.
+
+For runner-specific API runtime package failures, manually dispatch **Backend
+tests** with `runtime_apt_diagnostic: true` on the candidate branch. The separate
+ten-minute job reports the runner OS/image, runtime image ID/digest/architecture,
+container root identity, and full APT output for the API runtime packages. It
+compares the original Ubuntu sources with HTTPS-only archive/security sources
+in separate disposable containers from the same image, retaining signature and
+TLS verification. Both probes run even if the first fails; any failure fails the
+job. APT uses ten-second HTTP/HTTPS timeouts, no retries, and strict update error
+handling. It checks out no source, mounts nothing, uses no secrets,
+and calls no infrastructure providers. This explicit diagnostic mode does not
+run the backend or ARM64 suites and is not validation evidence for them. Normal
+PR, push and default manual runs retain both suites.
+
 The smoke pauses PostgreSQL for three seconds while both workers hold independent
 claims, resumes it, and verifies recovery without duplicate claim events. This tests
 database connectivity interruption, not remote SSH process quiescence.
