@@ -18,6 +18,8 @@ public static class SqliteDatabaseInitializer
         await using var reference = new SqliteConnection("Data Source=:memory:");
         await reference.OpenAsync(cancellationToken);
         await ExecuteAsync(reference, null, script, cancellationToken);
+        var baseSchema = await ReadSchemaAsync(reference, null, cancellationToken);
+        await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(reference, null, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
@@ -62,21 +64,21 @@ public static class SqliteDatabaseInitializer
                     throw new InvalidOperationException("SQLite migration history or workspace tables have no matching schema; refusing to change existing data.");
                 await ExecuteAsync(connection, transaction, script, cancellationToken);
             }
-            else if (!actual.SequenceEqual(expected))
+            else if (!actual.SequenceEqual(expected) && !actual.SequenceEqual(baseSchema))
             {
                 if (releasedRuntime)
                     await SqliteHistoricalUpgrade.UpgradeReleasedAsync(
-                        connection, transaction, reference, expected, cancellationToken);
-                else if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                        connection, transaction, reference, baseSchema, cancellationToken);
+                else if (actual.SequenceEqual(baseSchema.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
                     actual.SequenceEqual(beforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
-                        connection, transaction, reference, expected, cancellationToken);
+                        connection, transaction, reference, baseSchema, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
                          SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
-                        connection, transaction, reference, expected, cancellationToken);
+                        connection, transaction, reference, baseSchema, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
-                    await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, expected, cancellationToken);
+                    await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, baseSchema, cancellationToken);
                 else
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
@@ -84,7 +86,11 @@ public static class SqliteDatabaseInitializer
                         "immediately before environment power persistence; exact runtime schemas from coordinator bases " +
                         "85f1932, 14bee235, and f78e4bc and the tagged workspace-bearing release; and the Selfrun SQLite " +
                         "schema based on source feb8073.");
+            }
 
+            if (!actual.SequenceEqual(expected))
+            {
+                await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(connection, transaction, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
                 upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
