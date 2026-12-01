@@ -1658,6 +1658,64 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }
 
+    [Theory]
+    [InlineData(false, HttpStatusCode.Unauthorized)]
+    [InlineData(true, HttpStatusCode.Unauthorized)]
+    [InlineData(false, HttpStatusCode.Forbidden)]
+    [InlineData(true, HttpStatusCode.Forbidden)]
+    public async Task AcknowledgedWakeReportsPersistentStatusAccessFailureAfterGrace(bool reclaimed, HttpStatusCode status)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var processor = CreateWakeProcessor(fixture);
+        if (reclaimed)
+        {
+            using var cancellation = new CancellationTokenSource();
+            fixture.Provider.RestoreStatus = (id, _) =>
+            {
+                cancellation.Cancel();
+                return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processor.ProcessNextAsync(cancellation.Token));
+            await PersistExpiredWakeClaimAsync(fixture, "restore_pending", EnvironmentRestoreDispatchStates.Acknowledged);
+        }
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (_, _) =>
+        {
+            polls++;
+            throw new ProviderApiException("synthetic access failure", status, fixture.Provider.Provider);
+        };
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.True(polls >= 2);
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
+        Assert.Equal(fixture.Provider.ServerId, operation.RestoreProviderServerId);
+        Assert.Equal("provider_restore_server_unavailable", operation.ErrorCode);
+        Assert.Equal(EnvironmentPowerStates.WakeFailed, (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Fact]
+    public async Task AcknowledgedWakeRetriesBriefStatusAccessFailure()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, _) => ++polls == 1
+            ? throw new ProviderApiException("synthetic access failure", HttpStatusCode.Forbidden, fixture.Provider.Provider)
+            : Task.FromResult(new ProviderServerStatus(id, "running", fixture.Provider.ServerIp, IsRunning: true));
+
+        Assert.True(await CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(30)).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
     [Fact]
     public async Task ReclaimedMissingServerUsesNewGraceDespiteOldDispatch()
     {

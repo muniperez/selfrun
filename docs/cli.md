@@ -819,7 +819,7 @@ retrieved for 30 consecutive seconds by default, wake reports a reconciliation
 error and exits while background discovery continues. Brief provider errors or
 missing observations remain retryable and do not end the wait. The grace period
 resets when the exact server is observed again or a worker claim restarts.
-Inspect the reported provider server ID and retain the snapshot; Selfrun will
+Check provider account access, inspect the reported server ID and retain the snapshot; Selfrun will
 not submit a second restore create while its outcome is uncertain. Operators can
 adjust the grace period with `Worker:EnvironmentPower:RestoreMissingServerTimeout`.
 

@@ -586,7 +586,7 @@ public sealed class EnvironmentWakeProcessor(
         var message = legacyAmbiguous
             ? $"Wake operation {operation.Id} was left at restore_pending without durable dispatch evidence by an older worker. Its provider create outcome cannot be proven. Selfrun will not create or adopt a name-only server; inspect the provider for the expected restore and reconcile manually while preserving the snapshot."
             : acknowledged
-            ? $"The provider acknowledged restored server {row.RestoreProviderServerId}, but its restore could not be verified or completed. No second create will be sent; inspect that exact provider server ID and reconcile wake operation {operation.Id}."
+            ? $"The provider acknowledged restored server {row.RestoreProviderServerId}, but its restore could not be verified or completed. No second create will be sent; check provider account access and inspect that exact server ID, then reconcile wake operation {operation.Id}."
             : $"The restore request may have been accepted, but no server with operation tag {tag} is visible. Selfrun will continue exact-tag discovery and will not send another create. If unresolved, inspect the provider account for this tag and reconcile operation {operation.Id}; the current snapshot and restore intent are retained.";
         if (beyondDiscoveryPeriod && row.RestoreDispatchState != EnvironmentRestoreDispatchStates.Acknowledged)
             message = $"Automatic restore reconciliation is unresolved beyond the discovery interval. No second create will be sent. Inspect the provider account for tag {tag}, reconcile wake operation {operation.Id}, and retain the current snapshot and restore intent.";
@@ -823,13 +823,7 @@ public sealed class EnvironmentWakeProcessor(
             {
                 status = await context.Provider.GetServerStatusAsync(serverId, ct);
             }
-            catch (ProviderApiException error) when (
-                error.StatusCode is null or HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests ||
-                (int)error.StatusCode >= 500)
-            {
-                status = null;
-            }
-            catch (HttpRequestException error) when (error is not ProviderApiException)
+            catch (HttpRequestException)
             {
                 status = null;
             }
