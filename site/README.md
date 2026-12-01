@@ -1,9 +1,11 @@
 # Selfrun landing page
 
-The site uses plain HTML and CSS targeting <https://selfrun.dev>. The build
-script stages the public files and an explicit list of shared README assets.
+The published seed generator is <https://muniperez.github.io/selfrun/seed.html>.
+The custom domain `selfrun.dev` is not configured. The site uses plain HTML and
+CSS. The build script stages the public files and an explicit list of shared
+README assets.
 Asset links stay relative (`./`) so they work both at the custom domain root
-(`https://selfrun.dev/`) and under the GitHub Pages project path
+and under the GitHub Pages project path
 (`/selfrun/`).
 
 ## Preview locally
@@ -20,7 +22,8 @@ Open <http://127.0.0.1:8248/>. Use a fresh output directory for each build.
 ## Seed connection generator
 
 Open `./seed.html` (also linked from the home page). This is a working,
-client-only connection-string generator, not a provider catalog. It generates
+client-only connection-string generator with an optional published provider
+catalog and manual fallback. It generates
 one browser-crypto seed ID per page load; save the connection and load it to
 resume without changing that identity. Settings never enter storage, a URL or
 a network request. Tokens and SSH private keys belong only in the customer's
@@ -66,3 +69,11 @@ and smoke-tests the CLI on each supported platform and stages its archive under
 
 Once DNS for `selfrun.dev` is pointed at GitHub Pages, configure the custom
 domain in **Settings → Pages**.
+
+The same main-only publication also runs daily at 06:23 UTC and refreshes the
+public provider catalog while preserving each provider's last successful
+snapshot. Hetzner and DigitalOcean need dedicated read-only CI secrets; Vultr's
+catalog is public and does not use a credential. See
+[catalog activation, provenance and retention](../docs/provider-catalog.md).
+Missing credentials are an activation blocker for that provider, not a
+successful collection or permission to publish fixture data.
