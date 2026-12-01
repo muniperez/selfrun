@@ -138,7 +138,7 @@ def _wait_cli(state, deadline):
 def step_redeploy(state):
     app = sleep_wake._app(state)
     state.runner.upload((state.lifecycle["second_version"] + "\n").encode(),
-                        app["config_dir"] + "/www/index.html")
+                        app["config_dir"] + "/www/index.html", mode="0644")
     command = ("cd {d} && SELFRUN_API_URL={api} SELFRUN_TOKEN=\"$(cat {token})\" NO_COLOR=1 "
                "{w}/bin/selfrun deploy --environment {env} </dev/null >{log} 2>&1; echo $? >{exit}").format(
                    d=shlex.quote(app["config_dir"]), api=shlex.quote("https://api." + seed_deploy.DOMAIN),

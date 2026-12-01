@@ -57,7 +57,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual([baseline["deployment"], deployed["deployment"], restored["deployment"]], ["1", "2", "1"])
         self.assertTrue(restored["data_persisted"])
         self.assertNotIn("stored", str(baseline))
-        self.state.runner.upload.assert_called_once_with((self.version + " v2\n").encode(), "/app/www/index.html")
+        self.state.runner.upload.assert_called_once_with((self.version + " v2\n").encode(), "/app/www/index.html",
+                                                         mode="0644")
         dispatch = [c for c in api.call_args_list if c.args[1] == "dispatch"][0]
         self.assertIn("--deployment 1", dispatch.args[2])
 
