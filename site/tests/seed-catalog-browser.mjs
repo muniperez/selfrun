@@ -124,7 +124,7 @@ try {
     await page.locator("#size-choice").selectOption("cax-synthetic");
     await assertOutput(page, true);
     assert.equal(await page.locator("#seedId").inputValue(), id);
-    await page.getByText("Existing target & independent host trust", { exact: true }).click();
+    await page.getByText("Continue on an existing server", { exact: true }).click();
     await page.locator("#image-choice").selectOption("ubuntu-24.04-arm");
     await assertOutput(page, false);
     await page.locator("#serverId").fill("synthetic-server");
@@ -197,7 +197,7 @@ try {
   ]) {
     const { page, context, requests } = await newPage("", catalog, { missing });
     await fillRequired(page);
-    assert.match(await page.locator("#catalog-status").textContent(), /unavailable/);
+    assert.match(await page.locator("#catalog-status").textContent(), /No catalog is available/);
     for (const key of ["region", "size"]) {
       assert.equal(await page.locator(`#${key}-choice`).inputValue(), "__custom", name);
       await page.locator(`#${key}`).fill(config[key]);
