@@ -188,6 +188,15 @@ class SeedDeployTests(unittest.TestCase):
         self.assertNotIn("providerCredential", config)
         self.assertEqual(evidence["exit"], 0)
 
+    def test_seed_create_accepts_handoff_pause_and_binds_target(self):
+        report = {"result": "pending", "target": {"id": "7", "address": "192.168.170.9", "image": "ubuntu-24.04"}}
+        runner = FakeRunner({"bin/selfrun": CommandResult(10, ""), "cat ": CommandResult(0, json.dumps(report))})
+        state = make_state(self.root)
+        state.runner, state.remote_port = runner, 1
+        state.facts.update(archive_sha256="f" * 64, approval="d" * 64)
+        seed_deploy.step_seed_create(state)
+        self.assertEqual(state.target, {"serverId": "7", "ipv4": "192.168.170.9", "image": "ubuntu-24.04"})
+
     def test_seed_plan_failure_carries_reasons(self):
         runner = FakeRunner({"bin/selfrun": CommandResult(2, "Invalid domain"),
                              "cat ": CommandResult(0, json.dumps({"reasons": ["bad"], "result": "blocked"}))})

@@ -338,7 +338,8 @@ def _seed(state: SeedDeployState, action: str, extra: List[str], *, timeout: flo
     return {"exit": result.returncode, "output_tail": result.output[-1200:], "classification": report.get("classification"),
             "result": report.get("result"), "approval": approval, "reasons": report.get("reasons"),
             "next_actions": report.get("nextActions"), "observation": report.get("observation"),
-            "target": {k: target.get(k) for k in ("serverId", "ipv4", "image", "region", "size") if k in target},
+            "target": {k: target.get(k) for k in ("id", "operation", "address", "image", "region", "size", "primaryIpId")
+                       if k in target},
             "verified_host_fingerprint": report.get("verifiedHostFingerprint")}
 
 
@@ -358,12 +359,14 @@ def step_seed_plan(state: SeedDeployState) -> Dict[str, Any]:
 def step_seed_create(state: SeedDeployState) -> Dict[str, Any]:
     evidence = _seed(state, "apply", ["--new-seed", "--approve", state.facts["approval"]], timeout=1200)
     target = evidence.get("target") or {}
-    if not target.get("serverId") or not target.get("ipv4"):
+    # Create stops (exit 10, result pending) for the out-of-band host-key handoff.
+    if not target.get("id") or not target.get("address"):
         raise StepFailed("seed apply did not report a created target (exit {}, result {}): {}".format(
             evidence["exit"], evidence.get("result"), evidence.get("reasons") or evidence["output_tail"][-400:]))
-    state.target = {"serverId": str(target["serverId"]), "ipv4": target["ipv4"]}
-    if target.get("image"):
-        state.target["image"] = target["image"]
+    state.target = {"serverId": str(target["id"]), "ipv4": target["address"]}
+    for source, key in (("image", "image"), ("primaryIpId", "primaryIpId")):
+        if target.get(source):
+            state.target[key] = target[source]
     return evidence
 
 
@@ -397,7 +400,7 @@ def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
     state.runner.upload(ca(), WORKDIR + "/seed/acme-directory-ca.pem")
     extra = ["--test-acme-directory", state.dns.directory_url,
              "--test-acme-directory-ca", WORKDIR + "/seed/acme-directory-ca.pem",
-             "--test-hetzner-api", state.test_hetzner_api]
+             "--test-hetzner-api", state.test_hetzner_api, "--vps-simulator-ipv4", state.target["ipv4"]]
     plan = _seed(state, "plan", extra)
     if plan["exit"] != 0 or not plan.get("approval"):
         raise StepFailed("continuation plan failed (exit {}): {}".format(plan["exit"], plan.get("reasons")))

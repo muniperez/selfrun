@@ -10,10 +10,10 @@ Assumed interfaces (update here when the owning issue lands):
 
 | Key | Issue | Probe | Interface the scenario will use |
 | --- | --- | --- | --- |
-| `seed-private-ip` | #484 | `modules/cli/Seed/*.cs` contains `--vps-simulator-ipv4` | Simulator-enabled `selfrun seed` binds the emulator-reported private IPv4 of the provider-created target and passes it to on-host `local_source.py install`; no extra scenario flag. |
-| `seed-test-acme` | #471 | `modules/cli/Seed/*.cs` contains `--test-acme-directory` | `selfrun seed plan/apply` accept `--test-acme-directory URL` and `--test-acme-directory-ca PATH` (same names as `local_source.py install`). |
+| `seed-private-ip` | #484 | `modules/cli` (non-test `.cs`) contains `--vps-simulator-ipv4` | Continuation `selfrun seed plan/apply --vps-simulator-ipv4 TARGET_IPV4` (must equal the emulator-reported address; integrated in 94a8d3d). |
+| `seed-test-acme` | #471 | `modules/cli` (non-test `.cs`) contains `--test-acme-directory` | `selfrun seed plan/apply` accept `--test-acme-directory URL` and `--test-acme-directory-ca PATH` (integrated in 94a8d3d; the CA file must be protected). |
 | `control-plane-routing` | #485 | `scripts/self-hosting/local_source.py` accepts `--test-hetzner-api` | `local_source.py install --test-hetzner-api http://PRIVATE-IPV4:PORT/v1/` routes the packaged API/worker to the emulator (integrated in 595347c). |
-| `seed-test-hetzner` | #485 | `modules/cli/Seed/*.cs` contains `--test-hetzner-api` | Simulator-enabled `selfrun seed plan/apply` accept `--test-hetzner-api URL` and pass it to the on-host install, bound like the other test options. The scenario supplies the runner relay URL. |
+| `seed-test-hetzner` | #485 | `modules/cli` (non-test `.cs`) contains `--test-hetzner-api` | Simulator-enabled `selfrun seed plan/apply` accept `--test-hetzner-api URL` and pass it to the on-host install, bound like the other test options. The scenario supplies the runner relay URL. |
 | `lima-dns` | #471 | `tools/vps-sim/dns-acme/seam.py` defines `start_for_run` | Handle with `close()`, `directory_url`, `directory_ca_pem()` and `issuing_root_pem()` (see seed_deploy.py). |
 | `app-acme` | #471 | `modules/worker` mentions `acme_ca` | Worker-generated application Caddy trusts the test ACME directory. |
 """
@@ -61,13 +61,13 @@ def _file_contains(root: str, relative: str, pattern: str) -> bool:
 
 CAPABILITIES: Dict[str, Capability] = {c.key: c for c in (
     Capability("seed-private-ip", "#484", "seed wiring of the simulator private-IPv4 policy",
-               lambda root: _grep(root, "modules/cli/Seed", r"--vps-simulator-ipv4", (".cs",))),
+               lambda root: _grep(root, "modules/cli", r"--vps-simulator-ipv4", (".cs",))),
     Capability("seed-test-acme", "#471", "seed wiring of the test ACME directory",
-               lambda root: _grep(root, "modules/cli/Seed", r"--test-acme-directory", (".cs",))),
+               lambda root: _grep(root, "modules/cli", r"--test-acme-directory", (".cs",))),
     Capability("control-plane-routing", "#485", "packaged API/worker routing to the emulator",
                lambda root: _file_contains(root, "scripts/self-hosting/local_source.py", r"--test-hetzner-api")),
     Capability("seed-test-hetzner", "#485", "seed wiring of --test-hetzner-api",
-               lambda root: _grep(root, "modules/cli/Seed", r"--test-hetzner-api", (".cs",))),
+               lambda root: _grep(root, "modules/cli", r"--test-hetzner-api", (".cs",))),
     Capability("lima-dns", "#471", "DNS/Pebble seam on the Lima network",
                lambda root: _file_contains(root, "tools/vps-sim/dns-acme/seam.py", r"def start_for_run\b")),
     Capability("app-acme", "#471", "test ACME for worker-generated application proxies",
