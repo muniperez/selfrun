@@ -32,6 +32,34 @@ provider or prove that a real provider implements the simulated behavior.
   `.local/artifacts/` directory. Credentials and cloud-init enrollment
   material must not appear in reports or logs.
 
+### macOS implementation constraints
+
+- Stock Lima 2.3.0 checks macOS Unix-socket path lengths, including a
+  reserved SSH path. At the tested checkout location, a short isolated
+  `LIMA_HOME` and a short named `user-v2` network worked; the default network
+  name still exceeded the limit. Preflight all relevant paths in bytes.
+- The host cannot assume it can route directly to `user-v2` guest addresses.
+  A runner on the guest network and explicit forwards can bridge the required
+  paths. A host service bound to loopback is still reachable from `user-v2`
+  guests, so loopback binding alone is not an authentication boundary.
+- A provider's raw cloud-init data and first-boot behavior must be exercised
+  directly; Lima boot provisioning is not evidence that arbitrary provider
+  user data works. SSH host-key verification needs a trusted enrollment path,
+  not an unauthenticated key scan. Cloned disks can retain SSH host keys.
+- Lima's VZ disk attachment did not expose a stable serial in the Mac spike,
+  and its native snapshot operation was unimplemented. Do not identify disks
+  by attachment order or claim snapshot support without a verified strategy.
+  Root snapshots and persistent volumes have separate lifecycles.
+- The shared installer rejects private addresses and the packaged API and
+  worker do not automatically receive an emulator endpoint. Any simulator
+  paths must be explicit, local-test-only and bound to the reviewed target.
+  Preserve the public-address rules and integrity checks for signed installs.
+- Test DNS must provide exact answers in each participating resolver
+  namespace. The issuing CA may differ from the ACME directory's transport CA.
+  Supply the required trust only to disposable clients and guests, preserve
+  public and OpenBao trust, and handle issuance for both the control plane and
+  separately generated application proxies.
+
 ## Safety and fidelity
 
 - Simulator provider credentials are synthetic. Test-only provider endpoint
