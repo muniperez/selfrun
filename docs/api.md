@@ -76,7 +76,9 @@ both descending.
 
 Pages are not a snapshot. A head refresh discovers newer deployments; records
 inserted late behind a previously traversed boundary may require reloading.
-The dashboard refreshes only the first page and keeps older loaded rows.
+The dashboard refreshes only the first page and keeps older loaded rows while
+the new page overlaps them. A disjoint head with more results restarts paging
+from the new first page.
 Dashboard search, filters, counts and sorts apply to the loaded rows.
 
 ## Runtime log ingestion

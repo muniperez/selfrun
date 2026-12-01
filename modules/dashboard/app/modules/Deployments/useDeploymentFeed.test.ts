@@ -137,6 +137,64 @@ it("polls only the head, keeps loaded rows and advances from the oldest fetched 
   expect(result.current.hasMore).toBe(false);
 });
 
+it("restarts paging after a hidden tab misses more than one head page", async () => {
+  const head = Array.from({ length: 100 }, (_, i) => ({ ...localBuild, id: `new-${i}` }));
+  const missed = { ...localBuild, id: "missed" };
+  vi.mocked(listDeployments).mockResolvedValueOnce(page([deployment], "old-cursor"))
+    .mockResolvedValueOnce(page(head, "new-cursor"))
+    .mockResolvedValueOnce(page([missed], "gap-cursor"));
+  const { result } = renderHook(() => useDeploymentFeed("org"));
+  await act(async () => {});
+
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+  hidden.mockReturnValue(false);
+  await act(async () => document.dispatchEvent(new Event("visibilitychange")));
+
+  expect(result.current.deployments).toEqual(head);
+  await act(async () => { await result.current.loadMore(); });
+  expect(listDeployments).toHaveBeenLastCalledWith({
+    organizationId: "org", appId: undefined, before: "new-cursor",
+  }, expect.any(AbortSignal));
+  expect(result.current.deployments).toEqual([...head, missed]);
+});
+
+it("does not reopen pagination when a growing head still overlaps a complete feed", async () => {
+  const initial = Array.from({ length: 100 }, (_, i) => ({ ...deployment, id: `old-${i}` }));
+  vi.mocked(listDeployments).mockResolvedValueOnce(page(initial))
+    .mockResolvedValueOnce(page([localBuild, ...initial.slice(0, -1)], "head-cursor"));
+  const { result } = renderHook(() => useDeploymentFeed("org"));
+  await act(async () => {});
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+
+  expect(result.current.deployments).toEqual([localBuild, ...initial]);
+  expect(result.current.hasMore).toBe(false);
+  await act(async () => { await result.current.loadMore(); });
+  expect(listDeployments).toHaveBeenCalledTimes(2);
+});
+
+it("does not append a stale older request after a disjoint head restarts paging", async () => {
+  let resolve!: (value: DeploymentPage) => void;
+  const missed = { ...localBuild, id: "missed" };
+  vi.mocked(listDeployments).mockResolvedValueOnce(page([deployment], "old-cursor"))
+    .mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+    .mockResolvedValueOnce(page([localBuild], "new-cursor"))
+    .mockResolvedValueOnce(page([missed]));
+  const { result } = renderHook(() => useDeploymentFeed("org"));
+  await act(async () => {});
+  act(() => { void result.current.loadMore(); });
+  const oldSignal = vi.mocked(listDeployments).mock.calls[1][1]!;
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(oldSignal.aborted).toBe(true);
+  expect(result.current.loadingMore).toBe(false);
+  await act(async () => { await result.current.loadMore(); });
+  await act(async () => { resolve(page([{ ...deployment, id: "stale" }], "stale-cursor")); });
+  expect(result.current.deployments).toEqual([localBuild, missed]);
+  expect(result.current.hasMore).toBe(false);
+});
+
 it("discards a late older page after changing scope", async () => {
   let resolve!: (value: DeploymentPage) => void;
   vi.mocked(listDeployments).mockResolvedValueOnce(page([localBuild], "cursor"))

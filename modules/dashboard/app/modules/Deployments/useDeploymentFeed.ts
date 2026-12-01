@@ -7,7 +7,6 @@ type Feed = {
   scope: string;
   deployments: DeploymentResponse[];
   nextCursor: string | null;
-  paged: boolean;
   error: string | null;
   pageError: string | null;
   loading: boolean;
@@ -17,7 +16,7 @@ type Feed = {
 
 function initialFeed(scope: string, loading: boolean): Feed {
   return {
-    scope, deployments: [], nextCursor: null, paged: false,
+    scope, deployments: [], nextCursor: null,
     error: null, pageError: null, loading, loadingMore: false, observed: false,
   };
 }
@@ -30,14 +29,14 @@ function mergeDeployments(first: DeploymentResponse[], second: DeploymentRespons
 export function useDeploymentFeed(organizationId?: string, appId?: string) {
   const scope = JSON.stringify([organizationId, appId]);
   const [feed, setFeed] = useState(() => initialFeed(scope, !!organizationId));
-  const pageRequest = useRef<AbortController | null>(null);
+  const pageRequest = useRef<{ before: string; controller: AbortController } | null>(null);
   const activeScope = useRef<string | null>(scope);
   useLayoutEffect(() => {
     activeScope.current = scope;
     setFeed((previous) => previous.scope === scope ? previous : initialFeed(scope, !!organizationId));
     return () => {
       activeScope.current = null;
-      pageRequest.current?.abort();
+      pageRequest.current?.controller.abort();
       pageRequest.current = null;
     };
   }, [scope, organizationId]);
@@ -47,15 +46,15 @@ export function useDeploymentFeed(organizationId?: string, appId?: string) {
     try {
       const { deployments, nextCursor } = await listDeployments({ organizationId, appId }, signal);
       if (signal.aborted) return;
-      setFeed((current) => ({
-        ...current,
-        deployments: mergeDeployments(deployments, current.deployments),
-        // The continuation belongs to the oldest loaded page, not the refreshed head.
-        nextCursor: current.paged ? current.nextCursor : current.nextCursor ?? nextCursor,
-        error: null,
-        loading: false,
-        observed: true,
-      }));
+      const headIds = new Set(deployments.map(({ id }) => id));
+      setFeed((current) => {
+        const older = current.deployments.filter(({ id }) => !headIds.has(id));
+        if (!current.observed || (nextCursor !== null && older.length === current.deployments.length)) {
+          // A disjoint full head would leave an unreachable gap if merged.
+          return { ...initialFeed(scope, false), deployments, nextCursor, observed: true };
+        }
+        return { ...current, deployments: [...deployments, ...older], error: null };
+      });
     } catch (error) {
       if (signal.aborted) return;
       setFeed((current) => ({
@@ -77,28 +76,36 @@ export function useDeploymentFeed(organizationId?: string, appId?: string) {
 
   const current = feed.scope === scope ? feed : initialFeed(scope, !!organizationId);
   const before = current.nextCursor;
+  useLayoutEffect(() => {
+    const request = pageRequest.current;
+    if (request && request.before !== before) {
+      request.controller.abort();
+      pageRequest.current = null;
+    }
+  }, [before]);
+
   async function loadMore() {
     if (!organizationId || !before || pageRequest.current || activeScope.current !== scope) return;
-    const request = new AbortController();
+    const request = { before, controller: new AbortController() };
+    const { signal } = request.controller;
     pageRequest.current = request;
     setFeed((previous) => ({ ...previous, loadingMore: true, pageError: null }));
     try {
-      const { deployments, nextCursor } = await listDeployments({ organizationId, appId, before }, request.signal);
-      if (request.signal.aborted) return;
-      setFeed((previous) => ({
+      const { deployments, nextCursor } = await listDeployments({ organizationId, appId, before }, signal);
+      if (signal.aborted) return;
+      setFeed((previous) => previous.nextCursor === before && previous.scope === scope ? {
         ...previous,
         deployments: mergeDeployments(previous.deployments, deployments),
         nextCursor,
-        paged: true,
         loadingMore: false,
-      }));
+      } : previous);
     } catch (error) {
-      if (request.signal.aborted) return;
-      setFeed((previous) => ({
+      if (signal.aborted) return;
+      setFeed((previous) => previous.nextCursor === before && previous.scope === scope ? {
         ...previous,
         loadingMore: false,
         pageError: error instanceof Error ? error.message : "Unable to load more deployments.",
-      }));
+      } : previous);
     } finally {
       if (pageRequest.current === request) pageRequest.current = null;
     }
