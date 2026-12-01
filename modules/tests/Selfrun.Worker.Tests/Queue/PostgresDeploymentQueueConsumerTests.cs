@@ -428,9 +428,11 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
         var executor = new RecordingPipelineExecutor(throwException: new TaskCanceledException(
             "The request was canceled due to the configured HttpClient.Timeout of 30 seconds elapsing.", new TimeoutException()));
         var consumer = CreateConsumer("worker-internal-cancel", executor: executor);
+        using var telemetry = new WorkerTelemetryCapture();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             consumer.ProcessDeploymentAsync(deployment, CancellationToken.None));
+        Assert.Equal("failed", Assert.Single(telemetry.Spans, span => span.OperationName == "worker.deployment").GetTagItem("outcome"));
 
         await using var verify = _harness.CreateDbContext();
         var updated = await verify.Deployments.Include(d => d.Events).SingleAsync(d => d.Id == deployment.Id);
@@ -440,6 +442,18 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
         Assert.Null(updated.OwnershipToken);
         Assert.Null(updated.WorkerId);
     }
+
+    [Theory]
+    // Maintenance revocation and lost heartbeats set ownership loss before canceling the pipeline token.
+    [InlineData(false, true, false, "None")]
+    [InlineData(false, true, true, "None")]
+    [InlineData(true, false, false, "None")]
+    [InlineData(true, false, true, "None")]
+    [InlineData(false, false, true, "DeploymentTimeout")]
+    [InlineData(false, false, false, "InternalFailure")]
+    public void UnrequestedCancellationNeverCommitsAfterHostStopOrOwnershipLoss(
+        bool hostStopping, bool ownershipLost, bool pipelineCanceled, string expected) =>
+        Assert.Equal(expected, PostgresDeploymentQueueConsumer.ClassifyUnrequestedCancellation(hostStopping, ownershipLost, pipelineCanceled).ToString());
 
     [Fact]
     public async Task ProcessDeployment_OnHostShutdown_LeavesDeploymentForStaleRecovery()
@@ -456,8 +470,10 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
 
         using var stopping = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
         var consumer = CreateConsumer("worker-host-shutdown", executor: new RecordingPipelineExecutor(delay: TimeSpan.FromSeconds(5)));
+        using var telemetry = new WorkerTelemetryCapture();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => consumer.ProcessDeploymentAsync(deployment, stopping.Token));
+        Assert.Equal("canceled", Assert.Single(telemetry.Spans, span => span.OperationName == "worker.deployment").GetTagItem("outcome"));
 
         await using var verify = _harness.CreateDbContext();
         var updated = await verify.Deployments.SingleAsync(d => d.Id == deployment.Id);
