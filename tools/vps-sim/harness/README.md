@@ -181,6 +181,7 @@ creates any run state.
 | Seam | Owner | Contract |
 | --- | --- | --- |
 | Hetzner emulator | #482 | `components.start_emulator(driver)` serves `hetzner.LoopbackServer("127.0.0.1", 0, driver)` and returns `.url` (`http://127.0.0.1:PORT/v1/`) and `.close()` |
+| Supervised emulator (opt-in) | #547 | `components.start_supervised_emulator(context)`, `attach_supervised_emulator(context)` and `supervised_emulator_status(context)`; see [Supervised emulator](../README.md#supervised-emulator-opt-in) |
 | VM driver | #487 | `tools/vps-sim/lima_driver.py: create_run_driver(context) -> driver.VmDriver`, as specified in `driver.py` |
 | Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url)` creates `r`, verifies and uploads the ARM64 CLI, and provides pinned SSH, guest command/upload and scoped loopback forwarding |
 | DNS/ACME | #471 | `tools/vps-sim/dns-acme/seam.py: start_for_run(context)` returns a handle with `close()`, `directory_url`, `directory_ca`, `issuer_root`, `set_records()` and `verify_root()`; it needs `context.driver` and `context.runner` (start the runner first); `proxy` and `up` require it |
@@ -202,4 +203,5 @@ python3 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/
 
 The tests mock subprocesses and use temporary directories under
 `.local/artifacts/vps-sim/test-tmp/`. They create no VM, disk image or Lima
-state.
+state. `test_emulator_supervisor.py` starts real loopback emulator processes
+with the fake driver and stops them; it also kills a stand-in scenario process.

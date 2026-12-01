@@ -752,6 +752,23 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
         self.assertEqual(404, missing.exception.status)
         self.assertEqual([], simulator.list_servers({})["servers"])
 
+    def test_exported_state_omits_key_material_and_user_data_and_lists_unsettled_work(self):
+        jobs = []
+        simulator = hetzner.HetznerSimulator(FakeVmDriver(), create_runner=jobs.append)
+        key = public_key(7)
+        simulator.create_key({"name": "k", "public_key": key})
+        simulator.create_server(dict(create_payload("pending"), ssh_keys=[1], user_data="#cloud-config\n# marker-547\n"))
+        state = simulator.export_state()
+        text = json.dumps(state)
+        self.assertNotIn(key.split()[1], text)
+        self.assertNotIn("marker-547", text)
+        self.assertEqual(state["unsettled"]["creating"], [1])
+        self.assertEqual(state["unsettled"]["running_actions"], [1])
+        jobs.pop()()
+        state = simulator.export_state()
+        self.assertFalse(any(state["unsettled"].values()))
+        self.assertEqual(([s["state"] for s in state["servers"]], state["actions"][0]["status"]), (["ready"], "success"))
+
     def test_a_slow_driver_inspect_does_not_block_other_endpoints(self):
         first, _ = self.create_action("slow")
         second, created = self.create_action("fast")
