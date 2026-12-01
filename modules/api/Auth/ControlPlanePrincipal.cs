@@ -110,6 +110,7 @@ public sealed class ControlPlanePrincipalResolver(
         }
 
         var candidates = await db.ApiKeys
+            .AsNoTracking()
             .Where(x => x.KeyPrefix == prefix && x.RevokedAt == null)
             .ToListAsync(cancellationToken);
 
@@ -126,9 +127,14 @@ public sealed class ControlPlanePrincipalResolver(
                 continue;
             }
 
-            candidate.LastUsedAt = now;
-            candidate.UpdatedAt = now;
-            await db.SaveChangesAsync(cancellationToken);
+            if (candidate.LastUsedAt is null || candidate.LastUsedAt <= now.AddSeconds(-60))
+            {
+                await db.ApiKeys
+                    .Where(x => x.Id == candidate.Id && x.RevokedAt == null && x.LastUsedAt == candidate.LastUsedAt)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.LastUsedAt, now)
+                        .SetProperty(x => x.UpdatedAt, now), cancellationToken);
+            }
 
             var scopes = JsonSerializer.Deserialize<string[]>(candidate.ScopesJson) ?? [];
             return new ControlPlanePrincipal("api_key", null, candidate.Id, candidate.OrganizationId, scopes.ToHashSet(StringComparer.Ordinal));
