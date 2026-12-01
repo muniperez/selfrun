@@ -148,6 +148,37 @@ public sealed class CliSleepingEnvironmentTests
     }
 
     [Fact]
+    public async Task WakeReportsPendingProviderReconciliationWithoutWaitingIndefinitely()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.PendingWakeReconciliation = true;
+
+        var exitCode = await fixture.Cli.RunAsync(
+            ["environments", "wake", "staging", "--config", fixture.Config], default);
+
+        Assert.Equal(CliExitCodes.DeploymentFailed, exitCode);
+        Assert.Equal(1, fixture.Handler.PowerPollCount);
+        Assert.Contains("provider_restore_reconciliation_required", fixture.Console.Errors);
+        Assert.Contains("inspect server", fixture.Console.Errors);
+    }
+
+    [Fact]
+    public async Task WakeIgnoresReconciliationErrorFromAnotherOperation()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Handler.StaleWakeRetry = true;
+        fixture.Handler.StaleReconciliationError = true;
+
+        var exitCode = await fixture.Cli.RunAsync(
+            ["environments", "wake", "staging", "--config", fixture.Config], default);
+
+        Assert.Equal(CliExitCodes.DeploymentFailed, exitCode);
+        Assert.Equal(4, fixture.Handler.PowerPollCount);
+        Assert.Contains("environment_restore_failed", fixture.Console.Errors);
+        Assert.DoesNotContain("provider_restore_reconciliation_required", fixture.Console.Errors);
+    }
+
+    [Fact]
     public async Task Failed_sleep_reports_api_error_and_returns_deployment_failure()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -384,6 +415,8 @@ public sealed class CliSleepingEnvironmentTests
         public bool FailPowerOperation { get; set; }
         public bool CancelPowerOperation { get; set; }
         public bool StaleWakeRetry { get; set; }
+        public bool StaleReconciliationError { get; set; }
+        public bool PendingWakeReconciliation { get; set; }
         public string? PriorOperationStatus { get; set; } = "failed";
         public bool IncludeSleepSummary { get; set; } = true;
         public string AddressMode { get; set; } = "dynamic";
@@ -443,6 +476,9 @@ public sealed class CliSleepingEnvironmentTests
                 _powerPollCount++;
                 if (SleepReadError is { } status)
                     return Json(status, new { error = new { code = "forbidden", message = "Access denied." } });
+                if (PendingWakeReconciliation)
+                    return Json(HttpStatusCode.OK, EnvironmentSleepResponse("wake_failed", operationStatus: "queued",
+                        error: new { code = "provider_restore_reconciliation_required", message = "inspect server" }));
                 if (StaleWakeRetry)
                     return Json(HttpStatusCode.OK, EnvironmentSleepResponse(
                         _powerPollCount <= 2 && PriorOperationStatus == "completed" ? "awake" : "wake_failed",
@@ -450,7 +486,10 @@ public sealed class CliSleepingEnvironmentTests
                         operationId: _powerPollCount <= 2 ? "previous-operation" : "operation-1",
                         error: new
                         {
-                            code = _powerPollCount < 4 ? "environment_health_check_failed" : "environment_restore_failed",
+                            code = _powerPollCount < 4
+                                ? StaleReconciliationError && _powerPollCount <= 2
+                                    ? "provider_restore_reconciliation_required" : "environment_health_check_failed"
+                                : "environment_restore_failed",
                             message = _powerPollCount < 4 ? "old service health failure" : "current restore failure"
                         }));
                 if (FailPowerOperation)

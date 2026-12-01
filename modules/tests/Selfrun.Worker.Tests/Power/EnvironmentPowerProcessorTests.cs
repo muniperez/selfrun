@@ -1482,6 +1482,127 @@ public sealed partial class EnvironmentPowerProcessorTests
             (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WakeReconcilesPersistentlyMissingAcknowledgedServerWithoutRedispatch(bool throwsNotFound)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            if (++polls == 1)
+                return Task.FromResult(new ProviderServerStatus(id, "starting", null, IsRunning: false));
+            if (throwsNotFound)
+                throw new ProviderApiException("missing", HttpStatusCode.NotFound, fixture.Provider.Provider);
+            return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+        };
+        var processor = CreateWakeProcessor(fixture);
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
+        Assert.Equal(fixture.Provider.ServerId, operation.RestoreProviderServerId);
+        Assert.Equal("provider_restore_reconciliation_required", operation.ErrorCode);
+        Assert.Contains(fixture.Provider.ServerId, operation.ErrorMessage);
+        Assert.Equal(EnvironmentPowerStates.WakeFailed,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Equal(EnvironmentSnapshotStatuses.Current,
+            (await fixture.Db.EnvironmentSnapshots.SingleAsync()).Status);
+        Assert.DoesNotContain("start_services", fixture.Events);
+        // A stale tag listing can still return the server while its ID lookup is missing.
+        fixture.Provider.RestoreVisible = true;
+        var stateDuringReconciliation = string.Empty;
+        fixture.Provider.RestoreStatus = (id, _) =>
+        {
+            using var observer = fixture.Harness.CreateDbContext();
+            stateDuringReconciliation = observer.EnvironmentSleepSettings.Single().PowerState;
+            return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+        };
+        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Equal(EnvironmentPowerStates.WakeFailed, stateDuringReconciliation);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        fixture.Db.ChangeTracker.Clear();
+        operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        operation.RestoreReconcileAfter = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Provider.RestoreVisible = true;
+        fixture.Provider.RestoreStatus = null;
+        Assert.True(await processor.ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Fact]
+    public async Task WakeContinuesWhenMissingServerBecomesVisibleWithinGracePeriod()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, _) => Task.FromResult(++polls == 1
+            ? new ProviderServerStatus(id, "not_found", null, IsRunning: false)
+            : new ProviderServerStatus(id, "running", fixture.Provider.ServerIp, IsRunning: true));
+
+        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake")).Status);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WakeMissingServerDoesNotReconcileAfterCancellationOrOwnershipLoss(bool cancel)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        using var cancellation = new CancellationTokenSource();
+        var polls = 0;
+        fixture.Provider.RestoreStatus = (id, ct) =>
+        {
+            if (++polls == 1)
+            {
+                if (cancel)
+                    cancellation.Cancel();
+                else
+                {
+                    using var successorDb = fixture.Harness.CreateDbContext();
+                    var row = successorDb.EnvironmentPowerOperations.Single(x => x.Kind == "wake");
+                    row.OwnershipToken = "successor-owner";
+                    row.LeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5);
+                    successorDb.SaveChanges();
+                }
+            }
+            return Task.FromResult(new ProviderServerStatus(id, "not_found", null, IsRunning: false));
+        };
+        var processor = CreateWakeProcessor(fixture);
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => processor.ProcessNextAsync(cancellation.Token));
+        else
+            Assert.True(await processor.ProcessNextAsync(cancellation.Token));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.Equal(EnvironmentPowerOperationStatuses.Running, operation.Status);
+        if (!cancel)
+            Assert.Equal("successor-owner", operation.OwnershipToken);
+        Assert.Null(operation.ErrorCode);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.DoesNotContain("start_services", fixture.Events);
+    }
+
     [Fact]
     public async Task WakeReconcilesLateTaggedRestoreWithoutCreatingADuplicateAfterDiscoveryInterval()
     {
@@ -2328,6 +2449,7 @@ public sealed partial class EnvironmentPowerProcessorTests
                 SnapshotTimeout = TimeSpan.FromSeconds(1),
                 PollInterval = TimeSpan.FromMilliseconds(1),
                 RestoreDiscoveryTimeout = TimeSpan.FromMilliseconds(2),
+                RestoreMissingServerTimeout = TimeSpan.FromMilliseconds(10),
                 SshReadyTimeout = TimeSpan.FromSeconds(1),
                 SnapshotDeleteAttempts = 1
             }),
@@ -2519,6 +2641,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         public Func<Task>? AfterSnapshotCreated { get; set; }
         public Func<Task>? BeforeSnapshotDeleted { get; set; }
         public Func<Task>? BeforeRestoreCreation { get; set; }
+        public Func<string, CancellationToken, Task<ProviderServerStatus>>? RestoreStatus { get; set; }
         public Action? BeforeGetVolume { get; set; }
         public CreateServerRequest? LastRestoreRequest { get; private set; }
 
@@ -2572,6 +2695,8 @@ public sealed partial class EnvironmentPowerProcessorTests
 
         public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default)
         {
+            if (RestoreStatus is not null)
+                return RestoreStatus(serverId, cancellationToken);
             if (StatusAdapter is not null)
                 return StatusAdapter.GetServerStatusAsync(serverId, cancellationToken);
             if (!ServerExists)

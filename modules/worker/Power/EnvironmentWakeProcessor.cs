@@ -218,10 +218,13 @@ public sealed class EnvironmentWakeProcessor(
             operation.Step ??= Restore;
             operation.CompletedAt = null;
             operation.UpdatedAt = now;
-            settings.PowerState = EnvironmentPowerStates.Waking;
-            settings.StateChangedAt = now;
-            settings.LastErrorCode = null;
-            settings.LastErrorMessage = null;
+            if (operation.Step != RestorePending || settings.PowerState != EnvironmentPowerStates.WakeFailed)
+            {
+                settings.PowerState = EnvironmentPowerStates.Waking;
+                settings.StateChangedAt = now;
+                settings.LastErrorCode = null;
+                settings.LastErrorMessage = null;
+            }
             await authority.EnsureCommitAuthorityAsync(db, ct);
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
@@ -462,6 +465,8 @@ public sealed class EnvironmentWakeProcessor(
         }
 
         var status = await WaitForServerReadyAsync(context, server, retainedIpv4, ct);
+        if (status is null)
+            return await DeferRestoreReconciliationAsync(operation, ct);
         if (retainedIpv4 is not null)
             status = status with { Ipv4Address = retainedIpv4 };
 
@@ -791,20 +796,38 @@ public sealed class EnvironmentWakeProcessor(
         }
     }
 
-    private async Task<ProviderServerStatus> WaitForServerReadyAsync(
+    private async Task<ProviderServerStatus?> WaitForServerReadyAsync(
         WakeContext context, ProviderServerInfo server, string? ipv4Fallback, CancellationToken ct)
     {
         var deadline = clock.GetUtcNow() + options.SshReadyTimeout;
+        DateTimeOffset? missingSince = null;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var status = await context.Provider.GetServerStatusAsync(server.Id, ct);
-            if (status.Id != server.Id)
+            ProviderServerStatus? status;
+            try
+            {
+                status = await context.Provider.GetServerStatusAsync(server.Id, ct);
+            }
+            catch (ProviderApiException error) when (error.StatusCode == HttpStatusCode.NotFound)
+            {
+                status = null;
+            }
+            if (status is not null && status.Id != server.Id)
                 throw new InvalidOperationException("The provider returned a different server identity during restore.");
-            if (status.IsRunning &&
+            var now = clock.GetUtcNow();
+            if (status is null || status.Status == "not_found")
+            {
+                missingSince ??= now;
+                if (now - missingSince >= options.RestoreMissingServerTimeout)
+                    return null;
+            }
+            else
+                missingSince = null;
+            if (status is not null && status.Status != "not_found" && status.IsRunning &&
                 (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback)))
                 return status;
-            if (clock.GetUtcNow() >= deadline)
+            if (now >= deadline)
                 throw new TimeoutException("The restored provider server did not become ready.");
             await Task.Delay(options.PollInterval, clock, ct);
         }
@@ -943,6 +966,12 @@ public sealed class EnvironmentWakeProcessor(
                 snapshot.PlacementJson, server.Id, status.Id);
         runtime.ProviderServerId = status.Id;
         runtime.UpdatedAt = now;
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(
+            x => x.EnvironmentId == operation.EnvironmentId, ct);
+        settings.PowerState = EnvironmentPowerStates.Waking;
+        settings.StateChangedAt = now;
+        settings.LastErrorCode = null;
+        settings.LastErrorMessage = null;
         if (context.Address is not null)
         {
             var address = await db.EnvironmentRetainedAddresses.SingleAsync(x =>
