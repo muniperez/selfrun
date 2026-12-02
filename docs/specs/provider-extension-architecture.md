@@ -139,7 +139,7 @@ To support both synchronous VPS APIs and multi-step/asynchronous cloud or bare-m
 Bare-metal servers differ materially from cloud VPS instances:
 1. **Provisioning lead time**: allocation/OS install takes minutes to hours rather than seconds; adapters must surface `ProviderAllocationState.ProvisioningAsync` and `EstimatedProvisioningLeadTime` rather than blocking worker threads synchronously.
 2. **Commercial commitment gating**: bare-metal ordering can incur non-hourly billing commitments; plans targeting `ProviderComputeFamily.BareMetal` must require explicit opt-in metadata/policy before order submission.
-3. **Bootstrap path**: bare-metal OS templates may use post-install scripts or SSH key injection rather than cloud-init; `ProviderCapabilities.SupportsCloudInit` and `ProviderBootstrapReadiness` govern whether the worker expects cloud-init host-key enrollment or an explicit operator host-pin / post-install enrollment hook.
+3. **Bootstrap path**: bare-metal OS templates may use post-install scripts or SSH key injection rather than cloud-init; `ProviderCapabilities.SupportsCloudInit` and `ProviderBootstrapReadiness` govern bootstrap only. Host trust needs no provider hook: the worker pins the first Ed25519 host key it observes (trust on first use), and an optional `ssh/host-pins` entry can pre-pin a host or re-trust a rebuilt one.
 
 ---
 

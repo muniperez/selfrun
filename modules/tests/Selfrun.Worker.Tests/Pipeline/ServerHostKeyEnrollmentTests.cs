@@ -385,7 +385,7 @@ public sealed class SshdFactAttribute : FactAttribute
         if (OperatingSystem.IsWindows() || !File.Exists("/usr/sbin/sshd") || !File.Exists("/usr/bin/ssh-keygen") ||
             !File.Exists("/usr/bin/python3"))
         {
-            Skip = "Requires local OpenSSH server, ssh-keygen and python3 for the host-key enrollment regression.";
+            Skip = "Requires local OpenSSH server, ssh-keygen and python3 for the host-key pinning regression.";
         }
     }
 }
