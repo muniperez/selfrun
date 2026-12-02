@@ -823,10 +823,15 @@ class Maintenance:
         self.p["protected"](self.i.state_path)
         raw = self.p["read_json"](self.i.state_path)
         self.need(isinstance(raw, dict) and isinstance(raw.get("releaseTag"), str), "Unknown installation metadata.")
-        self.need("testAcme" not in raw and "testAcme" not in self.i.manifest,
-                  "A test-only ACME installation is disposable and cannot be upgraded; reseed the simulator target.")
-        self.need("testHetzner" not in raw and "testHetzner" not in self.i.manifest,
-                  "A test-only Hetzner emulator installation is disposable and cannot be upgraded; reseed the simulator target.")
+        # A disposable simulator installation stays one: only local-source maintenance may upgrade it,
+        # and only to a reviewed source carrying the identical, restated test overlays.
+        local = (self.artifact_trust == LOCAL_SOURCE_TRUST and raw.get("artifactTrust") == LOCAL_SOURCE_TRUST
+                 and self.i.manifest.get("artifactTrust") == LOCAL_SOURCE_TRUST)
+        for key, name in (("testAcme", "test-only ACME"), ("testHetzner", "test-only Hetzner emulator")):
+            if key in raw or key in self.i.manifest:
+                self.need(local and raw.get(key) == self.i.manifest.get(key),
+                          f"A {name} installation is disposable; only local-source maintenance with the identical "
+                          "restated test overlay can upgrade it. Otherwise reseed the simulator target.")
         self.need("pendingRestore" not in self.record and "restoreInProgress" not in self.record,
                   "A restore is pending confirmation; finish it before upgrading.")
         pending = self.record.get("pendingUpgrade")

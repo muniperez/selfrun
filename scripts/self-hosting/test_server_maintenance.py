@@ -1035,6 +1035,30 @@ class LocalSourceMaintenanceTests(CoordinatedFixture):
                          (state["artifactTrust"], state["sourceArchiveSha256"]))
         self.assertEqual("open", self.authority.state)
 
+    TEST_OVERLAYS = {"testAcme": {"directory": "https://pebble.vps-sim.example.com:14000/dir",
+                                  "directoryCaSha256": "e" * 64},
+                     "testHetzner": {"baseUrl": "http://192.168.5.2:18480/v1/"}}
+
+    def with_installed_overlays(self):
+        (self.root / "installation.json").write_text(json.dumps(self.installed() | self.TEST_OVERLAYS))
+
+    def test_local_upgrade_keeps_identical_restated_test_overlays(self):
+        self.with_installed_overlays()
+        result = self.run_operation("upgrade", **self.upgrade_target(**self.TEST_OVERLAYS))
+        self.assertEqual("upgraded", result["state"])
+        self.assertEqual("open", self.authority.state)
+
+    def test_local_upgrade_refuses_dropped_or_changed_test_overlays_before_any_change(self):
+        changed = {"testHetzner": {"baseUrl": "http://192.168.5.3:18480/v1/"}}
+        for overrides in ({}, {"testAcme": self.TEST_OVERLAYS["testAcme"]}, self.TEST_OVERLAYS | changed):
+            with self.subTest(overrides=overrides):
+                self.with_installed_overlays()
+                before = (self.root / "installation.json").read_bytes()
+                with self.assertRaisesRegex(installer.InstallError, "test-only .* only local-source maintenance"):
+                    self.run_operation("upgrade", **self.upgrade_target(**overrides))
+                self.assertEqual(([], [], []), (self.authority.calls, self.events, self.docker_calls()))
+                self.assertEqual(before, (self.root / "installation.json").read_bytes())
+
     def test_local_upgrade_failure_before_migration_restores_previous_reviewed_source(self):
         self.runtime.unseal_failures = 1
         with self.assertRaisesRegex(installer.InstallError, "synthetic unseal failure"):

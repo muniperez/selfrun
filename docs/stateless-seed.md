@@ -244,8 +244,10 @@ are rejected, as are assets differing from the reconstructed inventory.
 On a replacement host, supply the independently recorded values, not values
 extracted from a backup. Restore still authenticates the backup against the
 exact selected source and bundle before changing the installation. These
-options do not apply to signed-release maintenance or authorize an upgrade
-of a test-overlay installation. This interface must exist in the exact
+options do not apply to signed-release maintenance. A local-source `upgrade`
+of a test-overlay installation is allowed only when the installed state and
+the candidate restate identical overlays; dropping, adding or changing either
+overlay is refused before any change. This interface must exist in the exact
 reviewed source used to install and maintain the fixture; it does not retrofit
 older source archives.
 
