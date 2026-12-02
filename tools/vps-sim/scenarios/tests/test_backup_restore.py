@@ -54,7 +54,8 @@ def guest(command, result, exit_code, status=None, *, receipt=True, tamper=None)
     operation_id = options[options.index("--operation-id") + 1]
     operation = options[options.index("--operation") + 1]
     status = SETTLED[operation] if status is None else status
-    derived = maintenance_op.derive_receipt(operation_id, operation, exit_code, result, {"state": status})
+    derived = maintenance_op.derive_receipt(operation_id, operation, exit_code, result, {"state": status},
+                                            keep_fenced="--keep-fenced" in maintenance)
     envelope = {"receipt": derived if receipt else None, "exit": exit_code, "result": result, "status": status,
                 "command_sha256": maintenance_op.command_sha256(maintenance)}
     if tamper:

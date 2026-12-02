@@ -59,7 +59,7 @@ RUNNER_MEMBER = "scripts/self-hosting/local_source.py"
 CA_FILE = "test-acme-directory-ca.pem"
 BACKUP_TIMEOUT, RESTORE_TIMEOUT, SHORT_TIMEOUT = 3600, 5400, 1800
 REPORT_FIELDS = ("state", "backupId", "operationId", "epoch", "createdAt", "releaseTag", "fullCoordinatedBackup",
-                 "artifactTrust", "sourceArchiveSha256", "archive")
+                 "artifactTrust", "sourceArchiveSha256", "archive", "fromTag", "toTag", "backupArchive", "released")
 SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 LOCAL_TRUST = "operator-pinned-local-source"
@@ -122,30 +122,33 @@ def _envelope(result, operation: str, argv: List[str]) -> Dict[str, Any]:
 
 
 def _guarded(state: State, operation: str, extra: List[str], *, timeout: float, expect_exit: int,
-             expect_state: str, follows: Optional[str] = None):
+             expect_state: str, follows: Optional[str] = None, paths: Optional[Dict[str, Any]] = None,
+             hold: Optional[bool] = None):
     """Run one maintenance command inside its guard; returns (report, guard operation ID).
 
-    The guard resolves (or, for restore, is held fenced) only from the guest-produced
-    receipt for this guard's operation ID and exact command."""
+    `paths` selects the reviewed source (default: the seeded one). The guard resolves (or,
+    for a restore or `hold`, is held fenced) only from the guest-produced receipt for this
+    guard's operation ID and exact command."""
     _require_supervised(state)
-    m = state.maintenance
+    m = state.maintenance if paths is None else paths
+    hold = operation == "restore" if hold is None else hold
     argv = maintenance_argv(m, operation, extra)
     try:
         with runs.guest_operation(state.context, operation, follows=follows) as guard:
             command = wrapper_command(m, guard.operation_id, operation, argv)
             result = seed_deploy._target_root(state, command, timeout=timeout)
             envelope = _envelope(result, operation, argv)
-            if operation == "restore":
+            if hold:
                 guard.hold_fenced(envelope["receipt"])
             else:
                 guard.confirm(envelope["receipt"])
     except runs.GuestOperationUnresolved as exc:
         raise StepFailed("maintenance {}: {}".format(operation, exc))
-    return _report(state, operation, envelope, expect_exit, expect_state), guard.operation_id
+    return _report(state, operation, envelope, expect_exit, expect_state, m["archive_sha256"]), guard.operation_id
 
 
 def _report(state: State, operation: str, envelope: Dict[str, Any], expect_exit: int,
-            expect_state: str) -> Dict[str, Any]:
+            expect_state: str, archive_sha256: Optional[str] = None) -> Dict[str, Any]:
     data = envelope.get("result")
     if not isinstance(data, dict):
         raise StepFailed("maintenance {} did not report a result (exit {})".format(operation, envelope.get("exit")))
@@ -154,7 +157,7 @@ def _report(state: State, operation: str, envelope: Dict[str, Any], expect_exit:
         raise StepFailed("maintenance {} ended {} (exit {}), expected {} (exit {})".format(
             operation, data.get("state"), envelope.get("exit"), expect_state, expect_exit))
     if data.get("artifactTrust") != LOCAL_TRUST or \
-            data.get("sourceArchiveSha256") != state.facts["archive_sha256"]:
+            data.get("sourceArchiveSha256") != (archive_sha256 or state.facts["archive_sha256"]):
         raise StepFailed("maintenance {} ran against a different artifact authority".format(operation))
     return report
 
@@ -173,7 +176,7 @@ def maintenance_argv(paths: Dict[str, str], operation: str, extra: List[str]) ->
     assets = paths["assets"]
     return ["python3", "-B", assets + "/local-source.py", "maintenance", operation,
             "--source-archive", assets + "/source.tar.gz", "--sha256", paths["archive_sha256"],
-            "--tag", "server-v" + seed_deploy.LOCAL_VERSION,
+            "--tag", paths.get("tag", "server-v" + seed_deploy.LOCAL_VERSION),
             "--config", paths["operation"] + "/configuration.json",
             "--recovery-dir", paths["operation"] + "/recovery",
             "--public-address", paths["ipv4"],

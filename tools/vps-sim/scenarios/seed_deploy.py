@@ -129,15 +129,19 @@ def _host_env(state: SeedDeployState, **extra) -> Dict[str, str]:
 
 # -- host-side steps -----------------------------------------------------------
 
-def step_source(state: SeedDeployState) -> Dict[str, Any]:
-    head = state.host.run(["git", "-C", state.source_root, "rev-parse", "HEAD"], timeout=15)
-    status = state.host.run(["git", "-C", state.source_root, "status", "--porcelain", "--untracked-files=normal"],
+def clean_revision(state: SeedDeployState, source_root: str) -> str:
+    head = state.host.run(["git", "-C", source_root, "rev-parse", "HEAD"], timeout=15)
+    status = state.host.run(["git", "-C", source_root, "status", "--porcelain", "--untracked-files=normal"],
                             timeout=60)
     if not head.ok or not re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()):
         raise StepFailed("cannot resolve the source revision")
     if not status.ok or status.stdout.strip():
         raise StepFailed("source checkout has uncommitted changes; local-source packaging needs a clean commit")
-    state.facts["source_revision"] = head.stdout.strip()
+    return head.stdout.strip()
+
+
+def step_source(state: SeedDeployState) -> Dict[str, Any]:
+    state.facts["source_revision"] = clean_revision(state, state.source_root)
     state.facts["capabilities"] = state.capabilities.report(state.source_root)
     return {"revision": state.facts["source_revision"], "clean": True,
             "capabilities": state.facts["capabilities"]}
@@ -175,20 +179,29 @@ def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
 
 
 def step_package_source(state: SeedDeployState) -> Dict[str, Any]:
+    output, sha, report = package_source(state, state.source_root, state.facts["source_revision"], LOCAL_VERSION,
+                                         "source")
+    state.archive_path = output
+    state.facts["archive_sha256"] = sha
+    return report
+
+
+def package_source(state: SeedDeployState, source_root: str, source_revision: str, version: str, name: str):
+    """Package the clean `source_root` at `version` into the run dir's `<name>/`; returns (path, sha256, report)."""
     python = state.context.python
     if not python:
         raise StepFailed("no Python >= 3.10 with hashlib.file_digest; run `vps-sim doctor`")
     # The packager only writes under the packaged tree's own ignored .local/artifacts/.
-    staging = _private_dir(os.path.join(state.source_root, ".local", "artifacts", "vps-sim-source",
+    staging = _private_dir(os.path.join(source_root, ".local", "artifacts", "vps-sim-source",
                                         state.context.run_id))
     staged = os.path.join(staging, "source.tar.gz")
     if os.path.exists(staged):
         os.remove(staged)
-    out_dir = _private_dir(os.path.join(state.context.run_dir, "source"))
+    out_dir = _private_dir(os.path.join(state.context.run_dir, name))
     output = os.path.join(out_dir, "source.tar.gz")
-    result = state.host.run([python, "-B", os.path.join(state.source_root, "scripts/self-hosting/local_source.py"),
-                             "package", "--root", state.source_root, "--version", LOCAL_VERSION, "--output", staged],
-                            env=_host_env(state), timeout=900, cwd=state.source_root)
+    result = state.host.run([python, "-B", os.path.join(source_root, "scripts/self-hosting/local_source.py"),
+                             "package", "--root", source_root, "--version", version, "--output", staged],
+                            env=_host_env(state), timeout=900, cwd=source_root)
     if not result.ok:
         raise StepFailed("local_source.py package failed (exit {}): {}".format(
             result.returncode, (result.stderr or result.stdout).strip()[-600:]))
@@ -202,13 +215,11 @@ def step_package_source(state: SeedDeployState) -> Dict[str, Any]:
     if descriptor.get("sha256") != sha:
         raise StepFailed("packaged archive hash differs from the packager descriptor")
     revision = descriptor.get("revision") or descriptor.get("sourceRevision")
-    if revision is not None and revision != state.facts["source_revision"]:
+    if revision is not None and revision != source_revision:
         raise StepFailed("packaged revision differs from the selected source revision")
-    state.archive_path = output
-    state.facts["archive_sha256"] = sha
-    version = state.host.run([python, "--version"], timeout=15)
-    return {"sha256": sha, "revision": revision, "version": LOCAL_VERSION, "bytes": os.path.getsize(output),
-            "python": (version.stdout or version.stderr).strip()}
+    interpreter = state.host.run([python, "--version"], timeout=15)
+    return output, sha, {"sha256": sha, "revision": revision, "version": version, "bytes": os.path.getsize(output),
+                         "python": (interpreter.stdout or interpreter.stderr).strip()}
 
 
 # -- simulator components -----------------------------------------------------
@@ -609,7 +620,8 @@ def _https(state: SeedDeployState, host: str, path: str) -> Dict[str, Any]:
     return {"exit": result.returncode, "http": code.strip(), "body": body}
 
 
-def step_control_plane_health(state: SeedDeployState) -> Dict[str, Any]:
+def step_control_plane_health(state: SeedDeployState, revision: Optional[str] = None) -> Dict[str, Any]:
+    """API and dashboard over test-CA HTTPS; the API must report `revision` (default: the seeded source)."""
     root = state.dns.verify_root()
     with open(root["path"], "rb") as handle:
         state.runner.upload(handle.read(), WORKDIR + "/seed/issuing-root.pem")
@@ -620,7 +632,7 @@ def step_control_plane_health(state: SeedDeployState) -> Dict[str, Any]:
         instance = json.loads(api["body"])
     except ValueError:
         raise StepFailed("API /api/instance did not return JSON")
-    if instance.get("sourceRevision") != state.facts["source_revision"]:
+    if instance.get("sourceRevision") != (revision or state.facts["source_revision"]):
         raise StepFailed("API sourceRevision does not match the selected source revision")
     dashboard = _https(state, DOMAIN, "/")
     if dashboard["exit"] != 0 or dashboard["http"] != "200":
