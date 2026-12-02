@@ -42,6 +42,10 @@ GUEST_OPERATIONS = frozenset(("backup", "verify-backup", "restore", "restore-con
 # Operations that may deliberately end fenced, mapped to the guest operation whose clear receipt
 # (produced under the held operation's own ID) reconciles them.
 HOLDABLE = {"restore": "restore-confirm", "transfer": "release"}
+# A failed upgrade left fenced is recovered by the documented rollback: the previous release's
+# `restore` then `restore-confirm`, run under the failed upgrade's own ID. Its clear receipt
+# reconciles the upgrade only with an explicit `accept_failed`.
+RECOVERS = {"upgrade": "restore-confirm"}
 # Operations that may atomically continue a held fenced guard of the listed operations.
 CONTINUES = {"restore-confirm": frozenset(("restore",)), "restore": frozenset(("transfer",))}
 GUEST_OBSERVATIONS = frozenset(("returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected",
@@ -846,14 +850,20 @@ class RunStore:
         fenced transfer only by a clear `release` receipt, that the guest wrapper produced
         under the held operation's own ID. A restore or transfer interrupted before its fenced
         receipt was held accepts the same settling receipt, since a successful restore (or
-        `transfer --keep-fenced`) always ends fenced and cannot itself produce a clear receipt."""
+        `transfer --keep-fenced`) always ends fenced and cannot itself produce a clear receipt.
+        A failed upgrade is reconciled by a clear `restore-confirm` receipt of its documented
+        rollback under the upgrade's own ID, only with `accept_failed`."""
         with self._guest_lock(run_id, blocking=True):
             record = self._read_guest_journal(run_id, operation_id)
             operation = record["operation"]
-            if "fenced_receipt" in record or (
-                    operation in HOLDABLE and isinstance(receipt, Mapping)
-                    and receipt.get("operation") == HOLDABLE[operation]):
+            settling = receipt.get("operation") if isinstance(receipt, Mapping) else None
+            if "fenced_receipt" in record or (operation in HOLDABLE and settling == HOLDABLE[operation]):
                 operation = HOLDABLE[operation]
+            elif operation in RECOVERS and settling == RECOVERS[operation]:
+                if not accept_failed:
+                    raise GuestOperationUnresolved("guest {} failed; reconciling it from its rollback's {} "
+                                                   "receipt needs --accept-failed".format(operation, settling))
+                operation = settling
             verdict = self.check_guest_receipt(receipt, operation_id, operation)
             if verdict == "fenced" or (verdict == "failed" and not accept_failed):
                 raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(

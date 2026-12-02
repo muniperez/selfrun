@@ -192,6 +192,14 @@ restore's guard ID, and pass that `restore-confirm` receipt to
 An interrupted `transfer --keep-fenced` is reconciled the same way with a
 wrapper `release` receipt under the transfer's guard ID.
 
+An upgrade that failed and left writes fenced is recovered by the documented
+rollback, not by clearing its guard: with the management containers stopped,
+run the **previous** release's `restore` of the pre-upgrade backup through the
+wrapper with `--operation-id` set to the upgrade's guard ID, then
+`restore-confirm` under the same ID. Pass that clear `restore-confirm` receipt
+to `guest-reconcile --accept-failed`. Without `--accept-failed`, or with any
+other receipt, the guard is retained.
+
 **Limitation:** `vps-sim shell` is not implemented, so reaching the target
 needs the run's pinned SSH (runner `known_hosts` and seed key) by hand. The
 default in-process emulator dies with the scenario process; only

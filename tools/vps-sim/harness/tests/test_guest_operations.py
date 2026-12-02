@@ -560,6 +560,21 @@ class GuardedGuestOperationTests(unittest.TestCase):
             op.confirm(receipt(op.operation_id, "upgrade"))
         self.assertFalse(os.path.lexists(self.path))
 
+    def test_failed_fenced_upgrade_reconciles_from_its_rollback_only_with_accept_failed(self):
+        with self.assertRaises(runs.GuestOperationUnresolved):
+            with runs.guest_operation(self.context(), "upgrade") as op:
+                op.confirm(receipt(op.operation_id, "upgrade", outcome="failed", maintenance="fenced"))
+        upgrade = op.operation_id
+        for bad, accept in ((receipt(upgrade, "restore-confirm"), False),
+                            (receipt(upgrade, "restore-confirm", maintenance="fenced"), True),
+                            (receipt(upgrade, "restore", maintenance="fenced"), True),
+                            (receipt(upgrade, "release"), True), (receipt("f" * 32, "restore-confirm"), True)):
+            with self.subTest(receipt=bad, accept=accept), self.assertRaises(runs.RunError):
+                self.store.reconcile_guest_operation(self.id, upgrade, bad, accept_failed=accept)
+        self.assertFalse(self.store.teardown(self.id).ok)
+        self.store.reconcile_guest_operation(self.id, upgrade, receipt(upgrade, "restore-confirm"), accept_failed=True)
+        self.assertFalse(os.path.lexists(self.path))
+
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(cli, "_store", return_value=self.store), \
