@@ -203,7 +203,8 @@ other receipt, the guard is retained.
 **Limitation:** `vps-sim shell` is not implemented, so reaching the target
 needs the run's pinned SSH (runner `known_hosts` and seed key) by hand. The
 default in-process emulator dies with the scenario process; only
-`backup-restore` uses the supervised emulator (#547), which survives it.
+`backup-restore` and `upgrade-rollback` use the supervised emulator (#547),
+which survives it.
 
 ## Component seams
 

@@ -117,7 +117,9 @@ the real coordinated backup, verify, restore, upgrade and rollback logic in
 Remaining gaps:
 
 - Signed releases published before this change lack the refusal.
-- The path has unit and fake-runtime coverage only; it has not been run on a VM.
+- Backup/restore and upgrade/rollback have run on Lima VMs (`vps-sim run
+  backup-restore` and `upgrade-rollback`). Other operations have unit and
+  fake-runtime coverage only.
 - CLI orchestration is not implemented.
 - Rollback guidance after a migration failure still describes a signed previous
   release. The local-source equivalent is a restore with the previous reviewed

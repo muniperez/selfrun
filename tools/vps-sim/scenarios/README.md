@@ -184,6 +184,51 @@ overlays, as described in
 | `restore-confirm` | Guarded `maintenance restore-confirm --confirm-operation-id ID` must report `restore_confirmed`. |
 | `post-restore-health` | Rechecks API `sourceRevision` and dashboard over TLS, re-applies the disposable worker test-CA fixture, rechecks the markers and creates then deletes a marker to prove writes reopened. |
 
+## `upgrade-rollback`
+
+`vps-sim run upgrade-rollback` seeds an older reviewed revision, upgrades it
+to a candidate with the real on-host `local_source.py maintenance upgrade`, and
+then rolls back as documented in
+[server maintenance](../../../docs/server-maintenance.md#upgrade)
+([#540](https://github.com/muniperez/selfrun/issues/540)). The rollback uses the
+**previous** release's `maintenance restore` on the pre-upgrade backup. It passed
+one live Mac run (`b16493`, 506.9s): previous `7d96888`, archive
+`cc4a8350…`; candidate `ed0347c` (`0.0.1-local.2`), archive `974cbf65…`. Teardown
+was verified. It is opt-in and experimental, and it uses the same guard,
+wrapper and supervised emulator as `backup-restore`.
+
+```sh
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
+  tools/vps-sim/vps-sim --checkout /path/to/main/checkout \
+  run upgrade-rollback --source /clean/candidate --previous-source /clean/previous
+```
+
+Both checkouts must be clean and must be different revisions. The previous
+revision must have the `local-maintenance` capability. The candidate also needs
+`local-overlay-upgrade` and `maintenance-simulator-pin`.
+`candidate-source` and `package-candidate` package the candidate as
+`0.0.1-local.2` before any VM starts. The seed installs the previous revision as
+`0.0.1-local.1`.
+
+| Step | What it checks |
+| --- | --- |
+| `candidate-assets` | Uploads the candidate archive, its runner and the test CA to `<operation>/assets/<sha256>/`, then checks them with `sha256sum --check`. |
+| `state-baseline` | Creates the keep marker. The deployed app serves its page over test-CA HTTPS, and a PUT/GET round trip works. |
+| `backup`, `verify-backup` | Creates and verifies the pre-upgrade recovery point. |
+| `upgrade` | Guarded candidate `maintenance upgrade --previous-source-sha256 INSTALLED --vps-simulator-ipv4 IP` must report `upgraded` from `server-v0.0.1-local.1` to `server-v0.0.1-local.2`. |
+| `upgraded-state` | API `sourceRevision` is the candidate and the dashboard returns 200. Re-applies the worker CA fixture. The keep marker and app are intact, and the app round trip works. Then it creates the post-upgrade-only `drop` marker. |
+| `rollback-fence` | Guarded candidate `transfer --keep-fenced` must report `transferred` with `released: false`. Its guard is held. |
+| `rollback-stop` | Requires the held transfer guard. Stops every `selfrun` container except postgres, openbao, openbao-agent and caddy, and confirms each is `exited` or `created`. Restore's offline path requires this and never stops containers itself. |
+| `rollback-restore` | Guarded previous-release `restore --confirm-replace-live` of the pre-upgrade backup continues the transfer guard and must yield `restored_fenced`. |
+| `rolled-back-state`, `restore-confirm`, `post-rollback-health` | As in `backup-restore`. Also checks that API `sourceRevision` is the previous revision, `drop` is gone and the app serves and round-trips. |
+
+A failed upgrade that leaves writes fenced keeps its guard. To recover, follow
+the documented rollback under the upgrade's guard ID: stop the containers, run
+the previous `restore`, then `restore-confirm`. Then run
+`guest-reconcile --accept-failed` with the clear `restore-confirm` receipt. See
+the [harness guard](../harness/README.md). Run `261b56` exercised this live when
+the upgrade failed readiness before the simulator-pin fix.
+
 ## Tests
 
 ```sh
