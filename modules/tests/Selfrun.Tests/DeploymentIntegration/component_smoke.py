@@ -28,11 +28,21 @@ ENV.setdefault("TEST_BAO_TOKEN", secrets.token_urlsafe(24))
 ENV.setdefault("TEST_SECRET_ENCRYPTION_KEY", secrets.token_urlsafe(32))
 
 
-def run(*args, timeout=120, check=True):
-    result = subprocess.run(args, cwd=ROOT, env=ENV, text=True,
+def run(*args, timeout=120, check=True, build_diagnostics=False):
+    env = ENV
+    if build_diagnostics:
+        env = {**ENV, "BUILDKIT_PROGRESS": "plain", "COMPOSE_PROGRESS": "plain"}
+    result = subprocess.run(args, cwd=ROOT, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=timeout, check=False)
     if check and result.returncode:
+        if build_diagnostics:
+            # Only trusted fixture image builds opt in; never print their argv or environment.
+            output = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            for name, value in ENV.items():
+                if value and re.search(r"PASSWORD|TOKEN|SECRET|KEY|AUTH|CREDENTIAL|CONNECTIONSTRING", name, re.I):
+                    output = output.replace(value, "[redacted]")
+            raise RuntimeError(f"image build failed ({result.returncode}):\n{output}")
         raise RuntimeError(f"command failed ({result.returncode}): {' '.join(args[:5])}\n"
                            f"{result.stderr[-1200:]}")
     return result
@@ -40,7 +50,7 @@ def run(*args, timeout=120, check=True):
 
 def compose(*args, timeout=120, check=True):
     return run("docker", "compose", "-p", PROJECT, "-f", str(COMPOSE),
-               *args, timeout=timeout, check=check)
+               *args, timeout=timeout, check=check, build_diagnostics=args[:1] == ("build",))
 
 
 def sql(statement):

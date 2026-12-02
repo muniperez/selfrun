@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Selfrun.Api.Controllers;
@@ -107,6 +108,98 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
         });
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PruneEnforcesPreInsertCapWithoutReadingRetainedLogs(bool postgres)
+    {
+        if (postgres)
+        {
+            await WithPostgres(Verify);
+        }
+        else
+        {
+            await using var connection = new SqliteConnection("Data Source=:memory:");
+            await connection.OpenAsync();
+            var options = new DbContextOptionsBuilder<SelfrunDbContext>().UseSqlite(connection).Options;
+            await using var db = new SelfrunDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+            await Verify(options);
+        }
+
+        async Task Verify(DbContextOptions<SelfrunDbContext> options)
+        {
+            var now = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+            var tick = postgres ? 10 : 1;
+            var cutoff = now - RuntimeIngestionLimits.LogRetention;
+            var old = cutoff.AddTicks(-tick);
+            var tie = cutoff.AddTicks(tick);
+            var seed = await SeedAsync(options, now);
+            var other = await SeedAsync(options, now);
+            var cap = RuntimeIngestionLimits.PerAppRetentionRows;
+            var body = new string('x', 256);
+            await using var db = new SelfrunDbContext(options);
+            await db.Database.ExecuteSqlAsync($"""
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < {cap - 1})
+                INSERT INTO runtime_log_records
+                    (id, organization_id, app_id, runtime_server_id, source, stream, cursor, content, observed_at, received_at)
+                SELECT {seed.AppId} || '-bulk-' || i, {seed.OrganizationId}, {seed.AppId}, {seed.ServerId},
+                    'caddy', 'stdout', 'bulk-' || i, {body}, {now.AddMinutes(-1)}, {now} FROM n
+                """);
+            var logs = db.RuntimeLogRecords.Where(x => x.AppId == seed.AppId);
+            var records = new[] { Record(0, now), Record(1, now) };
+            await Ingest(records, 2, "0"); // 49,999 before insert, 50,001 afterward.
+            Assert.Equal(cap + 1, await logs.CountAsync());
+
+            await Ingest(records, 0, "0"); // A replay still enforces the cap.
+            Assert.Equal(cap, await logs.CountAsync());
+            await Ingest(records, 0, "0"); // At cap.
+            Assert.Equal(cap, await logs.CountAsync());
+
+            db.AddRange(
+                Stored(seed, "a", Offset(tie, 5), "expire-overflow"),
+                Stored(seed, "z", Offset(tie, -7), "keep-tie"),
+                Stored(seed, "boundary", Offset(cutoff, 5), "boundary"),
+                Stored(seed, "before", Offset(old, -7), "before"),
+                Stored(other, "other-expired", old, "other-expired"),
+                Stored(other, "other-fresh", now, "other-fresh"));
+            await db.SaveChangesAsync();
+            // Leave the exact cutoff and the lower ID at the tie to discard, plus a batch of backlog.
+            Assert.Equal(1, await logs.Where(x => x.Cursor == "bulk-2").ExecuteDeleteAsync());
+            await db.Database.ExecuteSqlAsync($"""
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < {RuntimeIngestionLimits.MaxBatchRecords})
+                INSERT INTO runtime_log_records
+                    (id, organization_id, app_id, runtime_server_id, source, stream, cursor, content, observed_at, received_at)
+                SELECT {seed.AppId} || '-backlog-' || i, {seed.OrganizationId}, {seed.AppId}, {seed.ServerId},
+                    'caddy', 'stdout', 'backlog-' || i, {body}, {Offset(cutoff, -7)}, {now} FROM n
+                """);
+            await Ingest([..records, records[0] with { Cursor = "before", ObservedAt = Offset(old, -7) }], 0, "before");
+            Assert.Equal(cap, await logs.CountAsync());
+            Assert.False(await logs.AnyAsync(x => x.Cursor == "before" || x.Cursor == "boundary" || x.Cursor == "expire-overflow"));
+            Assert.True(await logs.AnyAsync(x => x.Cursor == "keep-tie"));
+            Assert.Equal(2, await db.RuntimeLogRecords.CountAsync(x => x.AppId == other.AppId));
+
+            DateTimeOffset Offset(DateTimeOffset value, int hours) =>
+                postgres ? value : value.ToOffset(TimeSpan.FromHours(hours));
+
+            RuntimeLogRecord Stored((string Token, string ServerId, string AppId, string OrganizationId) tenant,
+                string id, DateTimeOffset timestamp, string cursor) => new()
+            {
+                Id = $"{tenant.AppId}-{id}", OrganizationId = tenant.OrganizationId, AppId = tenant.AppId,
+                RuntimeServerId = tenant.ServerId, Source = "caddy", Stream = "stdout", Cursor = cursor,
+                Content = body, ObservedAt = timestamp, ReceivedAt = now
+            };
+
+            async Task Ingest(RuntimeLogIngestRecord[] batch, int accepted, string caddy)
+            {
+                var (response, sample) = await IngestAsync(options, seed.Token, batch, new BatchObserver(), new FixedClock(now));
+                CheckResponse(response, accepted, 0, caddy, "1");
+                Assert.Equal(0, sample.LogMaterializations);
+                Assert.Equal(0, sample.RuntimeLogContentReads);
+            }
+        }
+    }
+
     private static RuntimeLogIngestRecord Record(int i, DateTimeOffset observedAt) =>
         i % 2 == 0 ? new("caddy", null, "stdout", observedAt, $"{i}", $"synthetic caddy event {i}")
             : new("service:api", "api", "stderr", observedAt, $"{i}", $"synthetic api event {i}");
@@ -121,16 +214,20 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
     }
 
     private static async Task<(RuntimeLogIngestResponse Response, BatchSample Sample)> IngestAsync(
-        DbContextOptions<SelfrunDbContext> options, string token, RuntimeLogIngestRecord[] records, BatchObserver observer)
+        DbContextOptions<SelfrunDbContext> options, string token, RuntimeLogIngestRecord[] records, BatchObserver observer,
+        TimeProvider? clock = null)
     {
-        await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>(options).AddInterceptors(observer).Options);
+        // Per-call materialization interceptors would otherwise each add an entry to EF's shared provider cache.
+        await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>(options)
+            .AddInterceptors(observer).EnableServiceProviderCaching(false).Options);
         var controller = new RuntimeController { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
         controller.Request.Headers.Authorization = $"Bearer {token}";
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var sample = observer.Start();
         var start = Stopwatch.GetTimestamp();
-        var result = await controller.IngestLogs(new(records), db, new RuntimeTokenService(db, TimeProvider.System),
-            new IdGenerator(), TimeProvider.System, timeout.Token);
+        clock ??= TimeProvider.System;
+        var result = await controller.IngestLogs(new(records), db, new RuntimeTokenService(db, clock),
+            new IdGenerator(), clock, timeout.Token);
         sample.Elapsed = Stopwatch.GetElapsedTime(start);
         Assert.Equal(StatusCodes.Status200OK, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
         return (Assert.IsType<RuntimeLogIngestResponse>(Assert.IsAssignableFrom<IValueHttpResult>(result).Value), sample);
@@ -214,15 +311,22 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
         return await output;
     }
 
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
     private sealed class BatchSample
     {
         public int Commands { get; set; }
         public int PruneCalls { get; set; }
+        public int LogMaterializations { get; set; }
+        public int RuntimeLogContentReads { get; set; }
         public double PruneMilliseconds { get; set; }
         public TimeSpan Elapsed { get; set; }
     }
 
-    private sealed class BatchObserver : DbCommandInterceptor
+    private sealed class BatchObserver : DbCommandInterceptor, IMaterializationInterceptor
     {
         private readonly AsyncLocal<BatchSample?> _current = new();
         public Func<CancellationToken, Task>? BeforePrune { get; set; }
@@ -255,15 +359,30 @@ public sealed class RuntimeLogIngestionPostgresTests(ITestOutputHelper output)
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
-            if (_current.Value is { } sample) sample.Commands++;
+            if (_current.Value is { } sample)
+            {
+                sample.Commands++;
+                if (command.CommandText.Contains("runtime_log_records", StringComparison.OrdinalIgnoreCase) &&
+                    command.CommandText.Contains("content", StringComparison.OrdinalIgnoreCase))
+                    sample.RuntimeLogContentReads++;
+            }
             return ValueTask.FromResult(result);
+        }
+
+        public object InitializedInstance(MaterializationInterceptionData data, object entity)
+        {
+            if (entity is RuntimeLogRecord && _current.Value is { } sample) sample.LogMaterializations++;
+            return entity;
         }
 
         public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (_current.Value is { } sample) sample.Commands++;
-            if (BeforePrune is not null && command.CommandText.StartsWith("DELETE FROM runtime_log_records", StringComparison.Ordinal))
+            // The runtime token's coalesced LastUsedAt write depends on wall-clock spacing between calls.
+            if (_current.Value is { } sample && !command.CommandText.StartsWith("UPDATE runtime_tokens", StringComparison.Ordinal))
+                sample.Commands++;
+            if (BeforePrune is not null && command.CommandText.StartsWith("DELETE FROM runtime_log_records", StringComparison.Ordinal) &&
+                command.CommandText.Contains("observed_at <", StringComparison.Ordinal))
                 await BeforePrune(cancellationToken);
             return result;
         }

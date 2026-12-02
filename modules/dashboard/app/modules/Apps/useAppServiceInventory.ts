@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { listAppServices } from "@/api/environmentsApi";
+import { usePolling } from "@/core/hooks/usePolling";
 import type { AppServiceInventoryResponse } from "@/models/controlPlane";
 
 export function useAppServiceInventory(
@@ -10,59 +11,30 @@ export function useAppServiceInventory(
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [now, setNow] = useState(Date.now());
-  const pending = useRef<Promise<void> | null>(null);
-  const controller = useRef<AbortController | null>(null);
-  const refresh = useCallback(async () => {
-    if (!appId || !organizationId) return;
-    if (pending.current) return pending.current;
-    const request = new AbortController();
-    controller.current = request;
-    setLoading(true);
-    const work = listAppServices(appId, request.signal)
-      .then((next) => {
-        if (!request.signal.aborted) {
-          setServices(next);
-          setError(null);
-        }
-      })
-      .catch((error) => {
-        if (!request.signal.aborted)
-          setError(
-            error instanceof Error
-              ? error.message
-              : "Service status could not be refreshed.",
-          );
-      })
-      .finally(() => {
-        if (controller.current === request) {
-          pending.current = null;
-          setLoading(false);
-          setNow(Date.now());
-        }
-      });
-    pending.current = work;
-    return work;
-  }, [appId, organizationId]);
-  useEffect(() => {
-    controller.current?.abort();
-    pending.current = null;
+  useLayoutEffect(() => {
     setServices([]);
     setError(null);
-    let canceled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      await refresh();
-      if (!canceled) timer = setTimeout(poll, 15_000);
-    };
-    void poll();
-    const clock = setInterval(() => setNow(Date.now()), 15_000);
-    return () => {
-      canceled = true;
-      controller.current?.abort();
-      pending.current = null;
-      clearTimeout(timer);
-      clearInterval(clock);
-    };
-  }, [refresh]);
+    setLoading(false);
+  }, [appId, organizationId]);
+
+  const refresh = usePolling(async (signal) => {
+    if (!appId || !organizationId) return;
+    setLoading(true);
+    try {
+      const next = await listAppServices(appId, signal);
+      if (!signal.aborted) {
+        setServices(next);
+        setError(null);
+      }
+    } catch (error) {
+      if (!signal.aborted)
+        setError(error instanceof Error ? error.message : "Service status could not be refreshed.");
+    } finally {
+      if (!signal.aborted) {
+        setLoading(false);
+        setNow(Date.now());
+      }
+    }
+  }, { intervalMs: 15_000, enabled: Boolean(appId && organizationId), key: JSON.stringify([organizationId, appId]) });
   return { services, error, loading, now, refresh };
 }

@@ -82,6 +82,12 @@ export function getEnvironment(applicationId: string, environmentId: string, sig
   return apiRequest<ApplicationEnvironment>(`/api/apps/${encodeURIComponent(applicationId)}/environments/${encodeURIComponent(environmentId)}`, { signal });
 }
 
+export type EnvironmentPowerSummary = { environmentId: string; state: EnvironmentSleep["state"] };
+
+export function getEnvironmentPowerSummary(applicationId: string, signal?: AbortSignal) {
+  return apiRequest<EnvironmentPowerSummary[]>(`/api/apps/${encodeURIComponent(applicationId)}/environment-power-summary`, { signal });
+}
+
 export function updateEnvironment(applicationId: string, environmentId: string, request: UpdateEnvironmentRequest) {
   return apiRequest<ApplicationEnvironment>(`/api/apps/${encodeURIComponent(applicationId)}/environments/${encodeURIComponent(environmentId)}`, { method: "PATCH", body: request });
 }

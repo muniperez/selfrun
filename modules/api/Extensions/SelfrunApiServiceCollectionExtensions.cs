@@ -70,6 +70,7 @@ public static class SelfrunApiServiceCollectionExtensions
                 }
 
                 policy.AllowAnyHeader().AllowAnyMethod();
+                policy.SetPreflightMaxAge(TimeSpan.FromMinutes(10));
             });
         });
 
@@ -118,7 +119,6 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddScoped<TelemetryService>();
         services.AddScoped<TelemetryQueryService>();
         services.AddSingleton<TelemetryQueryLimiter>();
-        services.AddScoped<TelemetryCredentialAuthService>();
         services.Configure<TelemetryClientOptions>(
             configuration.GetSection(TelemetryClientOptions.SectionName));
         services.AddSingleton<TelemetryAuthoritySyncService>();
@@ -150,6 +150,7 @@ public static class SelfrunApiServiceCollectionExtensions
             .Bind(configuration.GetSection(PortalSessionOptions.SectionName))
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<PortalSessionOptions>, PortalSessionOptionsValidator>();
+        services.AddSingleton<BrowserSessionValidationCache>();
         services.AddScoped<BrowserSessionService>();
         services.AddHttpClient<KratosBrowserFlowClient>(client =>
             client.Timeout = Timeout.InfiniteTimeSpan) // The flow client bounds each operation, including response bodies.

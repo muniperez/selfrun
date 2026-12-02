@@ -101,7 +101,7 @@ networks:
 
         def compose(*args, timeout=120, check=True):
             return component.run("docker", "compose", "-p", component.PROJECT, "-f", str(component.COMPOSE), "-f", str(compose_file),
-                                 *args, timeout=timeout, check=check)
+                                 *args, timeout=timeout, check=check, build_diagnostics=args[:1] == ("build",))
 
         extras = []
 

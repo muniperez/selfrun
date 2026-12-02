@@ -67,7 +67,8 @@ connection string, both SQLite paths use `Data Source=selfrun-dev.db`.
 Both paths create the current schema and seed rows atomically in an empty
 database. Repeating initialization, or opening a database created by
 `EnsureCreated` with the same current model, preserves existing rows and does
-not rerun seeds.
+not rerun seeds. The initializer also installs the SQLite expression indexes
+used by runtime status, environment power history, and deployment reads.
 
 Supported populated upgrade prerequisites are the exact SQLite runtime
 schemas emitted by the Selfrun API binaries at source revisions
@@ -109,6 +110,10 @@ populated databases or falsify their migration history to bypass rejection.
 
 PostgreSQL remains the hosted database and continues to use its existing
 migrations, drift checks and standalone migration state safeguards.
+The worker compacts runtime status snapshots at startup and hourly. For each
+runtime server it keeps the newest observation and the newest receipt (one row
+if they match), including for offline servers. Existing history is pruned in
+batches of at most 5,000 rows, not inside the database migration.
 
 Server containers expose only the dashboard/API behind Caddy on TCP 80/443.
 PostgreSQL, OpenBao and Kratos administration stay on the private Compose
@@ -152,9 +157,13 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `SELFRUN_HOST_ID` | Optional non-secret host-local maintenance identity from `<root>/host-id`, written by the packaged maintenance tooling and never backed up. Leave empty for manual Compose; `transfer` binds the maintenance authority to it. |
 | `OPENBAO_ROOT_TOKEN_FILE` | Used only by the `openbao-configure` maintenance service. Unset during normal operation. |
 
-The dashboard container receives only `SELFRUN_API_URL`,
-`SELFRUN_APP_DOMAIN` and `SELFRUN_SOURCE_URL`. At startup it validates them
-and writes `runtime-config.json`, so one image serves any installation.
+Caddy serves the dashboard SPA from the read-only `dashboard-assets` volume.
+The dashboard image publishes assets to that volume and exits successfully; it
+does not run a web server. A new build publishes hashed assets before switching
+the HTML entry point and retains the previous build's assets for open tabs.
+Caddy serves `/runtime-config.json` with `no-store` using only the public,
+installer-validated `API_URL`, `APP_DOMAIN` and `SELFRUN_SOURCE_URL`. The same
+dashboard image works on any installation without a rebuild.
 
 ### Protected files
 
@@ -179,53 +188,35 @@ independent random values:
   trust this CA only for OpenBao, and public HTTPS keeps the system trust store.
 - `openbao-approle/role-id`, `openbao-approle/secret-id`: written by
   `openbao-configure`.
-- `deploy-ssh-public-key`, plus `ssh/deploy-key` and `ssh/host-pins`. The
-  worker refuses SSH to any host whose key is not pinned. See
-  [SSH host-key trust](#ssh-host-key-trust).
+- `deploy-ssh-public-key`, plus `ssh/deploy-key` and an optional
+  `ssh/host-pins` override file. See [SSH host-key trust](#ssh-host-key-trust).
 
 ### SSH host-key trust
 
-Servers that the worker provisions are enrolled automatically. The worker
-gives each new server a one-time random secret through its private cloud-init
-data. After first boot creates the server's Ed25519 host key, cloud-init
-publishes an HMAC-SHA256 proof of that key in an SSH pre-authentication
-banner. The worker reads the key and banner without offering any credential,
-verifies the proof and stores the key's `SHA256:` fingerprint on the server
-record in the database. It then clears the stored secret. A key scan without a
-valid proof never makes a host trusted.
+The worker trusts each server's SSH host key on first use. The first time it
+connects to a server record without a pin, it reads the server's Ed25519 host
+key and stores its `SHA256:` fingerprint on the record. This covers new,
+manually added, rediscovered and older servers, and needs no manual step.
+Later connections accept only that key and fail with `ssh_host_key_mismatch`
+when it changes. Trust on first use means a network attacker present during
+that first connection could be pinned, so provision servers over networks you
+trust.
 
-The worker waits for the proof within the same SSH-ready timeout as the rest
-of provisioning. If no valid proof appears, the deployment fails with
-`ssh_host_key_unverified`. Check the server's `/var/log/cloud-init-output.log`
-and retry; an interrupted enrollment resumes on the next deployment.
+SSH trust is bound to the selected server record. The record must be active,
+hold that address and not share it with another active record
+(`ssh_host_key_untrusted`). Database operations also check that the provider
+server is running at the stored address before SSH.
 
-`ssh/host-pins` is only for hosts that the worker did not enroll. These include
-manually added servers, servers created before this enrollment existed, and
-servers rediscovered by name after the worker lost its creation record. It
-also recovers a worker-created server whose first-boot enrollment never
-completed: verify the current provider address and Ed25519 key out of band,
-add its pin, then retry deployment. The resolve step skips the proof wait and
-records a warning mentioning `host-pins`; each SSH connection still enforces
-the operator pin. The fingerprint stays unset and the enrollment secret is
-retained, so removing the entry resumes proof-based enrollment on a later
-deployment. A mismatching entry never authorizes the presented key. Each
-line is `<host> SHA256:<fingerprint>`; verify the fingerprint out of band before
-adding it. SSH trust is bound to the selected server record, which must be
-active, hold that address, and not share it with another active record.
-Database operations also verify that the selected provider server is running
-at the stored address before SSH; reconcile changed addresses before retrying.
-An enrolled server trusts only its database pin: conflicting `host-pins` lines
-are ignored with a warning. Operator pins are a fallback only for records
-without an enrolled fingerprint. The worker refuses a host with neither
-(`ssh_host_key_untrusted`), even when no pins file is configured, and a host
-that presents a different key (`ssh_host_key_mismatch`).
+`ssh/host-pins` is optional. Each line is `<host> SHA256:<fingerprint>`. For
+an address without a stored pin, matching entries are used instead of trust
+on first use. If a server is rebuilt and presents a new key, add the new
+fingerprint printed in the mismatch error to `ssh/host-pins`. The worker
+replaces the stored pin only when the server presents that key; you can then
+remove the entry.
 
-For a legitimately rebuilt server, verify its new Ed25519 fingerprint out of
-band. Stop operations for that server, reconcile its provider/address
-registration, explicitly clear that selected record's `host_key_fingerprint`
-and `host_key_verified_at` in the control-plane database, and add the verified
-key to `ssh/host-pins` before retrying. Remove obsolete entries. A pins-file
-entry alone never overrides an enrolled key.
+Servers restored from a sleeping environment's snapshot still rotate their
+host key during restore and prove the new key to the worker. This prevents a
+restored server from reusing the snapshot's key.
 
 ### Dashboard sign-in sessions
 

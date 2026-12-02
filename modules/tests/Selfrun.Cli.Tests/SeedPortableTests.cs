@@ -323,9 +323,10 @@ public sealed class SeedPortableTests : IDisposable
     }
 
     [Theory]
-    [InlineData("preparing")]
-    [InlineData("installed")]
-    public async Task Fresh_machine_check_uses_only_pinned_observation_without_provider_or_installer(string observed)
+    [InlineData("preparing", true)]
+    [InlineData("installed", true)]
+    [InlineData("installed", false)]
+    public async Task Fresh_machine_check_uses_only_pinned_observation_without_provider_or_installer(string observed, bool suppliedPin)
     {
         if (OperatingSystem.IsWindows()) return;
         SeedFiles.Directory(home);
@@ -335,7 +336,7 @@ public sealed class SeedPortableTests : IDisposable
         var fingerprint = SeedHost.Fingerprint("203.0.113.1 " + hostKey, "203.0.113.1");
         var config = Config() with
         {
-            Target = new("original", "203.0.113.1", fingerprint, "42"),
+            Target = new("original", "203.0.113.1", suppliedPin ? fingerprint : null, "42"),
             InitialCreationIntent = null
         };
         var configPath = Path.Combine(home, "config.json");
@@ -379,6 +380,64 @@ public sealed class SeedPortableTests : IDisposable
             Assert.Empty(Directory.GetDirectories(home));
         }
         finally { Environment.SetEnvironmentVariable("PATH", oldPath); }
+    }
+
+    [Fact]
+    public async Task First_ssh_connection_pins_the_observed_host_key_without_a_supplied_fingerprint()
+    {
+        var (host, state, scans) = TrustFixture(SeedOperatorKeysTests.PublicKey());
+        Assert.True(await host.TrustAsync(state, home, default));
+        Assert.Equal(1, scans());
+        Assert.Equal(SeedHost.Fingerprint(File.ReadAllText(Path.Combine(home, "known_hosts")), "203.0.113.1"), state.HostFingerprint);
+
+        // A resume reuses the saved pin without scanning again.
+        var resumed = new SeedState { Id = state.Id, Plan = state.Plan, Server = state.Server, HostFingerprint = state.HostFingerprint };
+        Assert.True(await host.TrustAsync(resumed, home, default));
+        Assert.Equal(1, scans());
+        Assert.Equal(state.HostFingerprint, resumed.HostFingerprint);
+    }
+
+    [Fact]
+    public async Task Changed_host_key_for_a_pinned_target_fails_closed_without_replacing_the_pin()
+    {
+        var original = SeedHost.Fingerprint("203.0.113.1 " + SeedOperatorKeysTests.PublicKey(), "203.0.113.1");
+        var (host, state, _) = TrustFixture(SeedOperatorKeysTests.PublicKey());
+        state.HostFingerprint = "SHA256:" + new string('A', 43);
+        var error = await Assert.ThrowsAsync<CliCommandException>(() => host.TrustAsync(state, home, default));
+        Assert.Contains("host key changed", error.Message);
+        Assert.Contains(original, error.Message);
+        Assert.Equal("SHA256:" + new string('A', 43), state.HostFingerprint);
+        Assert.False(File.Exists(Path.Combine(home, "known_hosts")));
+
+        SeedFiles.WriteNew(Path.Combine(home, "known_hosts"), Encoding.UTF8.GetBytes("203.0.113.1 " + SeedOperatorKeysTests.PublicKey() + "\n"));
+        await Assert.ThrowsAsync<CliCommandException>(() => host.TrustAsync(state, home, default));
+    }
+
+    [Fact]
+    public async Task Unready_ssh_retries_then_pauses_without_pinning()
+    {
+        var (host, state, scans) = TrustFixture(null, attempts: 3);
+        Assert.False(await host.TrustAsync(state, home, default));
+        Assert.Equal(3, scans());
+        Assert.Null(state.HostFingerprint);
+        Assert.False(File.Exists(Path.Combine(home, "known_hosts")));
+    }
+
+    private (SeedHost Host, SeedState State, Func<int> Scans) TrustFixture(string? hostKey, int attempts = 24)
+    {
+        SeedFiles.Directory(home);
+        var key = Path.Combine(home, "user-key");
+        SeedFiles.WriteNew(key, Encoding.UTF8.GetBytes("synthetic-private-key"));
+        var scans = 0;
+        var host = new SeedHost(key, false, (executable, arguments, input, ct, agent) =>
+        {
+            Assert.Equal("ssh-keyscan", executable);
+            scans++;
+            return Task.FromResult(hostKey is null ? new SeedProcessResult(1, "") : new SeedProcessResult(0, "203.0.113.1 " + hostKey + "\n"));
+        }, sshReadyAttempts: attempts, sshRetryDelay: TimeSpan.Zero);
+        var state = State();
+        state.Server = new("original", state.Id, "region", "size", "42", "203.0.113.1");
+        return (host, state, () => scans);
     }
 
     [Fact]
@@ -651,7 +710,7 @@ public sealed class SeedPortableTests : IDisposable
         public SeedObservation Observation = new("installed", "awaiting_operator", Release: "server-v1.2.3");
         public Task CheckPrerequisitesAsync(CancellationToken ct) => throw new InvalidOperationException("No provisioning prerequisites on observation.");
         public Task GenerateKeyAsync(string path, CancellationToken ct) => throw new InvalidOperationException("No hidden key.");
-        public Task TrustAsync(SeedState state, string path, string? fingerprint, CancellationToken ct) => throw new InvalidOperationException("Trust must already be independent.");
+        public Task<bool> TrustAsync(SeedState state, string path, CancellationToken ct) => throw new InvalidOperationException("Continuation reuses the observed pin.");
         public Task PrepareAsync(SeedState state, string path, CancellationToken ct) { Calls.Add("prepare"); return Task.CompletedTask; }
         public Task AddOperatorKeysAsync(SeedState state, string path, CancellationToken ct) { Calls.Add("operator-keys"); return Task.CompletedTask; }
         public Task<bool> DnsReadyAsync(SeedState state, CancellationToken ct) { Calls.Add("dns"); return Task.FromResult(Dns); }
@@ -679,7 +738,7 @@ public sealed class SeedPortableTests : IDisposable
         { KeyCreates++; UploadedKey = key; return Task.FromResult("key-id"); }
         public Task<SeedResource?> FindServerAsync(string operation, CancellationToken ct)
         { InventoryReads++; return Task.FromResult<SeedResource?>(null); }
-        public Task<SeedResource> CreateServerAsync(SeedState state, CancellationToken ct, string? userData = null)
+        public Task<SeedResource> CreateServerAsync(SeedState state, CancellationToken ct)
         {
             Creates++;
             if (LoseResponse) throw new HttpRequestException("synthetic-secret-provider-response");

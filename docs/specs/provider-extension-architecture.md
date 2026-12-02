@@ -139,7 +139,7 @@ To support both synchronous VPS APIs and multi-step/asynchronous cloud or bare-m
 Bare-metal servers differ materially from cloud VPS instances:
 1. **Provisioning lead time**: allocation/OS install takes minutes to hours rather than seconds; adapters must surface `ProviderAllocationState.ProvisioningAsync` and `EstimatedProvisioningLeadTime` rather than blocking worker threads synchronously.
 2. **Commercial commitment gating**: bare-metal ordering can incur non-hourly billing commitments; plans targeting `ProviderComputeFamily.BareMetal` must require explicit opt-in metadata/policy before order submission.
-3. **Bootstrap path**: bare-metal OS templates may use post-install scripts or SSH key injection rather than cloud-init; `ProviderCapabilities.SupportsCloudInit` and `ProviderBootstrapReadiness` govern whether the worker expects cloud-init host-key enrollment or an explicit operator host-pin / post-install enrollment hook.
+3. **Bootstrap path**: bare-metal OS templates may use post-install scripts or SSH key injection rather than cloud-init; `ProviderCapabilities.SupportsCloudInit` and `ProviderBootstrapReadiness` govern bootstrap only. Host trust needs no provider hook: the worker pins the first Ed25519 host key it observes (trust on first use), and an optional `ssh/host-pins` entry can pre-pin a host or re-trust a rebuilt one.
 
 ---
 
@@ -188,5 +188,5 @@ Each provider issue (`#346`–`#351`) MUST follow this incremental delivery gate
 3. **Pass disposable live qualification (separate operator run, never in CI)**:
    - Use a disposable cloud account/project/subscription with least-privilege credentials.
    - Provision and destroy at least one `linux/amd64` server and (where supported by the provider) one `linux/arm64` server; for OVHcloud `#349`, qualify Public Cloud VPS and Bare Metal separately.
-   - Verify cloud-init / post-install bootstrap, SSH host-key enrollment, durable volume/private network lifecycle (if declared supported), and zero leaked resources after cleanup.
+   - Verify cloud-init / post-install bootstrap, SSH host-key pinning, durable volume/private network lifecycle (if declared supported), and zero leaked resources after cleanup.
    - Record redacted verification evidence in the provider's issue before promoting `QualificationState` to `ProviderQualificationState.Qualified` and updating user-facing docs.

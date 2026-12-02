@@ -27,7 +27,7 @@ selfrun seed
 
 These are unsigned test builds. Each archive includes a `SOURCE.txt` file
 identifying the commit it was built from. Older builds may still prompt for
-SSH inputs; build from current source for automatic enrollment. You can also run the executable
+SSH inputs; build from current source for automatic host key pinning. You can also run the executable
 directly in the extracted directory with `./selfrun seed` on macOS or Linux,
 or `.\selfrun.exe seed` in Windows PowerShell.
 
@@ -101,7 +101,7 @@ server ID was recorded, resume checks inventory and directs you to reconcile the
 original operation in the provider console. In either case, resume may prompt for
 the token for a read-only inventory lookup, and empty inventory is never evidence
 that a create failed: never delete the state or try another create. After the
-target is known and its fingerprint is verified, SSH continuation does not
+target is known and its SSH host key is pinned, SSH continuation does not
 require the token. Keep guided state on a protected local filesystem (with hard
 links on Unix). Abandoned staging files do not block resume or authorize
 creation; a published dispatch marker always prevents another create.
@@ -117,34 +117,28 @@ fingerprint in the report. Use that same token when resuming a paused plan
 or reconciling an uncertain create. A matching project label does not let a
 different token make provider requests for this seed.
 
-### Automatic SSH and older sessions
+### Automatic SSH host key pinning
 
 The wizard generates a dedicated, unencrypted Ed25519 operator identity in the
 owner-only state directory. It registers only the public key. Back up the
 private identity and state securely; the wizard does not use or forward an SSH
 agent for this key.
 
-The authenticated VPS creation request supplies a random one-time enrollment
-secret to that server's cloud-init. After the image generates its permanent
-host key, cloud-init publishes an SSH pre-authentication banner with a proof
-bound to the seed ID and that host's Ed25519 public key. The wizard probes
-without any SSH credentials, verifies the proof, saves the host pin, then
-removes the local enrollment secret. The host's private key stays on the VPS.
-A scan alone never authorizes SSH. Do not share cloud-init user-data or
-protected state. If proof collection keeps failing, inspect first boot in the
-authenticated provider console and preserve the original target.
-
-Sessions already pinned continue with their original identity and pin. For an
-older session already dispatched without automatic enrollment, preserve its
-original private key and state. Confirm the exact original VPS in the
-authenticated provider console and run
-`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` **in that console**, not
-over SSH. Paste the `SHA256:...` fingerprint when the older-session prompt
-appears. Never use a fingerprint obtained only by scanning the public IP.
-The [scripted interface](#explicit-local-source-alternative) still uses
-explicit operator-supplied SSH inputs.
+On the first SSH connection, the wizard pins the server's ed25519 host key in
+protected state (trust on first use). No fingerprint or provider console step
+is needed. Resumes reuse that pin, and a changed key stops the seed before any
+command or secret is sent. A network attacker present during that first scan
+could impersonate the host, so seed from a trusted network and protect the
+provider account. Sessions already pinned keep their original identity and pin.
 
 ## Explicit local source alternative
+
+The [reusable Actions seed workflow](github-actions.md#test-local-source-build-and-seed)
+can package an exact canonical-main SHA and build its matching CLI on a fresh
+runner with explicit `artifact_source: local-source`. Its primary configuration
+is a website-generated, non-secret `SELFRUN_SEED_CONNECTION` Environment variable,
+with provider credential and SSH key in separate Environment secrets.
+Signed server release trust remains the default; source mode is explicitly TEST.
 
 The following lower-level interface remains available for scripted callers
 that already manage their own explicit material inputs.
@@ -474,7 +468,7 @@ Together with `--new-seed`, this is your explicit assertion **for this dispatch*
 that there is exactly one authorized creator and no unresolved prior request.
 Review selection, costs/exclusions, exact signed release, account scope, SSH key,
 classification and resolved resource in the plan/report. Approval binds all of
-these, including initial intent and independent fingerprint, but not credential
+these, including initial intent and the pinned host key, but not credential
 bytes or quote retrieval time. Rotated authorized credentials are allowed.
 
 There is **no distributed exactly-once guarantee**. The supported provider create
@@ -491,19 +485,21 @@ Only after independent reconciliation can a human review a new initial attempt.
 When reusing a pre-existing user key, no new operation-key object exists to help
 detect uncertainty; the same one-creator and explicit reconciliation rules apply.
 
-An accepted create intentionally pauses for an independent trust handoff.
-Copy the returned target/resource ID and IPv4 into protected config, obtain the
-ed25519 fingerprint through the provider's authenticated console, and add:
+After an accepted create, copy the returned target/resource ID and IPv4 into
+protected config:
 
 ```json
 "target": {
   "serverId": "PROVIDER-RESOURCE-ID",
-  "ipv4": "203.0.113.10",
-  "hostFingerprint": "SHA256:INDEPENDENTLY_OBTAINED_43_CHARACTER_BASE64_VALUE"
+  "ipv4": "203.0.113.10"
 }
 ```
 
-The example fingerprint is a placeholder, not a valid pin. Include target
+The next run pins the server's first ed25519 SSH host key automatically (trust
+on first use) and reports it as `verifiedHostFingerprint`. Each scripted run
+starts without local state, so copy that value into optional
+`target.hostFingerprint` to keep the pin; a changed key then fails closed. If
+SSH is not ready yet, the run pauses with `awaiting_ssh`; rerun later. Include target
 `image` from the creation report/console before initial host-only preparation
 without a provider credential; authenticated inventory can otherwise resolve it.
 Optional `primaryIpId` further constrains provider lookup. Never substitute
@@ -624,8 +620,8 @@ Seed does not implement upgrades, domain migrations, rollback or destructive cle
 ## Portable report and private handoff
 
 `--report` writes schemaVersion 1, kind `selfrun-seed-report`: a regenerable
-non-secret snapshot with seed/resource IDs, target IPv4/root SSH user, independently
-verified fingerprint when actually checked, domains/DNS instructions, exact
+non-secret snapshot with seed/resource IDs, target IPv4/root SSH user, pinned
+host key fingerprint when SSH was reached, domains/DNS instructions, exact
 requested/observed release/source, approval/plan/costs, observed progress and
 health, classification/reasons/actions and known retained billable resources.
 Unknown, pending, unavailable and failed remain distinct. A lost create response
@@ -678,8 +674,8 @@ Follow current provider documentation; availability varies by account/image.
 Preparation disables password SSH. A provider root-password reset **may not
 enable password SSH**: use console/rescue to restore `authorized_keys`, rather
 than weakening SSH blindly. Recovering root access does not establish host
-identity: independently reverify fingerprints and resource IDs after a rebuild
-or change. Never auto-replace a trust pin or rebuild because access failed.
+identity: reverify resource IDs after a rebuild or change. Never auto-replace a
+trust pin or rebuild because access failed.
 Root does not recover lost encrypted-backup keys or OpenBao recovery shares.
 Rebooted sealed OpenBao may need the operator's independent shares/unseal flow;
 missing shares are not solved by reset, reinitialization, escrow or key rotation.

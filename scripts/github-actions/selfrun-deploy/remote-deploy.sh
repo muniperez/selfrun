@@ -2394,11 +2394,23 @@ try:
     credential = expected.get('credentialHash')
     if not credential:
         sys.exit(11)
-    kind, rounds, salt, wanted = credential.split('$')
-    if kind != 'pbkdf2_sha256' or not 1 <= int(rounds) <= 1000000:
+    secret = token.read_text().strip().encode()
+    parts = credential.split('$')
+    try:
+        if len(parts) == 2 and parts[0] == 'sha256v1' and len(parts[1]) == 64:
+            actual = hashlib.sha256(secret).digest()
+            wanted = bytes.fromhex(parts[1])
+        elif len(parts) == 4 and parts[0] == 'pbkdf2_sha256' and 1 <= int(parts[1]) <= 1000000:
+            salt = base64.b64decode(parts[2], validate=True)
+            wanted = base64.b64decode(parts[3], validate=True)
+            if len(salt) != 16:
+                sys.exit(11)
+            actual = hashlib.pbkdf2_hmac('sha256', secret, salt, int(parts[1]))
+        else:
+            sys.exit(11)
+    except ValueError:
         sys.exit(11)
-    actual = hashlib.pbkdf2_hmac('sha256', token.read_text().strip().encode(), base64.b64decode(salt), int(rounds))
-    if not hmac.compare_digest(actual, base64.b64decode(wanted)):
+    if len(wanted) != 32 or not hmac.compare_digest(actual, wanted):
         sys.exit(11)
     if json.loads(configuration.read_text()) != expected['config']:
         sys.exit(10)

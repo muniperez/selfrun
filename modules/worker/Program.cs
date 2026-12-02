@@ -208,6 +208,7 @@ builder.Services.AddScoped<DomainDnsReconciler>();
 builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();
+builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeSnapshotRetentionWorker>();
 builder.Services.AddHostedService<DomainDnsWorker>();
 builder.Services.AddHostedService<CustomDomainDnsWorker>();
 builder.Services.Configure<RuntimeAgentOptions>(builder.Configuration.GetSection(RuntimeAgentOptions.SectionName));

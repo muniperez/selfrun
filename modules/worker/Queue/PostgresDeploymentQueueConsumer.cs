@@ -555,10 +555,17 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
                 .Where(d => d.OwnershipToken != null && d.UpdatedAt < quiescenceCutoff)
                 .OrderBy(d => d.UpdatedAt)
                 .Take(100)
+                .Select(d => new { d.Id, d.Status, d.FailureCode, d.UpdatedAt })
                 .ToListAsync(cancellationToken)
-            : (await db.Deployments.AsNoTracking().ToListAsync(cancellationToken))
-                .Where(d => d.OwnershipToken is not null && d.UpdatedAt < quiescenceCutoff)
+            : (await db.Deployments.AsNoTracking()
+                .Where(d => d.OwnershipToken != null &&
+                    (activeStatuses.Contains(d.Status) ||
+                     (d.Status == DeploymentStatus.Failed && d.FailureCode == "remote_quiescence_unconfirmed")))
+                .Select(d => new { d.Id, d.Status, d.FailureCode, d.UpdatedAt })
+                .ToListAsync(cancellationToken))
+                .Where(d => d.UpdatedAt < quiescenceCutoff)
                 .OrderBy(d => d.UpdatedAt)
+                .ThenBy(d => d.Id, StringComparer.Ordinal)
                 .Take(100)
                 .ToList();
         var staleIds = staleCandidates
@@ -631,8 +638,21 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
         var cutoff = now - Selfrun.Common.Services.DeploymentPreparationService.HeartbeatTimeout;
         // Conditional updates serialize with heartbeats/admission without touching worker-owned rows.
         var candidates = db.Deployments.AsNoTracking().Where(d => d.Status == DeploymentStatus.WaitingForBuild);
-        if (db.Database.IsNpgsql()) { candidates = candidates.Where(d => d.UpdatedAt < cutoff).OrderBy(d => d.UpdatedAt).Take(100); }
-        var ids = (await candidates.ToListAsync(ct)).Where(d => d.UpdatedAt < cutoff).Select(d => d.Id).ToArray();
+        var ids = db.Database.IsNpgsql()
+            ? await candidates.Where(d => d.UpdatedAt < cutoff)
+                .OrderBy(d => d.UpdatedAt)
+                .Take(100)
+                .Select(d => d.Id)
+                .ToArrayAsync(ct)
+            : (await candidates
+                .Select(d => new { d.Id, d.UpdatedAt })
+                .ToListAsync(ct))
+                .Where(d => d.UpdatedAt < cutoff)
+                .OrderBy(d => d.UpdatedAt)
+                .ThenBy(d => d.Id, StringComparer.Ordinal)
+                .Take(100)
+                .Select(d => d.Id)
+                .ToArray();
         var expired = 0;
         foreach (var id in ids)
         {

@@ -42,9 +42,8 @@ public sealed class RuntimeAgentDeploymentTests : IClassFixture<WorkerSqliteTest
             Assert.Null(firstToken.RevokedAt);
             Assert.NotEqual(first.Token, firstToken.TokenHash);
             Assert.True(new RuntimeTokenService(db, TimeProvider.System).Verify(first.Token, firstToken.TokenHash));
-            var contacted = await db.RuntimeTokens.Include(t => t.RuntimeServer).SingleAsync(t => t.Id == second.TokenId);
-            contacted.LastUsedAt = DateTimeOffset.UtcNow;
-            contacted.RuntimeServer.LastSeenAt = DateTimeOffset.UtcNow;
+            var contacted = await new RuntimeTokenService(db, TimeProvider.System).AuthenticateAsync($"Bearer {second.Token}", default);
+            Assert.Equal(second.TokenId, contacted?.Token.Id);
             await db.SaveChangesAsync();
         }
         await service.CompleteAsync(context, second, default);

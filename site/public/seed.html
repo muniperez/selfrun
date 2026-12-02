@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Set up Selfrun on your own server with GitHub Actions.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Set up Selfrun</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./seed.css">
+  <script type="module" src="./seed-page.mjs"></script>
+</head>
+<body>
+  <a class="skip-link visually-hidden" href="#seed-title">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./"><img src="./mark.svg" width="22" height="22" alt=""> <span>Selfrun</span></a>
+      <nav aria-label="Primary"><ul class="nav-list"><li><a href="./">Home</a></li><li><a href="./downloads.html">Downloads</a></li><li><a href="https://github.com/muniperez/selfrun/tree/main/docs">Docs</a></li></ul></nav>
+    </div>
+  </header>
+  <main class="container seed-tool">
+    <h1 id="seed-title" tabindex="-1">Set up Selfrun</h1>
+    <p class="seed-lead">Choose your server settings, then install Selfrun with GitHub Actions.</p>
+    <p class="notice">Keep API tokens and SSH keys in GitHub secrets. This page does not save or send your settings.</p>
+    <noscript><p class="notice">Enable JavaScript to generate your settings.</p></noscript>
+    <p id="startup-error" role="alert" hidden></p>
+
+    <section class="seed-panel" aria-labelledby="setup-guide-title">
+      <h2 id="setup-guide-title">Quick start</h2>
+      <ol class="handoffs">
+        <li>Check the <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#before-opening-the-generator">provider, SSH and DNS requirements</a>.</li>
+        <li>Fill in your server settings below.</li>
+        <li>Save the generated settings and workflow in your GitHub repository.</li>
+        <li>Run a plan, review the cost, then approve it.</li>
+        <li>Verify the server and follow the <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#seed-a-control-plane">setup guide</a> to finish.</li>
+      </ol>
+      <p><strong>Preview:</strong> Signed V1 is not available yet. Select <strong>Explicit local-source TEST build</strong> and use version <code>server-v1.0.0-local.seed1</code>.</p>
+    </section>
+
+    <details class="seed-panel">
+      <summary>Continue from an existing connection</summary>
+      <p>Load your saved <code>selfrun://seed?</code> connection to keep the same settings and seed ID.</p>
+      <label for="import-connection">Existing connection string</label>
+      <textarea id="import-connection" rows="3" spellcheck="false" autocomplete="off" aria-describedby="import-error"></textarea>
+      <p id="import-error" class="field-error" role="alert"></p>
+      <button id="load-connection" type="button" class="btn">Load connection</button>
+    </details>
+
+    <form id="seed-form" novalidate autocomplete="off">
+      <fieldset id="seed-fields" disabled>
+        <legend>Server settings</legend>
+        <p>New servers use official <strong>Ubuntu 24.04</strong>. Check price, capacity and architecture with your provider. Choose Custom to enter an ID manually.</p>
+        <div id="catalog-status"><p>Loading provider choices. You can also enter IDs manually.</p></div>
+        <div class="seed-grid">
+          <div class="field"><label for="provider">Provider</label><select id="provider" name="provider"><option value="hetzner">Hetzner</option><option value="digitalocean">DigitalOcean</option><option value="vultr">Vultr</option></select></div>
+          <div class="field"><label for="providerAccount">Provider account / project scope</label><input id="providerAccount" name="providerAccount" required maxlength="200" placeholder="Your verified account scope" aria-describedby="account-help"><small id="account-help">Find your account scope using the <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#before-opening-the-generator">provider instructions</a>. Do not enter a token.</small></div>
+          <div class="field"><label for="region-choice">Region</label><select id="region-choice" aria-describedby="region-help"></select><div id="region-manual"><label for="region">Custom region ID</label><input id="region" name="region" required placeholder="Provider region ID"></div><small id="region-help">Check availability with your provider.</small><small id="region-guidance"></small></div>
+          <div class="field"><label for="size-choice">Server size</label><select id="size-choice" aria-describedby="size-help"></select><div id="size-manual"><label for="size">Custom size / plan ID</label><input id="size" name="size" required placeholder="Provider size ID"></div><small id="size-help">Check resources, quota and current price.</small><small id="size-guidance"></small></div>
+          <div class="field"><label for="architecture">Architecture</label><select id="architecture" name="architecture"><option value="linux/amd64">linux/amd64 (x64)</option><option value="linux/arm64">linux/arm64 (Hetzner only)</option></select></div>
+          <div class="field"><label for="serverVersion">Server version</label><input id="serverVersion" name="serverVersion" required placeholder="server-vMAJOR.MINOR.PATCH" aria-describedby="version-help"><small id="version-help" aria-live="polite">Use the exact version of the release you verified.</small></div>
+          <div class="field"><label for="domain">Dashboard domain</label><input id="domain" name="domain" required placeholder="cloud.example.com" spellcheck="false"><small>API will use api.&lt;dashboard domain&gt;.</small></div>
+          <div class="field"><label for="appDomain">App domain suffix</label><input id="appDomain" name="appDomain" required placeholder="apps.example.com" spellcheck="false"><small>Use a separate domain from the dashboard and API.</small></div>
+        </div>
+        <label for="seedId">Seed ID</label>
+        <input id="seedId" name="seedId" readonly aria-describedby="identity-help" spellcheck="false">
+        <small id="identity-help">Save your connection before leaving. Load it to keep this ID when continuing; reloading the page creates a new draft.</small>
+
+        <details class="seed-panel" id="target-details">
+          <summary>Continue on an existing server</summary>
+          <p>Use the server ID and IP from your provider. This continues setup; it does not replace or upgrade an installed server.</p>
+          <div class="seed-grid">
+            <div class="field"><label for="serverId">Existing provider server ID</label><input id="serverId" name="serverId" spellcheck="false"></div>
+            <div class="field"><label for="ipv4">Existing server IPv4</label><input id="ipv4" name="ipv4" spellcheck="false" inputmode="decimal"></div>
+            <div class="field seed-wide"><label for="hostFingerprint">Pinned ed25519 host fingerprint (optional)</label><input id="hostFingerprint" name="hostFingerprint" placeholder="SHA256:…" spellcheck="false"><small>Seed pins the first SSH host key automatically. Copy <code>verifiedHostFingerprint</code> from a prior report to keep that pin across runs. <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#create-pin-and-continue-on-the-same-vps">Details</a>.</small></div>
+            <div class="field"><label for="image-choice">Existing target image (optional)</label><select id="image-choice" aria-describedby="image-help"></select><div id="image-manual"><label for="image">Custom existing target image ID (optional)</label><input id="image" name="image" spellcheck="false"></div><small id="image-help">For an existing Ubuntu 24.04 server only; this does not choose a new server's image.</small><small id="image-guidance"></small></div>
+            <div class="field"><label for="primaryIpId">Existing primary IP resource ID (optional)</label><input id="primaryIpId" name="primaryIpId" spellcheck="false"></div>
+          </div>
+        </details>
+        <div class="assertion">
+          <input type="checkbox" id="initialCreationIntent" name="initialCreationIntent">
+          <label for="initialCreationIntent">Create a new server</label>
+        </div>
+
+        <h2 class="seed-subheading">Build source</h2>
+        <label for="artifact-source">Install from</label>
+        <select id="artifact-source"><option value="signed">Signed release (default)</option><option value="local-source">Explicit local-source TEST build</option></select>
+        <p id="source-help">TEST builds use reviewed source code for both the CLI and server, not a signed release.</p>
+        <div id="form-errors" role="alert" tabindex="-1" hidden></div>
+        <p id="preview-guidance">Your connection and workflow appear when all required settings are valid.</p>
+        <button type="submit" class="btn btn-primary">Review settings</button>
+      </fieldset>
+    </form>
+
+    <section id="seed-output" class="seed-panel" aria-labelledby="output-title" hidden>
+      <h2 id="output-title" tabindex="-1">Save in GitHub</h2>
+      <p id="output-status" role="status" aria-live="polite"></p>
+      <p>In your repository's <strong>Settings → Environments</strong>, create <code>selfrun-seed</code>. Restrict deployment branches and add required reviewers where supported. Add these Environment secrets:</p>
+      <ul>
+        <li><code>SELFRUN_SEED_PROVIDER_CREDENTIAL</code> holds your provider API token.</li>
+        <li><code>SELFRUN_SEED_SSH_KEY</code> holds a dedicated, unencrypted ed25519 private key. Follow the <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#set-up">key setup and backup instructions</a>.</li>
+      </ul>
+      <h3>Your settings</h3>
+      <dl id="settings-summary"></dl>
+      <label for="connection-output">SELFRUN_SEED_CONNECTION — Environment variable</label>
+      <textarea id="connection-output" rows="5" readonly spellcheck="false"></textarea>
+      <button type="button" class="btn copy-button" data-copy="connection-output">Copy connection string</button>
+      <p>Save this connection in the Environment variable named above.</p>
+      <p><strong>The workflow is not ready to run.</strong> Replace <strong>both</strong> workflow and CLI pin placeholders with <code>5d3d09dab9951457b7f91fe36a71ef171f652433</code>, the reviewed source commit for this preview. For TEST builds, keep <code>artifact_source: local-source</code>.</p>
+      <label for="workflow-output">Caller YAML — .github/workflows/selfrun-seed.yml</label>
+      <textarea id="workflow-output" rows="19" readonly spellcheck="false"></textarea>
+      <button type="button" class="btn copy-button" data-copy="workflow-output">Copy caller YAML</button>
+      <p>Commit this file on your default branch, then open <strong>Actions → Seed Selfrun → Run workflow</strong> and select your Environment.</p>
+      <h3>Run and finish setup</h3>
+      <p>Run <code>plan</code> with <code>approve</code> empty. Review the account, server, source and billable cost. If you agree to the charges, run <code>apply</code> with the plan's approval digest and unchanged settings. Use <code>new_seed: true</code> for both runs when creating; use <code>new_seed: false</code> when continuing.</p>
+      <p>Creation pauses for host verification. Load your saved connection, add the verified server details above, uncheck initial creation and update the Environment variable. Keep the same SSH key, source and version, then review a new plan before applying.</p>
+      <p>Follow the guide to <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#create-pin-and-continue-on-the-same-vps">continue on the server and configure DNS</a>, then <a href="https://github.com/muniperez/selfrun/blob/main/docs/github-actions.md#private-recovery-export-and-browser-setup">save recovery files privately and finish browser setup</a>. A successful workflow alone does not mean setup is complete.</p>
+    </section>
+  </main>
+</body>
+</html>

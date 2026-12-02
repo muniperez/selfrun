@@ -7,8 +7,8 @@ namespace Selfrun.Cli.Commands;
 public sealed partial class CliApplication
 {
     private sealed record GuidedSeedInputs(SeedPortableConfig Config, string KeyFingerprint, string? Credential, bool Local,
-        string? HetznerCredentialScope, SeedVerifiedRelease? ExpectedRelease = null, Func<SeedPortableReport, string>? BeforeCreate = null,
-        Action<SeedResource>? AfterCreate = null);
+        string? HetznerCredentialScope, SeedVerifiedRelease? ExpectedRelease = null, Action<SeedPortableReport>? BeforeCreate = null,
+        Action<SeedResource>? AfterCreate = null, Action<string>? AfterFirstHostPin = null);
 
     private async Task<int> RunPortableSeedAsync(string[] args, CancellationToken ct, GuidedSeedInputs? guided = null)
     {
@@ -113,7 +113,8 @@ public sealed partial class CliApplication
                 "The user-owned SSH key differs from the original selection. Restore the original key.");
             scratch = Path.Combine(Path.GetDirectoryName(reportPath)!, ".seed-session-" + Guid.NewGuid().ToString("N"));
             SeedFiles.Directory(scratch);
-            var host = new SeedHost(keyPath, useAgent, localSource: localSource is not null);
+            // Scripted runs report a booting server once and exit; guided runs wait for SSH to start.
+            var host = new SeedHost(keyPath, useAgent, localSource: localSource is not null, sshReadyAttempts: guided is null ? 1 : 24);
             credential = guided?.Credential ?? (Option("--credential-file") is { } credentialPath
                 ? SeedFiles.Credential(credentialPath, _console) : config.ProviderCredential);
             using var provider = string.IsNullOrEmpty(credential) ? null : new SeedProvider(config.Selection.Provider, credential);
@@ -146,17 +147,16 @@ public sealed partial class CliApplication
             }
             var observation = state.Server is null ? new SeedObservation("absent", "unknown")
                 : keyPath is null ? await SeedHost.InspectPublicTargetAsync(state, ct)
-                : await ObservePortableHostAsync(host, state, scratch, ct);
+                : await ObservePortableHostAsync(host, state, scratch, guided?.AfterFirstHostPin, ct);
             SeedPortable.Observe(report, state, observation);
             if (keyPath is null)
             {
                 report.VerifiedHostFingerprint = null;
                 report.Reasons = ["Public HTTPS observation only. Protected host identity, preparation and OpenBao state remain unknown; no repair attempted."];
             }
-            if (observation.State == "awaiting_trust")
+            if (observation.State == "awaiting_ssh")
             {
-                report.VerifiedHostFingerprint = null;
-                report.NextActions = ["Retain the explicit server ID/IPv4, obtain its host fingerprint independently through provider console, and add target.hostFingerprint before replanning. Never repeat initial creation."];
+                report.NextActions = ["Wait for the server's public IPv4 and SSH to start, then rerun with the same target. Seed pins its first SSH host key automatically; never repeat initial creation."];
                 return 10;
             }
             if (state.Server is null && (!options.ContainsKey("--new-seed") || provider is null
@@ -164,7 +164,7 @@ public sealed partial class CliApplication
             {
                 report.Classification = "reconciliation_required";
                 report.Result = "unknown";
-                report.NextActions = ["Supply the explicit existing target and independently verified host fingerprint. Missing reports/inventory never authorize creation."];
+                report.NextActions = ["Supply the explicit existing target. Missing reports/inventory never authorize creation."];
                 return SeedPortable.ExitCode(report);
             }
             if (report.Classification == "reconciliation_required") return SeedPortable.ExitCode(report);
@@ -254,10 +254,10 @@ public sealed partial class CliApplication
                 await SeedPortable.CreateAsync(config, state, provider!, publicKey, newSeed, Option("--approve"), report.Classification, ct,
                     guided?.BeforeCreate is { } beforeCreate ? () => beforeCreate(report) : null);
                 guided?.AfterCreate?.Invoke(state.Server!);
-                SeedPortable.Observe(report, state, new("awaiting_trust", "awaiting_independent_ssh_trust"));
+                SeedPortable.Observe(report, state, new("awaiting_ssh", "awaiting_ssh_host_key"));
                 report.NextActions = guided is null
-                    ? ["Retain this resource ID in explicit target configuration. Obtain its host fingerprint independently through provider console, replan and continue; never repeat initial creation."]
-                    : ["Rerun the same guided seed to verify the original server through first-boot SSH enrollment; never repeat initial creation."];
+                    ? ["Retain this resource ID in explicit target configuration, then replan and continue. Seed pins its first SSH host key automatically; never repeat initial creation."]
+                    : ["Rerun the same guided seed to continue with the original server; never repeat initial creation."];
                 return 10;
             }
             // Host-only continuation needs no provider token or creation permissions.
@@ -331,10 +331,14 @@ public sealed partial class CliApplication
                 "Installed release source or artifact trust differs from the original reviewed plan. Do not reinstall.");
     }
 
-    private static async Task<SeedObservation> ObservePortableHostAsync(SeedHost host, SeedState state, string scratch, CancellationToken ct)
+    private static async Task<SeedObservation> ObservePortableHostAsync(
+        SeedHost host, SeedState state, string scratch, Action<string>? afterFirstPin, CancellationToken ct)
     {
-        if (state.Server?.Address is null || state.HostFingerprint is null) return new("awaiting_trust", "awaiting_independent_ssh_trust");
-        await host.TrustAsync(state, scratch, state.HostFingerprint, ct);
+        if (state.Server?.Address is null) return new("awaiting_ssh", "awaiting_ipv4");
+        var firstUse = state.HostFingerprint is null;
+        if (!await host.TrustAsync(state, scratch, ct)) return new("awaiting_ssh", "awaiting_ssh_host_key");
+        // Persist the first observed key before inspection or planning can fail, so a resume enforces it.
+        if (firstUse) afterFirstPin?.Invoke(state.HostFingerprint!);
         return await host.InspectAsync(state, scratch, ct);
     }
 

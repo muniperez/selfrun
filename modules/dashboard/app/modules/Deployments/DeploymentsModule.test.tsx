@@ -30,6 +30,7 @@ const deployment: DeploymentResponse = {
   startedAt: "2026-10-27T12:01:00Z",
 };
 const start = Date.parse(deployment.startedAt!);
+const page = (deployments: DeploymentResponse[], nextCursor: string | null = null) => ({ deployments, nextCursor });
 
 it("includes local build and queue time after the worker starts and finishes", () => {
   const localBuild = {
@@ -99,10 +100,10 @@ it("ticks active rows without refetching and freezes after completion", async ()
   vi.useFakeTimers();
   vi.setSystemTime(start + 59_000);
   vi.mocked(listApplications).mockResolvedValue([]);
-  vi.mocked(listDeployments).mockResolvedValue([deployment]);
+  vi.mocked(listDeployments).mockResolvedValue(page([deployment]));
   vi.mocked(refreshDeployment).mockImplementation(async () => {
     const completed = { ...deployment, status: "succeeded" as const, completedAt: new Date(start + 61_000).toISOString() };
-    vi.mocked(listDeployments).mockResolvedValue([completed]);
+    vi.mocked(listDeployments).mockResolvedValue(page([completed]));
     return completed;
   });
   await act(async () => {
@@ -154,9 +155,9 @@ it("updates completed deployment ages and switches to an absolute date at 24 hou
   const createdAt = Date.parse(deployment.createdAt);
   vi.setSystemTime(createdAt + 59_000);
   vi.mocked(listApplications).mockResolvedValue([]);
-  vi.mocked(listDeployments).mockResolvedValue([{
+  vi.mocked(listDeployments).mockResolvedValue(page([{
     ...deployment, status: "succeeded", completedAt: deployment.startedAt,
-  }]);
+  }]));
   await act(async () => {
     render(<MemoryRouter><DeploymentsModule /></MemoryRouter>);
   });
@@ -176,9 +177,9 @@ it("shows local builds in deployment history with an active status and elapsed d
   vi.useFakeTimers();
   vi.setSystemTime(start);
   vi.mocked(listApplications).mockResolvedValue([]);
-  vi.mocked(listDeployments).mockResolvedValue([{
+  vi.mocked(listDeployments).mockResolvedValue(page([{
     ...deployment, status: "waiting_for_build", startedAt: null,
-  }]);
+  }]));
   await act(async () => {
     render(<MemoryRouter><DeploymentsModule /></MemoryRouter>);
   });
@@ -195,10 +196,10 @@ it("shows local builds in deployment history with an active status and elapsed d
 it("automatically discovers a new CLI build while the old failure history is open", async () => {
   vi.useFakeTimers();
   vi.mocked(listApplications).mockResolvedValue([]);
-  vi.mocked(listDeployments).mockResolvedValue([{ ...deployment, status: "failed" }]);
+  vi.mocked(listDeployments).mockResolvedValue(page([{ ...deployment, status: "failed" }]));
   await act(async () => { render(<MemoryRouter><DeploymentsModule /></MemoryRouter>); });
   expect(screen.getByText("failed")).toBeInTheDocument();
-  vi.mocked(listDeployments).mockResolvedValue([{ ...deployment, id: "new-build", number: "20261027.2", status: "waiting_for_build" }]);
+  vi.mocked(listDeployments).mockResolvedValue(page([{ ...deployment, id: "new-build", number: "20261027.2", status: "waiting_for_build" }]));
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(screen.getByText("Waiting for build")).toBeInTheDocument();
   expect(screen.getByText("20261027.2")).toBeInTheDocument();
@@ -207,10 +208,10 @@ it("automatically discovers a new CLI build while the old failure history is ope
 
 it("links, labels, copies and searches deployments by number instead of opaque ID", async () => {
   vi.mocked(listApplications).mockResolvedValue([]);
-  vi.mocked(listDeployments).mockResolvedValue([
+  vi.mocked(listDeployments).mockResolvedValue(page([
     { ...deployment, status: "succeeded", completedAt: deployment.startedAt },
     { ...deployment, id: "dep_other", number: "20261027.12", status: "failed", completedAt: deployment.startedAt },
-  ]);
+  ]));
   await act(async () => { render(<MemoryRouter><DeploymentsModule /></MemoryRouter>); });
   expect(screen.getByRole("link", { name: "Open deployment 20261027.1" }))
     .toHaveAttribute("href", "/deployments/20261027.1?organizationId=org_duration");
@@ -221,4 +222,30 @@ it("links, labels, copies and searches deployments by number instead of opaque I
   expect(screen.getByRole("link", { name: "Open deployment 20261027.12" })).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText("Search deployments"), { target: { value: "dep_other" } });
   expect(screen.queryByRole("link", { name: "Open deployment 20261027.12" })).not.toBeInTheDocument();
+});
+
+it("loads older rows on demand even when the loaded rows do not match search", async () => {
+  const first = { ...deployment, number: "20261027.10", status: "succeeded" as const, completedAt: deployment.startedAt };
+  const older = { ...first, id: "older", number: "20261027.2" };
+  vi.mocked(listApplications).mockResolvedValue([]);
+  vi.mocked(listDeployments).mockResolvedValueOnce(page([first], "older-cursor"))
+    .mockRejectedValueOnce(new Error("Page unavailable"))
+    .mockResolvedValueOnce(page([older]));
+  await act(async () => { render(<MemoryRouter><DeploymentsModule /></MemoryRouter>); });
+  expect(screen.getByText("1+ loaded")).toBeInTheDocument();
+  fireEvent.change(screen.getByRole("textbox", { name: "Search deployments" }), { target: { value: older.number } });
+  expect(screen.getByText("No matching loaded deployments")).toBeInTheDocument();
+  expect(listDeployments).toHaveBeenCalledTimes(1);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Load more" })); });
+  expect(screen.getByText("Page unavailable")).toHaveAttribute("role", "status");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Load more" })); });
+  expect(listDeployments).toHaveBeenLastCalledWith({
+    organizationId: "org_duration", appId: undefined, before: "older-cursor",
+  }, expect.any(AbortSignal));
+  expect(screen.getByText("2 loaded")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: `Open deployment ${older.number}` })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByRole("textbox", { name: "Search deployments" }), { target: { value: "" } });
+  expect(screen.getAllByRole("link", { name: /^Open deployment/ }).map((link) => link.getAttribute("aria-label")))
+    .toEqual([`Open deployment ${first.number}`, `Open deployment ${older.number}`]);
 });

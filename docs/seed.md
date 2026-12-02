@@ -20,9 +20,8 @@ It uses the [existing signed installer](server-installer.md) and shared
 
 For a first install, use [`selfrun seed` in a terminal](stateless-seed.md#guided-installation)
 with a downloaded candidate or your own published CLI. The current wizard
-manages and verifies SSH for new installations and guides the approval and
-setup handoffs. See the [older-session procedure](stateless-seed.md#automatic-ssh-and-older-sessions)
-if the VPS was created without automatic enrollment.
+manages SSH and [pins the first host key automatically](stateless-seed.md#automatic-ssh-host-key-pinning)
+and guides the approval and setup handoffs.
 
 **Stateless interface (#90):** use the [current configuration, plan/apply/check
 and portable-report guide](stateless-seed.md). It supersedes the machine-bound
@@ -41,8 +40,7 @@ still apply to both interfaces.
   require their standard `stat`, `id` and `sync` utilities. Windows needs its
   OpenSSH optional client feature. No local Docker, Node or SDK is needed
   by a binary CLI. Use a local filesystem, not network/UNC storage for journals.
-- Allow root key-based SSH on TCP 22 from this workstation; provider browser
-  console access is required for independent host identity confirmation.
+- Allow root key-based SSH on TCP 22 from this workstation.
   Allow public TCP 80/443, optional UDP 443 for HTTP/3, and outbound HTTPS for
   Ubuntu archives, GitHub, GHCR/dependency registries, Sigstore and ACME.
   Seed does not create firewalls or change ingress/DNS policies.
@@ -178,26 +176,15 @@ return `0` without claiming server completion.
 
 ## Host identity, preparation and DNS
 
-The CLI pauses before SSH preparation. Open the **provider's authenticated
-browser console**, not an SSH connection based on an unverified scan, and run:
-
-```sh
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
-```
-
-Independently verify the console belongs to the exact recorded server ID.
-Pass that fingerprint as an explicit assertion:
-
-```sh
-selfrun seed resume <operation> --credential-file <protected-local-file> \
-  --confirm-console-fingerprint SHA256:<console-fingerprint>
-```
-
-`ssh-keyscan` supplies only a candidate, compared against that independent
-fingerprint. The verified key is pinned; subsequent connections use strict
-checking, only that dedicated identity and no SSH config, password/interactive
-fallback, agent forwarding or global trust-file bypass. Mismatch fails closed.
-Lost keys/rebuilt hosts require reconciliation, not replacing the pin.
+Before SSH preparation, `resume` waits for SSH and pins the server's first
+ed25519 host key in the journal (trust on first use). No fingerprint or console
+step is needed; if SSH is not ready yet, resume pauses and can be rerun. A
+network attacker present during that first scan could impersonate the host, so
+seed from a trusted network and protect the provider account. Subsequent
+connections use strict checking, only that dedicated identity and no SSH
+config, password/interactive fallback, agent forwarding or global trust-file
+bypass. A changed key fails closed. Lost keys/rebuilt hosts require
+reconciliation, not replacing the pin.
 
 On the owned dedicated Ubuntu 24.04 host, the embedded preparation script uses
 Ubuntu's signed official `noble`/updates/security archives for Docker Engine,
@@ -360,10 +347,7 @@ dotnet publish modules/cli/Selfrun.Cli.csproj -p:PublishProfile=Seed -o .local/a
 python3 -B scripts/self-hosting/test_guided_seed_cli.py \
   .local/artifacts/seed-cli/selfrun .local/artifacts
 python3 -B scripts/self-hosting/test_guided_seed_cli.py \
-  .local/artifacts/seed-cli/selfrun .local/artifacts --lost-create --real-ssh
+  .local/artifacts/seed-cli/selfrun .local/artifacts --lost-create
 ```
 
-`--real-ssh` requires Linux user/mount namespaces, cloud-init's system Python
-modules, and OpenSSH server. It runs cloud-init's SSH and user-script handlers
-in a private mount namespace and probes an isolated SSH daemon on loopback.
-Without that flag the SSH exchange is simulated. Neither mode creates cloud resources.
+The SSH exchange is simulated, and neither mode creates cloud resources.

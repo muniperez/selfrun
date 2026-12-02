@@ -1,0 +1,40 @@
+name: Provider catalog checks
+
+on:
+  pull_request:
+    paths:
+      - scripts/provider-catalog/**
+      - site/build.sh
+      - site/public/provider-catalog.json
+      - site/public/seed-catalog.mjs
+      - site/tests/*.test.mjs
+      - .github/workflows/pages.yml
+      - .github/workflows/cli-seed-review.yml
+      - .github/workflows/provider-catalog.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check catalog normalization and publication wiring without provider access
+        run: |
+          git check-ignore .local/artifacts/provider-catalog/probe .local/artifacts/catalog-tests/probe
+          python3 -B -m unittest discover -s scripts/provider-catalog -p 'test_*.py'
+          node --test site/tests/*.test.mjs
+          bash -n site/build.sh
+      - name: Check staged catalog and module at root and project paths
+        run: |
+          git check-ignore .local/artifacts/catalog-checks/probe
+          site/build.sh .local/artifacts/catalog-checks/root
+          site/build.sh .local/artifacts/catalog-checks/project/selfrun
+          cmp site/public/provider-catalog.json .local/artifacts/catalog-checks/root/provider-catalog.json
+          cmp site/public/provider-catalog.json .local/artifacts/catalog-checks/project/selfrun/provider-catalog.json
+          cmp site/public/seed-catalog.mjs .local/artifacts/catalog-checks/root/seed-catalog.mjs

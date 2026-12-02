@@ -815,8 +815,7 @@ class Maintenance:
 
     def start_services(self):
         self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "kratos")
-        self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "api", "dashboard", "worker")
-        self.i.compose("up", "-d", "caddy")
+        self.i.start_application_services()
 
     def upgrade(self):
         self.need(self.root.exists() and self.i.state_path.exists(), "No installation to upgrade.")
@@ -950,7 +949,7 @@ class Maintenance:
                 self.i.unseal()
                 self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "--no-deps", "openbao-agent")
                 self.start_services()
-                self.i.service_readiness()
+                self.i.service_readiness(allow_legacy_dashboard=True)
             self.release(operation_id)
             failure["fenceReleased"] = True
             failure["rollback"] = "Failed before migration; the previous release is running and writes reopened."

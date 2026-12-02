@@ -61,11 +61,11 @@ public sealed class TestAcmeAuthorityTests : IDisposable
     {
         var (path, hash) = Ca(Pem());
         var authority = TestAcmeAuthority.Load(Directory, path, hash, hetznerSimulatorOnly: true)!;
-        var plain = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 KEY", "print('x')");
+        var plain = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 KEY");
         Assert.DoesNotContain("test-acme", plain);
         Assert.Contains("printf 'import /opt/selfrun/caddy/apps/*.caddy\\n' > /etc/caddy/Caddyfile", plain);
 
-        var cloudInit = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 KEY", "print('x')", authority);
+        var cloudInit = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 KEY", authority);
         Assert.Single(cloudInit.Split('\n'), line => line == "write_files:");
         Assert.Contains($"  - path: {TestAcmeAuthority.HostCaPath}\n    owner: root:root\n    permissions: '0644'\n    content: |\n      -----BEGIN CERTIFICATE-----", cloudInit);
         Assert.Contains($"  - path: {TestAcmeAuthority.HostGlobalPath}\n    owner: root:root\n    permissions: '0644'\n    content: |\n      {{\n      \tacme_ca {Directory}\n      \tacme_ca_root {TestAcmeAuthority.HostCaPath}\n      }}", cloudInit);

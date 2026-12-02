@@ -9,8 +9,9 @@ namespace Selfrun.Cli.Seed;
 
 internal sealed partial class SeedHost(string? userKey = null, bool useAgent = false,
     Func<string, IEnumerable<string>, byte[]?, CancellationToken, bool, Task<SeedProcessResult>>? process = null,
-    bool localSource = false) : ISeedHost
+    bool localSource = false, int sshReadyAttempts = 24, TimeSpan? sshRetryDelay = null) : ISeedHost
 {
+    private const string FingerprintPattern = @"^SHA256:[A-Za-z0-9+/]{43}$";
     private static string Remote(SeedState state) => "/var/lib/selfrun-seed/" + state.Id;
     private static string Quote(string value) => "'" + value.Replace("'", "'\\''") + "'";
     private static string NullFile => OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
@@ -26,11 +27,6 @@ internal sealed partial class SeedHost(string? userKey = null, bool useAgent = f
         "-o", "UpdateHostKeys=no",
         "-o", "GlobalKnownHostsFile=" + NullFile, "-o", "UserKnownHostsFile=\"" + Path.Combine(directory, "known_hosts").Replace('\\', '/').Replace("\"", "\\\"") + "\"",
     ];
-
-    internal static IEnumerable<string> EnrollmentProbeOptions(string directory, string address) => StrictOptions(directory)
-        .Concat(["-N", "-o", "IdentityAgent=none", "-o", "IdentityFile=none", "-o", "PubkeyAuthentication=no",
-            "-o", "HostbasedAuthentication=no", "-o", "GSSAPIAuthentication=no", "-o", "PreferredAuthentications=none",
-            "root@" + address]);
 
     private Task<SeedProcessResult> SshAsync(SeedState state, string directory, string command, byte[]? input, CancellationToken ct) =>
         (process ?? SeedProcess.RunAsync)("ssh", SshOptions(state, directory).Append("env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin " + command), input, ct, useAgent);
@@ -112,30 +108,44 @@ if observation["state"] == "installed":
         }
     }
 
-    public async Task TrustAsync(SeedState state, string directory, string? independentFingerprint, CancellationToken ct)
+    // Trust on first use: pin the first observed ed25519 key, then reject any later change.
+    public async Task<bool> TrustAsync(SeedState state, string directory, CancellationToken ct)
     {
         SeedFiles.Check(userKey ?? Path.Combine(directory, "id_ed25519"));
         if (userKey is null) SeedFiles.NoLinks(Path.Combine(directory, "id_ed25519.pub"));
-        var expected = state.HostFingerprint ?? independentFingerprint!;
-        SeedGuard.Require(Regex.IsMatch(expected, @"^SHA256:[A-Za-z0-9+/]{43}$"), "Confirm an exact independently obtained ed25519 SHA256 console fingerprint.");
-        SeedGuard.Require(independentFingerprint is null || state.HostFingerprint is null || independentFingerprint == state.HostFingerprint,
-            "An established SSH identity cannot be replaced by resume.");
+        var address = state.Server!.Address!;
+        var pinned = state.HostFingerprint;
+        SeedGuard.Require(pinned is null || Regex.IsMatch(pinned, FingerprintPattern),
+            "The pinned SSH host fingerprint must be an ed25519 SHA256:... value.");
         var path = Path.Combine(directory, "known_hosts");
         if (File.Exists(path))
         {
             SeedFiles.Check(path);
-            SeedGuard.Require(Fingerprint(File.ReadAllText(path), state.Server!.Address!) == expected, "Pinned SSH host identity mismatch.");
-            state.HostFingerprint = expected;
-            return;
+            var existing = Fingerprint(File.ReadAllText(path), address);
+            SeedGuard.Require(pinned is null || existing == pinned, ChangedKey(pinned!, existing));
+            state.HostFingerprint = existing;
+            return true;
         }
-        var candidate = await SeedProcess.RequireAsync("ssh-keyscan", ["-T", "10", "-t", "ed25519", state.Server!.Address!], null, ct);
-        var lines = candidate.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(x => !x.StartsWith('#')).Distinct().ToArray();
-        SeedGuard.Require(lines.Length == 1 && Fingerprint(lines[0], state.Server.Address!) == expected,
-            "SSH candidate differs from the independent console fingerprint; no key pinned and no host secrets transmitted.");
-        // The supplied independent fingerprint, not ssh-keyscan, establishes trust.
-        state.HostFingerprint = expected;
-        SeedFiles.WriteNew(path, Encoding.UTF8.GetBytes(lines[0] + "\n"));
+        for (var attempt = 0; attempt < sshReadyAttempts; attempt++)
+        {
+            if (attempt > 0) await Task.Delay(sshRetryDelay ?? TimeSpan.FromSeconds(5), ct);
+            var scan = await (process ?? SeedProcess.RunAsync)("ssh-keyscan", ["-T", "5", "-t", "ed25519", address], null, ct, false);
+            var lines = scan.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(x => !x.StartsWith('#')).Distinct(StringComparer.Ordinal).ToArray();
+            if (scan.ExitCode != 0 || lines.Length == 0) continue;
+            SeedGuard.Require(lines.Length == 1, "SSH offered more than one ed25519 host key. Nothing was pinned and no secret was sent.");
+            var observed = Fingerprint(lines[0], address);
+            SeedGuard.Require(pinned is null || observed == pinned, ChangedKey(pinned!, observed));
+            SeedFiles.WriteNew(path, Encoding.UTF8.GetBytes(lines[0] + "\n"));
+            state.HostFingerprint = observed;
+            return true;
+        }
+        return false;
     }
+
+    private static string ChangedKey(string pinned, string observed) =>
+        $"The SSH host key changed from the pinned {pinned} to {observed}. No command or secret was sent. "
+        + "Reconcile the server identity; do not replace the pin to continue.";
 
     internal static string Fingerprint(string line, string address)
     {

@@ -243,6 +243,7 @@ class EmailRecoveryTests(unittest.TestCase):
                  mock.patch.object(installer, "https_json", side_effect=[
                      {"serverVersion": "0.1.0", "sourceRevision": "a" * 40}, {"state": "ready"},
                      {"apiBaseUrl": "https://api.cloud.example.com", "appDomain": "apps.example.com",
+                      "sourceUrl": "https://github.com/muniperez/selfrun",
                       "auth": {"origin": "https://api.cloud.example.com",
                                "capabilitiesUrl": "https://api.cloud.example.com/api/account/capabilities"}},
                      {"emailRecovery": enabled, "password": True},
@@ -345,8 +346,8 @@ class EmailRecoveryTests(unittest.TestCase):
                 self.assertEqual(expected, env.get(key), f"{service} env {key}")
         self.assertEqual("true", rec_services["api"]["environment"]["Kratos__EmailRecoveryEnabled"])
         self.assertEqual("false", rec_services["api"]["environment"]["Kratos__GoogleEnabled"])
-        for service in ("api", "dashboard", "worker"):
-            self.assertFalse(any(key.startswith("COURIER_") for key in rec_services[service]["environment"]))
+        for service in ("api", "caddy", "dashboard", "worker"):
+            self.assertFalse(any(key.startswith("COURIER_") for key in rec_services[service].get("environment", {})))
 
     def test_preexisting_install_upgrade_preservation_and_release_support_boundaries(self):
         legacy_payload = {k: v for k, v in self.payload.items() if k not in installer.EMAIL_RECOVERY_FILES}

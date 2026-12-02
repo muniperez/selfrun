@@ -53,7 +53,7 @@ internal sealed record SeedPortableConfig
         SeedGuard.Require(ProviderCredential is null || ProviderCredential.Length is > 0 and <= 16384
             && !ProviderCredential.Any(char.IsWhiteSpace), "Provider credential must be one bounded value.");
         SeedGuard.Require(HostFingerprint is null || Regex.IsMatch(HostFingerprint, @"^SHA256:[A-Za-z0-9+/]{43}$"),
-            "Supply an independently verified ed25519 hostFingerprint.");
+            "When supplied, target.hostFingerprint must be an ed25519 SHA256:... value.");
         if (Target is { } target)
         {
             SeedGuard.Require(Regex.IsMatch(target.ServerId, "^[A-Za-z0-9-]{1,100}$")
@@ -174,7 +174,7 @@ internal static class SeedPortable
     public static string Classify(SeedObservation observation, string requestedRelease) => observation.State switch
     {
         "absent" => "new_seed",
-        "empty" or "preparing" or "awaiting_trust" => "continue_partial",
+        "empty" or "preparing" or "awaiting_ssh" => "continue_partial",
         "installed" or "public" when observation.Release != requestedRelease => "upgrade_required",
         "public" => "current",
         "installed" when observation.Progress is "ready" or "awaiting_operator" or "awaiting_dns_tls" => "current",
@@ -188,7 +188,8 @@ internal static class SeedPortable
             config.SeedId, config.ProviderAccount, config.InitialCreationIntent, NewSeed = newSeed,
             Plan = state.Plan with { Quote = state.Plan.Quote with { RetrievedAt = DateTimeOffset.UnixEpoch } },
             Classification = classification, Target = state.Server,
-            config.HostFingerprint, PublicKey = publicKey
+            // Binds the observed pin so apply rejects a host key that changed after plan.
+            HostFingerprint = state.HostFingerprint, PublicKey = publicKey
         }, SeedJournal.Json));
 
     public static void Observe(SeedPortableReport report, SeedState state, SeedObservation observation)
@@ -219,7 +220,7 @@ internal static class SeedPortable
             "continue_partial" => "Review plan, then apply its exact approval. DNS waits retain billing; never create a replacement.",
             "current" => "Check live health; export recovery independently and complete normal browser setup. Never reinitialize sealed OpenBao.",
             "upgrade_required" => "Use existing signed coordinated maintenance with explicit upgrade approval, previous verified assets, backup inputs, compatibility and fencing/drain.",
-            _ => "Inspect provider console and protected host metadata. Resolve maintenance/restore or identity conflicts; do not reset host trust or reinstall."
+            _ => "Inspect provider console and protected host metadata. Resolve maintenance/restore or identity conflicts; do not replace the pinned host key or reinstall."
         }];
         state.InstallationId = observation.InstallationId;
         state.InstallerOperationId = observation.OperationId;
@@ -235,7 +236,7 @@ internal static class SeedPortable
     };
 
     public static async Task CreateAsync(SeedPortableConfig config, SeedState state, ISeedProvider provider,
-        string publicKey, bool newSeed, string? approval, string classification, CancellationToken ct, Func<string>? beforeMutation = null)
+        string publicKey, bool newSeed, string? approval, string classification, CancellationToken ct, Action? beforeMutation = null)
     {
         SeedGuard.Require(newSeed && config.Target is null && classification == "new_seed"
             && config.InitialCreationIntent == SeedPortableConfig.CreationIntent,
@@ -251,14 +252,14 @@ internal static class SeedPortable
         SeedGuard.Require(key is null, "Operation key already exists. Reconcile any prior create; no automatic retry.");
         state.SshKeyId = await provider.FindUserKeyAsync(publicKey, ct);
         ct.ThrowIfCancellationRequested();
-        var userData = beforeMutation?.Invoke();
+        beforeMutation?.Invoke();
         if (state.SshKeyId is null)
         {
             state.KeyCreateStarted = true;
             state.SshKeyId = await provider.CreateKeyAsync(state.Id, publicKey, ct);
         }
         state.ServerCreateStarted = true;
-        state.Server = await provider.CreateServerAsync(state, ct, userData);
+        state.Server = await provider.CreateServerAsync(state, ct);
         SeedLifecycle.Match(state, state.Server);
     }
 }

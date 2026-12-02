@@ -246,14 +246,55 @@ Select a CLI source revision containing these options with `selfrun_version`.
 create or continue your **own** first control-plane VPS. It needs no fork,
 existing Selfrun instance, persistent runner, Docker image or external state
 service. Progress lives with the provider and on the VPS; every run starts
-from the secrets you pass and the live provider/host state. Read the
-[seed guide](seed.md) first: the same prerequisites, provider permissions,
-costs and security boundaries apply.
+from your Environment settings/secrets and the live provider/host state.
+Start at the [website connection generator](https://muniperez.github.io/selfrun/seed.html),
+then follow the steps below in **your own repository**.
 
 This is source functionality, not a release or live-provider qualification.
 Select an exact signed Selfrun CLI tag or the full SHA of a Selfrun commit
-on canonical `main`. A compatible signed server release is
-still required for planning and installation; no example tag is approval to use it.
+on canonical `main`. Signed server installation is the default, including
+when the CLI is built from a SHA. A compatible signed server release is required
+unless you explicitly select [TEST local source](#test-local-source-build-and-seed).
+No example version or SHA placeholder is an available release or approval to use it.
+
+**Current pre-release route:** signed V1 is unavailable. For an explicitly
+authorized TEST installation, select **Explicit local-source TEST build** in
+the generator and enter **`server-v1.0.0-local.seed1`**. The caller below pins
+both workflow and CLI/server source to reviewed canonical-main ancestor
+`5d3d09dab9951457b7f91fe36a71ef171f652433`. That pin is a reviewed source
+example, not a signed release, provider availability promise or spending
+authorization. Live acceptance [#464](https://github.com/muniperez/selfrun/issues/464)
+remains open; publishing this page does not qualify the flow.
+
+### Before opening the generator
+
+- Have a GitHub repository where Actions is enabled, permission to commit a
+  workflow on its default branch, and permission to manage Environments,
+  variables, secrets and deployment protections. Verify which protection rules
+  your GitHub plan supports; do not assume required reviewers are enforced.
+- Have a funded provider account with explicit authority to create a billable,
+  dedicated Ubuntu 24.04 VPS, an independently checked region/size/architecture,
+  quota and capacity. The conservative floor is 2 CPUs, 2 GiB RAM and 20 GiB
+  disk, not qualified production sizing. Review the
+  [provider permissions](seed.md#before-starting): Hetzner needs a project
+  read/write token; DigitalOcean needs account/VPC/catalog/SSH-key/Droplet
+  access and an existing default VPC in the region; Vultr needs provisioning
+  access and an API IP allowlist compatible with the runner.
+- Obtain **account scope independently**, not from a token string. Hetzner:
+  `hetzner-project:YOUR_PROJECT_ID` from the authenticated project console
+  (a caller assertion, not API proof). DigitalOcean: `DigitalOcean team <team.uuid>`
+  from the Account API, or `DigitalOcean account <account.uuid>` only when no
+  team is present. Vultr: `Vultr account <lowercase SHA256 of account email>`.
+  See [exact account-binding rules](stateless-seed.md#protected-configuration-and-user-owned-key).
+  Never invent a scope to bypass a mismatch.
+- Control the dashboard hostname, its `api.` hostname, and a separate application
+  suffix. Permit root key-based TCP 22 from Actions and your workstation, public TCP
+  80/443, and outbound HTTPS for installation. Seed does not configure firewalls.
+- Keep a trusted workstation with OpenSSH, a secure editor and the matching
+  CLI for the private recovery handoff below. For this TEST example,
+  [build/install from the exact source SHA](cli-distribution.md#explicit-exact-source-mode)
+  above using Git and .NET 10; do not substitute a historical `v1.0.0` CLI.
+  No local Docker is required for the Actions/recovery route.
 
 ### Set up
 
@@ -261,18 +302,62 @@ still required for planning and installation; no example tag is approval to use 
    `selfrun-seed`. Add **required reviewers** (strongly recommended for
    `apply`, which can create a billable VPS) and restrict deployment branches
    to your default branch.
-2. Add these **Environment** secrets. Repository secrets are not needed.
+2. Use the website seed generator to create a **non-secret connection string**.
+   Save it as **Environment variable** `SELFRUN_SEED_CONNECTION`. Keep the same
+   generated `seedId` across edits and reruns. Settings include `provider`,
+   **`providerAccount`** (stable account scope, never a credential), placement,
+   domains and exact `serverVersion`. Credentials never belong in the generator
+   or connection string. Actions accepts this string directly; the later
+   workstation recovery export needs a protected JSON copy as shown below.
+
+   Region and size offer published provider choices, with **Custom** last for
+   exact IDs. Custom reveals a labeled manual input; absent or unusable provider
+   data falls back to manual entry without blocking the generator. Check the
+   displayed collection time and official sources: snapshots, resource counts
+   and indicative prices do not promise availability. Choices filter by
+   architecture and known region availability; an empty availability list is
+   unknown. Changing provider requires explicitly confirming placement/image
+   IDs, not accepting a silently substituted choice. Imported IDs and the
+   original seed identity are preserved, including unknown Custom IDs.
+
+   The connection, settings summary and caller YAML update while you edit or
+   load a saved connection; **Review settings** is optional. Incomplete or invalid
+   settings clear stale copyable output. Creation still uses official Ubuntu
+   24.04 only; optional image choices record an **existing target's** identity,
+   never select arbitrary creation images. The page makes at most one
+   credential-free, same-origin GET for `provider-catalog.json` at startup.
+   No entered settings are sent, persisted or written to the URL.
+
+   Add these **Environment** secrets. Repository-secret duplicates are not needed.
 
    | Secret | Required | Contents |
    | --- | --- | --- |
-   | `SELFRUN_SEED_CONFIG` | Yes | [Stateless seed JSON](stateless-seed.md#protected-configuration-and-user-owned-key) (`schemaVersion` 1): stable `seedId` from `selfrun seed new-id`, `provider`, **`providerAccount`** (stable account scope, never a credential), `region`, `size`, `domain`, `appDomain`, exact `serverVersion`, and optional `providerCredential` or operator keys. Add explicit initial intent or an existing `target` as described below. Keep the same `seedId` for every run. |
    | `SELFRUN_SEED_SSH_KEY` | For `plan`/`apply` | **Unencrypted** OpenSSH private key used as the seed root identity. |
-   | `SELFRUN_SEED_PROVIDER_CREDENTIAL` | For initial creation if not in config | Provider API credential; overrides embedded `providerCredential`. Optional for an explicit existing target. |
+   | `SELFRUN_SEED_PROVIDER_CREDENTIAL` | For initial creation | Provider API credential. Optional for an explicit existing target. |
 
-   Generate a dedicated key for this purpose, for example
-   `ssh-keygen -t ed25519 -N '' -f selfrun-seed`, store the private key only
-   in the Environment secret and your own offline backup, then delete local
-   copies you do not need. GitHub Actions has no interactive passphrase and the
+   Legacy callers may instead retain secret `SELFRUN_SEED_CONFIG` containing
+   [schema-1 seed JSON](stateless-seed.md#protected-configuration-and-user-owned-key).
+   It is now optional at the workflow interface, not removed. Supplying legacy
+   JSON together with either connection-string source fails as ambiguous; remove
+   the legacy secret when migrating. Legacy embedded credentials remain supported,
+   with the separate credential secret taking precedence.
+
+   Generate a dedicated key in a private, non-shared directory, never in the
+   repository's tracked files. For example, from your clean Selfrun checkout
+   after confirming `.local/artifacts/` is ignored:
+
+   ```sh
+   umask 077
+   mkdir -p .local/artifacts/seed-private/keys .local/artifacts/seed-private/reports
+   chmod 700 .local/artifacts/seed-private .local/artifacts/seed-private/keys .local/artifacts/seed-private/reports
+   ssh-keygen -t ed25519 -N '' -f .local/artifacts/seed-private/keys/selfrun-seed
+   ```
+
+   Do not overwrite an existing identity. Put the **private** file into the
+   Environment secret through GitHub's secret UI/secure secret tooling, not
+   logs or workflow YAML. Keep the same protected workstation key for export
+   and an encrypted offline backup; only its public half goes to the provider.
+   GitHub Actions has no interactive passphrase and the
    workflow does not use an SSH agent, so encrypted keys are rejected. Anyone
    who can run jobs in this Environment can use the key: protect it with
    reviewers and branch rules, and rotate it if exposed.
@@ -302,28 +387,55 @@ permissions:
 
 jobs:
   seed:
-    uses: muniperez/selfrun/.github/workflows/seed.yml@<reviewed-commit-sha>
+    uses: muniperez/selfrun/.github/workflows/seed.yml@5d3d09dab9951457b7f91fe36a71ef171f652433
     with:
       operation: ${{ inputs.operation }}
       approve: ${{ inputs.approve }}
       new_seed: ${{ inputs.new_seed }}
       environment: selfrun-seed
-      selfrun_version: v<exact-cli-version>
-    secrets:
-      SELFRUN_SEED_CONFIG: ${{ secrets.SELFRUN_SEED_CONFIG }}
-      SELFRUN_SEED_SSH_KEY: ${{ secrets.SELFRUN_SEED_SSH_KEY }}
-      SELFRUN_SEED_PROVIDER_CREDENTIAL: ${{ secrets.SELFRUN_SEED_PROVIDER_CREDENTIAL }}
+      selfrun_version: 5d3d09dab9951457b7f91fe36a71ef171f652433
+      artifact_source: local-source # Explicit TEST trust; not a signed release
 ```
+
+The website's generated YAML deliberately leaves both pins unresolved. Replace
+them with the reviewed SHA above for this TEST example, select the same
+`artifact_source: local-source`, and select your Environment when dispatching
+that caller. The example here instead fixes `environment: selfrun-seed`.
+Commit the caller to the default branch so it appears in
+**Actions → Run workflow** under **Selfrun control plane** (this example) or
+**Seed Selfrun** (generated YAML). For a future signed install,
+independently verify available compatible assets before changing the artifact
+source, CLI selector and server version; there is no fallback.
+
+No caller-side `secrets` mapping or `connection_string` input is needed:
+the executing job reads its selected Environment directly. Legacy callers
+can retain their explicit same-named `SELFRUN_SEED_CONFIG` secret mapping
+instead of defining the connection variable.
 
 The caller job cannot set `environment`; the reusable workflow binds the
 `environment` input on its own executing job, so Environment protection rules
 run before the job can use its Environment secrets. Keep the **same names**
-in Environment storage, the caller mapping above and the reusable workflow;
+in Environment storage and the reusable workflow (and any legacy caller mapping);
 do not rename them to lowercase aliases. An Environment-only secret is not
 available to the caller job: the executing job resolves it by its original
 name from the selected Environment, overriding any caller-supplied value of
 that name. No repository-secret duplicates or `secrets: inherit` are needed.
-The workflow explicitly fails at runtime if a required secret is empty.
+The executing job also resolves `vars.SELFRUN_SEED_CONNECTION` **after**
+binding that Environment. Do not pass `${{ vars.SELFRUN_SEED_CONNECTION }}`
+from the caller: Environment variables are not available there. Optional
+`connection_string` overrides the executing job's variable, not legacy JSON.
+The workflow explicitly fails at runtime if required settings or secrets are empty.
+
+The connection uses `selfrun://seed?` and UTF-8 form URL encoding (spaces may
+use `+` or `%20`; a literal plus is `%2B`). Keys are case-sensitive. Duplicate,
+unknown or credential fields, malformed escapes/UTF-8, controls, empty values,
+userinfo, ports, fragments and nonempty paths other than `/` fail closed.
+Required fields are `seedId`, `provider`, `providerAccount`, `region`, `size`,
+`domain`, `appDomain`, `serverVersion`; optional fields are `architecture`
+(default `linux/amd64`), `initialCreationIntent`, `serverId`, `ipv4`,
+`hostFingerprint`, `image`, `primaryIpId`. Target details require `serverId`;
+the wrapper maps these flat fields into the existing protected `target` object
+and injects `schemaVersion: 1`. Existing CLI validation remains authoritative.
 
 Local synthetic tests check these names and protected-input handling; they
 do not prove GitHub-hosted Environment-only resolution. Verify that separately
@@ -337,6 +449,8 @@ from source integration and publication.
 | `operation` | Yes | `check` (read-only), `plan` (read-only) or `apply`. |
 | `environment` | Yes | GitHub Environment holding the seed secrets and protection rules. |
 | `selfrun_version` | Yes | Exact signed CLI tag `vX.Y.Z[-prerelease]` (verified binary install) or full lowercase canonical-`main` commit SHA (explicit source build with the .NET 10 SDK). Branches, `latest` and `server-v*` tags are rejected. There is no fallback between the two modes. |
+| `connection_string` | No | Explicit non-secret connection string overriding the executing Environment's `SELFRUN_SEED_CONNECTION` variable. Mutually exclusive with legacy JSON. Normally omit this input. |
+| `artifact_source` | No | `signed` (default) or explicit TEST `local-source`. Local source requires a full canonical-main SHA in `selfrun_version` and `serverVersion: server-vX.Y.Z-local.NAME` in the generated settings. |
 | `approve` | For `apply` | 64-character approval digest printed by a reviewed `plan`. Rejected for other operations. |
 | `new_seed` | No | Default `false`. For initial `plan`/`apply`, also requires explicit `initialCreationIntent` in the protected config. Rejected for `check`. |
 | `report_artifact_name` | No | Default `selfrun-seed-report`. Use distinct names when one run calls the workflow more than once. |
@@ -347,48 +461,189 @@ Outputs: `result` (`success`, `handoff_pending`, `upgrade_required`,
 `apply` runs only from `workflow_dispatch`; `check` may also run on
 `schedule`. Other events, including `push` and pull requests, are refused.
 
-### Flow
+### TEST local-source build and seed
 
-1. `check`: inspect an explicit existing target without changing anything.
+For an unpublished TEST candidate, set `artifact_source: local-source` in
+the caller, select a reviewed **full canonical-main source SHA** as
+`selfrun_version`, and generate settings with a distinct version such as
+`server-v1.0.0-local.seed1` for the reviewed example above. Unmerged branch SHAs
+are not accepted. The workflow uses the existing source installer to build the matching CLI and verifies its
+reported source SHA. It checks out that same revision separately and invokes
+`python3 -B scripts/self-hosting/local_source.py package --version 1.0.0-local.seed1`
+with output under the clean checkout's ignored `.local/artifacts/`.
+Build outputs and protected configuration are kept outside the packaging checkout.
+
+The existing packager derives bytes only from committed source plus the reviewed
+version. Fresh plan/apply runners use the same archive basename and produce the
+same archive SHA256. Both CLI operations receive that archive and digest through
+`--local-source` and `--source-sha256`; archive identity, version and source are
+bound into approval. Review the conspicuous **TEST — NOT signed release trust**
+summary, archive digest and exact plan before approving. `check` remains read-only
+and requires no source archive.
+
+This is explicit **operator-pinned-local-source** authority, not signed-release
+verification. There is no download/signature failure fallback or publication.
+Product images build on the VPS using the existing local-source installer.
+It cannot upgrade a ready local-source installation: preserve it and follow the
+existing maintenance/authorization boundaries rather than replacing it.
+See the [local-source interface](stateless-seed.md#explicit-local-source-alternative).
+Hosted Environment resolution, independent fresh-runner plan/apply execution,
+and live installation/browser/recovery qualification remain separate gates;
+local tests are not those gates.
+
+### Create, pin and continue on the same VPS
+
+1. In your repository's **Actions → Selfrun control plane → Run workflow**
+   (or **Seed Selfrun** for the generated caller, selecting your Environment),
+   select `check`, leave `approve` empty and `new_seed` **false**.
+   `check` inspects an explicit existing target without changing anything.
+   Before first creation, no explicit target normally returns
+   `reconciliation_required`; this read-only result does not authorize creation.
    Missing target or inventory is not evidence that an earlier create failed.
-2. `plan` (with `new_seed: true` for a first creation): review placement,
+2. Dispatch `plan`, with `approve` empty and **`new_seed: true`** for a first
+   creation: review placement,
    prices, release and target in the job summary with its **approval digest**.
-   For initial creation, include a provider credential and add
-   `"initialCreationIntent": "one-authorized-creator-no-unresolved-create"` to
-   `SELFRUN_SEED_CONFIG` with no `target`. This, together with `new_seed: true`,
+   For initial creation, include the separate provider credential secret and
+   select explicit creation intent in the generator (`initialCreationIntent` =
+   `one-authorized-creator-no-unresolved-create`) with no existing server.
+   Legacy JSON uses
+   `"initialCreationIntent": "one-authorized-creator-no-unresolved-create"`
+   in `SELFRUN_SEED_CONFIG` with no `target`. This, together with `new_seed: true`,
    asserts that there is exactly one authorized creator and no unresolved prior
    request. Never repeat the assertion after an uncertain create; reconcile first.
-3. `apply` with `approve: <digest>` and the same `new_seed` value. The fresh
+3. Dispatch `apply` with `approve: <digest>` and **`new_seed: true` again**.
+   Use exactly the connection, key, credential, source and version you planned.
+   Complete any Environment reviewer approval separately. The fresh
    runner re-plans; the CLI refuses the digest if the configuration, prices,
    SSH key, release or target changed. A changed plan cannot approve itself:
    plan and review again.
 4. Handoff: after creation the run ends with `handoff_pending`. Read the server
-   details from the job summary or validated report and verify them in the provider's
-   authenticated console. In `SELFRUN_SEED_CONFIG`, map report `target.id` to
+   details from the job summary or validated report. Resume the same seed in the
+   generator: copy report `target.id` to `serverId`, `target.address` to `ipv4`,
+   `target.image` to `image` and `target.primaryIpId` to `primaryIpId` if
+   reported. The next run pins the server's first ed25519 SSH host key
+   automatically (trust on first use) and shows it as **Pinned host key**. Each
+   Actions run starts without local state, so copy that value into the optional
+   host fingerprint field to keep the pin; a changed key then fails closed. A
+   network attacker present during the first scan could impersonate the host,
+   so protect the provider account and runner network.
+   Replace the Environment connection variable with the new
+   generated string, preserving `seedId`. For legacy `SELFRUN_SEED_CONFIG`,
+   map report `target.id` to
    config `target.serverId`, `target.address` to `target.ipv4`, `target.image` to
    `target.image`, and `target.primaryIpId` to `target.primaryIpId` if reported.
    If the report has no address yet, obtain it from the authenticated inventory.
    `target.image` is required for initial host-only preparation without provider
-   inventory access. Obtain `target.hostFingerprint` independently from the
-   authenticated server console as described in the [seed guide](seed.md);
-   never use an unverified scan.
-5. Remove `initialCreationIntent`, set `new_seed: false`, and dispatch a new
+   inventory access.
+5. **Uncheck the generator's initial-creation assertion**, generate/save the
+   updated connection, set `new_seed: false`, and dispatch a new
    `plan` and `apply` with the **new** reviewed digest to continue on that VPS. DNS,
-   TLS and browser setup waits are also reported as `handoff_pending`;
-   complete them and rerun.
-6. `check` to confirm the installation is current.
+   TLS and browser setup waits are also reported as `handoff_pending`.
+   Keep the same server and identity throughout. After any changed plan,
+   review a new digest before applying; do not reuse the creation digest.
+6. In your DNS provider, create **A records** for your dashboard hostname
+   (`cloud.example.com`) and API hostname (`api.cloud.example.com`) to the
+   confirmed VPS IPv4. Remove conflicting records and allow propagation;
+   use the report's exact names/address. Do **not** point `*.apps.example.com`
+   at this control plane: application-node routing is separate. Continue
+   plan/apply with `new_seed: false` as required until HTTPS/setup is available.
+7. Complete the private export and browser setup below, then dispatch `check`
+   with `new_seed: false` and empty `approve`. Inspect live health and browser
+   progress, not just a green job or `current` classification. `handoff_pending`
+   is a successful workflow with work still outstanding, not a ready install.
 
-Retrieve setup tokens and OpenBao recovery material from a trusted
-workstation with the CLI as described in the [seed guide](seed.md), using the
-same configuration and key over verified SSH. This workflow never exports
-them, and a copy that exists only on the VPS is not an independent backup.
+After a timeout, cancellation or uncertain create, **stop and reconcile**
+resources, pending requests and billing in the authenticated provider console
+(or support). Never retry creation, check the assertion again, generate a new
+seed ID or delete keys/reports to make a run look fresh. Ready local-source
+installations have **no seed upgrade path**; preserve them, never reinstall to
+work around an upgrade result.
+
+### Private recovery export and browser setup
+
+Actions intentionally exports **neither** setup tokens **nor** OpenBao recovery
+material. Its downloadable report is non-secret observation, **not** a seed
+config or backup. A copy left only on the VPS is not independent custody.
+
+On the trusted workstation holding the same private key, install/build the
+matching pinned CLI (see prerequisites). The CLI does **not** accept the
+`selfrun://seed?` URI as `--config`, and the website has **no JSON-download
+button**. Use a secure local editor to create
+`.local/artifacts/seed-private/seed-config.json` from this template, copying
+the **exact decoded settings from your saved continuation connection** and
+the existing target. Do not copy example values literally:
+
+```json
+{
+  "schemaVersion": 1,
+  "seedId": "YOUR_SAVED_32_LOWERCASE_HEX_SEED_ID",
+  "provider": "hetzner",
+  "providerAccount": "hetzner-project:YOUR_PROJECT_ID",
+  "region": "YOUR_REGION",
+  "size": "YOUR_SIZE",
+  "architecture": "linux/amd64",
+  "domain": "cloud.example.com",
+  "appDomain": "apps.example.com",
+  "serverVersion": "server-v1.0.0-local.seed1",
+  "target": {
+    "serverId": "YOUR_SERVER_ID",
+    "ipv4": "203.0.113.10",
+    "hostFingerprint": "SHA256:YOUR_PINNED_HOST_KEY_FROM_THE_REPORT",
+    "image": "YOUR_REPORTED_IMAGE_ID"
+  }
+}
+```
+
+`serverId`, `ipv4`, `image`, optional `hostFingerprint` and optional `primaryIpId`
+move from the URI's flat fields into `target`; add `schemaVersion: 1`,
+keep all other settings unchanged and omit `initialCreationIntent`.
+Decode URL encoding (`+` is a space, `%2B` a literal plus); the generator's
+review summary displays decoded settings. Include the reported image for
+host-only preparation. Do not include a provider credential: explicit pinned
+target check/export does not require one. This config is local recovery input,
+not an additional Actions secret; keep the Environment connection variable.
+
+Keep all containing directories owner-only (0700), the config/key 0600 or
+0400, with no symlinks or group/world-writable ancestors. On Windows use
+equivalent protected ACLs. The following Unix commands assume the ignored,
+private directories created above and run from the same clean checkout:
+
+```sh
+chmod 600 .local/artifacts/seed-private/seed-config.json
+cd .local/artifacts/seed-private
+selfrun seed check --config seed-config.json --report reports/seed-report.json \
+  --ssh-key keys/selfrun-seed
+selfrun seed export --config seed-config.json --report reports/seed-report.json \
+  --ssh-key keys/selfrun-seed --recovery-dir private-recovery --setup-token
+```
+
+No URI flag, source archive or provider token is required for this export.
+If installation has not produced recovery outputs yet, finish the reported
+Actions continuation first; do not reset or reinitialize OpenBao.
+In the exported `private-recovery/installation.json`, `setupTokenFile` names
+the token file beside it. Read that file in a **private local editor**, never `cat` it into
+terminal logs, tickets or Actions. At the verified HTTPS
+`https://cloud.example.com/setup`, enter the token manually (never in a URL)
+and complete owner-account setup; verify sign-in at `/sign-in`.
+Omit `--setup-token` for later recovery-only exports.
+
+Independently encrypt, back up and verify the exported original recovery
+shares, root-token/CA-key material and any backup-encryption key, plus your
+connection/config and private SSH key. Keep recovery files outside the public
+report directory and out of Git, Actions artifacts and chat. Export does not
+rotate secrets or overwrite conflicting files; interrupted export can resume
+into the same protected destination. See
+[portable report and private handoff](stateless-seed.md#portable-report-and-private-handoff)
+and [lost-access recovery](stateless-seed.md#lost-access-and-independent-recovery).
+A final live `check`, successful browser sign-in and verified independent
+backup are separate completion checks; none proves the others.
 
 ### Results
 
 | Exit code | Result | Job | Meaning |
 | --- | --- | --- | --- |
 | `0` | `success` | Succeeds | Completed (plan computed, apply step done, or check current). |
-| `10` | `handoff_pending` | Succeeds with a warning | A user action is required (host fingerprint, DNS, TLS or browser setup). Complete it, then rerun. |
+| `10` | `handoff_pending` | Succeeds with a warning | A user action or wait is required (target details, SSH startup, DNS, TLS or browser setup). Complete it, then rerun. |
 | `11` | `upgrade_required` | Fails | The installed release differs from `serverVersion`. Use the existing coordinated [server maintenance](server-maintenance.md) upgrade. The workflow never upgrades. |
 | `12` | `reconciliation_required` | Fails | Provider or host state is ambiguous or conflicting, including an uncertain create. Reconcile in the provider console; do not retry blindly or create another VPS. |
 | Other | `error` | Fails | CLI or input error. No automatic retry. |

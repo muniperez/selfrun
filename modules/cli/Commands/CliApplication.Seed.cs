@@ -13,7 +13,7 @@ public sealed partial class CliApplication
     private static readonly HashSet<string> SeedFlags = ["--setup-token", "--rotate-setup-token", "--register-provider", "--use-existing-auth",
         "--ssh-key-passphrase", "--no-ssh-key-passphrase", "--no-operator-ssh-key"];
     private static readonly HashSet<string> SeedValues = ["--provider", "--region", "--size", "--domain", "--app-domain", "--server-version",
-        "--credential-file", "--approve", "--confirm-console-fingerprint", "--confirm-cleanup", "--recovery-dir", "--ack-recovery",
+        "--credential-file", "--approve", "--confirm-cleanup", "--recovery-dir", "--ack-recovery",
         "--instance-name", "--organization", "--provider-name", "--confirm-provider-import", "--confirm-provider-account",
         "--ssh-public-key", "--generate-ssh-key"];
 
@@ -54,7 +54,7 @@ public sealed partial class CliApplication
             {
                 "plan" => ["--provider", "--region", "--size", "--domain", "--app-domain", "--server-version", "--credential-file",
                     "--ssh-public-key", "--generate-ssh-key", "--ssh-key-passphrase", "--no-ssh-key-passphrase", "--no-operator-ssh-key"],
-                "resume" => ["--approve", "--credential-file", "--confirm-console-fingerprint", "--instance-name"],
+                "resume" => ["--approve", "--credential-file", "--instance-name"],
                 "cleanup" => ["--credential-file", "--confirm-cleanup"],
                 "export" => ["--recovery-dir", "--setup-token", "--rotate-setup-token", "--ack-recovery"],
                 "register-provider" => ["--register-provider", "--organization", "--provider-name", "--use-existing-auth", "--credential-file", "--confirm-provider-import", "--confirm-provider-account"],
@@ -104,7 +104,8 @@ public sealed partial class CliApplication
                 if (action == "export")
                 {
                     SeedGuard.Require(state.HostFingerprint is not null && state.InstallStarted, "Only an installation with pinned SSH identity can export recovery.");
-                    await host.TrustAsync(state, journal.DirectoryPath, null, ct);
+                    SeedGuard.Require(await host.TrustAsync(state, journal.DirectoryPath, ct),
+                        "Pinned SSH on the installation is not reachable. Retry export later.");
                     var destination = Option("--recovery-dir") ?? state.RecoveryDirectory;
                     SeedGuard.Require(destination is not null, "Select a new protected workstation directory using --recovery-dir.");
                     if (state.RecoveryDirectory is null)
@@ -151,7 +152,7 @@ public sealed partial class CliApplication
                 var secret = SeedFiles.Credential(Option("--credential-file"), _console);
                 using (var provider = new SeedProvider(state.Plan.Selection.Provider, secret))
                     await new SeedLifecycle(provider, host, journal.Save, _console.WriteLine).ResumeAsync(state, journal.DirectoryPath,
-                        Option("--approve"), Option("--confirm-console-fingerprint"), ct);
+                        Option("--approve"), ct);
                 if (Option("--instance-name") is { } name)
                     await SaveSeedInstanceAsync(state, journal, name, host, ct);
                 return state.Phase == "complete" ? CliExitCodes.Success : CliExitCodes.ValidationError;
@@ -262,6 +263,8 @@ public sealed partial class CliApplication
     {
         _console.WriteLine("selfrun seed [--state-dir PROTECTED_DIR]  Guided first install or resume in a terminal; no JSON to write.");
         _console.WriteLine("New guided installs manage SSH automatically. Preserve the protected state to resume.");
+        _console.WriteLine("Seed pins the server's first ed25519 SSH host key automatically (trust on first use). Guided state and resume journals keep the pin;"
+            + " scripted plan/apply keep it only when target.hostFingerprint is supplied. A changed pinned key is rejected.");
         _console.WriteLine("Choose an exact signed server release or explicitly choose a local-source TEST install when available.");
         _console.WriteLine(SeedLocalSource.EmbeddedTag is { } tag ? $"Embedded TEST source: {tag}"
             : "No embedded TEST source in this build. See docs/stateless-seed.md for builds that carry it.");
@@ -283,10 +286,10 @@ public sealed partial class CliApplication
         _console.WriteLine("Standalone seed (no instance/login): --provider hetzner|digitalocean|vultr --region ID --size ID --domain HOST --app-domain SUFFIX --server-version server-vX.Y.Z [--credential-file PATH]");
         _console.WriteLine("Operator access: [--ssh-public-key PUBLIC_FILE ...] [--generate-ssh-key NEW_PRIVATE_PATH [--ssh-key-passphrase | --no-ssh-key-passphrase]] or --no-operator-ssh-key.");
         _console.WriteLine("Interactive planning offers public-key input or generation and asks about passphrase protection (default yes). Only public keys reach the VPS; the bootstrap identity stays separate.");
-        _console.WriteLine("selfrun seed status OP | resume OP [--approve DIGEST] [--confirm-console-fingerprint SHA256:...] [--instance-name NAME] [--credential-file PATH]");
+        _console.WriteLine("selfrun seed status OP | resume OP [--approve DIGEST] [--instance-name NAME] [--credential-file PATH]");
         _console.WriteLine("selfrun seed cleanup OP [--confirm-cleanup DIGEST] [--credential-file PATH] (forbidden after installation starts)");
         _console.WriteLine("selfrun seed export OP --recovery-dir NEW_LOCAL_PATH [--setup-token [--rotate-setup-token]] [--ack-recovery INSTALLATION_ID]");
         _console.WriteLine("selfrun seed register-provider OP --register-provider --organization ID --provider-name NAME [--use-existing-auth] [--credential-file PATH] [--confirm-provider-import DIGEST | --confirm-provider-account ID]");
-        _console.WriteLine("Legacy journal mode requires an exact signed published server, public HTTPS and an independent console SSH fingerprint. See docs/seed.md.");
+        _console.WriteLine("Legacy journal mode requires an exact signed published server and public HTTPS. See docs/seed.md.");
     }
 }

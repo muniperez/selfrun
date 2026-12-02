@@ -160,6 +160,12 @@ persisted phases:
 8. Verify container health and HTTPS readiness.
 9. Release the fence.
 
+The PostgreSQL runtime snapshot indexes are built concurrently. Use the
+packaged `api-migrate` command for upgrades; do not wrap it in an external
+database transaction. If a build is interrupted, retry the same upgrade.
+The migration reuses valid indexes and rebuilds any invalid index left by
+an interrupted build.
+
 On failure, recovery depends on how far the upgrade got:
 
 - **Before migration.** The previous bundle and release metadata are put back

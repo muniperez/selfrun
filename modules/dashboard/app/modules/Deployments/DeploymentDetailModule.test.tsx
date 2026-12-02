@@ -15,7 +15,6 @@ import {
   dispatchDeployment,
   cancelDeployment,
   getDeployment,
-  listDeploymentActivities,
   listDeploymentEvents,
   listDeploymentLogs,
   refreshDeployment,
@@ -28,7 +27,6 @@ vi.mock("../../api/deploymentsApi", () => ({
   dispatchDeployment: vi.fn(),
   cancelDeployment: vi.fn(),
   getDeployment: vi.fn(),
-  listDeploymentActivities: vi.fn(),
   listDeploymentEvents: vi.fn(),
   listDeploymentLogs: vi.fn(),
   refreshDeployment: vi.fn(),
@@ -122,7 +120,6 @@ describe("DeploymentDetailModule", () => {
         createdAt: "2026-09-25T12:02:00Z",
       },
     ]);
-    vi.mocked(listDeploymentActivities).mockResolvedValue([]);
     vi.mocked(listDeploymentLogs).mockResolvedValue([]);
     vi.mocked(refreshDeployment).mockResolvedValue(deployment);
     vi.mocked(dispatchDeployment).mockResolvedValue(deployment);
@@ -293,7 +290,8 @@ describe("DeploymentDetailModule", () => {
     expect(screen.getByRole("button", { name: "Copy deployment number 20261110.1" })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: /breadcrumb/i })).toHaveTextContent("Deployment 20261110.1");
     expect(screen.queryByText(deployment.id)).not.toBeInTheDocument();
-    for (const call of [getDeployment, listDeploymentEvents, listDeploymentActivities, listDeploymentLogs]) {
+    expect(screen.queryByRole("tab", { name: "Activities" })).not.toBeInTheDocument();
+    for (const call of [getDeployment, listDeploymentEvents, listDeploymentLogs]) {
       expect(vi.mocked(call).mock.calls[0][0]).toEqual(org123);
     }
   });
