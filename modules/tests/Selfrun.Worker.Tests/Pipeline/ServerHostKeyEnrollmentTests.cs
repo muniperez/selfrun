@@ -22,46 +22,10 @@ public sealed class ServerHostKeyEnrollmentTests
         return [0, 0, 0, (byte)name.Length, .. name, 0, 0, 0, 32, .. key];
     }
 
-    // Independent of the product implementation: the documented proof message format.
+    // The proof format of the retired first-boot enrollment, still present in older snapshots.
     internal static string Banner(string serverId, byte[] secret, byte[] blob) =>
         "selfrun-server-host-v1 " + Convert.ToHexString(HMACSHA256.HashData(secret, Encoding.ASCII.GetBytes(
             $"selfrun-server-host-v1\n{serverId}\nssh-ed25519 {Convert.ToBase64String(blob)}"))).ToLowerInvariant() + "\n";
-
-    [Fact]
-    public void VerifyAcceptsOnlyTheProvenEd25519Key()
-    {
-        var secret = ServerHostKeyEnrollment.CreateSecret();
-        var blob = Ed25519Blob();
-        var banner = Banner(ServerId, secret, blob);
-
-        var fingerprint = ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, banner));
-
-        Assert.Equal("SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('='), fingerprint);
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", Ed25519Blob(), banner)));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, ServerHostKeyEnrollment.CreateSecret(), new("ssh-ed25519", blob, banner)));
-        Assert.Null(ServerHostKeyEnrollment.Verify("fedcba9876543210fedcba9876543210", secret, new("ssh-ed25519", blob, banner)));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, banner.Replace("v1 ", "v1 0").TrimEnd() + "\n")));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, null)));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, "Welcome\n")));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, banner + banner)));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-rsa", blob, banner)));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, null));
-        // The seed wizard's label must not authorize a provisioned server.
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, banner.Replace("server-host", "seed-host"))));
-    }
-
-    [Fact]
-    public void CloudInitRunsEnrollmentBeforeTheRestOfFirstBoot()
-    {
-        var script = ServerHostKeyEnrollment.CloudInitScript(ServerId, ServerHostKeyEnrollment.CreateSecret());
-        var cloudInit = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 AAAAKEY", script);
-
-        Assert.Contains("write_files:\n  - path: /run/selfrun/host-enrollment.py\n    owner: root:root\n    permissions: '0700'", cloudInit);
-        Assert.Contains("PROTOCOL = \"selfrun-server-host-v1\"", cloudInit);
-        Assert.Contains($"SERVER_ID = \"{ServerId}\"", cloudInit);
-        Assert.Contains("runcmd:\n  - python3 /run/selfrun/host-enrollment.py; rm -f /run/selfrun/host-enrollment.py\n  - |\n    if [ ! -f /swapfile ]", cloudInit);
-        Assert.DoesNotContain("host-enrollment", ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 AAAAKEY"));
-    }
 
     [Fact]
     public async Task RestoreCloudInitReplacesOnlyPriorSelfrunEnrollmentAndRotatesTheHostKey()
@@ -84,7 +48,6 @@ public sealed class ServerHostKeyEnrollmentTests
         Assert.NotEqual(guest.PriorBanner, observation.Banner);
         Assert.NotNull(ServerHostKeyEnrollment.VerifyRestore(
             ServerId, RestoreOperationId, secret, observation));
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, secret, observation));
         Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
             ServerId, RestoreOperationId, secret, staleObservation));
         Assert.Null(ServerHostKeyEnrollment.VerifyRestore(
@@ -165,27 +128,6 @@ public sealed class ServerHostKeyEnrollmentTests
     }
 
     [Fact]
-    public async Task OrdinaryProvisionGeneratesItsInitialHostKeyBeforePublishingProof()
-    {
-        if (!OperatingSystem.IsLinux())
-            return;
-        using var guest = new SyntheticRestoreGuest();
-        File.Delete(guest.CurrentBannerPath);
-        File.Delete(guest.CurrentConfigPath);
-        var secret = ServerHostKeyEnrollment.CreateSecret();
-        var cloudInit = ResolveProvisionServerStep.BuildCloudInit(
-            "myorg", "myapp", "ssh-ed25519 AAAAKEY",
-            ServerHostKeyEnrollment.CloudInitScript(ServerId, secret));
-
-        var observation = await guest.BootFromCloudInitAsync(cloudInit);
-
-        Assert.False(guest.PriorHostKeyBlob.SequenceEqual(observation.KeyBlob));
-        Assert.Equal(await File.ReadAllTextAsync(guest.CurrentPublicKeyPath), guest.PublicKeyBeforeEnrollment);
-        Assert.NotNull(ServerHostKeyEnrollment.Verify(ServerId, secret, observation));
-        Assert.Null(ServerHostKeyEnrollment.VerifyRestore(ServerId, RestoreOperationId, secret, observation));
-    }
-
-    [Fact]
     public async Task RestoreCloudInitPropagatesEnrollmentFailureAfterRemovingItsTemporaryScript()
     {
         if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3") ||
@@ -257,67 +199,6 @@ public sealed class ServerHostKeyEnrollmentTests
         Assert.DoesNotContain(Convert.ToHexString(secret), result.StandardError, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task OrdinaryEnrollmentRefusesSnapshotResidueWithoutChangingIt()
-    {
-        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3"))
-            return;
-        using var guest = new SyntheticRestoreGuest();
-        var priorObservation = guest.ReadObservation();
-        var cloudInit = ResolveProvisionServerStep.BuildWakeCloudInit(
-            "ssh-ed25519 AAAAKEY",
-            ServerHostKeyEnrollment.CloudInitScript(ServerId, ServerHostKeyEnrollment.CreateSecret()));
-
-        var result = await guest.ExecuteCloudInitAsync(cloudInit);
-
-        Assert.NotEqual(0, result.ExitCode);
-        Assert.Contains("Existing SSH banner retained", result.StandardError);
-        Assert.Equal(guest.PriorBanner, await File.ReadAllTextAsync(guest.CurrentBannerPath));
-        Assert.True(priorObservation!.KeyBlob.SequenceEqual(guest.ReadObservation()!.KeyBlob));
-    }
-
-    [Fact]
-    public async Task CloudInitScriptProofMatchesTheWorkerVerifier()
-    {
-        if (OperatingSystem.IsWindows() || !File.Exists("/usr/bin/python3")) { return; }
-        using (var probe = Process.Start(new ProcessStartInfo("/usr/bin/python3", "-c \"import yaml\"") { RedirectStandardError = true })!)
-        {
-            await probe.WaitForExitAsync();
-            if (probe.ExitCode != 0) { return; }
-        }
-        var secret = ServerHostKeyEnrollment.CreateSecret();
-        var blob = Ed25519Blob();
-        var script = ServerHostKeyEnrollment.CloudInitScript(ServerId, secret);
-        var cloudInit = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 AAAAKEY", script);
-        var directory = CreateFixtureDirectory("host-enrollment-");
-        try
-        {
-            var userData = Path.Combine(directory.FullName, "user-data");
-            await File.WriteAllTextAsync(userData, cloudInit);
-            // Parse the delivered cloud-config and run the embedded script exactly as written to disk.
-            var output = await RunAsync("/usr/bin/python3", "-c", """
-                import json, runpy, sys, yaml
-                data = yaml.safe_load(open(sys.argv[1]))
-                entry = data["write_files"][0]
-                path = sys.argv[1] + ".py"
-                open(path, "w").write(entry["content"])
-                proof = runpy.run_path(path)["proof"](sys.argv[2] + " root@host\n")
-                print(json.dumps({"path": entry["path"], "mode": entry["permissions"], "first": data["runcmd"][0], "proof": proof}))
-                """, userData, "ssh-ed25519 " + Convert.ToBase64String(blob));
-            using var result = JsonDocument.Parse(output);
-            Assert.Equal("/run/selfrun/host-enrollment.py", result.RootElement.GetProperty("path").GetString());
-            Assert.Equal("0700", result.RootElement.GetProperty("mode").GetString());
-            Assert.StartsWith("python3 /run/selfrun/host-enrollment.py", result.RootElement.GetProperty("first").GetString());
-            var banner = "selfrun-server-host-v1 " + result.RootElement.GetProperty("proof").GetString() + "\n";
-            Assert.Equal(Banner(ServerId, secret, blob), banner);
-            Assert.NotNull(ServerHostKeyEnrollment.Verify(ServerId, secret, new("ssh-ed25519", blob, banner)));
-        }
-        finally
-        {
-            directory.Delete(true);
-        }
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -334,7 +215,7 @@ public sealed class ServerHostKeyEnrollmentTests
                 "192.0.2.10", "selfrun", "unused-key", "true", (_, _) => Task.CompletedTask, CancellationToken.None));
 
             Assert.Equal("ssh_host_key_untrusted", refused.FailureCode);
-            Assert.Contains("enrolled automatically", refused.Message);
+            Assert.Contains("unregistered host", refused.Message);
         }
         finally
         {
@@ -343,40 +224,50 @@ public sealed class ServerHostKeyEnrollmentTests
     }
 
     [SshdFact]
-    public async Task EnrolledPinAuthorizesRealSshdAndMismatchIsRefused()
+    public async Task FirstKeyIsPinnedThenEnforcedAndHostPinsReTrustARebuiltServer()
     {
         await using var sshd = await LocalSshd.StartAsync();
-        var secret = ServerHostKeyEnrollment.CreateSecret();
-        var proof = await RunAsync("/usr/bin/python3", "-c", """
-            import runpy, sys
-            print(runpy.run_path(sys.argv[1])["proof"](open(sys.argv[2]).read()))
-            """, await sshd.WriteAsync("enroll.py", ServerHostKeyEnrollment.CloudInitScript(ServerId, secret)), sshd.HostPublicKeyPath);
-        await sshd.WriteAsync("banner", $"selfrun-server-host-v1 {proof.Trim()}\n");
         await sshd.ListenAsync();
+        var options = new SshDeploymentOptions { Port = sshd.Port, ConnectionTimeout = TimeSpan.FromSeconds(10) };
+        var target = new SshTarget(ServerId, "127.0.0.1");
+        Task<int> RunAsync(FixedPins pins) => new SshDeploymentClient(options, null, pins).ExecuteCommandAsync(
+            target, Environment.UserName, sshd.ClientPrivateKey, "true", (_, _) => Task.CompletedTask, CancellationToken.None);
 
-        var observation = await new SshNetServerHostKeyProbe().ObserveAsync("127.0.0.1", sshd.Port, TimeSpan.FromSeconds(10), CancellationToken.None);
-        var fingerprint = ServerHostKeyEnrollment.Verify(ServerId, secret, observation);
-        Assert.Equal(sshd.Fingerprint, fingerprint);
-        Assert.Null(ServerHostKeyEnrollment.Verify(ServerId, ServerHostKeyEnrollment.CreateSecret(), observation));
+        var firstUse = new FixedPins(null);
+        Assert.Equal(0, await RunAsync(firstUse));
+        Assert.Equal(sshd.Fingerprint, firstUse.Pinned);
 
         var other = "SHA256:" + Convert.ToBase64String(SHA256.HashData(Ed25519Blob())).TrimEnd('=');
-        // A conflicting operator entry must not widen enrolled trust.
-        var pins = await sshd.WriteAsync("host-pins", $"127.0.0.1 {other}\n");
-        var options = new SshDeploymentOptions { Port = sshd.Port, HostKeyPinsFile = pins, ConnectionTimeout = TimeSpan.FromSeconds(10) };
-        var trusted = new SshDeploymentClient(options, null, new FixedPins(fingerprint));
-        Assert.Equal(0, await trusted.ExecuteCommandAsync("127.0.0.1", Environment.UserName, sshd.ClientPrivateKey, "true",
-            (_, _) => Task.CompletedTask, CancellationToken.None));
-
-        await sshd.WriteAsync("host-pins", $"127.0.0.1 {fingerprint}\n");
-        var mismatch = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => new SshDeploymentClient(options, null, new FixedPins(other))
-            .ExecuteCommandAsync("127.0.0.1", Environment.UserName, sshd.ClientPrivateKey, "true", (_, _) => Task.CompletedTask, CancellationToken.None));
+        var rebuilt = new FixedPins(other);
+        var mismatch = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => RunAsync(rebuilt));
         Assert.Equal("ssh_host_key_mismatch", mismatch.FailureCode);
-        Assert.Contains(sshd.Fingerprint, mismatch.Message);
+        Assert.Contains($"127.0.0.1 {sshd.Fingerprint}", mismatch.Message);
+        Assert.Equal(other, rebuilt.Pinned);
+
+        // A host-pins entry the server does not present never replaces the stored pin.
+        options.HostKeyPinsFile = await sshd.WriteAsync("host-pins", $"127.0.0.1 {other}\n");
+        var stored = new FixedPins(sshd.Fingerprint);
+        Assert.Equal(0, await RunAsync(stored));
+        Assert.Equal(sshd.Fingerprint, stored.Pinned);
+
+        await sshd.WriteAsync("host-pins", $"127.0.0.1 {sshd.Fingerprint}\n");
+        Assert.Equal(0, await RunAsync(rebuilt));
+        Assert.Equal(sshd.Fingerprint, rebuilt.Pinned);
     }
 
     internal sealed class FixedPins(string? fingerprint) : ISshHostKeyPinSource
     {
-        public Task<string?> GetPinnedFingerprintAsync(SshTarget target, CancellationToken cancellationToken) => Task.FromResult(fingerprint);
+        public string? Pinned { get; private set; } = fingerprint;
+
+        public Task<string?> GetPinnedFingerprintAsync(SshTarget target, CancellationToken cancellationToken) => Task.FromResult(Pinned);
+
+        public Task<string> PinAsync(SshTarget target, string fingerprint, string? replacing, CancellationToken cancellationToken)
+        {
+            if (Pinned != replacing)
+                throw new SshHostKeyTrustException(SshHostKeyTrustException.MismatchFailureCode, "Pin changed.");
+            Pinned = fingerprint;
+            return Task.FromResult(fingerprint);
+        }
     }
 
     internal static DirectoryInfo CreateFixtureDirectory(string prefix)

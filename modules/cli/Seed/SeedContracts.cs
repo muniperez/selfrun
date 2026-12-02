@@ -96,7 +96,7 @@ internal interface ISeedProvider : IDisposable
     Task<string?> FindUserKeyAsync(string publicKey, CancellationToken ct) => Task.FromResult<string?>(null);
     Task<string> CreateKeyAsync(string operation, string publicKey, CancellationToken ct);
     Task<SeedResource?> FindServerAsync(string operation, CancellationToken ct);
-    Task<SeedResource> CreateServerAsync(SeedState state, CancellationToken ct, string? userData = null);
+    Task<SeedResource> CreateServerAsync(SeedState state, CancellationToken ct);
     Task<bool> DeleteServerAsync(SeedState state, CancellationToken ct);
     Task DeleteKeyAsync(string id, string operation, string publicKey, CancellationToken ct);
 }
@@ -105,7 +105,8 @@ internal interface ISeedHost
 {
     Task CheckPrerequisitesAsync(CancellationToken ct);
     Task GenerateKeyAsync(string directory, CancellationToken ct);
-    Task TrustAsync(SeedState state, string directory, string? independentFingerprint, CancellationToken ct);
+    /// <summary>Pins the first observed host key or verifies the existing pin; false means SSH is not ready yet.</summary>
+    Task<bool> TrustAsync(SeedState state, string directory, CancellationToken ct);
     Task PrepareAsync(SeedState state, string directory, CancellationToken ct);
     Task AddOperatorKeysAsync(SeedState state, string directory, CancellationToken ct);
     Task<bool> DnsReadyAsync(SeedState state, CancellationToken ct);

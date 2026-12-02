@@ -8,6 +8,7 @@ public sealed partial class CliApplication
 {
     private sealed record GuidedSession(SeedPortableConfig Config, string KeyPath, bool UseAgent,
         string KeyFingerprint, string? SourceSha256, string? HetznerCredentialScope);
+    // EnrollSsh is retained only so state written by earlier versions still parses.
     private sealed record GuidedDispatch(string Image, SeedVerifiedRelease Release, bool EnrollSsh = false);
     internal sealed record GuidedRecoveryExport(string? InstallationId, bool SetupTokenExported);
 
@@ -30,7 +31,7 @@ public sealed partial class CliApplication
             var dispatchPath = Path.Combine(home, "create-dispatched.json");
             var resourcePath = Path.Combine(home, "resource.json");
             var targetPath = Path.Combine(home, "target.json");
-            var enrollmentPath = Path.Combine(home, "ssh-enrollment.secret");
+            var legacyEnrollmentPath = Path.Combine(home, "ssh-enrollment.secret");
             var recoveryExportPath = Path.Combine(home, "recovery-exported.json");
             var recoveryDir = Path.Combine(home, "private-recovery");
             var reports = Path.Combine(home, "reports");
@@ -120,22 +121,22 @@ public sealed partial class CliApplication
                     initial ? plan =>
                     {
                         var approved = plan.Plan!;
-                        var secret = File.Exists(enrollmentPath) ? SeedEnrollment.ReadSecret(enrollmentPath)
-                            : SeedEnrollment.CreateSecret(enrollmentPath);
-                        try
-                        {
-                            var userData = SeedEnrollment.UserData(config.SeedId, secret);
-                            var intent = new GuidedDispatch(approved.Quote.Image, new(approved.ReleaseDigest, approved.ReleaseSource), EnrollSsh: true);
-                            WriteGuided(dispatchPath, intent);
-                            dispatch = intent;
-                            return userData;
-                        }
-                        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret); }
+                        var intent = new GuidedDispatch(approved.Quote.Image, new(approved.ReleaseDigest, approved.ReleaseSource));
+                        WriteGuided(dispatchPath, intent);
+                        dispatch = intent;
                     } : null,
                     initial ? created =>
                     {
                         WriteGuided(resourcePath, created);
                         resource = created;
+                    } : null,
+                    target is null && !initial ? fingerprint =>
+                    {
+                        target = configForRun.Target! with { HostFingerprint = fingerprint };
+                        configForRun = configForRun with { Target = target };
+                        configForRun.Validate();
+                        WriteGuided(targetPath, target);
+                        _console.WriteLine($"Pinned the original server's SSH host key {fingerprint} (trust on first use).");
                     } : null));
             }
 
@@ -186,34 +187,11 @@ public sealed partial class CliApplication
                 }
                 _console.WriteLine($"Original server ID: {resource.Id}; public IPv4: {resource.Address}.");
                 PrintSeedDns(configForRun, resource.Address);
-                string? fingerprint;
-                if (dispatch.EnrollSsh)
+                _console.WriteLine("Waiting for SSH to pin the original server's first host key automatically.");
+                configForRun = configForRun with
                 {
-                    _console.WriteLine("Waiting for the original server's first-boot SSH proof.");
-                    var secret = SeedEnrollment.ReadSecret(enrollmentPath);
-                    try { fingerprint = await SeedEnrollment.VerifyAsync(configForRun.SeedId, resource.Address, secret, home, ct); }
-                    finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret); }
-                    if (fingerprint is null)
-                    {
-                        _console.WriteLine("No valid SSH enrollment proof received. No authenticated SSH was attempted. Rerun the same seed after first boot; if this persists, inspect cloud-init through the provider console. Do not recreate the server.");
-                        return 10;
-                    }
-                }
-                else
-                {
-                    _console.WriteLine("This older seed was created without automatic enrollment. In its authenticated provider console (not over SSH), run:");
-                    _console.WriteLine("  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub");
-                    fingerprint = SeedAnswer("Paste only its independent SHA256:... fingerprint (Enter to pause): ", allowEmpty: true);
-                    if (fingerprint.Length == 0) return 10;
-                }
-                var verifiedTarget = new SeedPortableTarget(resource.Id, resource.Address, fingerprint, resource.Image, resource.PrimaryIpId);
-                configForRun = configForRun with { Target = verifiedTarget };
-                if (dispatch.EnrollSsh)
-                {
-                    configForRun.Validate();
-                    WriteGuided(targetPath, verifiedTarget);
-                    target = verifiedTarget;
-                }
+                    Target = new SeedPortableTarget(resource.Id, resource.Address, null, resource.Image, resource.PrimaryIpId)
+                };
             }
             else
             {
@@ -221,16 +199,17 @@ public sealed partial class CliApplication
                 PrintSeedDns(configForRun, target.Ipv4!);
             }
             configForRun.Validate();
-            if (dispatch.EnrollSsh && File.Exists(enrollmentPath))
+            if (File.Exists(legacyEnrollmentPath))
             {
-                SeedFiles.Check(enrollmentPath);
-                File.Delete(enrollmentPath);
+                SeedFiles.Check(legacyEnrollmentPath);
+                File.Delete(legacyEnrollmentPath);
             }
 
             var continuation = await StepAsync("plan");
             if (continuation != 0) return ExplainGuidedExit(continuation, reportPath);
-            if (target is null) WriteGuided(targetPath, configForRun.Target!);
             var observed = ReadGuided<SeedPortableReport>(reportPath)!;
+            SeedGuard.Require(target?.HostFingerprint is not null && observed.VerifiedHostFingerprint == target.HostFingerprint,
+                "The original server's SSH host key was not pinned. Rerun the same seed; do not recreate the server.");
             if (observed.Classification == "continue_partial")
             {
                 if (!SeedConfirm("Review the pinned-target plan above. Type 'install' to approve it (Enter to pause): ", "install"))

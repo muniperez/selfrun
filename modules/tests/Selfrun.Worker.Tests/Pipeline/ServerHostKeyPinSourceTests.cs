@@ -85,18 +85,68 @@ public sealed class ServerHostKeyPinSourceTests : IClassFixture<WorkerSqliteTest
         }
     }
 
+    [Fact]
+    public async Task FirstUsePinIsStoredOnceAndAChangedKeyFailsClosed()
+    {
+        var server = await SeedAsync("first-use", "192.0.2.30", "active", null);
+        await using (var db = _harness.CreateDbContext())
+        {
+            var record = await db.ServerInstances.SingleAsync(s => s.Id == server.Id);
+            record.HostKeyEnrollmentSecret = "legacy-protected-secret";
+            await db.SaveChangesAsync();
+        }
+        var source = new ServerHostKeyPinSource(_harness.CreateScopeFactory());
+        var target = new SshTarget(server.Id, "192.0.2.30");
+
+        Assert.Equal("SHA256:first", await source.PinAsync(target, "SHA256:first", null, default));
+        Assert.Equal("SHA256:first", await source.PinAsync(target, "SHA256:first", null, default));
+        var changed = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => source.PinAsync(target, "SHA256:second", null, default));
+        Assert.Equal("ssh_host_key_mismatch", changed.FailureCode);
+
+        await using (var db = _harness.CreateDbContext())
+        {
+            var record = await db.ServerInstances.AsNoTracking().SingleAsync(s => s.Id == server.Id);
+            Assert.Equal("SHA256:first", record.HostKeyFingerprint);
+            Assert.NotNull(record.HostKeyVerifiedAt);
+            Assert.Null(record.HostKeyEnrollmentSecret);
+        }
+        Assert.Equal("SHA256:rebuilt", await source.PinAsync(target, "SHA256:rebuilt", "SHA256:first", default));
+    }
+
+    [Fact]
+    public async Task PendingRestoreEnrollmentIsNotTrustedOnFirstUse()
+    {
+        var server = await SeedAsync("restoring", "192.0.2.31", "active", null);
+        await using (var db = _harness.CreateDbContext())
+        {
+            var record = await db.ServerInstances.SingleAsync(s => s.Id == server.Id);
+            record.BootstrapStatus = "pending";
+            record.HostKeyEnrollmentSecret = "restore-protected-secret";
+            await db.SaveChangesAsync();
+        }
+        var error = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => new ServerHostKeyPinSource(_harness.CreateScopeFactory())
+            .PinAsync(new SshTarget(server.Id, "192.0.2.31"), "SHA256:observed", null, default));
+        Assert.Equal("ssh_host_key_untrusted", error.FailureCode);
+    }
+
     [SshdFact]
     public async Task SelectedRecordPinIsEnforcedOnCommandAndSftpConnections()
     {
         await using var sshd = await LocalSshd.StartAsync();
         await sshd.WriteAsync("banner", "");
         await sshd.ListenAsync();
-        var selected = await SeedAsync("selected", "127.0.0.1", "active", sshd.Fingerprint);
+        var selected = await SeedAsync("selected", "127.0.0.1", "active", null);
         var stale = await SeedAsync("stale", "127.0.0.1", "provisioning", "SHA256:stale");
-        var pins = await sshd.WriteAsync("host-pins", $"127.0.0.1 {sshd.Fingerprint}\n");
-        var client = new SshDeploymentClient(new SshDeploymentOptions { Port = sshd.Port, HostKeyPinsFile = pins },
+        var client = new SshDeploymentClient(new SshDeploymentOptions { Port = sshd.Port },
             pinSource: new ServerHostKeyPinSource(_harness.CreateScopeFactory()));
-        var target = new SshTarget(selected.Id, "127.0.0.1", selected.HostKeyFingerprint);
+        // The first connection pins the presented key; later connections reuse that pin.
+        Assert.Equal(0, await client.ExecuteCommandAsync(new SshTarget(selected.Id, "127.0.0.1"), Environment.UserName,
+            sshd.ClientPrivateKey, "true", (_, _) => Task.CompletedTask, default));
+        await using (var db = _harness.CreateDbContext())
+        {
+            Assert.Equal(sshd.Fingerprint, (await db.ServerInstances.AsNoTracking().SingleAsync(s => s.Id == selected.Id)).HostKeyFingerprint);
+        }
+        var target = new SshTarget(selected.Id, "127.0.0.1", sshd.Fingerprint);
         Assert.Equal(0, await client.ExecuteCommandAsync(target, Environment.UserName, sshd.ClientPrivateKey,
             "true", (_, _) => Task.CompletedTask, default));
         var inactive = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => client.ExecuteCommandAsync(

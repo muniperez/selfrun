@@ -369,7 +369,7 @@ public sealed partial class ReusableSeedWorkflowTests : IDisposable
         Assert.Contains("\"monthly\": 12.5", result.Summary);
         Assert.Contains("### Reasons", result.Summary);
         Assert.Contains("No provider resource matches seedId", result.Summary);
-        Assert.Contains("Add target.hostFingerprint from the provider console", result.Summary);
+        Assert.Contains("Rerun with the same target to continue", result.Summary);
     }
 
     [Fact]
@@ -544,7 +544,7 @@ public sealed partial class ReusableSeedWorkflowTests : IDisposable
                     DateTimeOffset.UnixEpoch, "synthetic"), Digest, new string('a', 40)),
             Target = target ? new("12345", SeedId, "nbg1", "cx32", "42", "203.0.113.10", "6789") : null,
             Reasons = ["No provider resource matches seedId."],
-            NextActions = ["Add target.hostFingerprint from the provider console", note],
+            NextActions = ["Rerun with the same target to continue", note],
         }, SeedJournal.Json);
 
     [Theory]
@@ -634,6 +634,9 @@ public sealed partial class ReusableSeedWorkflowTests : IDisposable
         var cli = Path.Combine(bin, "selfrun");
         File.WriteAllText(cli, "#!/usr/bin/env bash\nexec \"$CLI_TEST_HOST\" \"$CLI_TEST_DLL\" \"$@\"\n");
         File.SetUnixFileMode(cli, (UnixFileMode)0b111_000_000);
+        var keyscan = Path.Combine(bin, "ssh-keyscan");
+        File.WriteAllText(keyscan, "#!/bin/sh\nexit 1\n");
+        File.SetUnixFileMode(keyscan, (UnixFileMode)0b111_000_000);
         var run = RunStep("Run selfrun seed", new()
         {
             ["OPERATION"] = operation, ["APPROVE"] = target ? Digest : "", ["NEW_SEED"] = "false",
@@ -652,7 +655,7 @@ public sealed partial class ReusableSeedWorkflowTests : IDisposable
             Assert.Contains("| IPv4 | <code>203.0.113.10</code> |", result.Summary);
             Assert.Contains("| Image | <code>42</code> |", result.Summary);
             Assert.Matches(@"\| SSH key \| `SHA256:[A-Za-z0-9+/]{43}` \|", result.Summary);
-            Assert.Contains("host fingerprint independently", result.Summary);
+            Assert.Contains("pins its first SSH host key automatically", result.Summary);
         }
     }
 

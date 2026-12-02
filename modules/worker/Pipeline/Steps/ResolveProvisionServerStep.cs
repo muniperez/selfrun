@@ -22,14 +22,12 @@ namespace Selfrun.Worker.Pipeline.Steps;
 /// Step 1: resolve the existing <c>ServerInstance</c> for the app or provision
 /// a new VPS via <see cref="IVpsProviderClient"/>. Polls until an IP is
 /// allocated and SSH is reachable, then persists the server record.
-/// Newly created servers also prove their SSH host key through first-boot enrollment
-/// (<see cref="ServerHostKeyEnrollment"/>) before the worker records the per-server pin.
-/// Failure codes: <c>provider_provision_failed</c>, <c>ssh_host_key_unverified</c>.
+/// The first Ed25519 SSH host key the server presents is pinned on its record (trust on first use).
+/// Failure codes: <c>provider_provision_failed</c>, <c>ssh_host_key_mismatch</c>.
 /// </summary>
 public sealed class ResolveProvisionServerStep : IPipelineStep
 {
     public const string FailureCode = "provider_provision_failed";
-    public const string HostKeyUnverifiedFailureCode = "ssh_host_key_unverified";
     private static readonly TimeSpan HostKeyProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan HostKeyRetryDelay = TimeSpan.FromSeconds(5);
 
@@ -119,26 +117,16 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                 throw new PipelineStepException(FailureCode, "Registered server is not ready; refusing replacement provisioning.");
             }
 
-            if (existing.Id is not null && existing.HostKeyFingerprint is null && existing.HostKeyEnrollmentSecret is not null)
-            {
-                // A prior deployment created this server but stopped before its host key was verified.
-                if (SshHostPins.Read(_sshOptions.HostKeyPinsFile, status.Ipv4Address).Count > 0)
-                {
-                    await RecordEventAsync(context.DeploymentId, EventLevel.Warning,
-                        $"SSH host-key enrollment is pending for server {existing.Id} ({status.Ipv4Address}); " +
-                        "using operator host-pins recovery. The SSH client must enforce that pin on every connection; enrollment remains pending.",
-                        cancellationToken);
-                }
-                else
-                {
-                    var deadline = DateTimeOffset.UtcNow + _options.SshReadyTimeout;
-                    await WaitForSshAsync(status.Ipv4Address, deadline, cancellationToken);
-                    await EnrollHostKeyAsync(context, existing.Id, status.Ipv4Address, deadline, cancellationToken);
-                }
-            }
-
             context.ServerInstanceId = await SaveServerInstanceAsync(context, mapping,
                 new ProviderServerInfo(existing.ProviderServerId, "", status.Ipv4Address, status.Status), cancellationToken);
+            if (existing.HostKeyFingerprint is null && existing.HostKeyEnrollmentSecret is not null)
+            {
+                // A prior deployment created this server before first-use pinning; pin it now. Other unpinned
+                // servers are pinned by the SSH client on their first connection.
+                var deadline = DateTimeOffset.UtcNow + _options.SshReadyTimeout;
+                await WaitForSshAsync(status.Ipv4Address, deadline, cancellationToken);
+                await TrustFirstHostKeyAsync(context, context.ServerInstanceId, status.Ipv4Address, deadline, cancellationToken);
+            }
             context.ServerIp = status.Ipv4Address;
             context.ServerIpv6 = status.Ipv6Address;
             await RecordEventAsync(context.DeploymentId, EventLevel.Info,
@@ -150,7 +138,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         var serverName = BuildServerName(orgSlug, appSlug);
 
         ProviderServerInfo server;
-        string? enrollingInstanceId = null;
+        string? createdInstanceId = null;
+        DateTimeOffset sshDeadline;
         try
         {
             var found = await client.FindServerAsync(serverName, cancellationToken);
@@ -192,14 +181,6 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                     cancellationToken);
 
                 await MarkCreationAttemptAsync(context, cancellationToken);
-                var hostEnrollmentId = Guid.NewGuid().ToString("N");
-                var hostEnrollmentSecret = ServerHostKeyEnrollment.CreateSecret();
-                string protectedEnrollmentSecret;
-                await using (var scope = _scopeFactory.CreateAsyncScope())
-                {
-                    protectedEnrollmentSecret = scope.ServiceProvider.GetRequiredService<SecretEncryptionService>()
-                        .Encrypt(Convert.ToHexString(hostEnrollmentSecret));
-                }
                 try
                 {
                     server = await client.CreateServerAsync(new CreateServerRequest(
@@ -208,8 +189,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                     mapping.Region,
                     // The public key is installed for selfrun by cloud-init, not a provider key ID.
                     sshKeyReferences,
-                    BuildCloudInit(orgSlug, appSlug, _options.SshPublicKey,
-                        ServerHostKeyEnrollment.CloudInitScript(hostEnrollmentId, hostEnrollmentSecret)),
+                    BuildCloudInit(orgSlug, appSlug, _options.SshPublicKey),
                     new Dictionary<string, string>
                     {
                         ["managed-by"] = "selfrun",
@@ -230,18 +210,14 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                 // Preserve the provider identity even when the deployment is canceled while waiting for readiness.
                 using (var registration = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
                 {
-                    enrollingInstanceId = await SaveServerInstanceAsync(context, mapping, server, registration.Token, ready: false,
-                        new HostKeyEnrollmentRecord(hostEnrollmentId, protectedEnrollmentSecret));
+                    createdInstanceId = await SaveServerInstanceAsync(context, mapping, server, registration.Token, ready: false,
+                        creating: true);
                 }
             }
 
             server = await WaitForServerReadyAsync(client, server, cancellationToken);
-            var sshDeadline = DateTimeOffset.UtcNow + _options.SshReadyTimeout;
+            sshDeadline = DateTimeOffset.UtcNow + _options.SshReadyTimeout;
             await WaitForSshAsync(server.Ipv4Address, sshDeadline, cancellationToken);
-            if (enrollingInstanceId is not null)
-            {
-                await EnrollHostKeyAsync(context, enrollingInstanceId, server.Ipv4Address, sshDeadline, cancellationToken);
-            }
         }
         catch (PipelineStepException)
         {
@@ -263,70 +239,60 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         context.ServerIpv6 = server.Ipv6Address;
         await RecordEventAsync(context.DeploymentId, EventLevel.Info,
             $"Server ready: {server.Id} ({server.Ipv4Address}).", cancellationToken);
-        if (enrollingInstanceId is null)
+        if (createdInstanceId is not null)
         {
-            await RecordEventAsync(context.DeploymentId, EventLevel.Warning,
-                $"Discovered server {server.Id} was not enrolled by this worker; SSH requires an operator host-pins entry for {server.Ipv4Address}.",
-                cancellationToken);
+            await TrustFirstHostKeyAsync(context, instanceId, server.Ipv4Address, sshDeadline, cancellationToken);
         }
     }
 
-    private async Task EnrollHostKeyAsync(
+    /// <summary>
+    /// Pins the first Ed25519 host key an unpinned server presents. An operator host-pins entry for the
+    /// address takes precedence and is enforced by the SSH client instead.
+    /// </summary>
+    private async Task TrustFirstHostKeyAsync(
         PipelineStepContext context, string serverInstanceId, string ipAddress, DateTimeOffset deadline, CancellationToken cancellationToken)
     {
-        if (_options.SshReadyTimeout <= TimeSpan.Zero)
+        if (_options.SshReadyTimeout <= TimeSpan.Zero ||
+            SshHostPins.Read(_sshOptions.HostKeyPinsFile, ipAddress).Count > 0)
         {
             return;
         }
 
-        byte[] secret;
         await using (var scope = _scopeFactory.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-            var record = await db.ServerInstances.AsNoTracking().SingleAsync(s => s.Id == serverInstanceId, cancellationToken);
-            if (record.HostKeyFingerprint is not null || record.HostKeyEnrollmentSecret is null)
+            if (await db.ServerInstances.AsNoTracking()
+                    .AnyAsync(s => s.Id == serverInstanceId && s.HostKeyFingerprint != null, cancellationToken))
             {
                 return;
             }
-            secret = Convert.FromHexString(scope.ServiceProvider.GetRequiredService<SecretEncryptionService>()
-                .Decrypt(record.HostKeyEnrollmentSecret));
         }
 
-        try
+        while (true)
         {
-            while (true)
+            cancellationToken.ThrowIfCancellationRequested();
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            var observation = await _hostKeyProbe.ObserveAsync(ipAddress, 22,
+                remaining > TimeSpan.Zero && remaining < HostKeyProbeTimeout ? remaining : HostKeyProbeTimeout,
+                cancellationToken);
+            if (observation is not null)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var remaining = deadline - DateTimeOffset.UtcNow;
-                var observation = await _hostKeyProbe.ObserveAsync(ipAddress, 22,
-                    remaining > TimeSpan.Zero && remaining < HostKeyProbeTimeout ? remaining : HostKeyProbeTimeout,
-                    cancellationToken);
-                var fingerprint = ServerHostKeyEnrollment.Verify(serverInstanceId, secret, observation);
-                if (fingerprint is not null)
-                {
-                    await PersistHostKeyAsync(context, serverInstanceId, fingerprint, cancellationToken);
-                    return;
-                }
-
-                // Cloud-init publishes the proof late in first boot, after sshd already accepts connections.
-                remaining = deadline - DateTimeOffset.UtcNow;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    break;
-                }
-                await Task.Delay(remaining < HostKeyRetryDelay ? remaining : HostKeyRetryDelay, cancellationToken);
+                await PersistHostKeyAsync(context, serverInstanceId,
+                    ServerHostKeyEnrollment.Fingerprint(observation.KeyBlob), cancellationToken);
+                return;
             }
-        }
-        finally
-        {
-            System.Security.Cryptography.CryptographicOperations.ZeroMemory(secret);
+
+            // sshd can accept TCP connections before it completes key exchange during first boot.
+            remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+            await Task.Delay(remaining < HostKeyRetryDelay ? remaining : HostKeyRetryDelay, cancellationToken);
         }
 
-        throw new PipelineStepException(HostKeyUnverifiedFailureCode,
-            $"Server {ipAddress} did not publish a valid SSH host-key enrollment proof within " +
-            $"{_options.SshReadyTimeout.TotalMinutes:F0} minutes, so its host key was not trusted. Check the server's " +
-            "cloud-init log (/var/log/cloud-init-output.log) and retry the deployment; if first boot failed, replace the server " +
-            "or add its verified Ed25519 key to the worker host-pins file.");
+        throw new PipelineStepException(FailureCode,
+            $"Server {ipAddress} did not present an Ed25519 SSH host key within {_options.SshReadyTimeout.TotalMinutes:F0} minutes.");
     }
 
     private async Task PersistHostKeyAsync(
@@ -338,17 +304,17 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
             var record = await db.ServerInstances.SingleAsync(s => s.Id == serverInstanceId, ct);
             if (record.HostKeyFingerprint is not null && record.HostKeyFingerprint != fingerprint)
             {
-                throw new PipelineStepException(HostKeyUnverifiedFailureCode,
-                    "Server already has a different verified SSH host key; refusing to replace its pin.");
+                throw new PipelineStepException(SshHostKeyTrustException.MismatchFailureCode,
+                    "Server already has a different trusted SSH host key; refusing to replace its pin.");
             }
             record.HostKeyFingerprint = fingerprint;
             record.HostKeyVerifiedAt = now;
             record.HostKeyEnrollmentSecret = null;
             record.UpdatedAt = now;
             PipelineDb.AddEvent(db, context.DeploymentId, EventLevel.Info,
-                $"Verified SSH host key {fingerprint} for server {record.IpAddress}.", now);
+                $"Trusted SSH host key {fingerprint} for server {record.IpAddress} on first use.", now);
         }, cancellationToken);
-        _logger?.LogInformation("Enrolled SSH host key {Fingerprint} for server instance {ServerInstanceId}", fingerprint, serverInstanceId);
+        _logger?.LogInformation("Pinned first SSH host key {Fingerprint} for server instance {ServerInstanceId}", fingerprint, serverInstanceId);
     }
 
     private async Task<(string OrgSlug, string AppSlug, PlanMapping Mapping)> LoadAppScopeAsync(
@@ -606,7 +572,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
 
     private async Task<string> SaveServerInstanceAsync(
         PipelineStepContext context, PlanMapping mapping, ProviderServerInfo server,
-        CancellationToken cancellationToken, bool ready = true, HostKeyEnrollmentRecord? enrollment = null)
+        CancellationToken cancellationToken, bool ready = true, bool creating = false)
     {
         var now = _timeProvider.GetUtcNow();
         var instanceId = string.Empty;
@@ -641,7 +607,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                 existing.Status = ready ? "active" : "provisioning";
                 existing.BootstrapStatus = ready ? "ready" : "pending";
                 existing.UpdatedAt = now;
-                if (enrollment is not null)
+                if (creating)
                 { throw new PipelineStepException(FailureCode, "Server identity changed during provisioning; refusing replacement."); }
                 instanceId = existing.Id;
             }
@@ -652,7 +618,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
 
                 var created = new ServerInstance
                 {
-                    Id = enrollment?.ServerInstanceId ?? Guid.NewGuid().ToString("N"),
+                    Id = Guid.NewGuid().ToString("N"),
                     OrganizationId = context.OrganizationId,
                     AppId = context.AppId,
                     ProviderAccountId = context.ProviderAccountId,
@@ -665,7 +631,6 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                     Region = mapping.Region,
                     Status = ready ? "active" : "provisioning",
                     BootstrapStatus = ready ? "ready" : "pending",
-                    HostKeyEnrollmentSecret = enrollment?.ProtectedSecret,
                     CreatedAt = now,
                     UpdatedAt = now,
                 };
@@ -708,9 +673,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         return ManagedServerName.ForApp(orgSlug, appSlug);
     }
 
-    private sealed record HostKeyEnrollmentRecord(string ServerInstanceId, string ProtectedSecret);
-
-    internal static string BuildCloudInit(string orgSlug, string appSlug, string? sshPublicKey = null, string? hostEnrollmentScript = null)
+    internal static string BuildCloudInit(string orgSlug, string appSlug, string? sshPublicKey = null)
     {
         var lines = new List<string>
         {
@@ -733,24 +696,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
             lines.Add($"      - {sshPublicKey.Trim()}");
         }
 
-        if (hostEnrollmentScript is not null)
-        {
-            // write_files keeps the one-time secret out of the cloud-init runcmd log; runcmd deletes it after use.
-            lines.Add("write_files:");
-            lines.Add($"  - path: {ServerHostKeyEnrollment.ScriptPath}");
-            lines.Add("    owner: root:root");
-            lines.Add("    permissions: '0700'");
-            lines.Add("    content: |");
-            lines.AddRange(hostEnrollmentScript.Split('\n').Select(line => line.Length == 0 ? "" : "      " + line));
-        }
-
         lines.Add("runcmd:");
-        if (hostEnrollmentScript is not null)
-        {
-            // runcmd runs after cloud-init's ssh module generated the host keys. Failure is reported by the
-            // worker as an unverified host key instead of aborting the rest of first boot.
-            lines.Add($"  - python3 {ServerHostKeyEnrollment.ScriptPath}; rm -f {ServerHostKeyEnrollment.ScriptPath}");
-        }
 
         lines.AddRange(new[]
         {
