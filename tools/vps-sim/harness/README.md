@@ -175,11 +175,17 @@ absent PID or a later maintenance `status` is not proof. Never edit or remove
 the journal by hand. If the guest cannot produce a quiescent, clear receipt,
 retain the run.
 
-**Limitation:** the emulator and SSH forwards run inside the scenario
-process. Skipped closers keep them only while that process lives. After a
-crash the guard still blocks teardown, but the emulator's in-memory state is
-gone. Restarting a fresh emulator is not a recovery. An independently
-supervised emulator is tracked in #547.
+A restore interrupted before the harness held its fenced receipt (for example a
+killed scenario process) is reconciled the same way as a held restore. On the
+target, `maintenance_op.py show` must report the restore `succeeded`/`fenced`.
+Then run `restore-confirm` through the wrapper with `--operation-id` set to the
+restore's guard ID, and pass that `restore-confirm` receipt to
+`guest-reconcile`. Live run `5d4176` exercised this after a SIGKILL during restore.
+
+**Limitation:** `vps-sim shell` is not implemented, so reaching the target
+needs the run's pinned SSH (runner `known_hosts` and seed key) by hand. The
+default in-process emulator dies with the scenario process; only
+`backup-restore` uses the supervised emulator (#547), which survives it.
 
 ## Component seams
 

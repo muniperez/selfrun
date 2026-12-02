@@ -827,11 +827,15 @@ class RunStore:
         cleared only with `accept_failed`. A fenced or still-running operation is never
         cleared; local timeouts, lost SSH or absent processes are not accepted as proof.
         A held fenced restore is cleared only by a clear `restore-confirm` receipt that the
-        guest wrapper produced under the restore's own operation ID."""
+        guest wrapper produced under the restore's own operation ID. A restore interrupted
+        before its fenced receipt was held accepts the same `restore-confirm` receipt, since a
+        successful restore always ends fenced and cannot itself produce a clear receipt."""
         with self._guest_lock(run_id, blocking=True):
             record = self._read_guest_journal(run_id, operation_id)
             operation = record["operation"]
-            if "fenced_receipt" in record:
+            if "fenced_receipt" in record or (
+                    operation == "restore" and isinstance(receipt, Mapping)
+                    and receipt.get("operation") == "restore-confirm"):
                 operation = "restore-confirm"
             verdict = self.check_guest_receipt(receipt, operation_id, operation)
             if verdict == "fenced" or (verdict == "failed" and not accept_failed):

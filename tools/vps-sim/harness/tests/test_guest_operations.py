@@ -500,6 +500,20 @@ class GuardedGuestOperationTests(unittest.TestCase):
         self.store.reconcile_guest_operation(self.id, restore, receipt(restore, "restore-confirm"))
         self.assertFalse(os.path.lexists(self.path))
 
+    def test_interrupted_restore_reconciles_with_a_clear_restore_confirm_receipt(self):
+        with self.assertRaises(KeyboardInterrupt):
+            with runs.guest_operation(self.context(), "restore") as op:
+                raise KeyboardInterrupt()
+        restore = op.operation_id
+        for bad in (receipt(restore, maintenance="fenced"),
+                    receipt(restore, "restore-confirm", maintenance="fenced"),
+                    receipt("f" * 32, "restore-confirm")):
+            with self.subTest(receipt=bad), self.assertRaises(runs.RunError):
+                self.store.reconcile_guest_operation(self.id, restore, bad)
+        self.assertTrue(os.path.lexists(self.path))
+        self.store.reconcile_guest_operation(self.id, restore, receipt(restore, "restore-confirm"))
+        self.assertFalse(os.path.lexists(self.path))
+
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(cli, "_store", return_value=self.store), \
