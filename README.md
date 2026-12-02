@@ -65,6 +65,9 @@ With the project configured, your agent can run `selfrun deploy --environment <n
 
 ### Self-host Selfrun
 
+For a beta install from the latest `main` source, follow the
+[beta testing guide](docs/beta-testing.md).
+
 Server **1.0.0** and CLI **1.0.0** are being prepared from the same source
 revision; this is not a signed release announcement or live qualification.
 CLI 1.0.0 is an intentional version reset from historical 4.x releases, not a
