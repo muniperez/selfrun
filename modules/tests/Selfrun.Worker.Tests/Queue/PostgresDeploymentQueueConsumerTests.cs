@@ -2,6 +2,7 @@ using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Models;
@@ -131,6 +132,33 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
                 throw;
             }
         }
+    }
+
+    [Fact]
+    public async Task PollingWhileDeploymentRuns_DoesNotLogErrors()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("poll_while_active");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(CreateDeployment("dep-poll-active", org.Id, app.Id, DeploymentStatus.Queued, DateTimeOffset.UtcNow));
+            await db.SaveChangesAsync();
+        }
+        var executor = new RecordingPipelineExecutor(delay: TimeSpan.FromMilliseconds(500));
+        var logger = new ErrorCountingLogger();
+        var consumer = CreateConsumer("worker-poll-active", executor: executor, logger: logger);
+
+        await consumer.StartAsync(CancellationToken.None);
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var db = _harness.CreateDbContext();
+            if ((await db.Deployments.SingleAsync(d => d.Id == "dep-poll-active")).Status == DeploymentStatus.Succeeded) { break; }
+            await Task.Delay(50);
+        }
+        await consumer.StopAsync(CancellationToken.None);
+
+        Assert.Single(executor.ExecutedDeployments);
+        Assert.Equal(0, logger.Errors);
     }
 
     [Fact]
@@ -703,7 +731,8 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
         string workerId = "test-worker",
         WorkerOptions? options = null,
         IDeploymentPipelineExecutor? executor = null,
-        IMaterializationInterceptor? materializationInterceptor = null)
+        IMaterializationInterceptor? materializationInterceptor = null,
+        ILogger<PostgresDeploymentQueueConsumer>? logger = null)
     {
         var pipelineExecutor = executor ?? new RecordingPipelineExecutor();
         var scopeFactory = _harness.CreateScopeFactory(services =>
@@ -721,7 +750,20 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
             scopeFactory,
             workerOptions,
             TimeProvider.System,
-            NullLogger<PostgresDeploymentQueueConsumer>.Instance);
+            logger ?? NullLogger<PostgresDeploymentQueueConsumer>.Instance);
+    }
+
+    private sealed class ErrorCountingLogger : ILogger<PostgresDeploymentQueueConsumer>
+    {
+        private int _errors;
+        public int Errors => Volatile.Read(ref _errors);
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Error) { Interlocked.Increment(ref _errors); }
+        }
     }
 
     private sealed class DeploymentMaterializationCounter : DbCommandInterceptor, IMaterializationInterceptor

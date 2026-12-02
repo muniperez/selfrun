@@ -696,7 +696,14 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
 
                 if (active.Count > 0)
                 {
-                    await Task.WhenAny(active).WaitAsync(_options.PollingInterval, _timeProvider, stoppingToken);
+                    try
+                    {
+                        await Task.WhenAny(active).WaitAsync(_options.PollingInterval, _timeProvider, stoppingToken);
+                    }
+                    catch (TimeoutException)
+                    {
+                        // No active deployment finished within the interval; poll again.
+                    }
                     continue;
                 }
             }
