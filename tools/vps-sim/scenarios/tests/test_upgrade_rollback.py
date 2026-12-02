@@ -102,7 +102,7 @@ class UpgradeRollbackTests(unittest.TestCase):
         ur.step_prerequisites(self.state)
         self.assertEqual(self.state.capabilities.require.call_args_list, [
             mock.call("/prev", ["local-maintenance"]),
-            mock.call("/cand", ["local-maintenance", "local-overlay-upgrade"])])
+            mock.call("/cand", ["local-maintenance", "local-overlay-upgrade", "maintenance-simulator-pin"])])
 
     def test_upgrade_then_documented_rollback_keeps_the_run_guarded_from_fence_to_confirm(self):
         plans, snapshot, journals, health = set(), {}, [], []
@@ -137,6 +137,7 @@ class UpgradeRollbackTests(unittest.TestCase):
                 self.assertIn("/assets/{}/local-source.py".format(CANDIDATE_SHA), command)
                 self.assertIn("--tag server-v0.0.1-local.2", command)
                 self.assertIn("--previous-source-sha256 " + ARCHIVE_SHA, command)
+                self.assertIn("--vps-simulator-ipv4 192.168.5.10", command)
                 return guest(command, candidate("upgraded", fromTag="server-v0.0.1-local.1",
                                                 toTag="server-v0.0.1-local.2", backupId="b2"), 0)
             if op == "transfer":
@@ -216,7 +217,8 @@ class WrapperTests(unittest.TestCase):
         tool = ["python3", "-B", "/a/local-source.py", "maintenance"]
         shared = ["--sha256", "x", "--tag", "server-v1"]
         self.assertEqual(maintenance_op.status_argv(
-            tool + ["upgrade"] + shared + ["--previous-source-sha256", "p", "--backup-dir", "/b"], "upgrade"),
+            tool + ["upgrade"] + shared + ["--previous-source-sha256", "p", "--backup-dir", "/b",
+                                           "--vps-simulator-ipv4", "192.168.5.10"], "upgrade"),
             tool + ["status"] + shared)
         self.assertEqual(maintenance_op.status_argv(tool + ["transfer", "--keep-fenced"] + shared, "transfer"),
                          tool + ["status"] + shared)

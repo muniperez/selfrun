@@ -17,6 +17,7 @@ Assumed interfaces (update here when the owning issue lands):
 | `lima-dns` | #471 | `tools/vps-sim/dns-acme/seam.py` defines `start_for_run` | Integrated in c496a81: `start_for_run(context)` needs `context.driver` and `context.runner` (`ipv4`, `root()`); handle has `address`, `zone`, `directory_url`, `directory_ca`/`issuer_root` (`{path, sha256}`), `set_records()`, `verify_root()`, `close()`. |
 | `local-maintenance` | #540 | `scripts/self-hosting/local_source.py` defines `_maintenance_overlays` | `local_source.py maintenance <operation>` restates the installed test ACME/Hetzner overlays (integrated in 7d3643b/3e22ea7). |
 | `local-overlay-upgrade` | #540 | `packaging/server/bundle/server_maintenance.py` allows `only local-source maintenance with the identical` restated test overlays | Local-source `maintenance upgrade` of a simulator installation whose candidate restates identical test overlays (signed upgrades still refuse). |
+| `maintenance-simulator-pin` | #540 | `scripts/self-hosting/local_source.py` defines `_maintenance_simulator` | Local-source maintenance restates `--vps-simulator-ipv4` for an installed simulator target, so upgrade readiness resolves its private address. |
 | `app-acme` | #471 | `modules/worker` mentions `acme_ca` | Worker-generated application Caddy trusts the test ACME directory. |
 """
 
@@ -77,6 +78,9 @@ CAPABILITIES: Dict[str, Capability] = {c.key: c for c in (
     Capability("local-overlay-upgrade", "#540", "local-source upgrade of an identical test-overlay installation",
                lambda root: _file_contains(root, "packaging/server/bundle/server_maintenance.py",
                                            r"only local-source maintenance with the identical")),
+    Capability("maintenance-simulator-pin", "#540", "local-source maintenance restates the simulator IPv4 pin",
+               lambda root: _file_contains(root, "scripts/self-hosting/local_source.py",
+                                           r"def _maintenance_simulator\(")),
     Capability("app-acme", "#471", "test ACME for worker-generated application proxies",
                lambda root: _grep(root, "modules/worker", r"acme_ca", (".cs", ".sh", ".py"))),
 )}

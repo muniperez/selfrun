@@ -65,7 +65,8 @@ def step_prerequisites(state: State) -> Dict[str, Any]:
     if os.path.realpath(state.previous_root) == os.path.realpath(state.candidate_root):
         raise StepFailed("--previous-source and --source must be different checkouts")
     evidence = br.step_prerequisites(state)
-    state.capabilities.require(state.candidate_root, ["local-maintenance", "local-overlay-upgrade"])
+    state.capabilities.require(state.candidate_root, ["local-maintenance", "local-overlay-upgrade",
+                                                       "maintenance-simulator-pin"])
     return dict(evidence, previous_source=state.previous_root, candidate_source=state.candidate_root)
 
 
@@ -160,7 +161,9 @@ def step_upgrade(state: State) -> Dict[str, Any]:
     m, c = state.maintenance, state.candidate_paths
     report, _ = br._guarded(state, "upgrade", [
         "--previous-source-sha256", m["archive_sha256"], "--backup-dir", m["backups"],
-        "--recipients-file", m["recipients"], "--identity-file", m["identity"]],
+        "--recipients-file", m["recipients"], "--identity-file", m["identity"],
+        # Readiness resolves the public hostnames to the simulator's private address.
+        "--vps-simulator-ipv4", m["ipv4"]],
         timeout=UPGRADE_TIMEOUT, expect_exit=0, expect_state="upgraded", paths=c)
     if report.get("fromTag") != m.get("tag", "server-v" + seed_deploy.LOCAL_VERSION) or report.get("toTag") != c["tag"]:
         raise StepFailed("upgrade reported {} -> {}, expected the previous and candidate tags".format(

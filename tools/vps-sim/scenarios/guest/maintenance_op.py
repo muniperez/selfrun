@@ -44,7 +44,8 @@ EXPECTED = {"backup": ("backup_saved", 0, "maintenance_idle"),
             "release": ("fence_released", 0, "maintenance_idle")}
 # Options that select one operation's inputs; `status` takes only the shared reviewed inputs.
 OPERATION_OPTIONS = ("--backup-dir", "--recipients-file", "--identity-file", "--archive",
-                     "--confirm-replace-live", "--confirm-operation-id", "--previous-source-sha256")
+                     "--confirm-replace-live", "--confirm-operation-id", "--previous-source-sha256",
+                     "--vps-simulator-ipv4")
 OPERATION_FLAGS = ("--keep-fenced",)
 
 
