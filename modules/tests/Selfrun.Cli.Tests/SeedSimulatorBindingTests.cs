@@ -270,6 +270,26 @@ public sealed class SeedSimulatorBindingTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Guided_simulator_answers_pin_a_protected_CA_copy_and_reject_invalid_or_empty_choices()
+    {
+        var ca = Certificate();
+        var source = Input("operator-ca.pem", ca);
+        var saved = Path.Combine(home, SeedSimulator.CaFile);
+        var choice = Application(new CaptureConsole("simulator", "pin", Acme, source, Hetzner)).GuidedSimulatorAnswers(saved);
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(ca));
+        Assert.Equal(new CliApplication.GuidedSimulator(true, Acme, sha256, Hetzner), choice);
+        Assert.Equal(ca, File.ReadAllBytes(saved));
+        CliApplication.RequireGuidedSimulatorCa(saved, sha256);
+        File.WriteAllBytes(saved, Certificate());
+        Assert.Contains("CA changed", Assert.Throws<CliCommandException>(() => CliApplication.RequireGuidedSimulatorCa(saved, sha256)).Message);
+
+        Assert.Null(Application(new CaptureConsole("")).GuidedSimulatorAnswers(saved));
+        Assert.Null(Application(new CaptureConsole("simulator", "", "", "")).GuidedSimulatorAnswers(saved));
+        Assert.Throws<CliCommandException>(() =>
+            Application(new CaptureConsole("simulator", "", "", "http://127.0.0.1:18080/v1/")).GuidedSimulatorAnswers(saved));
+    }
+
     private CliApplication Application(IConsole console)
     {
         var environment = CliEnvironment.ForTests("", Path.Combine(home, "unused-cli-home"));
@@ -283,14 +303,15 @@ public sealed class SeedSimulatorBindingTests : IDisposable
             throw new InvalidOperationException("No instance API calls.");
     }
 
-    private sealed class CaptureConsole : IConsole
+    private sealed class CaptureConsole(params string[] inputs) : IConsole
     {
+        private readonly Queue<string> answers = new(inputs);
         public string Errors = "";
         public bool SupportsAnsi => false;
         public void Write(string message) { }
         public void WriteLine(string message = "") { }
         public void WriteError(string message) => Errors += message + "\n";
-        public string? ReadLine() => throw new InvalidOperationException("No prompts.");
+        public string? ReadLine() => answers.TryDequeue(out var answer) ? answer : throw new InvalidOperationException("No prompts.");
         public ConsoleKeyInfo ReadKey(bool intercept) => throw new InvalidOperationException("No prompts.");
     }
 }

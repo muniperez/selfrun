@@ -11,7 +11,7 @@ public sealed partial class CliApplication
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         GuidedSimulator? Simulator = null);
     // Simulator-only guided choices; the CA is copied into the protected state and pinned by SHA256.
-    private sealed record GuidedSimulator(bool PinTargetAddress, string? TestAcmeDirectory, string? TestAcmeDirectoryCaSha256,
+    internal sealed record GuidedSimulator(bool PinTargetAddress, string? TestAcmeDirectory, string? TestAcmeDirectoryCaSha256,
         string? TestHetznerApi);
     // EnrollSsh is retained only so state written by earlier versions still parses.
     private sealed record GuidedDispatch(string Image, SeedVerifiedRelease Release, bool EnrollSsh = false);
@@ -114,11 +114,7 @@ public sealed partial class CliApplication
             {
                 SeedSimulator.RequireAvailable(localSource);
                 if (simulatorChoice.TestAcmeDirectoryCaSha256 is { } caSha256)
-                {
-                    SeedFiles.Check(simulatorCaPath);
-                    SeedGuard.Require(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(simulatorCaPath))) == caSha256,
-                        "Saved test ACME directory CA changed. Restore the original protected copy.");
-                }
+                    RequireGuidedSimulatorCa(simulatorCaPath, caSha256);
                 _console.WriteLine("VPS SIMULATOR options: " + string.Join(", ", new[]
                 {
                     simulatorChoice.PinTargetAddress ? "pin the emulator-reported target IPv4" : null,
@@ -437,7 +433,7 @@ public sealed partial class CliApplication
             "Hetzner credential differs from the original guided seed. Use the original token; no request was sent to Hetzner.");
     }
 
-    private GuidedSimulator? GuidedSimulatorAnswers(string caPath)
+    internal GuidedSimulator? GuidedSimulatorAnswers(string caPath)
     {
         if (!SeedConfirm("VPS SIMULATOR build. Type 'simulator' to add simulator-only test options (Enter to skip): ", "simulator"))
             return null;
@@ -459,6 +455,13 @@ public sealed partial class CliApplication
         SeedGuard.Require(choice.TestHetznerApi is null || SeedSimulator.TestHetznerApi(choice.TestHetznerApi),
             "Use http://PRIVATE-IPV4:PORT/v1/ on a canonical RFC 1918 address for the test Hetzner emulator.");
         return choice is { PinTargetAddress: false, TestAcmeDirectory: null, TestHetznerApi: null } ? null : choice;
+    }
+
+    internal static void RequireGuidedSimulatorCa(string caPath, string caSha256)
+    {
+        SeedFiles.Check(caPath);
+        SeedGuard.Require(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(caPath))) == caSha256,
+            "Saved test ACME directory CA changed. Restore the original protected copy.");
     }
 
     private string SeedAnswer(string prompt, bool allowEmpty = false)
