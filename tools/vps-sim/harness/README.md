@@ -115,15 +115,16 @@ The default network name `user-v2` would need 107 bytes at the same home.
 
 ### Guest maintenance guard
 
-Wrap every guest backup, backup verification, restore or restore confirmation
-(#540) in the harness guard. The guard is a private, run-bound journal
-(`guest-operation.json`), written and fsynced **before** the remote command
+Wrap every guest backup, backup verification, restore, restore confirmation,
+upgrade or fence transfer (#540) in the harness guard. The guard is a private,
+run-bound journal (`guest-operation.json`), written and fsynced **before** the remote command
 starts:
 
 ```python
 from harness.runs import GuestOperationUnresolved, guest_operation
 
 with guest_operation(state.context, "restore") as op:  # backup | verify-backup | restore | restore-confirm
+                                                       # | upgrade | transfer
     run_remote(..., operation_id=op.operation_id)       # guest wrapper must echo this ID
     op.confirm(read_guest_receipt(op.operation_id))     # raises unless safe
 ```
@@ -152,6 +153,13 @@ with guest_operation(state.context, "restore") as op:  # backup | verify-backup 
   receipt for the restore-confirm resolves it. A held restore can be
   reconciled only with a clear `restore-confirm` receipt under the restore's
   own operation ID. `vps-sim guest-status` reports a held restore.
+- A `transfer --keep-fenced` (`transferred`, fence kept for a
+  different-release restore) can be held the same way. Only a guarded
+  `restore` with `follows=transfer_operation_id` continues it, and that
+  restore is then held for its `restore-confirm`. A held transfer can be
+  reconciled only with a clear `release` receipt under the transfer's own
+  operation ID. An `upgrade` is never held: it clears only with a
+  `succeeded`/`clear` receipt.
 - While any journal exists, including a corrupt file or symlink, these fail
   closed: `down` (with or without `--purge`), automatic scenario teardown,
   registered closers (emulator, forwards, relays, DNS/ACME) and the `up`
@@ -181,6 +189,8 @@ target, `maintenance_op.py show` must report the restore `succeeded`/`fenced`.
 Then run `restore-confirm` through the wrapper with `--operation-id` set to the
 restore's guard ID, and pass that `restore-confirm` receipt to
 `guest-reconcile`. Live run `5d4176` exercised this after a SIGKILL during restore.
+An interrupted `transfer --keep-fenced` is reconciled the same way with a
+wrapper `release` receipt under the transfer's guard ID.
 
 **Limitation:** `vps-sim shell` is not implemented, so reaching the target
 needs the run's pinned SSH (runner `known_hosts` and seed key) by hand. The

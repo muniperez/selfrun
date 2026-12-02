@@ -514,6 +514,52 @@ class GuardedGuestOperationTests(unittest.TestCase):
         self.store.reconcile_guest_operation(self.id, restore, receipt(restore, "restore-confirm"))
         self.assertFalse(os.path.lexists(self.path))
 
+    def held_transfer(self):
+        with runs.guest_operation(self.context(), "transfer") as op:
+            op.hold_fenced(receipt(op.operation_id, "transfer", maintenance="fenced"))
+        return op.operation_id
+
+    def test_held_transfer_continues_only_into_a_restore_then_its_restore_confirm(self):
+        transfer = self.held_transfer()
+        code, output = self.run_cli("guest-status", "--run-id", self.id)
+        self.assertIn("fenced transfer awaiting release", output)
+        for operation, follows in (("restore-confirm", transfer), ("restore", None), ("upgrade", None)):
+            with self.subTest(operation=operation, follows=follows), self.assertRaises(runs.RunError):
+                with runs.guest_operation(self.context(), operation, follows=follows):
+                    self.fail("ran without continuing the held transfer")
+        with runs.guest_operation(self.context(), "restore", follows=transfer) as op:
+            op.hold_fenced(receipt(op.operation_id, maintenance="fenced"))
+        restore = op.operation_id
+        self.assertEqual(("transfer", transfer), (self.journal()["follows"]["operation"],
+                                                  self.journal()["follows"]["operation_id"]))
+        code, output = self.run_cli("guest-status", "--run-id", self.id)
+        self.assertIn("continues held transfer " + transfer, output)
+        self.assertIn("fenced restore awaiting restore-confirm", output)
+        self.assertFalse(self.store.teardown(self.id).ok)
+        with runs.guest_operation(self.context(), "restore-confirm", follows=restore) as op:
+            op.confirm(receipt(op.operation_id, "restore-confirm"))
+        self.assertFalse(os.path.lexists(self.path))
+
+    def test_held_transfer_reconciles_only_with_a_clear_release_receipt(self):
+        transfer = self.held_transfer()
+        for bad in (receipt(transfer, "transfer"), receipt(transfer, "release", maintenance="fenced"),
+                    receipt(transfer, "restore-confirm")):
+            with self.subTest(receipt=bad), self.assertRaises(runs.RunError):
+                self.store.reconcile_guest_operation(self.id, transfer, bad)
+        self.store.reconcile_guest_operation(self.id, transfer, receipt(transfer, "release"))
+        self.assertFalse(os.path.lexists(self.path))
+
+    def test_upgrade_clears_only_with_a_clear_receipt_and_cannot_be_held(self):
+        with self.assertRaises(runs.GuestOperationUnresolved):
+            with runs.guest_operation(self.context(), "upgrade") as op:
+                op.hold_fenced(receipt(op.operation_id, "upgrade", maintenance="fenced"))
+        self.assertNotIn("fenced_receipt", self.journal())
+        self.assertFalse(self.store.teardown(self.id).ok)
+        os.unlink(self.path)
+        with runs.guest_operation(self.context(), "upgrade") as op:
+            op.confirm(receipt(op.operation_id, "upgrade"))
+        self.assertFalse(os.path.lexists(self.path))
+
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(cli, "_store", return_value=self.store), \

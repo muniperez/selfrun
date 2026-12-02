@@ -15,7 +15,8 @@ inputs and derives the #546 completion receipt from both:
 
 * `outcome` is "succeeded" only when the operation reached its documented state
   and exit code (restore: `restored_fenced`, exit 2) *and* the status agrees
-  (restore: `restore_pending_confirmation`; every other operation: `maintenance_idle`).
+  (restore: `restore_pending_confirmation`; `transfer --keep-fenced`: `fenced`;
+  every other operation: `maintenance_idle`).
 * `maintenance` is "clear" only for status `maintenance_idle`; anything else is "fenced".
 
 If the status cannot be read, no receipt is written: the harness guard then stays
@@ -37,10 +38,14 @@ TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 EXPECTED = {"backup": ("backup_saved", 0, "maintenance_idle"),
             "verify-backup": ("backup_verified", 0, "maintenance_idle"),
             "restore": ("restored_fenced", 2, "restore_pending_confirmation"),
-            "restore-confirm": ("restore_confirmed", 0, "maintenance_idle")}
+            "restore-confirm": ("restore_confirmed", 0, "maintenance_idle"),
+            "upgrade": ("upgraded", 0, "maintenance_idle"),
+            "transfer": ("transferred", 0, "maintenance_idle"),
+            "release": ("fence_released", 0, "maintenance_idle")}
 # Options that select one operation's inputs; `status` takes only the shared reviewed inputs.
 OPERATION_OPTIONS = ("--backup-dir", "--recipients-file", "--identity-file", "--archive",
-                     "--confirm-replace-live", "--confirm-operation-id")
+                     "--confirm-replace-live", "--confirm-operation-id", "--previous-source-sha256")
+OPERATION_FLAGS = ("--keep-fenced",)
 
 
 def command_sha256(argv):
@@ -61,7 +66,7 @@ def status_argv(argv, operation):
             skip = False
         elif arg in OPERATION_OPTIONS:
             skip = True
-        elif arg.split("=", 1)[0] in OPERATION_OPTIONS:
+        elif arg in OPERATION_FLAGS or arg.split("=", 1)[0] in OPERATION_OPTIONS:
             continue
         else:
             result.append(arg)
@@ -80,11 +85,13 @@ def last_json(data):
     return None
 
 
-def derive_receipt(operation_id, operation, exit_code, result, status):
+def derive_receipt(operation_id, operation, exit_code, result, status, keep_fenced=False):
     """The #546 receipt from the tool's result and the following status, or None if unknown."""
     if not isinstance(status, dict) or not isinstance(status.get("state"), str):
         return None
     state, code, settled = EXPECTED[operation]
+    if operation == "transfer" and keep_fenced:
+        settled = "fenced"
     succeeded = (isinstance(result, dict) and result.get("state") == state and exit_code == code
                  and status["state"] == settled)
     return {"schema": 1, "operation_id": operation_id, "operation": operation, "state": "completed",
@@ -138,7 +145,8 @@ def supervise(args):
                               stdout=subprocess.PIPE, stderr=err)
     if done.returncode in (0, 2):
         status = last_json(done.stdout)
-    receipt = derive_receipt(args.operation_id, args.operation, exit_code, result, status)
+    receipt = derive_receipt(args.operation_id, args.operation, exit_code, result, status,
+                             keep_fenced="--keep-fenced" in argv)
     if receipt is not None:
         write_private(os.path.join(directory, "receipt.json"), (json.dumps(receipt, sort_keys=True) + "\n").encode())
     summary = {"exit": exit_code, "result": result, "status": status.get("state") if status else None,

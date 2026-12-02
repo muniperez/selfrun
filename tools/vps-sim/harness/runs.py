@@ -38,7 +38,12 @@ GUEST_LOCK = ".guest-operation.lock"
 MANIFEST_LOCK = ".manifest.lock"
 GUEST_JOURNAL = "guest-operation.json"
 GUEST_ARCHIVE = "guest-operations"
-GUEST_OPERATIONS = frozenset(("backup", "verify-backup", "restore", "restore-confirm"))
+GUEST_OPERATIONS = frozenset(("backup", "verify-backup", "restore", "restore-confirm", "upgrade", "transfer"))
+# Operations that may deliberately end fenced, mapped to the guest operation whose clear receipt
+# (produced under the held operation's own ID) reconciles them.
+HOLDABLE = {"restore": "restore-confirm", "transfer": "release"}
+# Operations that may atomically continue a held fenced guard of the listed operations.
+CONTINUES = {"restore-confirm": frozenset(("restore",)), "restore": frozenset(("transfer",))}
 GUEST_OBSERVATIONS = frozenset(("returned-success", "failed", "fenced", "timeout", "interrupted", "disconnected",
                                 "unconfirmed", "receipt-rejected"))
 GUEST_RECEIPT_KEYS = frozenset(("schema", "operation_id", "operation", "state", "outcome", "maintenance"))
@@ -122,11 +127,12 @@ class GuestOperation:
     exception (timeout, interrupt, lost SSH, failure), a failed or fenced receipt, or
     leaving without `confirm` retains the guard and the run's collaborators.
 
-    A restore deliberately ends fenced (awaiting `restore-confirm`). Its guest receipt
+    A restore deliberately ends fenced (awaiting `restore-confirm`), as does a
+    `transfer --keep-fenced` (awaiting a different-release restore). Such a guest receipt
     (`outcome` "succeeded", `maintenance` "fenced") is accepted only by `hold_fenced`,
-    which keeps the guard and lets exactly one `restore-confirm` continue it via
-    `guest_operation(..., follows=restore_operation_id)`; only that guest's clear
-    receipt resolves the guard."""
+    which keeps the guard and lets exactly one continuation (see `CONTINUES`) replace it
+    via `guest_operation(..., follows=held_operation_id)`; only a clear guest receipt
+    resolves the guard."""
 
     def __init__(self, store: "RunStore", run_id: str, operation: str, operation_id: str):
         self.store = store
@@ -153,10 +159,10 @@ class GuestOperation:
         self._receipt = dict(receipt)
 
     def hold_fenced(self, receipt: Mapping) -> None:
-        """Accept a restore's succeeded-but-fenced guest receipt and retain the guard for
-        the following `restore-confirm`; raises (guard retained) for anything else."""
-        if self.operation != "restore":
-            raise GuestOperationUnresolved("only a restore may be held fenced; the guard is retained")
+        """Accept a holdable operation's succeeded-but-fenced guest receipt and retain the guard
+        for its continuation; raises (guard retained) for anything else."""
+        if self.operation not in HOLDABLE:
+            raise GuestOperationUnresolved("only a restore or transfer may be held fenced; the guard is retained")
         try:
             self.store.hold_guest_fenced(self.run_id, self.operation_id, receipt)
         except GuestOperationUnresolved:
@@ -164,7 +170,8 @@ class GuestOperation:
         except RunError:
             with contextlib.suppress(Exception):
                 self.store.observe_guest_operation(self.run_id, self.operation_id, "receipt-rejected")
-            raise GuestOperationUnresolved("guest restore receipt was rejected; the guard is retained")
+            raise GuestOperationUnresolved("guest {} receipt was rejected; the guard is retained".format(
+                self.operation))
         self._held = True
 
     def _finish(self) -> None:
@@ -627,12 +634,13 @@ class RunStore:
 
         Returns the operation ID that the guest-side wrapper must echo in its completion
         receipt. Prefer `guest_operation`, which also records the local outcome. With
-        `follows`, a `restore-confirm` atomically replaces the held fenced restore guard of
-        that operation ID (archived as "fenced-continued"); the run stays guarded throughout."""
+        `follows`, a continuation (`restore-confirm` after a restore, `restore` after a
+        transfer) atomically replaces the held fenced guard of that operation ID (archived as
+        "fenced-continued"); the run stays guarded throughout."""
         if operation not in GUEST_OPERATIONS:
             raise RunError("unsupported guarded guest operation")
-        if follows is not None and operation != "restore-confirm":
-            raise RunError("only restore-confirm may continue a guest operation")
+        if follows is not None and operation not in CONTINUES:
+            raise RunError("only restore-confirm or restore may continue a guest operation")
         with self._guest_lock(run_id):
             if not self._available_locked(self.load(run_id)):
                 raise RunError("run is not available for a guest operation")
@@ -640,14 +648,16 @@ class RunStore:
             operation_id = secrets.token_hex(16)
             if follows is not None:
                 if not TOKEN.match(str(follows)) or not os.path.lexists(path):
-                    raise RunError("no held fenced restore to continue")
+                    raise RunError("no held fenced operation to continue")
                 held = self._read_guest_journal(run_id, follows)
-                if held["operation"] != "restore" or "fenced_receipt" not in held:
-                    raise RunError("the guarded operation is not a held fenced restore")
+                if held["operation"] not in CONTINUES[operation] or "fenced_receipt" not in held:
+                    raise RunError("the guarded operation is not a held fenced {}".format(
+                        " or ".join(sorted(CONTINUES[operation]))))
                 self._archive_guest_locked(run_id, held, held["fenced_receipt"], "fenced-continued")
                 payload = json.dumps({"schema": 1, "run_id": run_id, "operation_id": operation_id,
                                       "operation": operation, "observations": [],
-                                      "follows": {"operation_id": follows, "receipt": held["fenced_receipt"]}},
+                                      "follows": {"operation_id": follows, "operation": held["operation"],
+                                                  "receipt": held["fenced_receipt"]}},
                                      sort_keys=True) + "\n"
                 try:
                     _write_private(path, payload)
@@ -677,14 +687,12 @@ class RunStore:
         base = {"schema", "run_id", "operation_id", "operation", "observations"}
         extra = set(record) - base if isinstance(record, dict) else {None}
         if (not base <= set(record) or extra - {"fenced_receipt", "follows"}
-                or ("fenced_receipt" in extra and (record.get("operation") != "restore"
+                or ("fenced_receipt" in extra and (record.get("operation") not in HOLDABLE
                                                    or not self._held_fenced(record["fenced_receipt"],
-                                                                            operation_id, "restore")))
-                or ("follows" in extra and (record.get("operation") != "restore-confirm"
+                                                                            operation_id, record["operation"])))
+                or ("follows" in extra and (record.get("operation") not in CONTINUES
                                             or not isinstance(record["follows"], dict)
-                                            or set(record["follows"]) != {"operation_id", "receipt"}
-                                            or not self._held_fenced(record["follows"]["receipt"],
-                                                                     record["follows"]["operation_id"], "restore")))
+                                            or not self._continues_held(record["operation"], record["follows"])))
                 or record["schema"] != 1 or record["run_id"] != run_id or record["operation_id"] != operation_id
                 or not isinstance(record["operation"], str) or record["operation"] not in GUEST_OPERATIONS
                 or not isinstance(record["observations"], list)
@@ -706,6 +714,13 @@ class RunStore:
             self._fsync_directory(os.path.dirname(path))
 
     @classmethod
+    def _continues_held(cls, operation: str, follows: Mapping) -> bool:
+        # Journals written before transfer holds existed name no operation: they follow a restore.
+        held = follows.get("operation", "restore")
+        return (set(follows) - {"operation"} == {"operation_id", "receipt"} and isinstance(held, str)
+                and held in CONTINUES[operation] and cls._held_fenced(follows["receipt"], follows["operation_id"], held))
+
+    @classmethod
     def _held_fenced(cls, receipt: object, operation_id: object, operation: str) -> bool:
         try:
             return (isinstance(operation_id, str) and bool(TOKEN.match(operation_id))
@@ -715,16 +730,17 @@ class RunStore:
             return False
 
     def hold_guest_fenced(self, run_id: str, operation_id: str, receipt: Mapping) -> None:
-        """Record a restore's succeeded-and-fenced guest receipt; the guard stays in place."""
+        """Record a holdable operation's succeeded-and-fenced guest receipt; the guard stays in place."""
         with self._guest_lock(run_id, blocking=True):
             record = self._read_guest_journal(run_id, operation_id)
-            if record["operation"] != "restore" or "fenced_receipt" in record:
-                raise RunError("only an unheld restore may be held fenced")
-            verdict = self.check_guest_receipt(receipt, operation_id, "restore")
+            operation = record["operation"]
+            if operation not in HOLDABLE or "fenced_receipt" in record:
+                raise RunError("only an unheld restore or transfer may be held fenced")
+            verdict = self.check_guest_receipt(receipt, operation_id, operation)
             if verdict != "fenced" or receipt["outcome"] != "succeeded":
                 self._append_observation_locked(run_id, record, verdict)
-                raise GuestOperationUnresolved("guest restore reported {}; the guard is retained".format(
-                    "failed" if receipt["outcome"] == "failed" else "an unfenced restore"))
+                raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(
+                    operation, "failed" if receipt["outcome"] == "failed" else "an unfenced " + operation))
             record["fenced_receipt"] = dict(receipt)
             if len(record["observations"]) < 31:
                 record["observations"].append("fenced")
@@ -826,17 +842,18 @@ class RunStore:
         quiescent, and report the maintenance fence clear. A definite failed outcome is
         cleared only with `accept_failed`. A fenced or still-running operation is never
         cleared; local timeouts, lost SSH or absent processes are not accepted as proof.
-        A held fenced restore is cleared only by a clear `restore-confirm` receipt that the
-        guest wrapper produced under the restore's own operation ID. A restore interrupted
-        before its fenced receipt was held accepts the same `restore-confirm` receipt, since a
-        successful restore always ends fenced and cannot itself produce a clear receipt."""
+        A held fenced restore is cleared only by a clear `restore-confirm` receipt, and a held
+        fenced transfer only by a clear `release` receipt, that the guest wrapper produced
+        under the held operation's own ID. A restore or transfer interrupted before its fenced
+        receipt was held accepts the same settling receipt, since a successful restore (or
+        `transfer --keep-fenced`) always ends fenced and cannot itself produce a clear receipt."""
         with self._guest_lock(run_id, blocking=True):
             record = self._read_guest_journal(run_id, operation_id)
             operation = record["operation"]
             if "fenced_receipt" in record or (
-                    operation == "restore" and isinstance(receipt, Mapping)
-                    and receipt.get("operation") == "restore-confirm"):
-                operation = "restore-confirm"
+                    operation in HOLDABLE and isinstance(receipt, Mapping)
+                    and receipt.get("operation") == HOLDABLE[operation]):
+                operation = HOLDABLE[operation]
             verdict = self.check_guest_receipt(receipt, operation_id, operation)
             if verdict == "fenced" or (verdict == "failed" and not accept_failed):
                 raise GuestOperationUnresolved("guest {} reported {}; the guard is retained".format(

@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from . import components, doctor
 from .checkout import CheckoutError, resolve_checkout
-from .runs import RunError, RunStore, child_env, validate_run_id, LOG
+from .runs import HOLDABLE, RunError, RunStore, child_env, validate_run_id, LOG
 from .sanitize import RunLog
 from .system import Host
 
@@ -152,14 +152,23 @@ def _run_scenario(host: Host, args, module) -> int:
         print("vps-sim: unknown step {} for {}".format(args.until, args.scenario), file=sys.stderr)
         return EXIT_USAGE
     source = resolve_checkout(host, args.source or components.TOOLS_DIR).root
+    options = {}
+    previous = getattr(args, "previous_source", None)
+    if isinstance(previous, str) and previous:
+        if "previous_source" not in getattr(module, "OPTIONS", ()):
+            print("vps-sim: {} does not take --previous-source".format(args.scenario), file=sys.stderr)
+            return EXIT_USAGE
+        options["previous_source"] = resolve_checkout(host, previous).root
     store = _store(host, args)
     manifest = store.create(report.facts)
     run_dir = manifest["run_dir"]["path"]
     log = RunLog(os.path.join(run_dir, LOG))
     store.log = log
     log("run {} scenario {} (source {})".format(manifest["run_id"], args.scenario, source))
+    if options:
+        log("previous source {}".format(options["previous_source"]))
     state = module.State(host=host, context=_context(store, manifest, log), source_root=source,
-                         runner_cli=args.runner_cli)
+                         runner_cli=args.runner_cli, **options)
     evidence = os.path.join(run_dir, "scenario-{}.json".format(args.scenario))
     meta = {"run_id": manifest["run_id"], "scenario": args.scenario, "host": host.machine(),
             "macos": host.mac_version(), "doctor": {k: report.facts.get(k) for k in ("python", "openssl_dir", "limactl")},
@@ -230,11 +239,13 @@ def cmd_guest_status(host: Host, args) -> int:
         return EXIT_OK
     print("run {}: unresolved guest {} operation {}; local observations: {}".format(
         args.run_id, record["operation"], record["operation_id"], ", ".join(record["observations"]) or "none"))
+    if "follows" in record:
+        print("run {}: continues held {} {}".format(args.run_id, record["follows"].get("operation", "restore"),
+                                                    record["follows"]["operation_id"]))
     if "fenced_receipt" in record:
-        print("run {}: fenced restore awaiting restore-confirm; reconcile only with the guest's clear "
-              "restore-confirm receipt for operation {}".format(args.run_id, record["operation_id"]))
-    elif "follows" in record:
-        print("run {}: continues held restore {}".format(args.run_id, record["follows"]["operation_id"]))
+        settle = HOLDABLE[record["operation"]]
+        print("run {}: fenced {} awaiting {}; reconcile only with the guest's clear {} receipt for operation {}".format(
+            args.run_id, record["operation"], settle, settle, record["operation_id"]))
     return EXIT_TEARDOWN
 
 
@@ -290,6 +301,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", help="existing run (only for `smoke`)")
     p.add_argument("--runner-cli", help="prebuilt Linux ARM64 simulator CLI instead of building it")
     p.add_argument("--source", help="clean git checkout to build and package (default: this tool's checkout)")
+    p.add_argument("--previous-source",
+                   help="upgrade-rollback: clean git checkout of the previous (installed) revision; "
+                        "--source is the upgrade candidate")
     p.add_argument("--until", help="stop after this step; later steps are recorded as not-run")
     p.add_argument("--keep", action="store_true", help="keep VMs and run state for inspection")
     thresholds(p)
