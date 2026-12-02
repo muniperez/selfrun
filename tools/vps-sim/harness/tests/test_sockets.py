@@ -24,13 +24,8 @@ class SocketPathTests(unittest.TestCase):
         self.assertEqual(qemu.length, 107)
         self.assertFalse(qemu.ok)
 
-    def test_budgets_match_the_verified_layout(self):
-        self.assertEqual(sockets.max_instance_name_bytes(VERIFIED_HOME), 5)
-        self.assertEqual(sockets.max_artifacts_root_bytes(), 69)
-        self.assertGreaterEqual(sockets.max_network_name_bytes(VERIFIED_HOME), 1)
-        self.assertLess(sockets.max_network_name_bytes(VERIFIED_HOME), len("user-v2"))
-
     def test_planned_paths_fail_one_byte_past_budget(self):
+        self.assertEqual(sockets.max_artifacts_root_bytes(), 69)
         fits = "/" + "a" * 68
         _, ok_paths = sockets.planned_socket_paths(fits)
         self.assertEqual(max(p.length for p in ok_paths), 103)

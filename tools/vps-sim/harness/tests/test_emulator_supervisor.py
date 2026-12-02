@@ -162,7 +162,8 @@ class SupervisedEmulatorTests(unittest.TestCase):
                                   start_new_session=True)
         try:
             started = json.loads(parent.stdout.readline())
-            time.sleep(0.4)  # the delayed create is now in flight
+            # The delay fault is consumed when the s2 create arrives: it is now in flight.
+            wait_for(lambda: not call(started["url"], "GET", "/__vps-sim/faults")[1]["faults"])
         finally:
             os.killpg(parent.pid, signal.SIGKILL)  # the whole scenario process group, like a crash
             parent.wait()
@@ -246,6 +247,8 @@ class SupervisedEmulatorTests(unittest.TestCase):
         store, context, handle = self.start()
         _, _, other = self.start()
         call(handle.url, "POST", "servers", SERVER)
+        # Let the background create persist first so it cannot overwrite the replacement below.
+        wait_for(lambda: not any(handle.state()["state"]["unsettled"].values()))
         foreign = service.read_private(os.path.join(other.state_dir, service.STATE))
         service.write_private(os.path.join(handle.state_dir, service.STATE), foreign)
         with self.assertRaises(supervisor.EmulatorLost):
@@ -283,7 +286,8 @@ class SupervisedEmulatorTests(unittest.TestCase):
         self.assertFalse(supervisor._lock_held(handle.state_dir))
         self.assertEqual(supervisor.inspect(context)["status"], "stopped-unsettled")
         self.assertEqual(handle.stop(), "stopped-unsettled")
-        self.assertIsNone(supervisor.fingerprint(handle.pid))
+        # Gone, or an unreaped zombie under an init that does not reap orphans: never the live identity.
+        self.assertNotEqual(supervisor.fingerprint(handle.pid), record["fingerprint"])
 
     def test_unregistered_service_abandons_without_state(self):
         _, context = make_run(self.root)
