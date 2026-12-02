@@ -241,7 +241,7 @@ class LocalSourceTests(unittest.TestCase):
             tools.assert_not_called()
         self.assertEqual(original, state_path.read_bytes())
 
-    def test_simulator_ipv4_is_an_explicit_install_option_only(self):
+    def test_simulator_ipv4_is_explicit_and_maintenance_may_only_restate_it(self):
         common = ["--sha256", "a" * 64, "--tag", "server-v0.0.1-local.1",
                   "--config", "/unused/config.json", "--recovery-dir", "/unused/recovery",
                   "--public-address", "192.168.64.10"]
@@ -251,11 +251,16 @@ class LocalSourceTests(unittest.TestCase):
                     mock.patch.object(local, "install", return_value=0) as run, mock.patch.object(local.os, "umask"):
                 self.assertEqual(0, local.main())
                 self.assertEqual(expected, run.call_args.args[0].vps_simulator_ipv4)
+        # Maintenance parses it (bound to an installed simulator target in `_maintenance_simulator`) once only.
         maintenance = ["local_source.py", "maintenance", "status", "--source-archive", "/unused/source.tar.gz",
                        *common, "--vps-simulator-ipv4", "192.168.64.10"]
-        with mock.patch.object(sys, "argv", maintenance), contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as error:
-                local.main()
+        with mock.patch.object(sys, "argv", maintenance), mock.patch.object(local, "maintain", return_value=0) as run, \
+                mock.patch.object(local.os, "umask"):
+            self.assertEqual(0, local.main())
+        self.assertEqual("192.168.64.10", run.call_args.args[0].vps_simulator_ipv4)
+        with mock.patch.object(sys, "argv", maintenance + ["--vps-simulator-ipv4", "192.168.64.10"]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            local.main()
         self.assertEqual(2, error.exception.code)
 
     def reviewed(self, version="0.0.1-local.1", directory=None):
@@ -810,6 +815,34 @@ class MaintenanceOverlayTests(unittest.TestCase):
             installer.execute.return_value = {"state": "restored_fenced"}
             self.assertEqual(2, local.maintain(args))
             installer.execute.assert_called_once_with()
+
+    def test_simulator_pin_is_restated_only_for_an_installed_simulator_target(self):
+        args, installed, metadata, images, manifest = self.fixture()
+        args.maintenance_operation, args.vps_simulator_ipv4 = "upgrade", "192.168.64.10"
+        self.assertEqual("192.168.64.10", local._maintenance_simulator(args, installed))
+        args.vps_simulator_ipv4 = None
+        self.assertIsNone(local._maintenance_simulator(args, installed))
+        for changed_args, changed_installed in (({}, {"testHetzner": None}), ({}, None),
+                                                ({"public_address": ["192.168.64.11"]}, {}),
+                                                ({"public_address": ["192.168.64.10", "192.168.64.11"]}, {})):
+            candidate = argparse.Namespace(**(vars(args) | changed_args | {"vps_simulator_ipv4": "192.168.64.10"}))
+            target = None if changed_installed is None else {
+                key: value for key, value in (installed | changed_installed).items() if value is not None}
+            with self.subTest(args=changed_args, installed=changed_installed), self.assertRaises(ValueError):
+                local._maintenance_simulator(candidate, target)
+        args.vps_simulator_ipv4 = "192.168.64.10"
+        args.maintenance_operation = "backup"
+        with self.maintenance(installed, metadata, images, manifest) as (installer, _, _, _):
+            with mock.patch.object(local, "_local_host") as host:
+                self.assertEqual(0, local.maintain(args))
+            self.assertEqual("192.168.64.10", host.call_args.kwargs["simulator_ipv4"])
+        default_args, default_installed, metadata, images, manifest = self.fixture(False)
+        default_args.vps_simulator_ipv4 = "192.168.64.10"
+        with self.maintenance(default_installed, metadata, images, manifest) as (installer, _, build, _):
+            with self.assertRaisesRegex(ValueError, "VPS simulator target"):
+                local.maintain(default_args)
+            installer.execute.assert_not_called()
+            build.assert_not_called()
 
     def test_ca_path_requires_protected_root_owned_ancestors(self):
         args, installed, _, _, _ = self.fixture()

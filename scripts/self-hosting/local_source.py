@@ -379,6 +379,7 @@ def refresh_partial(installer, manifest, expected_previous, shared):
 def _local_host(shared, *, simulator_ipv4=None):
     # Only `install --vps-simulator-ipv4` reaches this policy; the simulator-only CLI binds
     # the provider-reported address, source, approval and resume identity before passing it.
+    # Maintenance may restate it only for an installed simulator target (`testHetzner`).
     pinned = None
     if simulator_ipv4 is not None:
         try:
@@ -564,6 +565,17 @@ def _maintenance_overlays(args, installed):
     return test_acme, test_hetzner
 
 
+def _maintenance_simulator(args, installed):
+    """Pin the private-address DNS policy only to an installed simulator target's sole address."""
+    address = getattr(args, "vps_simulator_ipv4", None)
+    if address is None:
+        return None
+    require(installed is not None and "testHetzner" in installed,
+            "--vps-simulator-ipv4 applies only to an installed VPS simulator target.")
+    require(args.public_address == [address], "--vps-simulator-ipv4 must equal the sole --public-address.")
+    return address
+
+
 def _local_maintenance_installer(shared, args, host, native, output):
     class LocalMaintenanceInstaller(shared.Installer):
         artifact_trust = TRUST
@@ -615,7 +627,6 @@ def maintain(args):
         command="maintenance", maintenance_operation=operation, tag=args.tag, root=root,
         assets_dir=args.source_archive.parent / "local-assets", previous_assets_dir=None,
         token_output_name=None, **forwarded)
-    host = _local_host(shared)
     with shared.installation_lock(root):
         installed = None
         if root.exists():
@@ -624,6 +635,7 @@ def maintain(args):
         shared_args.previous_assets_dir = _maintenance_previous(
             operation, installed, args.sha256, args.previous_source_sha256, operation_root)
         test_acme, test_hetzner = _maintenance_overlays(args, installed)
+        host = _local_host(shared, simulator_ipv4=_maintenance_simulator(args, installed))
         anonymous = output / "anonymous"
         anonymous.mkdir(mode=0o700, exist_ok=True)
         require(not any(anonymous.iterdir()), "Anonymous Docker configuration must remain empty.")
@@ -705,6 +717,7 @@ def main():
     maintenance.add_argument("--confirm-replace-live")
     maintenance.add_argument("--confirm-operation-id")
     maintenance.add_argument("--keep-fenced", action="store_true")
+    maintenance.add_argument("--vps-simulator-ipv4", action=SingleOccurrence)
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "package":

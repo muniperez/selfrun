@@ -247,7 +247,11 @@ exact selected source and bundle before changing the installation. These
 options do not apply to signed-release maintenance. A local-source `upgrade`
 of a test-overlay installation is allowed only when the installed state and
 the candidate restate identical overlays; dropping, adding or changing either
-overlay is refused before any change. This interface must exist in the exact
+overlay is refused before any change. An upgrade's readiness check resolves
+the public hostnames, so on a simulator target restate the installed
+`--public-address` as `--vps-simulator-ipv4`. Maintenance accepts it only for
+an installation that records `testHetzner` and only when it equals the sole
+`--public-address`. This interface must exist in the exact
 reviewed source used to install and maintain the fixture; it does not retrofit
 older source archives.
 

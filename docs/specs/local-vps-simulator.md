@@ -87,7 +87,9 @@ provider or prove that a real provider implements the simulated behavior.
   address is bound into the approval with the reviewed source. See
   [simulator-only seed options](../stateless-seed.md#simulator-only-seed-options).
   Ordinary local-source runs without the flag and signed installers still
-  reject private addresses.
+  reject private addresses. `local_source.py maintenance` may restate the
+  flag only for an installed simulator target (`testHetzner`) and only as its
+  sole `--public-address`. Upgrade readiness needs it.
 
 ### Local-source maintenance
 
