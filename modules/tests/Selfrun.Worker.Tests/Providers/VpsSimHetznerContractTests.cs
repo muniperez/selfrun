@@ -262,8 +262,7 @@ public sealed class VpsSimHetznerContractTests
         stateType.GetProperty("Id")!.SetValue(state, Operation);
         stateType.GetProperty("Plan")!.SetValue(state, plan);
         stateType.GetProperty("SshKeyId")!.SetValue(state, keyId);
-        var server = (await InvokeAsync(provider, "CreateServerAsync", state, CancellationToken.None,
-            "#cloud-config\nsynthetic: \"雪\"\n"))!;
+        var server = (await InvokeAsync(provider, "CreateServerAsync", state, CancellationToken.None))!;
         stateType.GetProperty("Server")!.SetValue(state, server);
         Assert.Equal(image, Property<string>(server, "Image"));
         Assert.Equal("fsn1", Property<string>(server, "Region"));
