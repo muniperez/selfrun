@@ -11,6 +11,7 @@ account with a server plan for that app.
 
 Create a Selfrun API key in the dashboard with these scopes:
 
+- `apps:read`
 - `deployments:create`
 - `deployments:read`
 
@@ -25,7 +26,7 @@ Add these repository or organization variables:
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `SELFRUN_APP_ID` | Yes | App id from the dashboard URL, for example `app_52kqllu8k1nq4kg352kqllu8`. |
+| `SELFRUN_APP_ID` | Yes | Application id from the dashboard URL (`/apps/<id>`), for example `appl_52kqllu8k1nq4kg352kqllu8`. Environment ids (`app_…`) are not accepted. |
 | `SELFRUN_API_URL` | Yes | HTTPS API origin of your instance, for example `https://api.cloud.example.com`. |
 | `SELFRUN_APP_DOMAIN` | Yes | Your instance's `APP_DOMAIN`, the suffix of generated app hostnames, for example `apps.example.com`. |
 

@@ -133,12 +133,12 @@ jobs:
           set -euo pipefail
 
           if [ -z "${APP_ID}" ]; then
-            echo "app_id is required. Use the app id from the Selfrun console URL, for example app_52kqllu8k1nq4kg352kqllu8."
+            echo "app_id is required. Use the app id from the Selfrun console URL, for example appl_52kqllu8k1nq4kg352kqllu8."
             exit 1
           fi
 
-          if ! [[ "${APP_ID}" =~ ^app_[A-Za-z0-9]+$ ]]; then
-            echo "app_id must look like app_52kqllu8k1nq4kg352kqllu8."
+          if ! [[ "${APP_ID}" =~ ^appl_[A-Za-z0-9]+$ ]]; then
+            echo "app_id must look like appl_52kqllu8k1nq4kg352kqllu8."
             exit 1
           fi
 
