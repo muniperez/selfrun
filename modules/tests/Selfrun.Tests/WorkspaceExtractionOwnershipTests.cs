@@ -143,10 +143,10 @@ public sealed class WorkspaceExtractionOwnershipTests
         Assert.Contains("providers/+/credentials", openbaoPolicy, StringComparison.Ordinal);
         Assert.Contains("integrations/+/credentials", openbaoPolicy, StringComparison.Ordinal);
 
-        // Public installer and reusable customer deployment workflow compatibility remain intact.
+        // Public installer and reusable deployment workflow compatibility remain intact.
         Assert.True(File.Exists(Path.Combine(RepositoryRoot, "install.sh")));
         Assert.True(File.Exists(Path.Combine(RepositoryRoot, "install.ps1")));
-        Assert.True(File.Exists(Path.Combine(RepositoryRoot, ".github", "workflows", "customer-deploy.yml")));
+        Assert.True(File.Exists(Path.Combine(RepositoryRoot, ".github", "workflows", "deployment.yml")));
         Assert.False(File.Exists(Path.Combine(RepositoryRoot, ".github", "workflows", "t3-release-candidate.yml")));
     }
 

@@ -1,18 +1,17 @@
 # GitHub Actions Workflow
 
-Use the reusable Selfrun workflow when you want GitHub Actions to deploy source artifacts through the Selfrun API.
-To create or check your own control-plane VPS from Actions, see
-[Seed a control plane](#seed-a-control-plane).
-
-For self-hosting, pass your HTTPS API origin as `selfrun_api_url`. When the
-instance has no managed registry, use `buildMode: source` for source-backed
-services. Pin the reusable workflow to a reviewed commit and set
-`selfrun_version` to a full CLI source commit SHA for repeatable builds.
+Use the reusable `deployment.yml` workflow to deploy an app from GitHub Actions
+to your Selfrun instance. To create or check your own control-plane VPS from
+Actions, see [Seed a control plane](#seed-a-control-plane).
 
 ## Prerequisites
 
-Create a Selfrun API key in the console with these scopes:
+You need a running Selfrun instance, an app created in it, and a provider
+account with a server plan for that app.
 
+Create a Selfrun API key in the dashboard with these scopes:
+
+- `apps:read`
 - `deployments:create`
 - `deployments:read`
 
@@ -20,37 +19,18 @@ Add these secrets to your app repository. Repository or organization secrets wor
 
 | Secret | Required | Description |
 | --- | --- | --- |
-| `SELFRUN_API_KEY` | Yes | Selfrun API key from the console. |
+| `SELFRUN_API_KEY` | Yes | Selfrun API key from the dashboard. |
 | `SELFRUN_POSTGRES_PASSWORD` | Only for `database: postgres` | Postgres password used by the deployment. |
 
-Add this repository or organization variable:
+Add these repository or organization variables:
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `SELFRUN_APP_ID` | Yes | App id from the Selfrun console URL, for example `app_52kqllu8k1nq4kg352kqllu8`. |
+| `SELFRUN_APP_ID` | Yes | Application id from the dashboard URL (`/apps/<id>`), for example `appl_52kqllu8k1nq4kg352kqllu8`. Environment ids (`app_…`) are not accepted. |
+| `SELFRUN_API_URL` | Yes | HTTPS API origin of your instance, for example `https://api.cloud.example.com`. |
+| `SELFRUN_APP_DOMAIN` | Yes | Your instance's `APP_DOMAIN`, the suffix of generated app hostnames, for example `apps.example.com`. |
 
-## Managed VPS Plans
-
-The workflow deploys to the app selected by `app_id`. The app's managed VPS plan is selected in the Selfrun control plane, not in the customer workflow.
-
-Current plan codes:
-
-| Plan | Provider | Region | Provider SKU | Provider cost basis |
-| --- | --- | --- | --- | --- |
-| `P0-H-0` | Hetzner | `nbg1` | `cx23` | Original Hetzner plan |
-| `P0-V-0` | Vultr | `ewr` | `vc2-1c-0.5gb-v6` | $2.50/month, IPv6-only |
-| `P0-V-1` | Vultr | `ewr` | `vc2-1c-0.5gb` | $3.50/month |
-| `P0-V-2` | Vultr | `ewr` | `vc2-1c-1gb` | $5.00/month |
-| `P0-D-0` | DigitalOcean | `nyc3` | `s-1vcpu-512mb-10gb` | $4.00/month |
-| `P0-D-1` | DigitalOcean | `nyc3` | `s-1vcpu-1gb` | $6.00/month |
-| `P0-D-2` | DigitalOcean | `nyc3` | `s-1vcpu-2gb` | $12.00/month |
-
-Set workflow permissions:
-
-```yaml
-permissions:
-  contents: read
-```
+The app's server plan is chosen in Selfrun, not in the workflow.
 
 ## Backend App
 
@@ -70,10 +50,11 @@ permissions:
 
 jobs:
   selfrun:
-    uses: muniperez/selfrun/.github/workflows/customer-deploy.yml@<reviewed-commit-sha>
+    uses: muniperez/selfrun/.github/workflows/deployment.yml@main
     with:
-      selfrun_version: <reviewed-cli-source-commit-sha>
       app_id: ${{ vars.SELFRUN_APP_ID }}
+      selfrun_api_url: ${{ vars.SELFRUN_API_URL }}
+      selfrun_app_domain: ${{ vars.SELFRUN_APP_DOMAIN }}
       database: postgres
       services: |
         - name: backend
@@ -88,43 +69,36 @@ jobs:
       postgres_password: ${{ secrets.SELFRUN_POSTGRES_PASSWORD }}
 ```
 
+`@main` and the default `selfrun_version: main` track the latest Selfrun. For
+repeatable builds, pin both to a reviewed commit SHA.
+
 ## Frontend And Backend App
 
 ```yaml
-name: Deploy With Selfrun
-
-on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
 jobs:
   selfrun:
-    uses: muniperez/selfrun/.github/workflows/customer-deploy.yml@<reviewed-commit-sha>
+    uses: muniperez/selfrun/.github/workflows/deployment.yml@main
     with:
-      selfrun_version: <reviewed-cli-source-commit-sha>
       app_id: ${{ vars.SELFRUN_APP_ID }}
+      selfrun_api_url: ${{ vars.SELFRUN_API_URL }}
+      selfrun_app_domain: ${{ vars.SELFRUN_APP_DOMAIN }}
       database: postgres
       services: |
         - name: frontend
-          sourcePath: ./modules/ui/dashboard
+          sourcePath: ./web
           port: 3000
           public: true
           path: /
           healthPath: /
         - name: backend
           sourcePath: .
-          dockerfile: modules/api/Dockerfile
+          dockerfile: api/Dockerfile
           port: 8080
           public: true
-          path: /
+          path: /api
           healthPath: /health
           env:
-            ASPNETCORE_ENVIRONMENT: Staging
+            ASPNETCORE_ENVIRONMENT: Production
           secretEnv:
             MAPBOX_ACCESS_TOKEN: MAPBOX_ACCESS_TOKEN
     secrets:
@@ -136,13 +110,13 @@ jobs:
 
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
-| `app_id` | Yes | | App id from the Selfrun console URL. Pass `${{ vars.SELFRUN_APP_ID }}` from the caller workflow. |
-| `database` | No | `sqlite` | `sqlite` or `postgres`. |
-| `selfrun_environment` | No | `prod` | `prod` or `staging`. `prod` uses the production API; `staging` uses `https://api.cloud-dev.muni.dev`. |
+| `app_id` | Yes | | App id from the dashboard URL. |
+| `selfrun_api_url` | Yes | | HTTPS API origin of your Selfrun instance. |
+| `selfrun_app_domain` | Yes | | Your instance's `APP_DOMAIN`. Sets `SELFRUN_APP_DOMAIN` for framework host validation. |
 | `services` | Yes | | YAML service array. Uses the same service fields as `selfrun.yml`, with `name` added because a workflow input cannot receive the keyed `services` map directly. |
-| `selfrun_version` | Yes | | Full lowercase CLI source commit SHA or exact CLI version tag (for example `v3.1.0`). Branches, `latest`, and `server-v*` tags are rejected. The workflow builds this source using Git and the .NET 10 SDK. |
-| `selfrun_api_url` | No | | HTTPS API origin for a self-hosted instance. |
-| `selfrun_app_domain` | No | | Application domain (`APP_DOMAIN`) for a self-hosted instance. |
+| `database` | No | `sqlite` | `sqlite` or `postgres`. |
+| `build_mode` | No | `source` | `source` builds images on the app server. `local` builds on the runner and requires managed image publication on your instance. Overrides `buildMode` for every source-backed service. |
+| `selfrun_version` | No | `main` | Selfrun CLI source to build: `main`, a full lowercase commit SHA, or an exact CLI tag (for example `v3.1.0`). Other branches, `latest`, and `server-v*` tags are rejected. |
 
 ## Services
 
@@ -162,7 +136,7 @@ services: |
 | Field | Required | Description |
 | --- | --- | --- |
 | `name` | Yes | Service name. Must use lowercase letters, numbers, dashes, and underscores. |
-| `sourcePath` | Required for artifact-backed services | Directory bundled into the deployment artifact and used as the internal workflow Docker build context. |
+| `sourcePath` | Required for source-backed services | Directory bundled into the deployment artifact and used as the Docker build context. |
 | `dockerfile` | No | Dockerfile path. Defaults to Docker's normal lookup in `sourcePath`. |
 | `image` | Required for prebuilt image services; optional when `sourcePath` is set | Full image reference for prebuilt-image deployments. Source-backed services should normally omit this. |
 | `port` | Yes | Internal container port, `1` to `65535`. |
@@ -170,56 +144,45 @@ services: |
 | `path` | Yes | Public route path. Must start with `/`. |
 | `healthPath` | Yes | HTTP health check path. Must start with `/`. |
 | `env` | No | String key/value environment variables for the service. |
-| `secretEnv` | No | String key/value references to Selfrun app secrets. Values must be created through the CLI or portal before deployment. |
+| `secretEnv` | No | String key/value references to Selfrun app secrets. Values must be created through the CLI or dashboard before deployment. |
+| `buildMode` | No | `source` or `local`. The workflow's `build_mode` input overrides it. |
 
 ## Runtime Secrets
 
-Do not put `${{ secrets.MY_SECRET }}` inside the `services` input. GitHub does not expose the `secrets` context inside reusable workflow `with` inputs, and secret values could be copied into publish-job outputs.
+Do not put `${{ secrets.MY_SECRET }}` inside the `services` input. GitHub does not expose the `secrets` context inside reusable workflow `with` inputs.
 
-Runtime secret values are not passed through this GitHub workflow. Add them through the Selfrun CLI or the app portal before deploying:
+Runtime secret values are not passed through this GitHub workflow. Add them through the Selfrun CLI or the dashboard before deploying:
 
 ```bash
 selfrun secrets set --app my-api MAPBOX_ACCESS_TOKEN
 ```
 
-In the portal, open the app, go to **Secrets**, and create the app secret there.
-
 Use `secretEnv` only for non-sensitive references from container environment variable names to stored Selfrun secret names:
 
 ```yaml
-services: |
-  - name: backend
-    sourcePath: .
-    dockerfile: Dockerfile
-    port: 8080
-    public: true
-    path: /
-    healthPath: /health
     secretEnv:
       MAPBOX_ACCESS_TOKEN: MAPBOX_ACCESS_TOKEN
 ```
 
-The workflow sends `secretEnv` references to the Selfrun API. Selfrun resolves the values server-side from its OpenBao-backed secret store during deployment. Any service can reference an app secret by name. If a referenced secret does not exist, deployment validation fails.
+Selfrun resolves the values server-side from its OpenBao-backed secret store during deployment. If a referenced secret does not exist, deployment validation fails.
 
 ## What The Workflow Does
 
 The workflow runs one deploy job:
 
 - checks out the repository
-- clones and verifies the selected CLI source revision, then builds the CLI with the .NET 10 SDK in a separate runner-temporary directory
+- clones and verifies the selected Selfrun CLI source revision, then builds the CLI with the .NET 10 SDK in a separate runner-temporary directory
 - converts the `services` YAML input into a temporary `selfrun.yml`
-- runs `selfrun deploy --all --config selfrun.yml`
+- runs `selfrun deploy --all --config selfrun.yml --build-mode <build_mode>`
 
-The CLI uploads zip source artifacts to the Selfrun API. The internal
-Selfrun deploy workflow downloads, verifies, builds, and publishes those
-artifacts before running the same image-based runtime deploy.
+With `source` build mode, the CLI uploads zip source artifacts to the Selfrun
+API and the app server builds and runs them.
 
-The deploy job summary includes:
+The job summary lists the app ID, API origin, build mode, database and run link.
+When a Selfrun API request fails, the CLI prints the API error message.
 
-- App ID
-- Customer workflow execution ID and link
-
-When a Selfrun API request fails, the CLI prints the API error message. Validation failures include field-level details where available.
+If the first deploy stops with `dns_pending`, create the DNS record it lists
+for the app hostname and rerun the workflow.
 
 ## Postgres
 
@@ -231,13 +194,6 @@ secrets:
 ```
 
 For SQLite, omit `postgres_password`.
-
-## Self-hosted domains
-
-Set `selfrun_api_url` to your HTTPS API origin and `selfrun_app_domain` to
-that installation's APP_DOMAIN. The latter sets `SELFRUN_APP_DOMAIN` for
-framework host validation. Both are required when selecting a self-hosted instance.
-Select a CLI source revision containing these options with `selfrun_version`.
 
 ## Seed a control plane
 
