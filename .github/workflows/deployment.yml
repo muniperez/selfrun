@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-name: Selfrun Customer Deploy
+name: Selfrun Deployment
 
 on:
   workflow_call:
@@ -11,28 +11,27 @@ on:
         required: false
         type: string
         default: sqlite
-      selfrun_environment:
-        description: "Hosted environment alias (prod or staging)."
-        required: false
-        type: string
-        default: prod
       services:
         required: true
         type: string
-      selfrun_version:
-        description: "Exact Selfrun CLI commit SHA or CLI tag (for example v3.1.0)."
+      selfrun_api_url:
+        description: "HTTPS API origin of your Selfrun instance, for example https://api.cloud.example.com."
         required: true
         type: string
-      selfrun_api_url:
-        description: "HTTPS API origin for a self-hosted Selfrun instance."
-        required: false
-        type: string
-        default: ""
       selfrun_app_domain:
-        description: "Generated application hostname suffix for a self-hosted instance."
+        description: "Application hostname suffix of your Selfrun instance, for example apps.example.com."
+        required: true
+        type: string
+      build_mode:
+        description: "source builds on the application server; local builds on the runner and needs managed image publication."
         required: false
         type: string
-        default: ""
+        default: source
+      selfrun_version:
+        description: "main, a full Selfrun CLI commit SHA, or a CLI tag (for example v3.1.0)."
+        required: false
+        type: string
+        default: main
     secrets:
       selfrun_api_key:
         required: true
@@ -62,7 +61,14 @@ jobs:
         run: |
           set -euo pipefail
           CLI_VERSION_REF="${SELFRUN_VERSION_INPUT}"
-          if [[ "$CLI_VERSION_REF" =~ ^[0-9a-f]{40}$ ]]; then
+          if [[ "$CLI_VERSION_REF" == "main" ]]; then
+            expected_sha="$(git ls-remote https://github.com/muniperez/selfrun.git refs/heads/main | awk '{print $1}')"
+            if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Could not resolve the canonical main branch." >&2
+              exit 1
+            fi
+            cli_version="0.0.0-source.sha${expected_sha:0:12}"
+          elif [[ "$CLI_VERSION_REF" =~ ^[0-9a-f]{40}$ ]]; then
             expected_sha="$CLI_VERSION_REF"
             cli_version="0.0.0-source.sha${CLI_VERSION_REF:0:12}"
           elif [[ "$CLI_VERSION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -75,7 +81,7 @@ jobs:
             fi
             cli_version="${CLI_VERSION_REF#v}"
           else
-            echo "selfrun_version must be a full lowercase commit SHA or exact CLI tag (for example v3.1.0); branches, latest, and server-v tags are not supported." >&2
+            echo "selfrun_version must be main, a full lowercase commit SHA, or an exact CLI tag (for example v3.1.0); other branches, latest, and server-v tags are not supported." >&2
             exit 1
           fi
 
@@ -194,9 +200,9 @@ jobs:
         env:
           SELFRUN_API_KEY_SECRET: ${{ secrets.selfrun_api_key }}
           POSTGRES_PASSWORD: ${{ secrets.postgres_password }}
-          SELFRUN_ENV_INPUT: ${{ inputs.selfrun_environment }}
           SELFRUN_APP_DOMAIN_INPUT: ${{ inputs.selfrun_app_domain }}
           SELFRUN_API_URL_INPUT: ${{ inputs.selfrun_api_url }}
+          BUILD_MODE: ${{ inputs.build_mode }}
           APP_ID: ${{ inputs.app_id }}
           DATABASE: ${{ inputs.database }}
           XDG_CONFIG_HOME: ${{ runner.temp }}/selfrun-config
@@ -216,41 +222,26 @@ jobs:
             echo "::add-mask::${POSTGRES_PASSWORD}"
           fi
 
-          SELF_HOSTED_API_URL="${SELFRUN_API_URL_INPUT}"
-          TARGET_APP_DOMAIN="${SELFRUN_APP_DOMAIN_INPUT}"
-          TARGET_ENVIRONMENT="${SELFRUN_ENV_INPUT}"
-
-          if [[ -n "$SELF_HOSTED_API_URL" ]]; then
-            if [[ ! "$SELF_HOSTED_API_URL" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?/?$ ]]; then
-              echo "selfrun_api_url must be an HTTPS origin." >&2
-              exit 1
-            fi
-            if [[ -z "$TARGET_APP_DOMAIN" ]]; then
-              echo "selfrun_app_domain is required for a self-hosted instance." >&2
-              exit 1
-            fi
-            export SELFRUN_API_URL="$SELF_HOSTED_API_URL"
-            TARGET_ENVIRONMENT=self-hosted
-          else
-            case "${TARGET_ENVIRONMENT}" in
-            prod)
-              export SELFRUN_API_URL="https://api.cloud.muni.dev"
-              ;;
-            staging)
-              export SELFRUN_API_URL="https://api.cloud-dev.muni.dev"
+          if [[ ! "$SELFRUN_API_URL_INPUT" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?/?$ ]]; then
+            echo "selfrun_api_url must be the HTTPS API origin of your Selfrun instance." >&2
+            exit 1
+          fi
+          if [[ ! "$SELFRUN_APP_DOMAIN_INPUT" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ ]]; then
+            echo "selfrun_app_domain must be the application hostname suffix of your Selfrun instance." >&2
+            exit 1
+          fi
+          case "${BUILD_MODE}" in
+            source|local)
               ;;
             *)
-              echo "selfrun_environment must be prod or staging."
+              echo "build_mode must be source or local." >&2
               exit 1
               ;;
-            esac
-          fi
+          esac
+          export SELFRUN_API_URL="$SELFRUN_API_URL_INPUT"
+          export SELFRUN_APP_DOMAIN="$SELFRUN_APP_DOMAIN_INPUT"
 
-          if [[ -n "$TARGET_APP_DOMAIN" ]]; then
-            export SELFRUN_APP_DOMAIN="$TARGET_APP_DOMAIN"
-          fi
-
-          args=(deploy --all --config selfrun.yml)
+          args=(deploy --all --config selfrun.yml --build-mode "${BUILD_MODE}")
           if [ "${DATABASE}" = "postgres" ]; then
             if [ -z "${POSTGRES_PASSWORD}" ]; then
               echo "postgres_password is required when database is postgres."
@@ -265,9 +256,10 @@ jobs:
             echo "| Field | Value |"
             echo "| --- | --- |"
             echo "| App ID | \`${APP_ID}\` |"
-            echo "| Selfrun environment | \`${TARGET_ENVIRONMENT}\` |"
+            echo "| Selfrun API | \`${SELFRUN_API_URL}\` |"
+            echo "| Build mode | \`${BUILD_MODE}\` |"
             echo "| Database | \`${DATABASE}\` |"
-            echo "| Customer workflow execution | [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
+            echo "| Workflow run | [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
           selfrun "${args[@]}"

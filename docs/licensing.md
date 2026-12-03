@@ -2,7 +2,7 @@
 
 | License | Selfrun source covered |
 | --- | --- |
-| [MPL-2.0](../LICENSES/MPL-2.0.txt) | `modules/cli/`, `modules/contracts/`, `modules/tests/Selfrun.Cli.Tests/`, CLI installers, CLI release and customer deploy workflows, and CLI packaging and verification scripts. |
+| [MPL-2.0](../LICENSES/MPL-2.0.txt) | `modules/cli/`, `modules/contracts/`, `modules/tests/Selfrun.Cli.Tests/`, CLI installers, CLI release and deployment workflows, and CLI packaging and verification scripts. |
 | [AGPL-3.0-only](../LICENSES/AGPL-3.0-only.txt) | API, dashboard, worker, runtime agent, telemetry, server-side `modules/common/`, server tests, deployment/runtime tooling, and other Selfrun-authored files. |
 
 The CLI references only the MPL client contracts project. That project contains
