@@ -1,5 +1,6 @@
 using System.Data;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -192,13 +193,15 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
         using var deploymentActivity = WorkerQueueDiagnostics.StartDeployment(
             deployment.OwnershipAcquiredAt ?? _timeProvider.GetUtcNow());
         var deploymentOutcome = "failed";
+        var classified = new StrongBox<string?>();
         try
         {
-            deploymentOutcome = await ProcessOwnedDeploymentAsync(deployment, cancellationToken);
+            deploymentOutcome = await ProcessOwnedDeploymentAsync(deployment, classified, cancellationToken);
         }
         catch (OperationCanceledException)
         {
-            deploymentOutcome = "canceled";
+            // An internal cancellation already recorded as a deployment failure stays "failed".
+            deploymentOutcome = classified.Value ?? "canceled";
             throw;
         }
         finally
@@ -207,7 +210,18 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
         }
     }
 
-    private async Task<string> ProcessOwnedDeploymentAsync(Deployment deployment, CancellationToken cancellationToken)
+    internal enum UnrequestedCancellation { None, DeploymentTimeout, InternalFailure }
+
+    // Classifies a pipeline cancellation that no user requested. Host stop and ownership loss (including
+    // maintenance revocation, which is signalled before the pipeline token) must never commit a terminal state.
+    internal static UnrequestedCancellation ClassifyUnrequestedCancellation(
+        bool hostStopping, bool ownershipLost, bool pipelineCanceled) =>
+        hostStopping || ownershipLost ? UnrequestedCancellation.None
+        : pipelineCanceled ? UnrequestedCancellation.DeploymentTimeout
+        : UnrequestedCancellation.InternalFailure;
+
+    private async Task<string> ProcessOwnedDeploymentAsync(
+        Deployment deployment, StrongBox<string?> classifiedOutcome, CancellationToken cancellationToken)
     {
         await using (var ownershipScope = _scopeFactory.CreateAsyncScope())
         {
@@ -263,11 +277,24 @@ public sealed class PostgresDeploymentQueueConsumer : BackgroundService, IDeploy
             }
             else
             {
-                if (!cancellationToken.IsCancellationRequested && !ownershipLostCts.IsCancellationRequested && pipelineCts.IsCancellationRequested)
+                var kind = ClassifyUnrequestedCancellation(
+                    cancellationToken.IsCancellationRequested, ownershipLostCts.IsCancellationRequested, pipelineCts.IsCancellationRequested);
+                if (kind == UnrequestedCancellation.DeploymentTimeout)
                 {
                     await MarkDeploymentFailedAsync(deployment.Id, deployment.OwnershipToken, "worker_timeout",
                         $"Deployment timed out after {_options.DeploymentTimeout.TotalMinutes:F1} minutes.",
                         releaseOwnership: false, cancellationToken: CancellationToken.None);
+                }
+                else if (kind == UnrequestedCancellation.InternalFailure)
+                {
+                    // No host stop, deadline, ownership loss or user request: an internal operation deadline
+                    // leaked as cancellation. Fail now instead of leaving the deployment active until stale recovery.
+                    outcome = "failed";
+                    classifiedOutcome.Value = outcome;
+                    _logger.LogError("Deployment {DeploymentId} stopped on an internal cancellation without a deployment cancellation source", deployment.Id);
+                    await MarkDeploymentFailedAsync(deployment.Id, deployment.OwnershipToken, "worker_pipeline_error",
+                        "An internal operation was canceled or timed out before the deployment completed.",
+                        releaseOwnership: true, cancellationToken: CancellationToken.None);
                 }
                 throw;
             }

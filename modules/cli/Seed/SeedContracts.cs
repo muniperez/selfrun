@@ -40,6 +40,9 @@ internal sealed record SeedPlan(SeedSelection Selection, SeedQuote Quote, string
     public string ArtifactTrust { get; init; } = "github-sigstore";
     public string? PreviousLocalSourceDigest { get; init; }
     public string? PreviousLocalSourceRevision { get; init; }
+    // Omitted when absent so existing approvals and journals are unchanged.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SeedSimulatorBinding? Simulator { get; init; }
 
     [JsonIgnore]
     public string Approval

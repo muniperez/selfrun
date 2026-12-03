@@ -31,6 +31,16 @@ public sealed class DeploymentPipelineOptions : ProviderPlanOptions
     /// </summary>
     public string RemoteDeployScriptPath { get; set; } = string.Empty;
 
+    // Simulator-only test ACME directory for app proxies; set only by the local-source simulator overlay.
+    public string TestAcmeDirectory { get; set; } = string.Empty;
+
+    public string TestAcmeDirectoryCaFile { get; set; } = string.Empty;
+
+    public string TestAcmeDirectoryCaSha256 { get; set; } = string.Empty;
+
+    /// <summary>Verified from the three settings above at startup; null keeps Caddy's public issuers.</summary>
+    public TestAcmeAuthority? TestAcme { get; set; }
+
     public TimeSpan ProvisionTimeout { get; set; } = TimeSpan.FromMinutes(10);
 
     public TimeSpan SshReadyTimeout { get; set; } = TimeSpan.FromMinutes(10);

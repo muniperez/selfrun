@@ -48,6 +48,14 @@ public sealed class SeedPortableTests : IDisposable
         Assert.Throws<CliCommandException>(() => (Config() with { InitialCreationIntent = "retry" }).Validate());
     }
 
+    // Portable `seed plan` rejection is covered by SeedSimulatorBindingTests.
+    [Fact]
+    public async Task Guided_seed_entrypoint_rejects_the_simulator_target_flag()
+    {
+        Assert.Equal(2, await Application().RunAsync(["seed", "--vps-simulator-ipv4", "192.168.64.10"], default));
+        Assert.False(Directory.Exists(home));
+    }
+
     [Theory]
     [InlineData("absent", "unknown", null, "new_seed")]
     [InlineData("empty", "pending", null, "continue_partial")]

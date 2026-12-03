@@ -688,7 +688,10 @@ public sealed class HetznerProviderRegistration(IOptions<HetznerOptions> options
     public IVpsProviderClient CreateClient(ProviderClientCreationContext context) =>
         new HetznerClient(
             context.HttpClient,
-            new HetznerOptions { ApiToken = context.Credential, BaseUrl = options.Value.BaseUrl },
+            new HetznerOptions
+            {
+                ApiToken = context.Credential, BaseUrl = options.Value.BaseUrl, SimulatorOnly = options.Value.SimulatorOnly
+            },
             context.LoggerFactory.CreateLogger<HetznerClient>());
 }
 

@@ -181,6 +181,18 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "before OpenBao"):
             local.refresh_partial(subject, dict(selected, sourceRevision="c" * 40), "b" * 64, installer)
 
+    def test_persisted_artifact_authority_binds_selected_manifest(self):
+        local = dict(self.manifest, artifactTrust="operator-pinned-local-source", sourceArchiveSha256="a" * 64)
+        (self.assets / "server-manifest.json").write_text(json.dumps(local))
+        self.args.command = "prepare"
+        self.subject().execute()
+        self.subject().load_state()
+        # A signed release or another reviewed source never adopts the installation.
+        for selected in (self.manifest, dict(local, sourceArchiveSha256="b" * 64)):
+            with self.subTest(selected=selected.get("sourceArchiveSha256")):
+                with self.assertRaisesRegex(installer.InstallError, "Persisted artifact authority mismatch"):
+                    self.subject().load_state(manifest=selected)
+
     def test_explicit_deferred_dns_initializes_but_does_not_claim_https_ready(self):
         self.host.dns_ready = False
         subject = self.subject()
@@ -751,6 +763,51 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Run as root"):
                 bootstrap["main"]()
             command.assert_not_called()
+
+    def test_signed_installer_refuses_simulator_flag_after_signed_inventory_verification(self):
+        helper = (BUNDLE / "server_install.py").read_bytes()
+        self.payload["server_install.py"] = helper
+        archive = self.assets / self.manifest["bundle"]["name"]
+        with tarfile.open(archive, "w:gz") as target:
+            for name, data in self.payload.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                target.addfile(member, io.BytesIO(data))
+        self.manifest["files"]["server_install.py"] = hashlib.sha256(helper).hexdigest()
+        self.manifest["bundle"]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
+        argv = self.signed_fixture() + [
+            "--root", str(self.args.root), "--recovery-dir", str(self.recovery),
+            "--public-address", "192.168.64.10", "--vps-simulator-ipv4=192.168.64.10",
+        ]
+        bootstrap = self.bootstrap_namespace()
+        errors = io.StringIO()
+        with mock.patch("sys.argv", argv), mock.patch.object(subprocess, "run") as command, \
+             mock.patch("sys.stderr", errors):
+            with self.assertRaises(SystemExit) as result:
+                bootstrap["main"]()
+        self.assertEqual(2, result.exception.code)
+        self.assertIn("unrecognized arguments: --vps-simulator-ipv4", errors.getvalue())
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual("cosign", calls[0][0])
+        self.assertEqual(["docker", "info"], calls[1][:2])
+        self.assertIn(str(self.assets / "verify-server-release.py"), calls[2])
+        self.assertFalse(self.args.root.exists())
+
+    def test_signed_preflight_rejects_private_ipv4_despite_simulator_environment(self):
+        self.args.public_address = ["192.168.64.10"]
+        host = installer.Host()
+        subject = installer.Installer(self.args, host)
+        with mock.patch.dict(os.environ, {"SELFRUN_VPS_SIM_HETZNER_API": "http://127.0.0.1:12345/v1/",
+                                          "SELFRUN_VPS_SIM_PRIVATE_IP": "192.168.64.10"}), \
+             mock.patch.object(host, "tools", return_value={"DockerRootDir": str(ARTIFACTS)}), \
+             mock.patch.object(host, "resources"), mock.patch.object(host, "ports"), \
+             mock.patch.object(host, "conflicts", return_value=set()), \
+             mock.patch.object(installer.socket, "getaddrinfo") as resolve:
+            with self.assertRaisesRegex(installer.InstallError, "public"):
+                subject.preflight()
+            resolve.assert_not_called()
+        self.assertFalse(self.args.root.exists())
 
     def signed_fixture(self):
         for name in ("install-server.sh", "verify-server-release.py", "checksums.txt.sigstore.json"):

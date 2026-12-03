@@ -33,6 +33,8 @@ INPUT_FIELDS = {
     "applicationMigration", "identitySchemaVersion", "configurationSchemaVersion",
     "cliCompatibility",
 }
+# Reserved for operator-pinned local-source simulator bundles only.
+TEST_ACME_FILE = "selfrun-test-acme-directory-ca.pem"
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?"
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"sha256:[0-9a-f]{64}"
@@ -188,6 +190,11 @@ def payload_files(payload):
             files[name] = path.read_bytes()
     require(REQUIRED_PAYLOAD <= files.keys(), f"Missing bundle assets: {sorted(REQUIRED_PAYLOAD - files.keys())}")
     require(not {"images.env", "server-release.json"} & files.keys(), "Generated release files must not be supplied by the payload.")
+    require(TEST_ACME_FILE not in files, "Signed release payloads cannot carry a test-only ACME authority.")
+    require(not any(b"Hetzner__" in data for name, data in files.items() if name.endswith(".yml")),
+            "Signed release payloads cannot route provider APIs; the Hetzner emulator overlay is local-source only.")
+    require(not any(b"TestAcme" in data for name, data in files.items() if name.endswith(".yml")),
+            "Signed release payloads cannot configure a test-only ACME authority for app proxies.")
     for name in REQUIRED_PAYLOAD:
         require(files[name].strip(), f"Empty bundle asset: {name}")
     return files

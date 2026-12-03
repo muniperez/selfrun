@@ -55,6 +55,45 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
     }
 
     [Fact]
+    public async Task SimulatorTestAcmeIssuerReachesOnlyNewHetznerServers()
+    {
+        var testAcme = new TestAcmeAuthority("https://acme.vps-sim.example.com/dir",
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", new string('a', 64));
+        var (org, app) = await _harness.SeedOrgAndAppAsync("test-acme-other-provider");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(new Deployment { Id = "dep-test-acme-other", OrganizationId = org.Id, AppId = app.Id,
+                Status = DeploymentStatus.Provisioning });
+            await db.SaveChangesAsync();
+        }
+        var refused = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => new MockVpsProviderClient(
+                createServer: _ => throw new InvalidOperationException("Must not create.")),
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
+        var error = await Assert.ThrowsAsync<PipelineStepException>(() => refused.ExecuteAsync(new PipelineStepContext
+        {
+            DeploymentId = "dep-test-acme-other", OrganizationId = org.Id, AppId = app.Id
+        }, default));
+        Assert.Contains("limited to the Hetzner VPS simulator", error.Message);
+
+        var context = await SeedCatalogAsync("test-acme-hetzner");
+        string? userData = null;
+        using var cancellation = new CancellationTokenSource();
+        var factory = new AccountFactory(new MockVpsProviderClient(createServer: request =>
+        {
+            userData = request.UserDataCloudInit;
+            cancellation.Cancel();
+            return Task.FromResult(new ProviderServerInfo("srv-test-acme", request.Name, "", "starting"));
+        }));
+        var step = new ResolveProvisionServerStep(
+            _harness.CreateScopeFactory(services => services.AddSingleton<ProviderAccountClientFactory>(factory)),
+            _ => throw new InvalidOperationException("Catalog plan cannot use global provider credentials."),
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, cancellation.Token));
+        Assert.Contains($"import {TestAcmeAuthority.HostGlobalPath}\\n", userData);
+        Assert.Contains("acme_ca https://acme.vps-sim.example.com/dir", userData);
+    }
+
+    [Fact]
     public void BuildCloudInit_IncludesCompleteBootstrap()
     {
         var cloudInit = ResolveProvisionServerStep.BuildCloudInit(
@@ -551,6 +590,62 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
         await using var db = _harness.CreateDbContext();
         Assert.True((await db.Deployments.SingleAsync(x => x.Id == context.DeploymentId)).ProviderCreationAttempted);
         Assert.All(factory.RequestedAccounts, x => Assert.Equal(context.ProviderAccountId, x));
+    }
+
+    [Fact]
+    public async Task ProviderHttpClientTimeoutIsAnUnresolvedProvisioningFailureNotCancellation()
+    {
+        // The provider-accounts HttpClient.Timeout surfaces as TaskCanceledException while the deployment token is live.
+        var context = await SeedCatalogAsync("catalog-http-timeout");
+        var handler = new HangingCreateHandler();
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(200) };
+        var factory = new AccountFactory(new Selfrun.Common.Providers.Hetzner.HetznerClient(http,
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic-token" }));
+        var step = CatalogStep(factory);
+        using var deployment = new CancellationTokenSource();
+
+        var failure = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Equal(ResolveProvisionServerStep.FailureCode, failure.FailureCode);
+        Assert.Equal(1, handler.Creates);
+        var retry = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Contains("unresolved", retry.Message);
+        Assert.Equal(1, handler.Creates);
+        await using var db = _harness.CreateDbContext();
+        Assert.True((await db.Deployments.SingleAsync(x => x.Id == context.DeploymentId)).ProviderCreationAttempted);
+    }
+
+    [Fact]
+    public async Task DeploymentCancellationDuringProviderRequestStillPropagatesAsCancellation()
+    {
+        var context = await SeedCatalogAsync("catalog-caller-cancel");
+        var handler = new HangingCreateHandler();
+        using var http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        var step = CatalogStep(new AccountFactory(new Selfrun.Common.Providers.Hetzner.HetznerClient(http,
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic-token" })));
+        using var deployment = new CancellationTokenSource();
+        handler.OnCreate = deployment.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Equal(1, handler.Creates);
+    }
+
+    private sealed class HangingCreateHandler : HttpMessageHandler
+    {
+        public int Creates;
+        public Action? OnCreate;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("""{"servers":[],"meta":{"pagination":{"next_page":null}}}""", System.Text.Encoding.UTF8, "application/json") };
+            }
+            Interlocked.Increment(ref Creates);
+            OnCreate?.Invoke();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            throw new InvalidOperationException("unreachable");
+        }
     }
 
     [Fact]

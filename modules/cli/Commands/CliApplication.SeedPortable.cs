@@ -29,7 +29,8 @@ public sealed partial class CliApplication
             HashSet<string> flags = ["--new-seed", "--use-ssh-agent", "--setup-token", "--ssh-key-passphrase", "--no-ssh-key-passphrase",
                 "--refresh-partial-source"];
             HashSet<string> values = ["--config", "--report", "--ssh-key", "--credential-file", "--approve", "--recovery-dir", "--generate-ssh-key",
-                "--local-source", "--source-sha256"];
+                "--local-source", "--source-sha256", "--vps-simulator-ipv4", "--test-acme-directory", "--test-acme-directory-ca",
+                "--test-hetzner-api"];
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 1; i < args.Length; i++)
             {
@@ -51,6 +52,9 @@ public sealed partial class CliApplication
                 "Local source artifacts are only needed for plan/apply; check and export remain observational.");
             SeedGuard.Require(!options.ContainsKey("--refresh-partial-source") || localSource is not null,
                 "--refresh-partial-source requires explicit local-source plan/apply.");
+            var simulatorRequest = new SeedSimulatorRequest(Option("--vps-simulator-ipv4"), Option("--test-acme-directory"),
+                Option("--test-acme-directory-ca"), Option("--test-hetzner-api"));
+            SeedSimulator.RequireAvailable(simulatorRequest, localSource is not null);
             SeedGuard.Require(Option("--config") is not null && Option("--report") is not null, "--config and --report are required.");
             var configPath = Path.GetFullPath(Option("--config")!);
             SeedFiles.Check(configPath);
@@ -62,7 +66,8 @@ public sealed partial class CliApplication
             reportPath = Path.GetFullPath(Option("--report")!);
             SeedGuard.Require(reportPath != configPath && reportPath != Path.GetFullPath(Option("--ssh-key") ?? configPath)
                 && reportPath != Path.GetFullPath(Option("--credential-file") ?? configPath)
-                && reportPath != Path.GetFullPath(localSource ?? configPath), "Report must be separate from protected inputs.");
+                && reportPath != Path.GetFullPath(localSource ?? configPath)
+                && reportPath != Path.GetFullPath(simulatorRequest.TestAcmeDirectoryCa ?? configPath), "Report must be separate from protected inputs.");
             if (Option("--generate-ssh-key") is { } generatedPath)
             {
                 var fullKeyPath = Path.GetFullPath(generatedPath);
@@ -113,6 +118,7 @@ public sealed partial class CliApplication
             credential = guided?.Credential ?? (Option("--credential-file") is { } credentialPath
                 ? SeedFiles.Credential(credentialPath, _console) : config.ProviderCredential);
             using var provider = string.IsNullOrEmpty(credential) ? null : new SeedProvider(config.Selection.Provider, credential);
+            SeedResource? providerTarget = null;
             if (provider is not null)
             {
                 if (guided is not null) RequireGuidedCredentialScope(config, provider, guided.HetznerCredentialScope);
@@ -135,6 +141,7 @@ public sealed partial class CliApplication
                     }
                     SeedLifecycle.Match(state, found);
                     state.Server = found;
+                    providerTarget = found;
                 }
                 else SeedGuard.Require(state.Server is null, "Explicit resource is absent from authorized provider inventory. Reconcile; never replace it.");
             }
@@ -212,12 +219,15 @@ public sealed partial class CliApplication
             }
             var boundScope = provider is not null && config.Provider == "hetzner" ? guided?.HetznerCredentialScope : null;
             quote = quote with { Account = config.ProviderAccount, CredentialScope = boundScope ?? "authorized-account-access" };
+            var simulator = SeedSimulator.Bind(simulatorRequest, localSource is not null,
+                provider is { IsSimulator: true } ? provider.CredentialScope(state.Id) : null, providerTarget, Path.Combine(scratch, "release"));
             state.Plan = new(config.Selection, quote, release.Digest, release.Source)
             {
                 OperatorPublicKeys = config.OperatorPublicKeys,
                 ArtifactTrust = localSource is null ? "github-sigstore" : SeedLocalSource.Trust,
                 PreviousLocalSourceDigest = refresh ? observation.SourceArchiveSha256 : null,
-                PreviousLocalSourceRevision = refresh ? observation.Source : null
+                PreviousLocalSourceRevision = refresh ? observation.Source : null,
+                Simulator = simulator
             };
             if (observation.State == "installed" && observation.Release == config.Selection.ServerVersion)
                 SeedGuard.Require(observation.Source == release.Source || refresh,
@@ -258,9 +268,13 @@ public sealed partial class CliApplication
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
         {
-            if (guided is not null && ex is CliCommandException
-                && (string.IsNullOrEmpty(credential ?? guided.Credential)
-                    || !ex.Message.Contains((credential ?? guided.Credential)!, StringComparison.Ordinal)))
+            var suppliedCredential = credential ?? guided?.Credential;
+            if (ex is CliCommandException && (guided is not null || SeedProvider.IsSimulatorConfigurationError(ex)
+                    || SeedSimulator.IsConfigurationError(ex))
+                && (string.IsNullOrEmpty(suppliedCredential)
+                    || !ex.Message.Contains(suppliedCredential, StringComparison.Ordinal))
+                && (string.IsNullOrEmpty(embeddedCredential)
+                    || !ex.Message.Contains(embeddedCredential, StringComparison.Ordinal)))
                 _console.WriteError(ex.Message);
             if (report is not null)
             {
