@@ -86,6 +86,20 @@ public sealed class SeedSimulatorBindingTests : IDisposable
     }
 
     [Fact]
+    public async Task Test_ACME_without_the_worker_simulator_route_is_rejected_before_reading_seed_inputs()
+    {
+        if (!SimulatorBuild) return;
+        var console = new CaptureConsole();
+        var args = new[] { "seed", "plan", "--config", Path.Combine(home, "missing.json"), "--report", Path.Combine(home, "r.json"),
+            "--local-source", Path.Combine(home, "missing.tar.gz"), "--source-sha256", new string('d', 64),
+            "--test-acme-directory", Acme, "--test-acme-directory-ca", Path.Combine(home, "missing.pem") };
+
+        Assert.Equal(2, await Application(console).RunAsync(args, default));
+        Assert.Contains("require --test-hetzner-api", console.Errors);
+        Assert.False(Directory.Exists(home));
+    }
+
+    [Fact]
     public void Binding_requires_simulator_provider_and_its_reported_private_target()
     {
         if (!SimulatorBuild) return;
@@ -108,7 +122,7 @@ public sealed class SeedSimulatorBindingTests : IDisposable
     {
         if (!SimulatorBuild) return;
         var ca = Certificate();
-        var binding = Bind(new(null, Acme, Input("ca.pem", ca)));
+        var binding = Bind(new(null, Acme, Input("ca.pem", ca), Hetzner));
         Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(ca)), binding.TestAcmeDirectoryCaSha256);
         Assert.Equal(Acme, binding.TestAcmeDirectory);
         Assert.Equal(ca, File.ReadAllBytes(Path.Combine(home, "release", SeedSimulator.CaFile)));
@@ -121,7 +135,7 @@ public sealed class SeedSimulatorBindingTests : IDisposable
             (Acme, null), (null, good), ("http://acme.vps-sim.example.com/dir", good), ("https://acme.vps-sim.example.com", good),
             ("https://acme.vps-sim.example.com/dir?x=1", good), (Acme, leaf), (Acme, two)
         })
-            Assert.Throws<CliCommandException>(() => Bind(new(null, directory, path), "release-" + Guid.NewGuid().ToString("N")));
+            Assert.Throws<CliCommandException>(() => Bind(new(null, directory, path, Hetzner), "release-" + Guid.NewGuid().ToString("N")));
     }
 
     [Fact]
@@ -189,6 +203,8 @@ public sealed class SeedSimulatorBindingTests : IDisposable
                 uploads[command[(command.LastIndexOf(' ') + 1)..].Trim('\'')] = input;
             if (command.Contains("local-source.py install"))
                 return Task.FromResult(new SeedProcessResult(verifyExit, verifyExit == 0 ? """{"state":"awaiting_operator"}""" : ""));
+            if (command.Contains("base64.b64encode(p.read_bytes())"))
+                return Task.FromResult(new SeedProcessResult(0, Convert.ToBase64String(Encoding.UTF8.GetBytes("synthetic recovery data"))));
             return Task.FromResult(new SeedProcessResult(0, ""));
         }, localSource: true);
         return (host, commands, uploads);
@@ -254,7 +270,11 @@ public sealed class SeedSimulatorBindingTests : IDisposable
             ["testAcme"] = testAcme, ["testHetzner"] = testHetzner
         });
         var same = new { directory = Acme, directoryCaSha256 = binding.TestAcmeDirectoryCaSha256 };
-        Assert.Equal("awaiting_operator", await Installer(Installed(same, route)).Host.InstallAsync(State(binding), home, false, default));
+        var installedHost = Installer(Installed(same, route)).Host;
+        Assert.Equal("awaiting_operator", await installedHost.InstallAsync(State(binding), home, false, default));
+        var recovery = Path.Combine(home, "recovery");
+        await installedHost.ExportAsync(State(binding), home, recovery, false, default);
+        Assert.Equal("synthetic recovery data", File.ReadAllText(Path.Combine(recovery, "openbao-recovery.json")));
         foreach (var (installed, hetzner, plan) in new (object?, object?, SeedSimulatorBinding?)[]
         {
             (new { directory = Acme, directoryCaSha256 = new string('d', 64) }, route, binding),
@@ -266,7 +286,9 @@ public sealed class SeedSimulatorBindingTests : IDisposable
         {
             var (host, commands, _) = Installer(Installed(installed, hetzner));
             await Assert.ThrowsAsync<CliCommandException>(() => host.InstallAsync(State(plan), home, false, default));
+            await Assert.ThrowsAsync<CliCommandException>(() => host.ExportAsync(State(plan), home, recovery, false, default));
             Assert.DoesNotContain(commands, x => x.Contains("local-source.py install"));
+            Assert.DoesNotContain(commands, x => x.Contains("base64.b64encode(p.read_bytes())"));
         }
     }
 
@@ -288,6 +310,9 @@ public sealed class SeedSimulatorBindingTests : IDisposable
         Assert.Null(Application(new CaptureConsole("simulator", "", "", "")).GuidedSimulatorAnswers(saved));
         Assert.Throws<CliCommandException>(() =>
             Application(new CaptureConsole("simulator", "", "", "http://127.0.0.1:18080/v1/")).GuidedSimulatorAnswers(saved));
+        var error = Assert.Throws<CliCommandException>(() =>
+            Application(new CaptureConsole("simulator", "", Acme, source, "")).GuidedSimulatorAnswers(saved));
+        Assert.Contains("require --test-hetzner-api", error.Message);
     }
 
     private CliApplication Application(IConsole console)

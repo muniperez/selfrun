@@ -8,7 +8,8 @@ public sealed partial class CliApplication
 {
     private sealed record GuidedSeedInputs(SeedPortableConfig Config, string KeyFingerprint, string? Credential, bool Local,
         string? HetznerCredentialScope, SeedVerifiedRelease? ExpectedRelease = null, Action<SeedPortableReport>? BeforeCreate = null,
-        Action<SeedResource>? AfterCreate = null, Action<string>? AfterFirstHostPin = null);
+        Action<SeedResource>? AfterCreate = null, Action<string>? AfterFirstHostPin = null,
+        SeedSimulatorBinding? VerifiedSimulator = null, bool RequiresSimulatorProvider = false);
 
     private async Task<int> RunPortableSeedAsync(string[] args, CancellationToken ct, GuidedSeedInputs? guided = null)
     {
@@ -118,6 +119,8 @@ public sealed partial class CliApplication
             credential = guided?.Credential ?? (Option("--credential-file") is { } credentialPath
                 ? SeedFiles.Credential(credentialPath, _console) : config.ProviderCredential);
             using var provider = string.IsNullOrEmpty(credential) ? null : new SeedProvider(config.Selection.Provider, credential);
+            if (simulatorRequest.Any || guided?.RequiresSimulatorProvider == true)
+                SeedSimulator.RequireProvider(provider?.IsSimulator == true);
             SeedResource? providerTarget = null;
             if (provider is not null)
             {
@@ -175,7 +178,7 @@ public sealed partial class CliApplication
                     "Export requires this exact installed target; inspect installed identity/release first.");
                 if (guided?.ExpectedRelease is { } original)
                     RequireGuidedInstallation(observation, config, original, guided.Local);
-                state.Plan = state.Plan with { ReleaseSource = observation.Source! };
+                state.Plan = state.Plan with { ReleaseSource = observation.Source!, Simulator = guided?.VerifiedSimulator };
                 var destination = Option("--recovery-dir");
                 var reportDirectory = Path.GetDirectoryName(reportPath)! + Path.DirectorySeparatorChar;
                 var recoveryDirectory = destination is null ? "" : Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -260,7 +263,7 @@ public sealed partial class CliApplication
                     : ["Rerun the same guided seed to continue with the original server; never repeat initial creation."];
                 return 10;
             }
-            // Host-only continuation needs no provider token or creation permissions.
+            // Continuation never needs creation permissions. Simulator inventory is read-only.
             var continued = await SeedPortable.ContinueAsync(state, scratch, host, host, observation, ct);
             if (guided is not null) RequireGuidedInstallation(continued, config, release, guided.Local);
             SeedPortable.Observe(report, state, continued);

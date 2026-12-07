@@ -1643,7 +1643,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
         await EnqueueWakeAsync(fixture);
-        var processor = CreateWakeProcessor(fixture);
+        var processor = CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromMilliseconds(100));
         if (reclaimed)
         {
             using var cancellation = new CancellationTokenSource();
@@ -1668,7 +1668,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
         Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
         Assert.Equal(fixture.Provider.ServerId, operation.RestoreProviderServerId);
-        Assert.Equal("provider_restore_server_unavailable", operation.ErrorCode);
+        Assert.Equal("provider_restore_processing_failed", operation.ErrorCode);
         Assert.Equal(EnvironmentPowerStates.WakeFailed, (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
     }
@@ -1708,6 +1708,44 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
         Assert.Equal(fixture.Provider.ServerId, operation.RestoreProviderServerId);
         Assert.Equal(EnvironmentPowerStates.WakeFailed, (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Equal(1, fixture.Provider.RestoreCreateCount);
+        Assert.Equal(1, fixture.Provider.SnapshotReadCount - snapshotReadsBefore);
+    }
+
+    [Fact]
+    public async Task AcknowledgedWakeBoundsAnInFlightObservationAfterSeeingANonRunningServer()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+        await EnqueueWakeAsync(fixture);
+        using var testTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var polls = 0;
+        var cancelledObservation = false;
+        fixture.Provider.RestoreStatus = async (id, cancellationToken) =>
+        {
+            if (++polls == 1)
+                return new ProviderServerStatus(id, "starting", null, IsRunning: false);
+
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelledObservation = true;
+                throw;
+            }
+            throw new InvalidOperationException("The provider observation should have been cancelled.");
+        };
+
+        var snapshotReadsBefore = fixture.Provider.SnapshotReadCount;
+        Assert.True(await CreateWakeProcessor(fixture, missingTimeout: TimeSpan.FromSeconds(2),
+            readyTimeout: TimeSpan.FromMilliseconds(100)).ProcessNextAsync(testTimeout.Token));
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Kind == "wake");
+        Assert.True(cancelledObservation);
+        Assert.Equal("provider_restore_processing_failed", operation.ErrorCode);
+        Assert.Equal(EnvironmentRestoreDispatchStates.Acknowledged, operation.RestoreDispatchState);
         Assert.Equal(1, fixture.Provider.RestoreCreateCount);
         Assert.Equal(1, fixture.Provider.SnapshotReadCount - snapshotReadsBefore);
     }

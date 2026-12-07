@@ -1,5 +1,6 @@
 using PlanMapping = Selfrun.Common.Services.ProviderPlanMapping;
 using System.Net.Sockets;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -713,13 +714,19 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                 lines.Add($"  - path: {path}");
                 lines.Add("    owner: root:root");
                 lines.Add("    permissions: '0644'");
-                lines.Add("    content: |");
-                lines.AddRange(content.Replace("\r", "", StringComparison.Ordinal).TrimEnd('\n').Split('\n')
-                    .Select(line => line.Length == 0 ? "" : "      " + line));
+                lines.Add("    encoding: b64");
+                lines.Add($"    content: {Convert.ToBase64String(Encoding.UTF8.GetBytes(content))}");
             }
         }
 
         lines.Add("runcmd:");
+
+        if (testAcme is not null)
+        {
+            // cloud-init writes one script for runcmd. Exit before package installation or
+            // any Caddy configuration if the installed CA does not match the verified bytes.
+            lines.Add($"  - printf '%s  %s\\n' {testAcme.DirectoryCaSha256} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict || exit 1");
+        }
 
         lines.AddRange(new[]
         {
@@ -753,8 +760,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         });
         if (testAcme is not null)
         {
-            // The test issuer must be the first Caddyfile block; refuse to start Caddy on a CA that differs from the pin.
-            lines.Add($"  - printf '%s  %s\\n' {testAcme.DirectoryCaSha256} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict");
+            // The test issuer must be the first Caddyfile block.
             lines.Add($"  - printf 'import {TestAcmeAuthority.HostGlobalPath}\\nimport /opt/selfrun/caddy/apps/*.caddy\\n' > /etc/caddy/Caddyfile");
         }
         else

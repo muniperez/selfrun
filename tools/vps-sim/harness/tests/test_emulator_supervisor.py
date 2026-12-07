@@ -262,6 +262,39 @@ class SupervisedEmulatorTests(unittest.TestCase):
             supervisor.attach(context_for(store, context.run_id))
         self.assertEqual(service.read_private(os.path.join(handle.state_dir, service.STATE)), foreign)
 
+    def test_state_verifies_a_generation_persisted_after_readiness(self):
+        _, context, handle = self.start()
+        generation = handle.readiness()["generation"]
+        state_path = os.path.join(handle.state_dir, service.STATE)
+        read_private = service.read_private
+        updated = False
+
+        def read_with_update(path):
+            nonlocal updated
+            if path == state_path and not updated:
+                updated = True
+                self.assertEqual(call(handle.url, "POST", "ssh_keys", {"name": "k", "public_key": KEY})[0], 201)
+            return read_private(path)
+
+        with mock.patch.object(service, "read_private", side_effect=read_with_update):
+            document = handle.state()
+
+        self.assertEqual(document["generation"], generation + 1)
+        self.assertEqual([key["name"] for key in document["state"]["ssh_keys"]], ["k"])
+        self.assertFalse(os.path.exists(os.path.join(handle.state_dir, service.LOST)))
+        self.assertEqual(supervisor.inspect(context)["status"], "ready")
+        self.assertEqual(handle.stop(), "stopped")
+
+    def test_ahead_of_service_generation_without_proof_is_lost(self):
+        _, _, handle = self.start()
+        document = handle.state()
+        document["generation"] += 1
+        service.write_private(os.path.join(handle.state_dir, service.STATE), service.encode(document))
+
+        with self.assertRaisesRegex(supervisor.EmulatorLost, "durable state was replaced"):
+            handle.state()
+        self.assertTrue(os.path.exists(os.path.join(handle.state_dir, service.LOST)))
+
     def test_runs_are_isolated(self):
         store_a, context_a, a = self.start()
         store_b, context_b, b = self.start()

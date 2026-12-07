@@ -201,6 +201,40 @@ public sealed class SeedProviderSimulatorTests : IDisposable
     }
 
     [Fact]
+    public void Guided_simulator_continuation_uses_the_original_scope_and_host_only_export_drops_the_credential()
+    {
+        if (!SimulatorBuild) return;
+        SetEndpoint("http://127.0.0.1:24680/v1/");
+        var handler = new CaptureHandler();
+        using var original = new SeedProvider("hetzner", Token, handler);
+        var scope = original.CredentialScope(Operation);
+        var config = new SeedPortableConfig
+        {
+            SchemaVersion = 1, SeedId = Operation, Provider = "hetzner", ProviderAccount = "hetzner-project:simulator",
+            Region = "region", Size = "size", Domain = "cloud.example.com", AppDomain = "apps.example.com", ServerVersion = "server-v1.2.3"
+        };
+        var environment = CliEnvironment.ForTests("", Path.GetTempPath());
+        var tokens = new TokenStore(environment);
+        using var instanceHttp = new HttpClient(handler, disposeHandler: false);
+        var console = new CaptureConsole(Token);
+        var application = new CliApplication(console, environment, tokens, new SelfrunApiClient(environment, tokens, instanceHttp));
+
+        var resumed = application.GuidedStepCredential("plan", initial: false, simulator: true, credential: null);
+        Assert.Equal(Token, resumed);
+        Assert.Equal(Token, application.GuidedStepCredential("apply", initial: false, simulator: true, credential: resumed));
+        Assert.Null(application.GuidedStepCredential("export", initial: false, simulator: true, credential: resumed));
+        Assert.Null(application.GuidedStepCredential("plan", initial: false, simulator: false, credential: null));
+        Assert.Null(config.ProviderCredential);
+        using var provider = new SeedProvider("hetzner", resumed!, handler);
+        CliApplication.RequireGuidedCredentialScope(config, provider, scope);
+
+        SetEndpoint("http://127.0.0.1:24681/v1/");
+        using var replacement = new SeedProvider("hetzner", resumed!, handler);
+        Assert.Throws<CliCommandException>(() => CliApplication.RequireGuidedCredentialScope(config, replacement, scope));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task Normal_provider_accepts_same_origin_absolute_pagination_and_query()
     {
         SetEndpoint(null);
@@ -419,15 +453,27 @@ public sealed class SeedProviderSimulatorTests : IDisposable
         }
     }
 
-    private sealed class CaptureConsole : IConsole
+    private sealed class CaptureConsole(string? hiddenCredential = null) : IConsole
     {
+        private int credentialOffset;
         public readonly List<string> Errors = [];
         public bool SupportsAnsi => false;
         public void Write(string message) { }
         public void WriteLine(string message = "") { }
         public void WriteError(string message) => Errors.Add(message);
         public string? ReadLine() => throw new InvalidOperationException("No prompts.");
-        public ConsoleKeyInfo ReadKey(bool intercept) => throw new InvalidOperationException("No prompts.");
+        public ConsoleKeyInfo ReadKey(bool intercept)
+        {
+            Assert.True(intercept);
+            if (hiddenCredential is null || credentialOffset > hiddenCredential.Length)
+                throw new InvalidOperationException("No prompts.");
+            if (credentialOffset == hiddenCredential.Length)
+            {
+                credentialOffset++;
+                return new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            }
+            return new ConsoleKeyInfo(hiddenCredential[credentialOffset++], ConsoleKey.A, false, false, false);
+        }
     }
 
     private sealed class LocalEndpoint : IDisposable

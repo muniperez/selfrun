@@ -39,6 +39,7 @@ internal static class SeedSimulator
     private const string ProviderMessage = "VPS simulator seed options require the simulator Hetzner endpoint and its synthetic credential.";
     private const string AddressMessage = "--vps-simulator-ipv4 must be the canonical RFC 1918 IPv4 the simulator reports for the existing provider-created target.";
     private const string AcmeMessage = "Supply --test-acme-directory (canonical HTTPS URL) and --test-acme-directory-ca (one protected PEM CA certificate) together.";
+    private const string AcmeHetznerMessage = "Test ACME options also require --test-hetzner-api for the simulator worker.";
     private const string HetznerMessage = "--test-hetzner-api must be http://PRIVATE-IPV4:PORT/v1/ on a canonical RFC 1918 address with an explicit port.";
 
     // Mirrors local_source.py TEST_ACME_DIRECTORY.
@@ -58,11 +59,13 @@ internal static class SeedSimulator
 
     internal static bool IsConfigurationError(Exception error) =>
         error is CliCommandException && error.Message is DisabledMessage or LocalSourceMessage or ProviderMessage
-            or AddressMessage or AcmeMessage or HetznerMessage;
+            or AddressMessage or AcmeMessage or AcmeHetznerMessage or HetznerMessage;
 
     internal static void RequireAvailable(SeedSimulatorRequest request, bool localSource)
     {
-        if (request.Any) RequireAvailable(localSource);
+        if (!request.Any) return;
+        RequireAvailable(localSource);
+        ValidateOptions(request);
     }
 
     internal static void RequireAvailable(bool localSource)
@@ -71,23 +74,33 @@ internal static class SeedSimulator
         SeedGuard.Require(localSource, LocalSourceMessage);
     }
 
+    internal static void RequireProvider(bool isSimulator) => SeedGuard.Require(isSimulator, ProviderMessage);
+
+    internal static void ValidateOptions(SeedSimulatorRequest request)
+    {
+        SeedGuard.Require((request.TestAcmeDirectory is null) == (request.TestAcmeDirectoryCa is null), AcmeMessage);
+        if (request.TestAcmeDirectory is { } directory)
+        {
+            SeedGuard.Require(Directory.IsMatch(directory), AcmeMessage);
+            SeedGuard.Require(request.TestHetznerApi is not null, AcmeHetznerMessage);
+        }
+        if (request.TestHetznerApi is { } api)
+            SeedGuard.Require(TestHetznerApi(api), HetznerMessage);
+    }
+
     // The address comes from the simulator provider's own server response; operator input must match it exactly.
     internal static SeedSimulatorBinding? Bind(SeedSimulatorRequest request, bool localSource, string? simulatorAuthority,
         SeedResource? providerTarget, string releaseDirectory)
     {
         if (!request.Any) return null;
         RequireAvailable(request, localSource);
-        SeedGuard.Require(simulatorAuthority is not null, ProviderMessage);
+        RequireProvider(simulatorAuthority is not null);
         if (request.PrivateIpv4 is { } pinned)
             SeedGuard.Require(PrivateIpv4(pinned) && providerTarget?.Address == pinned, AddressMessage);
-        if (request.TestHetznerApi is { } api)
-            SeedGuard.Require(TestHetznerApi(api), HetznerMessage);
         string? caSha256 = null;
-        SeedGuard.Require((request.TestAcmeDirectory is null) == (request.TestAcmeDirectoryCa is null), AcmeMessage);
-        if (request.TestAcmeDirectory is { } directory)
+        if (request.TestAcmeDirectoryCa is { } caPath)
         {
-            SeedGuard.Require(Directory.IsMatch(directory), AcmeMessage);
-            var source = Path.GetFullPath(request.TestAcmeDirectoryCa!);
+            var source = Path.GetFullPath(caPath);
             SeedFiles.Check(source);
             SeedGuard.Require(new FileInfo(source).Length is > 0 and <= 64 * 1024, AcmeMessage);
             var bytes = File.ReadAllBytes(source);
@@ -97,7 +110,7 @@ internal static class SeedSimulator
             SeedFiles.WriteNew(Path.Combine(releaseDirectory, CaFile), bytes);
             caSha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
         }
-        return new() { Authority = simulatorAuthority, PrivateIpv4 = request.PrivateIpv4,
+        return new() { Authority = simulatorAuthority!, PrivateIpv4 = request.PrivateIpv4,
             TestAcmeDirectory = request.TestAcmeDirectory, TestAcmeDirectoryCaSha256 = caSha256,
             TestHetznerApi = request.TestHetznerApi };
     }

@@ -14,6 +14,8 @@ using Selfrun.Common.Providers.DigitalOcean;
 using Selfrun.Worker.Tests.Providers;
 using Selfrun.Worker.Tests.Services;
 using Selfrun.Worker.Ssh;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Selfrun.Worker.Tests.Pipeline;
@@ -90,7 +92,25 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
             new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, cancellation.Token));
         Assert.Contains($"import {TestAcmeAuthority.HostGlobalPath}\\n", userData);
-        Assert.Contains("acme_ca https://acme.vps-sim.example.com/dir", userData);
+        Assert.Contains($"content: {Convert.ToBase64String(Encoding.UTF8.GetBytes(testAcme.GlobalOptions))}", userData);
+    }
+
+    [Fact]
+    public void BuildCloudInitPreservesPinnedCaBytesAndChecksBeforeBootstrap()
+    {
+        const string pem = "-----BEGIN CERTIFICATE-----\r\nAA==\r\n-----END CERTIFICATE-----";
+        var bytes = Encoding.UTF8.GetBytes(pem);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var testAcme = new TestAcmeAuthority("https://acme.vps-sim.example.com/dir", pem, digest);
+
+        var cloudInit = ResolveProvisionServerStep.BuildCloudInit("org", "app", testAcme: testAcme);
+        var caFile = cloudInit[cloudInit.IndexOf($"path: {TestAcmeAuthority.HostCaPath}", StringComparison.Ordinal)..];
+        var content = Regex.Match(caFile, @"encoding: b64\n    content: ([A-Za-z0-9+/=]+)");
+        Assert.True(content.Success);
+        Assert.Equal(bytes, Convert.FromBase64String(content.Groups[1].Value));
+
+        var check = $"  - printf '%s  %s\\n' {digest} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict || exit 1";
+        Assert.StartsWith($"\n{check}\n", cloudInit.Split("runcmd:", StringSplitOptions.None)[1]);
     }
 
     [Fact]

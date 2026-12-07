@@ -77,6 +77,7 @@ public sealed partial class CliApplication
                 credential = SeedFiles.Credential(null, _console);
                 var seedId = Guid.NewGuid().ToString("N");
                 using var provider = new SeedProvider(selection.Provider, credential);
+                if (simulator is not null) SeedSimulator.RequireProvider(provider.IsSimulator);
                 var scope = selection.Provider == "hetzner" ? provider.CredentialScope(seedId) : null;
                 var account = await provider.GetAccountIdentityAsync(ct);
                 var config = new SeedPortableConfig
@@ -113,6 +114,8 @@ public sealed partial class CliApplication
             if (saved.Simulator is { } simulatorChoice)
             {
                 SeedSimulator.RequireAvailable(localSource);
+                SeedSimulator.ValidateOptions(new(null, simulatorChoice.TestAcmeDirectory,
+                    simulatorChoice.TestAcmeDirectoryCaSha256 is null ? null : simulatorCaPath, simulatorChoice.TestHetznerApi));
                 if (simulatorChoice.TestAcmeDirectoryCaSha256 is { } caSha256)
                     RequireGuidedSimulatorCa(simulatorCaPath, caSha256);
                 _console.WriteLine("VPS SIMULATOR options: " + string.Join(", ", new[]
@@ -124,7 +127,8 @@ public sealed partial class CliApplication
             }
             _console.WriteLine($"Seed ID: {configForRun.SeedId}; provider scope: {configForRun.ProviderAccount}.");
 
-            async Task<int> StepAsync(string action, bool initial = false, string? approval = null, bool setupToken = false)
+            async Task<int> StepAsync(string action, bool initial = false, string? approval = null, bool setupToken = false,
+                SeedSimulatorBinding? verifiedSimulator = null)
             {
                 var args = new List<string> { action, "--config", sessionPath, "--report", reportPath, "--ssh-key", saved.KeyPath };
                 if (saved.UseAgent) args.Add("--use-ssh-agent");
@@ -148,8 +152,10 @@ public sealed partial class CliApplication
                 if (action == "export") args.AddRange(["--recovery-dir", recoveryDir]);
                 if (setupToken) args.Add("--setup-token");
                 var config = initial ? configForRun with { InitialCreationIntent = SeedPortableConfig.CreationIntent } : configForRun;
+                var stepCredential = GuidedStepCredential(action, initial, saved.Simulator is not null, credential);
+                credential ??= stepCredential;
                 return await RunPortableSeedAsync(args.ToArray(), ct, new(config, saved.KeyFingerprint,
-                    initial ? credential : null, localSource, saved.HetznerCredentialScope, dispatch?.Release,
+                    stepCredential, localSource, saved.HetznerCredentialScope, dispatch?.Release,
                     initial ? plan =>
                     {
                         var approved = plan.Plan!;
@@ -169,12 +175,12 @@ public sealed partial class CliApplication
                         configForRun.Validate();
                         WriteGuided(targetPath, target);
                         _console.WriteLine($"Pinned the original server's SSH host key {fingerprint} (trust on first use).");
-                    } : null));
+                    } : null, verifiedSimulator,
+                    RequiresSimulatorProvider: saved.Simulator is not null && action is ("plan" or "apply")));
             }
 
             if (dispatch is null)
             {
-                credential ??= SeedFiles.Credential(null, _console);
                 var planned = await StepAsync("plan", initial: true);
                 if (planned != 0) return ExplainGuidedExit(planned, reportPath);
                 var plan = ReadGuided<SeedPortableReport>(reportPath)!;
@@ -196,6 +202,7 @@ public sealed partial class CliApplication
                     credential ??= SeedFiles.Credential(null, _console);
                     using var provider = new SeedProvider(configForRun.Provider, credential);
                     RequireGuidedCredentialScope(configForRun, provider, saved.HetznerCredentialScope);
+                    if (saved.Simulator is not null) SeedSimulator.RequireProvider(provider.IsSimulator);
                     var account = await provider.GetAccountIdentityAsync(ct);
                     SeedGuard.Require(configForRun.Provider == "hetzner" || account == configForRun.ProviderAccount,
                         "Authorized provider account differs from the original account.");
@@ -268,7 +275,13 @@ public sealed partial class CliApplication
                 recoveryDir,
                 observed.Observation.InstallationId,
                 setup,
-                includeSetupToken => StepAsync("export", setupToken: includeSetupToken),
+                includeSetupToken =>
+                {
+                    var binding = observed.Plan?.Simulator;
+                    SeedGuard.Require(saved.Simulator is null || binding is not null,
+                        "The simulator export requires the verified binding from this guided plan.");
+                    return StepAsync("export", setupToken: includeSetupToken, verifiedSimulator: binding);
+                },
                 (updated, overwrite) =>
                 {
                     WriteGuided(recoveryExportPath, updated, overwrite: overwrite);
@@ -424,7 +437,10 @@ public sealed partial class CliApplication
         }
     }
 
-    private static void RequireGuidedCredentialScope(SeedPortableConfig config, SeedProvider provider, string? expectedScope)
+    internal string? GuidedStepCredential(string action, bool initial, bool simulator, string? credential) =>
+        initial || simulator && action is ("plan" or "apply") ? credential ?? SeedFiles.Credential(null, _console) : null;
+
+    internal static void RequireGuidedCredentialScope(SeedPortableConfig config, SeedProvider provider, string? expectedScope)
     {
         if (config.Provider != "hetzner") return;
         SeedGuard.Require(expectedScope is not null,
@@ -439,10 +455,15 @@ public sealed partial class CliApplication
             return null;
         var pin = SeedConfirm("Type 'pin' to bind the private IPv4 the emulator reports for the created target (Enter to skip): ", "pin");
         var acme = SeedAnswer("Test ACME directory URL (https://..., Enter to skip): ", allowEmpty: true);
+        var caSource = acme.Length > 0 ? SeedAnswer("Protected test ACME directory CA file (one PEM CA certificate): ") : null;
+        var hetzner = SeedAnswer("Test Hetzner emulator API for the API/worker (http://PRIVATE-IPV4:PORT/v1/, Enter to skip): ", allowEmpty: true);
+        var request = new SeedSimulatorRequest(null, acme.Length > 0 ? acme : null, caSource,
+            hetzner.Length > 0 ? hetzner : null);
+        SeedSimulator.ValidateOptions(request);
         string? caSha256 = null;
-        if (acme.Length > 0)
+        if (caSource is not null)
         {
-            var source = Path.GetFullPath(SeedAnswer("Protected test ACME directory CA file (one PEM CA certificate): "));
+            var source = Path.GetFullPath(caSource);
             SeedFiles.Check(source);
             var bytes = File.ReadAllBytes(source);
             SeedGuard.Require(bytes.Length is > 0 and <= 64 * 1024, "Use the test ACME directory CA file.");
@@ -450,10 +471,7 @@ public sealed partial class CliApplication
             SeedFiles.WriteNew(caPath, bytes);
             caSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
         }
-        var hetzner = SeedAnswer("Test Hetzner emulator API for the API/worker (http://PRIVATE-IPV4:PORT/v1/, Enter to skip): ", allowEmpty: true);
-        var choice = new GuidedSimulator(pin, acme.Length > 0 ? acme : null, caSha256, hetzner.Length > 0 ? hetzner : null);
-        SeedGuard.Require(choice.TestHetznerApi is null || SeedSimulator.TestHetznerApi(choice.TestHetznerApi),
-            "Use http://PRIVATE-IPV4:PORT/v1/ on a canonical RFC 1918 address for the test Hetzner emulator.");
+        var choice = new GuidedSimulator(pin, request.TestAcmeDirectory, caSha256, request.TestHetznerApi);
         return choice is { PinTargetAddress: false, TestAcmeDirectory: null, TestHetznerApi: null } ? null : choice;
     }
 

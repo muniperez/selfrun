@@ -703,7 +703,7 @@ class MaintenanceOverlayTests(unittest.TestCase):
         return args, installed, metadata, images, manifest
 
     @contextlib.contextmanager
-    def maintenance(self, installed, metadata, images, manifest):
+    def maintenance(self, installed, metadata, images, manifest, record=None):
         shared = local.module("overlay_maintenance_installer", ROOT / "packaging/server/bundle/server_install.py")
         installer = mock.Mock(manifest=manifest, state=None)
         installer.execute.return_value = {"state": "backup_saved"}
@@ -711,10 +711,18 @@ class MaintenanceOverlayTests(unittest.TestCase):
         root = Path("/opt/selfrun")
 
         def exists(path):
-            return installed is not None if path == root else original_exists(path)
+            if path == root:
+                return installed is not None
+            if path == root / "maintenance.json":
+                return record is not None
+            return original_exists(path)
 
         def read(path):
-            return installed if path == root / "installation.json" else original_read(path)
+            if path == root / "installation.json":
+                return installed
+            if path == root / "maintenance.json":
+                return record
+            return original_read(path)
 
         def package(_source, *args):
             return original_package(ROOT, *args)
@@ -739,7 +747,7 @@ class MaintenanceOverlayTests(unittest.TestCase):
             yield installer, verify, build, swap
 
     def test_exact_overlay_and_default_assets_are_reproduced_for_each_operation(self):
-        for overlays in ((True, True), (False, False), (True, False), (False, True)):
+        for overlays in ((True, True), (False, False), (False, True)):
             for operation in ("backup", "verify-backup", "restore"):
                 with self.subTest(overlays=overlays, operation=operation):
                     args, installed, metadata, images, manifest = self.fixture(overlays)
@@ -747,6 +755,55 @@ class MaintenanceOverlayTests(unittest.TestCase):
                     with self.maintenance(installed, metadata, images, manifest) as (installer, _, _, _):
                         self.assertEqual(0, local.maintain(args))
                         installer.execute.assert_called_once_with()
+
+    def test_acme_without_hetzner_fails_before_install_or_maintenance_build(self):
+        args, installed, metadata, images, manifest = self.fixture((True, False))
+        install_args = argparse.Namespace(**(vars(args) | {"archive": args.source_archive}))
+        with mock.patch.object(local.os, "geteuid", return_value=0), \
+                mock.patch.object(local, "protected_input"), mock.patch.object(local, "extract_source") as extract:
+            with self.assertRaisesRegex(ValueError, "Test ACME requires --test-hetzner-api"):
+                local.install(install_args)
+            extract.assert_not_called()
+
+        with self.maintenance(installed, metadata, images, manifest) as (installer, verify, build, swap):
+            with self.assertRaisesRegex(ValueError, "Test ACME requires --test-hetzner-api"):
+                local.maintain(args)
+            installer.execute.assert_not_called()
+            verify.assert_not_called()
+            build.assert_not_called()
+            swap.assert_not_called()
+
+    def test_upgrade_resumes_with_recorded_previous_assets_after_switching(self):
+        args, installed, metadata, images, manifest = self.fixture()
+        args.maintenance_operation, args.previous_source_sha256 = "upgrade", "a" * 64
+        previous = {"releaseTag": "server-v0.0.1-local.0", "artifactTrust": local.TRUST,
+                    "sourceArchiveSha256": args.previous_source_sha256}
+        installed["releaseTag"] = args.tag
+        pending = {"fromTag": previous["releaseTag"], "toTag": args.tag, "phase": "switched",
+                   "previousRelease": previous}
+        for phase in ("switched", "migrating", "verified"):
+            with self.subTest(phase=phase):
+                record = {"pendingUpgrade": pending | {"phase": phase}}
+                with self.maintenance(installed, metadata, images, manifest, record) as (installer, _, build, _):
+                    with mock.patch.object(local, "_local_maintenance_installer", return_value=installer) as create:
+                        self.assertEqual(0, local.maintain(args))
+                    self.assertEqual(args.config.parent / "assets" / args.previous_source_sha256 / "local-assets",
+                                     create.call_args.args[1].previous_assets_dir)
+                    build.assert_called_once()
+                    installer.execute.assert_called_once_with()
+
+        for checkpoint in (None, pending | {"phase": "stopped"}, pending | {"phase": "unknown"},
+                           pending | {"toTag": "server-v0.0.1-local.2"}, pending | {"fromTag": args.tag},
+                           pending | {"previousRelease": previous | {"artifactTrust": "signed"}},
+                           pending | {"previousRelease": previous | {"sourceArchiveSha256": "c" * 64}}):
+            with self.subTest(checkpoint=checkpoint):
+                record = {"pendingUpgrade": checkpoint}
+                with self.maintenance(installed, metadata, images, manifest, record) as (installer, _, build, swap):
+                    with self.assertRaisesRegex(ValueError, "requires .*previous-source-sha256|requires a matching"):
+                        local.maintain(args)
+                    build.assert_not_called()
+                    swap.assert_not_called()
+                    installer.execute.assert_not_called()
 
     def test_changed_missing_or_ambiguous_installed_overlays_fail_before_docker_and_fencing(self):
         args, installed, metadata, images, manifest = self.fixture()
@@ -796,7 +853,7 @@ class MaintenanceOverlayTests(unittest.TestCase):
         args, installed, metadata, images, manifest = self.fixture(False)
         for operation in ("backup", "verify-backup", "restore"):
             for changed in ({"test_acme_directory": self.DIRECTORY, "test_acme_directory_ca": self.ca,
-                             "test_acme_directory_ca_sha256": local.digest(self.ca)},
+                             "test_acme_directory_ca_sha256": local.digest(self.ca), "test_hetzner_api": self.ENDPOINT},
                             {"test_hetzner_api": self.ENDPOINT}):
                 candidate = argparse.Namespace(**(vars(args) | changed | {"maintenance_operation": operation}))
                 with self.subTest(operation=operation, changed=changed):

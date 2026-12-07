@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Pipeline.Steps;
 
@@ -67,9 +68,9 @@ public sealed class TestAcmeAuthorityTests : IDisposable
 
         var cloudInit = ResolveProvisionServerStep.BuildCloudInit("myorg", "myapp", "ssh-ed25519 KEY", authority);
         Assert.Single(cloudInit.Split('\n'), line => line == "write_files:");
-        Assert.Contains($"  - path: {TestAcmeAuthority.HostCaPath}\n    owner: root:root\n    permissions: '0644'\n    content: |\n      -----BEGIN CERTIFICATE-----", cloudInit);
-        Assert.Contains($"  - path: {TestAcmeAuthority.HostGlobalPath}\n    owner: root:root\n    permissions: '0644'\n    content: |\n      {{\n      \tacme_ca {Directory}\n      \tacme_ca_root {TestAcmeAuthority.HostCaPath}\n      }}", cloudInit);
-        var verify = $"  - printf '%s  %s\\n' {hash} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict";
+        Assert.Contains($"  - path: {TestAcmeAuthority.HostCaPath}\n    owner: root:root\n    permissions: '0644'\n    encoding: b64\n    content: {Convert.ToBase64String(File.ReadAllBytes(path))}", cloudInit);
+        Assert.Contains($"  - path: {TestAcmeAuthority.HostGlobalPath}\n    owner: root:root\n    permissions: '0644'\n    encoding: b64\n    content: {Convert.ToBase64String(Encoding.UTF8.GetBytes(authority.GlobalOptions))}", cloudInit);
+        var verify = $"  - printf '%s  %s\\n' {hash} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict || exit 1";
         var caddyfile = $"  - printf 'import {TestAcmeAuthority.HostGlobalPath}\\nimport /opt/selfrun/caddy/apps/*.caddy\\n' > /etc/caddy/Caddyfile";
         Assert.True(cloudInit.IndexOf(verify, StringComparison.Ordinal) is > 0 and var v
             && cloudInit.IndexOf(caddyfile, StringComparison.Ordinal) > v

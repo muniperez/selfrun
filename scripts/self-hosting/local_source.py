@@ -287,6 +287,15 @@ def test_hetzner_input(args):
     return {"baseUrl": endpoint}
 
 
+def _test_overlays(args):
+    test_acme = test_acme_input(args)
+    test_hetzner = test_hetzner_input(args)
+    if test_acme is not None:
+        require(test_hetzner is not None, "Test ACME requires --test-hetzner-api for the VPS simulator.")
+        protected_input(args.test_acme_directory_ca, "Test ACME inputs must have protected root-owned ancestors.")
+    return test_acme, test_hetzner
+
+
 def apply_test_hetzner(files, value, identity):
     # Added before the inventory is hashed; the API and worker share this environment anchor.
     compose = files["compose.yml"].decode()
@@ -444,10 +453,7 @@ def install(args):
     require(os.geteuid() == 0, "Dedicated-host installation requires root.")
     require(args.archive.is_absolute() and args.archive == args.archive.resolve(), "Use a canonical source archive.")
     protected_input(args.archive, "Source inputs must have protected root-owned ancestors.")
-    test_acme = test_acme_input(args)
-    if test_acme is not None:
-        protected_input(args.test_acme_directory_ca, "Test ACME inputs must have protected root-owned ancestors.")
-    test_hetzner = test_hetzner_input(args)
+    test_acme, test_hetzner = _test_overlays(args)
     source = args.archive.parent / "source"
     metadata = extract_source(args.archive, args.sha256, source)
     require(args.tag == "server-v" + metadata["serverVersion"], "Selected version differs from local source.")
@@ -533,7 +539,7 @@ def _maintenance_source(archive, expected, operation_root):
     return metadata
 
 
-def _maintenance_previous(operation, installed, selected, previous, operation_root):
+def _maintenance_previous(operation, installed, selected, previous, operation_root, *, target_tag=None, pending=None):
     """Bind the installed and selected reviewed hashes; return upgrade's previous local assets."""
     require(installed is None or installed.get("artifactTrust") == TRUST,
             "Only a local-source installation uses this path.")
@@ -542,19 +548,32 @@ def _maintenance_previous(operation, installed, selected, previous, operation_ro
         require(operation == "restore" or installed is None or installed.get("sourceArchiveSha256") == selected,
                 "Run maintenance with the installed reviewed source; change it only through upgrade or restore.")
         return None
-    # The installed hash is never taken on trust: the operator restates the reviewed value.
+    reviewed_previous = installed.get("sourceArchiveSha256") if installed is not None else None
+    previous_error = "Upgrade requires --previous-source-sha256 equal to the installed reviewed source."
+    if reviewed_previous == selected and isinstance(pending, dict):
+        previous_release = pending.get("previousRelease")
+        from_tag = pending.get("fromTag")
+        # The installer has already switched to the selected source. Only its protected
+        # maintenance journal can identify the previous release for this exact transition.
+        require(pending.get("phase") in ("switched", "dependencies", "migrating", "migrated", "started_services",
+                                         "verified")
+                and target_tag is not None and pending.get("toTag") == installed.get("releaseTag") == target_tag
+                and isinstance(from_tag, str) and from_tag != target_tag
+                and isinstance(previous_release, dict) and previous_release.get("releaseTag") == from_tag
+                and previous_release.get("artifactTrust") == TRUST,
+                "Resume requires a matching local-source upgrade record after the release switch.")
+        reviewed_previous = previous_release.get("sourceArchiveSha256")
+        previous_error = "Resume requires --previous-source-sha256 equal to the recorded previous reviewed source."
+    # The operator restates the previous reviewed hash, before or after the switch.
     require(installed is not None and previous is not None
             and re.fullmatch(r"[0-9a-f]{64}", previous)
-            and previous == installed.get("sourceArchiveSha256") and previous != selected,
-            "Upgrade requires --previous-source-sha256 equal to the installed reviewed source.")
+            and previous == reviewed_previous and previous != selected,
+            previous_error)
     return operation_root / "assets" / previous / "local-assets"
 
 
 def _maintenance_overlays(args, installed):
-    test_acme = test_acme_input(args)
-    if test_acme is not None:
-        protected_input(args.test_acme_directory_ca, "Test ACME inputs must have protected root-owned ancestors.")
-    test_hetzner = test_hetzner_input(args)
+    test_acme, test_hetzner = _test_overlays(args)
     if installed is not None:
         require(("testAcme" in installed) == (test_acme is not None)
                 and installed.get("testAcme") == (test_acme[0] if test_acme else None),
@@ -629,11 +648,21 @@ def maintain(args):
         token_output_name=None, **forwarded)
     with shared.installation_lock(root):
         installed = None
+        pending_upgrade = None
         if root.exists():
             shared.protected(root / "installation.json")
             installed = read_json(root / "installation.json")
+            if (operation == "upgrade" and installed.get("artifactTrust") == TRUST
+                    and installed.get("sourceArchiveSha256") == args.sha256):
+                journal = root / "maintenance.json"
+                if journal.exists() or journal.is_symlink():
+                    shared.protected(journal)
+                    record = read_json(journal)
+                    require(isinstance(record, dict), "Unknown maintenance status; reconcile without overwriting.")
+                    pending_upgrade = record.get("pendingUpgrade")
         shared_args.previous_assets_dir = _maintenance_previous(
-            operation, installed, args.sha256, args.previous_source_sha256, operation_root)
+            operation, installed, args.sha256, args.previous_source_sha256, operation_root,
+            target_tag=args.tag, pending=pending_upgrade)
         test_acme, test_hetzner = _maintenance_overlays(args, installed)
         host = _local_host(shared, simulator_ipv4=_maintenance_simulator(args, installed))
         anonymous = output / "anonymous"

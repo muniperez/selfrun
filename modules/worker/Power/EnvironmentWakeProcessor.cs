@@ -853,42 +853,72 @@ public sealed class EnvironmentWakeProcessor(
     private async Task<ProviderServerStatus?> WaitForServerObservationAsync(
         WakeContext context, string serverId, string? ipv4Fallback, bool requireReady, CancellationToken ct)
     {
-        var deadline = clock.GetUtcNow() + options.SshReadyTimeout;
-        DateTimeOffset? missingSince = null;
+        var startedAt = clock.GetUtcNow();
+        var deadline = startedAt + (requireReady ? options.SshReadyTimeout : options.RestoreMissingServerTimeout);
+        DateTimeOffset? missingDeadline = startedAt + options.RestoreMissingServerTimeout;
+        var observedServer = false;
+        HttpStatusCode? accessFailure = null;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            var observationDeadline = missingDeadline is { } missing && missing < deadline ? missing : deadline;
+            var remaining = observationDeadline - clock.GetUtcNow();
+            if (remaining <= TimeSpan.Zero)
+            {
+                if (accessFailure is { } statusCode)
+                {
+                    logger?.LogWarning("Provider access to acknowledged restore server {ServerId} failed (HTTP {StatusCode}).",
+                        serverId, (int)statusCode);
+                    throw new RestoreReadinessTimeoutException("Provider access to the restored server could not be verified.");
+                }
+                if (requireReady && observedServer && observationDeadline == deadline)
+                    throw new RestoreReadinessTimeoutException("The restored provider server did not become ready.");
+                return null;
+            }
+
             ProviderServerStatus? status;
+            using var timeout = new CancellationTokenSource(remaining, clock);
+            using var observation = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
             try
             {
-                status = await context.Provider.GetServerStatusAsync(serverId, ct);
+                status = await context.Provider.GetServerStatusAsync(serverId, observation.Token);
+                accessFailure = null;
             }
-            catch (HttpRequestException)
+            catch (HttpRequestException error) when (error.StatusCode is null or
+                HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or
+                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ||
+                error.StatusCode is { } statusCode && (int)statusCode >= 500)
             {
+                // Access can recover just after a provider acknowledges a create. Give it the
+                // same grace period as a missing server, but report sustained denial separately.
+                if (error.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    accessFailure = error.StatusCode;
+                else if (error.StatusCode == HttpStatusCode.NotFound)
+                    accessFailure = null;
                 status = null;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 status = null;
             }
+            ct.ThrowIfCancellationRequested();
             if (status is not null && status.Id != serverId)
                 throw new InvalidOperationException("The provider returned a different server identity during restore.");
-            var now = clock.GetUtcNow();
             if (status is null || status.Status == "not_found")
-            {
-                missingSince ??= now;
-                if (now - missingSince >= options.RestoreMissingServerTimeout)
-                    return null;
-            }
+                missingDeadline ??= clock.GetUtcNow() + options.RestoreMissingServerTimeout;
             else
-                missingSince = null;
-            if (status is not null && status.Status != "not_found" &&
-                (!requireReady || status.IsRunning &&
-                 (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback))))
-                return status;
-            if (status is not null && status.Status != "not_found" && now >= deadline)
-                throw new RestoreReadinessTimeoutException("The restored provider server did not become ready.");
-            await Task.Delay(options.PollInterval, clock, ct);
+            {
+                missingDeadline = null;
+                observedServer = true;
+                if (!requireReady || status.IsRunning &&
+                    (!string.IsNullOrWhiteSpace(status.Ipv4Address) || !string.IsNullOrWhiteSpace(ipv4Fallback)))
+                    return status;
+            }
+
+            observationDeadline = missingDeadline is { } nextMissing && nextMissing < deadline ? nextMissing : deadline;
+            remaining = observationDeadline - clock.GetUtcNow();
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(remaining < options.PollInterval ? remaining : options.PollInterval, clock, ct);
         }
     }
 

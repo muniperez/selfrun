@@ -215,8 +215,10 @@ byte-identical. Except for `upgrade` and `restore`, the reviewed source must
 equal the installed one. `upgrade` also needs `--previous-source-sha256`,
 restating the installed reviewed hash. It requires a strictly newer
 `X.Y.Z-local.N` from a different archive and verifies the previous source's
-retained images before fencing. `restore` requires the exact source that
-created the backup. Scheduled units, `stop` and `remove` are unavailable.
+retained images before fencing. If an interrupted upgrade already switched the
+installed source, resume with the same `--previous-source-sha256` recorded for
+that upgrade. `restore` requires the exact source that created the backup.
+Scheduled units, `stop` and `remove` are unavailable.
 Neither path transitions between local-source and signed authority.
 
 For a disposable simulator installation created with test overlays, restate
@@ -264,7 +266,8 @@ For a disposable [local VPS simulator](specs/local-vps-simulator.md) target
 only, a root operator on the host can run `local_source.py install` with all of
 `--test-acme-directory https://HOST[:PORT]/PATH`,
 `--test-acme-directory-ca /root-owned/directory-ca.pem` and
-`--test-acme-directory-ca-sha256 REVIEWED_SHA256`. The CA file must be exactly one
+`--test-acme-directory-ca-sha256 REVIEWED_SHA256`, together with
+`--test-hetzner-api` for worker simulator routing. The CA file must be exactly one
 PEM CA certificate (the ACME directory's transport CA, not the issuing root)
 with protected root-owned ancestors. Before the local bundle inventory is
 hashed, the installer prepends `acme_ca`/`acme_ca_root` to the control-plane
@@ -322,11 +325,11 @@ also use the simulator Hetzner endpoint and the synthetic credential:
   target. It is passed on to `local_source.py install --vps-simulator-ipv4`, so
   the private-address DNS policy applies only to that pinned target.
 - `--test-acme-directory URL` and `--test-acme-directory-ca FILE` must be
-  supplied together. The CLI accepts the CA file only if it is protected and
-  contains exactly one PEM CA certificate. It hashes and copies the file into
-  the reviewed release. During installation, it uploads the copy over the pinned
-  SSH session, verifies its SHA256 on the host and passes all three
-  `--test-acme-*` options.
+  supplied together, with `--test-hetzner-api`. The CLI accepts the CA file only
+  if it is protected and contains exactly one PEM CA certificate. It hashes and
+  copies the file into the reviewed release. During installation, it uploads the
+  copy over the pinned SSH session, verifies its SHA256 on the host and passes
+  all three `--test-acme-*` options.
 - `--test-hetzner-api URL` follows the endpoint rules above and is passed on
   unchanged.
 
@@ -336,10 +339,14 @@ re-run plan needs a new approval. Resume refuses an installation whose recorded
 `testAcme` or `testHetzner` differs from the approved values. Default CLI builds
 reject all four options before reading inputs. In simulator-enabled builds,
 guided local-source seed offers an explicit opt-in. It copies the CA into the
-guided state, records its SHA256 and checks it again on every run. It passes the
-created target's address as `--vps-simulator-ipv4` only after inventory reports
-that target. `selfrun help seed` lists these options only in simulator-enabled
-builds.
+guided state, records its SHA256 and checks it again on every run. When resuming
+with simulator options, guided seed may prompt for the original synthetic
+credential again for read-only emulator inventory. It passes the created
+target's address as `--vps-simulator-ipv4` only after inventory reports that
+target. Use the guided recovery export for a simulator installation with test
+ACME or Hetzner routing. It verifies those settings against the guided plan over
+the pinned SSH session. `selfrun help seed` lists these options only in
+simulator-enabled builds.
 
 ## Protected configuration and user-owned key
 

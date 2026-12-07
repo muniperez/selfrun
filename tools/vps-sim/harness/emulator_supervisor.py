@@ -228,11 +228,18 @@ def _verified_state(state_dir, url, run_id, instance_id, pid) -> Dict:
         if (not isinstance(document, dict) or document.get("run_id") != run_id
                 or document.get("instance_id") != instance_id):
             raise _lost(state_dir, "durable state belongs to another emulator instance")
-        if (document.get("generation") == report["generation"]
+        generation = document.get("generation")
+        if not isinstance(generation, int):
+            raise _lost(state_dir, "durable state was replaced")
+        if generation > report["generation"]:
+            # Persistence can advance after the first challenge. A report taken
+            # after reading the file cannot lag a legitimate write.
+            report = _ready(state_dir, url, run_id, instance_id, pid, service.READY)
+            if generation > report["generation"]:
+                raise _lost(state_dir, "durable state was replaced")
+        if (generation == report["generation"]
                 and hashlib.sha256(data).hexdigest() == report["state_sha256"]):
             return document
-        if not isinstance(document.get("generation"), int) or document["generation"] > report["generation"]:
-            raise _lost(state_dir, "durable state was replaced")
         time.sleep(0.05)
     raise SupervisorError("durable state does not match the running emulator")
 
