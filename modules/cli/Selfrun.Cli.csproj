@@ -8,6 +8,11 @@
     <Nullable>enable</Nullable>
     <Version>3.1.0</Version>
     <PackageLicenseExpression>MPL-2.0</PackageLicenseExpression>
+    <EnableVpsSimulator Condition="'$(EnableVpsSimulator)' == ''">false</EnableVpsSimulator>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(EnableVpsSimulator)' == 'true'">
+    <DefineConstants>$(DefineConstants);SELFRUN_VPS_SIMULATOR</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -25,6 +30,12 @@
     <InternalsVisibleTo Include="Selfrun.Tests" />
     <InternalsVisibleTo Include="Selfrun.Cli.Tests" />
   </ItemGroup>
+
+  <Target Name="ValidateVpsSimulatorOptIn" BeforeTargets="CoreCompile"
+          Condition="'$(EnableVpsSimulator)' != 'true'">
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(DefineConstants)', '(^|[;,])\s*SELFRUN_VPS_SIMULATOR\s*([;,]|$)'))"
+           Text="SELFRUN_VPS_SIMULATOR is reserved; opt in only with -p:EnableVpsSimulator=true." />
+  </Target>
 
   <Target Name="EmbedSeedSource" BeforeTargets="AssignTargetPaths"
           DependsOnTargets="GetAssemblyVersion;InitializeSourceControlInformation;AddSourceRevisionToInformationalVersion"

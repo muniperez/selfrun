@@ -696,9 +696,17 @@ prepare_paths() {
   if [ "${SELFRUN_OPENBAO_ENABLED}" = "true" ]; then
     sudo chown -R 100:1000 "${OPENBAO_DIR}/data"
   fi
-  printf 'import /opt/selfrun/caddy/apps/*.caddy\n' | sudo tee /etc/caddy/Caddyfile >/dev/null
+  caddy_root_config /opt/selfrun/caddy/apps | sudo tee /etc/caddy/Caddyfile >/dev/null
   touch "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
+}
+
+# Simulator servers get a first-boot test ACME issuer (global options) that must stay the first Caddyfile block.
+caddy_root_config() {
+  if [ -f /etc/selfrun/test-acme/global.caddy ]; then
+    printf 'import /etc/selfrun/test-acme/global.caddy\n'
+  fi
+  printf 'import %s/*.caddy\n' "$1"
 }
 
 normalize_services() {
@@ -971,7 +979,7 @@ validate_next_configs() {
   caddy_validate_dir="$(mktemp -d "${APP_DIR}/shared/caddy-validate.XXXXXX")"
   find /opt/selfrun/caddy/apps -maxdepth 1 -type f -name '*.caddy' ! -name "${APP_NAME}.caddy" -exec cp {} "${caddy_validate_dir}/" \; || true
   cp "${CADDY_NEXT}" "${caddy_validate_dir}/${APP_NAME}.caddy"
-  printf 'import %s/*.caddy\n' "${caddy_validate_dir}" > "${caddy_validate_dir}/Caddyfile"
+  caddy_root_config "${caddy_validate_dir}" > "${caddy_validate_dir}/Caddyfile"
   sudo caddy validate --config "${caddy_validate_dir}/Caddyfile"
   rm -rf "${caddy_validate_dir}"
 }

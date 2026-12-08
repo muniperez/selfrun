@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import importlib.util
 import io
 import json
@@ -445,7 +446,9 @@ class FakeInstaller:
         return {"state": "ready"}
 
 
-class CoordinatedMaintenanceTests(Fixture):
+class CoordinatedFixture(Fixture):
+    INITIAL_VERSION = "0.1.0"
+
     def setUp(self):
         super().setUp()
         bin_dir = self.directory("bin")
@@ -463,14 +466,14 @@ class CoordinatedMaintenanceTests(Fixture):
         self.events, self.compose_failure = [], None
         self.authority = Authority()
         self.previous_assets = self.directory("previous-assets")
-        old = self.release("0.1.0", "20261111134441_MaintenanceAuthority")
+        old = self.release(self.INITIAL_VERSION, "20261111134441_MaintenanceAuthority")
         bundle = io.BytesIO()
         with tarfile.open(fileobj=bundle, mode="w:gz") as archive:
             data = json.dumps(old).encode()
             item = tarfile.TarInfo("server-release.json")
             item.size = len(data)
             archive.addfile(item, io.BytesIO(data))
-        tarball = self.previous_assets / "selfrun-server-0.1.0.tar.gz"
+        tarball = self.previous_assets / f"selfrun-server-{self.INITIAL_VERSION}.tar.gz"
         self.write(tarball, bundle.getvalue())
         old_sha = installer.hashlib.sha256(bundle.getvalue()).hexdigest()
         self.state.clear()
@@ -479,7 +482,7 @@ class CoordinatedMaintenanceTests(Fixture):
             "installationId": str(uuid.uuid4()), "operationId": str(uuid.uuid4()),
             "credentialsComplete": True, "configuration": {"domain": "example.test"},
             **{key: old[key] for key in maintenance.RELEASE_FIELDS if key != "bundleSha256"},
-            "bundleSha256": old_sha,
+            **maintenance.Maintenance.authority_of(old), "bundleSha256": old_sha,
         })
         os.rename(self.material, self.recovery / self.state["installationId"])
         self.write(self.root / "installation.json", json.dumps(self.state).encode())
@@ -514,6 +517,8 @@ class CoordinatedMaintenanceTests(Fixture):
     def record(self):
         return json.loads((self.root / "maintenance.json").read_text())
 
+
+class CoordinatedMaintenanceTests(CoordinatedFixture):
     def test_backup_fences_waits_for_drain_captures_verifies_and_releases(self):
         self.authority.drain = ["not_drained", "drained"]
         result = self.run_operation("backup")
@@ -668,6 +673,26 @@ class CoordinatedMaintenanceTests(Fixture):
         self.assertEqual([], self.events)
         with self.assertRaisesRegex(installer.InstallError, "requires --previous-assets-dir"):
             self.run_operation("upgrade", previous_assets_dir=None, **{})
+
+    def test_signed_upgrade_never_replaces_a_test_only_acme_installation(self):
+        raw = json.loads((self.root / "installation.json").read_text())
+        raw["testAcme"] = {"directory": "https://pebble.vps-sim.example.com:14000/dir", "directoryCaSha256": "e" * 64}
+        (self.root / "installation.json").write_text(json.dumps(raw))
+        before = (self.root / "installation.json").read_bytes()
+        with self.assertRaisesRegex(installer.InstallError, "test-only ACME"):
+            self.run_operation("upgrade", **self.upgrade_target())
+        self.assertEqual(([], [], []), (self.authority.calls, self.events, self.docker_calls()))
+        self.assertEqual(before, (self.root / "installation.json").read_bytes())
+
+    def test_signed_upgrade_never_replaces_a_test_hetzner_emulator_installation(self):
+        raw = json.loads((self.root / "installation.json").read_text())
+        raw["testHetzner"] = {"baseUrl": "http://192.168.5.2:18480/v1/"}
+        (self.root / "installation.json").write_text(json.dumps(raw))
+        before = (self.root / "installation.json").read_bytes()
+        with self.assertRaisesRegex(installer.InstallError, "test-only Hetzner emulator"):
+            self.run_operation("upgrade", **self.upgrade_target())
+        self.assertEqual(([], [], []), (self.authority.calls, self.events, self.docker_calls()))
+        self.assertEqual(before, (self.root / "installation.json").read_bytes())
 
     def test_upgrade_failure_before_migration_reverts_previous_release_then_releases(self):
         self.runtime.unseal_failures = 1
@@ -958,6 +983,180 @@ class CoordinatedMaintenanceTests(Fixture):
         self.assertEqual("open", self.authority.state)
 
 
+class LocalSourceMaintenanceTests(CoordinatedFixture):
+    """The explicit local-source path runs the same coordinated logic, bound to reviewed source hashes."""
+
+    INITIAL_VERSION = "0.1.0-local.1"
+
+    @staticmethod
+    def release(version, migration):
+        release = CoordinatedFixture.release(version, migration)
+        if "-local." in version:
+            release |= {"artifactTrust": maintenance.LOCAL_SOURCE_TRUST,
+                        "sourceArchiveSha256": hashlib.sha256(version.encode()).hexdigest()}
+        return release
+
+    def setUp(self):
+        super().setUp()
+        self.runtime.artifact_trust = maintenance.LOCAL_SOURCE_TRUST
+
+    def upgrade_target(self, version="0.1.0-local.2", **overrides):
+        target = self.release(version, "20261201000000_Next") | overrides
+        self.runtime.manifest = target | {"bundle": {"name": f"selfrun-server-{version}.tar.gz", "sha256": "d" * 64}}
+        self.runtime.installed = self.runtime.manifest
+        return {"previous_assets_dir": self.previous_assets}
+
+    def installed(self):
+        return json.loads((self.root / "installation.json").read_text())
+
+    def signed(self):
+        self.runtime.artifact_trust = None
+
+    def assert_untouched(self, recorded=False):
+        self.assertEqual([], self.authority.calls)
+        self.assertEqual([], self.events)
+        self.assertEqual(recorded, (self.root / "maintenance.json").exists())
+        self.assertEqual(self.old_manifest["sourceArchiveSha256"], self.installed()["sourceArchiveSha256"])
+
+    def test_local_backup_verify_restore_roundtrip_keeps_reviewed_source(self):
+        archive = Path(self.run_operation("backup")["archive"])
+        self.assertEqual("backup_verified", self.run_operation("verify-backup", archive=archive)["state"])
+        result = self.run_operation("restore", archive=archive, confirm_replace_live=self.state["installationId"])
+        self.assertEqual("restored_fenced", result["state"])
+        self.assertEqual("restore_confirmed", self.run_operation(
+            "restore-confirm", confirm_operation_id=result["operationId"])["state"])
+        self.assertEqual("open", self.authority.state)
+        self.assertEqual(maintenance.Maintenance.authority_of(self.old_manifest),
+                         maintenance.Maintenance.authority_of(self.installed()))
+
+    def test_local_upgrade_binds_the_new_reviewed_source(self):
+        result = self.run_operation("upgrade", **self.upgrade_target())
+        self.assertEqual(("upgraded", "server-v0.1.0-local.1", "server-v0.1.0-local.2"),
+                         (result["state"], result["fromTag"], result["toTag"]))
+        state = self.installed()
+        self.assertEqual((maintenance.LOCAL_SOURCE_TRUST, hashlib.sha256(b"0.1.0-local.2").hexdigest()),
+                         (state["artifactTrust"], state["sourceArchiveSha256"]))
+        self.assertEqual("open", self.authority.state)
+
+    TEST_OVERLAYS = {"testAcme": {"directory": "https://pebble.vps-sim.example.com:14000/dir",
+                                  "directoryCaSha256": "e" * 64},
+                     "testHetzner": {"baseUrl": "http://192.168.5.2:18480/v1/"}}
+
+    def with_installed_overlays(self):
+        (self.root / "installation.json").write_text(json.dumps(self.installed() | self.TEST_OVERLAYS))
+
+    def test_local_upgrade_keeps_identical_restated_test_overlays(self):
+        self.with_installed_overlays()
+        result = self.run_operation("upgrade", **self.upgrade_target(**self.TEST_OVERLAYS))
+        self.assertEqual("upgraded", result["state"])
+        self.assertEqual("open", self.authority.state)
+
+    def test_local_upgrade_refuses_dropped_or_changed_test_overlays_before_any_change(self):
+        changed = {"testHetzner": {"baseUrl": "http://192.168.5.3:18480/v1/"}}
+        for overrides in ({}, {"testAcme": self.TEST_OVERLAYS["testAcme"]}, self.TEST_OVERLAYS | changed):
+            with self.subTest(overrides=overrides):
+                self.with_installed_overlays()
+                before = (self.root / "installation.json").read_bytes()
+                with self.assertRaisesRegex(installer.InstallError, "test-only .* only local-source maintenance"):
+                    self.run_operation("upgrade", **self.upgrade_target(**overrides))
+                self.assertEqual(([], [], []), (self.authority.calls, self.events, self.docker_calls()))
+                self.assertEqual(before, (self.root / "installation.json").read_bytes())
+
+    def test_local_upgrade_failure_before_migration_restores_previous_reviewed_source(self):
+        self.runtime.unseal_failures = 1
+        with self.assertRaisesRegex(installer.InstallError, "synthetic unseal failure"):
+            self.run_operation("upgrade", **self.upgrade_target())
+        state = self.installed()
+        self.assertEqual(("server-v0.1.0-local.1", self.old_manifest["sourceArchiveSha256"]),
+                         (state["releaseTag"], state["sourceArchiveSha256"]))
+        self.assertEqual("open", self.authority.state)
+
+    def test_local_downgrades_and_reused_sources_are_refused_before_any_change(self):
+        for version, overrides in (("0.1.0-local.1", {"releaseTag": "server-v0.1.0-local.1b"}),
+                                   ("0.0.9-local.5", {}),
+                                   ("0.1.0-local.2", {"sourceArchiveSha256": self.old_manifest["sourceArchiveSha256"]})):
+            with self.subTest(version=version, overrides=overrides):
+                with self.assertRaisesRegex(installer.InstallError, "Downgrade refused"):
+                    self.run_operation("upgrade", **self.upgrade_target(version, **overrides))
+                # Like a signed downgrade, only the failure is recorded; nothing is fenced or switched.
+                self.assert_untouched(recorded=True)
+
+    def test_cross_authority_upgrades_are_refused_in_both_directions(self):
+        # Local-source tooling never adopts a signed release as its candidate.
+        self.upgrade_target("0.2.0")
+        for key in maintenance.AUTHORITY_FIELDS:
+            self.runtime.manifest.pop(key, None)
+        with self.assertRaisesRegex(installer.InstallError, "not an operator-pinned local-source artifact"):
+            self.run_operation("upgrade", previous_assets_dir=self.previous_assets)
+        self.assert_untouched()
+        # A signed release's maintenance entrypoint never adopts a local-source installation.
+        self.signed()
+        self.upgrade_target("0.2.0")
+        for key in maintenance.AUTHORITY_FIELDS:
+            self.runtime.manifest.pop(key, None)
+        with self.assertRaisesRegex(installer.InstallError, "signed-release maintenance entrypoint refuses it"):
+            self.run_operation("upgrade", previous_assets_dir=self.previous_assets)
+        self.assert_untouched()
+        # Defense in depth below execute(): a signed installation never accepts a local-source target.
+        for key in maintenance.AUTHORITY_FIELDS:
+            self.state.pop(key)
+        subject = maintenance.Maintenance(self.runtime, vars(installer))
+        with self.assertRaisesRegex(installer.InstallError, "Cross-authority upgrade refused"):
+            subject.compatible(self.release("0.1.0", "20261111134441_MaintenanceAuthority"),
+                               self.release("0.1.0-local.2", "20261201000000_Next"))
+
+    def test_signed_entrypoint_refuses_every_operation_on_local_installation(self):
+        self.signed()
+        self.runtime.manifest = self.runtime.installed = self.release("0.1.0", "20261111134441_MaintenanceAuthority")
+        for operation in ("status", "backup", "release", "transfer"):
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(installer.InstallError, "signed-release maintenance entrypoint"):
+                    self.run_operation(operation)
+                self.assert_untouched()
+
+    def test_signed_lost_host_restore_refuses_local_source_backup(self):
+        archive = Path(self.run_operation("backup")["archive"])
+        self.root.rename(self.base / "isolated-old-host")
+        self.authority.calls.clear()
+        self.events.clear()
+        self.signed()
+        self.state = self.runtime.state = None
+        self.runtime.manifest = self.release("0.1.0", "20261111134441_MaintenanceAuthority")
+        with self.assertRaisesRegex(installer.InstallError, "Backup installation uses operator-pinned"):
+            self.run_operation("restore", archive=archive, confirm_replace_live=str(uuid.uuid4()))
+        self.assertEqual([], self.authority_ops())
+        self.assertFalse(self.root.exists())
+
+    def test_local_restore_requires_the_backup_reviewed_source(self):
+        archive = Path(self.run_operation("backup")["archive"])
+        self.authority.calls.clear()
+        self.runtime.manifest = self.old_manifest | {"sourceArchiveSha256": "f" * 64}
+        with self.assertRaisesRegex(installer.InstallError, "exact reviewed source archive"):
+            self.run_operation("restore", archive=archive, confirm_replace_live=self.state["installationId"])
+        self.assertEqual([], self.authority_ops())
+
+    def test_local_restore_rejects_different_bundle_before_fencing(self):
+        archive = Path(self.run_operation("backup")["archive"])
+        self.authority.calls.clear()
+        self.events.clear()
+        self.runtime.manifest = self.old_manifest | {
+            "bundle": self.old_manifest["bundle"] | {"sha256": "e" * 64}}
+        with self.assertRaisesRegex(installer.InstallError, "exact release"):
+            self.run_operation("restore", archive=archive, confirm_replace_live=self.state["installationId"])
+        self.assertEqual([], self.authority_ops())
+        self.assertEqual([], self.events)
+
+    def test_local_mode_refuses_signed_installation_and_schedules(self):
+        for key in maintenance.AUTHORITY_FIELDS:
+            self.state.pop(key)
+        with self.assertRaisesRegex(installer.InstallError, "The installation is not an operator-pinned"):
+            self.run_operation("status")
+        self.assert_untouched()
+        subject = maintenance.Maintenance(self.runtime, vars(installer))
+        with self.assertRaisesRegex(installer.InstallError, "cannot author them"):
+            subject.schedule("schedule-backup")
+
+
 class StockMaintenanceInstaller(installer_tests.FixtureInstaller):
     """Keep the stock installer/maintenance dispatch; simulate only host services."""
 
@@ -997,7 +1196,7 @@ class StockMaintenanceInstaller(installer_tests.FixtureInstaller):
         pass
 
 
-class StockEmptyPinsTests(unittest.TestCase):
+class StockFixture(unittest.TestCase):
     setUp = installer_tests.InstallerTests.setUp
     fixture_chain = installer_tests.InstallerTests.fixture_chain
     write = staticmethod(installer_tests.InstallerTests.write)
@@ -1063,6 +1262,8 @@ class StockEmptyPinsTests(unittest.TestCase):
                 installer_tests.installer.installation_lock(self.args.root):
             return self.subject.execute()
 
+
+class StockEmptyPinsTests(StockFixture):
     def roundtrip(self, mode):
         self.install_stock(mode)
         saved = self.run_operation("backup")

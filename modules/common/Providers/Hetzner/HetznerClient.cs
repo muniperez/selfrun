@@ -236,6 +236,12 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
 
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        if (_options.SimulatorOnly && !string.Equals(_options.ApiToken, HetznerOptions.SimulatorCredential, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "This installation routes Hetzner to a test-only emulator and accepts only the synthetic simulator credential.");
+        }
+
         return await _httpClient.SendAsync(request, cancellationToken);
     }
 
