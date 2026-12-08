@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Logging;
 using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
@@ -146,12 +147,51 @@ public sealed partial class HetznerClient : IVpsProviderAddressClient, IVpsProvi
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(addressId);
 
+        // A deleted server can keep its Primary IP assigned until the delete action finishes.
+        // Hetzner rejects deleting an assigned Primary IP with HTTP 422, so wait for it to be unassigned.
+        ProviderApiException? lastRejection = null;
+        var released = await SnapshotOperations.PollAsync(
+            async token =>
+            {
+                try
+                {
+                    return await TryReleaseUnassignedPrimaryIpAsync(addressId, token);
+                }
+                catch (ProviderApiException error) when (error.StatusCode == HttpStatusCode.UnprocessableEntity)
+                {
+                    lastRejection = error;
+                    return null;
+                }
+            },
+            _options.PrimaryIpReleaseTimeout,
+            cancellationToken,
+            _options.ActionPollInterval);
+        if (released is null)
+            throw lastRejection ?? new ProviderApiException(
+                $"Hetzner Primary IP {addressId} remained assigned and could not be released.",
+                provider: Provider);
+    }
+
+    private async Task<object?> TryReleaseUnassignedPrimaryIpAsync(string addressId, CancellationToken cancellationToken)
+    {
+        var primaryIp = await ReadPrimaryIpAsync(addressId, cancellationToken);
+        if (primaryIp is null)
+            return addressId;
+        if (primaryIp.AssigneeId is not null ||
+            (primaryIp.AssigneeType is { } assigneeType &&
+                !string.Equals(assigneeType, "unassigned", StringComparison.OrdinalIgnoreCase)))
+        {
+            _logger?.LogInformation(
+                "Hetzner Primary IP {AddressId} is still assigned; waiting before release.", addressId);
+            return null;
+        }
+
         using var request = CreateRequest(HttpMethod.Delete, $"primary_ips/{Uri.EscapeDataString(addressId)}");
         using var response = await SendAsync(request, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
-            return;
-
+            return addressId;
         await EnsureSuccessAsync(response, cancellationToken);
+        return addressId;
     }
 
     private async Task<HetznerPrimaryIpDto?> ReadPrimaryIpAsync(string addressId, CancellationToken cancellationToken)

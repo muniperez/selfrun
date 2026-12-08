@@ -11,7 +11,8 @@ internal static class SnapshotOperations
     public static readonly TimeSpan SnapshotTimeout = TimeSpan.FromHours(1);
     private const string LabelMarker = "--selfrun-v1--";
 
-    public static async Task<T?> PollAsync<T>(Func<CancellationToken, Task<T?>> probe, TimeSpan timeout, CancellationToken ct)
+    public static async Task<T?> PollAsync<T>(
+        Func<CancellationToken, Task<T?>> probe, TimeSpan timeout, CancellationToken ct, TimeSpan? interval = null)
         where T : class
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -23,7 +24,7 @@ internal static class SnapshotOperations
                 deadline.Token.ThrowIfCancellationRequested();
                 if (await probe(deadline.Token) is { } result)
                     return result;
-                await Task.Delay(TimeSpan.FromSeconds(2), deadline.Token);
+                await Task.Delay(interval ?? TimeSpan.FromSeconds(2), deadline.Token);
             }
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)

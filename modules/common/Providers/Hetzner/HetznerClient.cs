@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Globalization;
 using Microsoft.Extensions.DependencyInjection;
@@ -220,8 +221,29 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         }
 
         await EnsureSuccessAsync(response, cancellationToken);
+        // Hetzner hides the server before its delete action finishes and releases attached Primary IPs.
+        if (await ReadOptionalActionAsync(response, cancellationToken) is { Id: > 0 } action)
+            await WaitForActionAsync(action, _options.ServerDeleteTimeout, cancellationToken);
         _logger?.LogInformation("Deleted Hetzner server {ServerId}.", serverId);
     }
+
+    private static async Task<HetznerSnapshotAction?> ReadOptionalActionAsync(
+        HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+        try
+        {
+            return JsonSerializer.Deserialize<HetznerSnapshotResponse>(body, ActionJsonOptions)?.Action;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static readonly JsonSerializerOptions ActionJsonOptions = new(JsonSerializerDefaults.Web);
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string path)
     {
@@ -254,10 +276,35 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
             }
 
             var redactedBody = TokenRedactor.Redact(body, _options.ApiToken);
-            var message = $"Hetzner API request failed with HTTP {(int)response.StatusCode}.";
+            var errorCode = ReadErrorCode(body);
+            var message = errorCode is null
+                ? $"Hetzner API request failed with HTTP {(int)response.StatusCode}."
+                : $"Hetzner API request failed with HTTP {(int)response.StatusCode} ({errorCode}).";
             _logger?.LogError("Hetzner API call failed: {Message}", message);
-            throw new ProviderApiException(message, response.StatusCode, Provider, redactedBody);
+            throw new ProviderApiException(message, response.StatusCode, Provider, redactedBody, providerErrorCode: errorCode);
         }
+    }
+
+    private static string? ReadErrorCode(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("error", out var error) &&
+                error.ValueKind == JsonValueKind.Object &&
+                error.TryGetProperty("code", out var code) &&
+                code.ValueKind == JsonValueKind.String &&
+                code.GetString() is { Length: > 0 and <= 64 } value &&
+                value.All(c => c is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_'))
+                return value;
+        }
+        catch (JsonException)
+        {
+        }
+        return null;
     }
 
     private static ProviderServerInfo MapServerInfo(HetznerServerDto server)

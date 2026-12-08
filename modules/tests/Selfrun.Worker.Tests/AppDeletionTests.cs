@@ -690,6 +690,71 @@ public sealed class AppDeletionTests
     }
 
     [Fact]
+    public async Task HetznerDeletionWaitsForServerDeleteActionBeforeReleasingRetainedAddress()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        app = await db.Apps.SingleAsync();
+        app.DeletionStatus = "queued";
+        var account = new ProviderAccount
+        {
+            Id = "hetzner-account",
+            OrganizationId = org.Id,
+            Name = "Hetzner",
+            ProviderType = CloudProvider.Hetzner,
+            CredentialPath = "synthetic/hetzner",
+            CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(account);
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "active-server",
+            AppId = app.Id,
+            OrganizationId = org.Id,
+            ProviderAccountId = account.Id,
+            Provider = "hetzner",
+            ProviderServerId = "41",
+            Region = "fsn1",
+            Status = "ready",
+            BootstrapStatus = "ready"
+        });
+        db.EnvironmentRetainedAddresses.Add(new EnvironmentRetainedAddress
+        {
+            Id = "retained",
+            EnvironmentId = app.Id,
+            OrganizationId = org.Id,
+            Provider = "hetzner",
+            ProviderAccountId = account.Id,
+            ProviderAddressId = "21",
+            Ipv4 = "192.0.2.21",
+            Region = "fsn1",
+            State = EnvironmentRetainedAddressStates.Assigned,
+            CreatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var hetzner = new AsyncServerDeleteHetzner();
+        var client = new Selfrun.Common.Providers.Hetzner.HetznerClient(
+            new HttpClient(hetzner) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions
+            {
+                ApiToken = "fixture",
+                ActionPollInterval = TimeSpan.FromMilliseconds(5)
+            });
+        var processor = new AppDeletionProcessor(db, _ => client, new Dns(),
+            NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(client));
+
+        Assert.True(await processor.ProcessNextAsync(default));
+
+        Assert.True(hetzner.PrimaryIpDeleted);
+        Assert.Empty(await db.EnvironmentRetainedAddresses.ToListAsync());
+        Assert.Empty(await db.Apps.ToListAsync());
+        Assert.Equal(1, hetzner.RejectedPrimaryIpDeletes);
+    }
+
+    [Fact]
     public async Task NoVmEnvironmentDeletionDoesNotRequireProviderConfiguration()
     {
         await using var harness = new WorkerSqliteTestHarness();
@@ -1353,6 +1418,65 @@ public sealed class AppDeletionTests
         Assert.Empty(provider.Lookups);
         Assert.Empty(await db.Apps.ToListAsync());
         Assert.Empty(await db.Deployments.ToListAsync());
+    }
+
+    // Mirrors real Hetzner: the server disappears immediately, but its Primary IP stays
+    // assigned until the delete action completes and delete is briefly rejected afterwards.
+    private sealed class AsyncServerDeleteHetzner : HttpMessageHandler
+    {
+        private bool _serverDeleted;
+        private int _actionPolls;
+        private bool _actionComplete;
+        public int RejectedPrimaryIpDeletes { get; private set; }
+        public bool PrimaryIpDeleted { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            return Task.FromResult((request.Method.Method, path) switch
+            {
+                ("GET", "/v1/servers/41") when !_serverDeleted =>
+                    Json("""{"server":{"id":41,"status":"running","public_net":{"ipv4":{"id":21,"ip":"192.0.2.21"}}}}"""),
+                ("GET", "/v1/servers/41") => new HttpResponseMessage(HttpStatusCode.NotFound),
+                ("DELETE", "/v1/servers/41") => DeleteServer(),
+                ("GET", "/v1/servers/actions/7") => PollAction(),
+                ("GET", "/v1/primary_ips/21") when PrimaryIpDeleted => new HttpResponseMessage(HttpStatusCode.NotFound),
+                ("GET", "/v1/primary_ips/21") => Json(_actionComplete
+                    ? """{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"unassigned","assignee_id":null,"auto_delete":false}}"""
+                    : """{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"server","assignee_id":41,"auto_delete":false}}"""),
+                ("DELETE", "/v1/primary_ips/21") => DeletePrimaryIp(),
+                _ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+            });
+        }
+
+        private HttpResponseMessage DeleteServer()
+        {
+            _serverDeleted = true;
+            return Json("""{"action":{"id":7,"command":"delete_server","status":"running"}}""");
+        }
+
+        private HttpResponseMessage PollAction()
+        {
+            _actionComplete = ++_actionPolls >= 2;
+            return Json(_actionComplete
+                ? """{"action":{"id":7,"status":"success"}}"""
+                : """{"action":{"id":7,"status":"running"}}""");
+        }
+
+        private HttpResponseMessage DeletePrimaryIp()
+        {
+            if (!_actionComplete || RejectedPrimaryIpDeletes == 0)
+            {
+                RejectedPrimaryIpDeletes++;
+                return Json("""{"error":{"code":"must_be_unassigned","message":"Primary IP must be unassigned"}}""",
+                    HttpStatusCode.UnprocessableEntity);
+            }
+            PrimaryIpDeleted = true;
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        }
+
+        private static HttpResponseMessage Json(string json, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status) { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
     }
 
     private sealed class AccountFactory(IVpsProviderClient client) : ProviderAccountClientFactory(null!, null!, null!, null!, null!, null!, null!)
