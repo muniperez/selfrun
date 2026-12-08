@@ -127,6 +127,8 @@ jobs:
         run: python3 scripts/github-actions/selfrun-deploy/test-runtime-bootstrap.py
       - name: Verify health-gated app rollout and rollback
         run: python3 -B scripts/github-actions/selfrun-deploy/test-runtime-rollout.py
+      - name: Verify runtime maintenance installation and cleanup
+        run: python3 -B scripts/github-actions/selfrun-deploy/test-runtime-maintenance.py
       - name: Build the disposable SSH bootstrap test fixture
         run: docker build --tag "$SELFRUN_TEST_PREFLIGHT_SSH_IMAGE" --file modules/tests/Selfrun.Worker.Tests/Fixtures/SshBootstrap.Dockerfile .
       - name: Verify database capture, restore, retention and isolation
