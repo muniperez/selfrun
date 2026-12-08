@@ -275,6 +275,11 @@ public sealed partial class CliApplication
         _console.WriteLine("Optional plan key generation: --generate-ssh-key EXPLICIT_NEW_PATH [--ssh-key-passphrase | --no-ssh-key-passphrase]; default question protects the key.");
         _console.WriteLine("Explicit local source alternative (plan/apply only): --local-source PROTECTED_ARCHIVE --source-sha256 REVIEWED_SHA256. Builds on the dedicated VPS; no GitHub release or product registry. See docs/stateless-seed.md.");
         _console.WriteLine("Explicit --refresh-partial-source requires local mode and a prepared installation before OpenBao initialization; preserves original IDs/credentials and retains the previous bundle.");
+        if (SeedSimulator.Enabled)
+        {
+            _console.WriteLine("VPS SIMULATOR build only (local-source plan/apply, simulator Hetzner endpoint and synthetic credential): [--vps-simulator-ipv4 EMULATOR_REPORTED_RFC1918_IPV4]");
+            _console.WriteLine("  [--test-acme-directory HTTPS_URL --test-acme-directory-ca PROTECTED_PEM_CA] [--test-hetzner-api http://PRIVATE-IPV4:PORT/v1/]. Values are bound into the approval; guided seed offers the same choices.");
+        }
         _console.WriteLine("Check is observational, including failures; explicit-target SSH/export needs no provider credential. Keyless check observes public HTTPS only.");
         _console.WriteLine("Exit codes: 0 success, 10 handoff pending, 11 upgrade required, 12 reconciliation required; 2 malformed invocation. See docs/stateless-seed.md.");
         _console.WriteLine("Legacy journal callers remain supported below; their keys/journals are never imported, replaced or deleted:");

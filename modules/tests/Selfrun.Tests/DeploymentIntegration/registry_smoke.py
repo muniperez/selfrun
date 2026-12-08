@@ -22,9 +22,30 @@ sys.dont_write_bytecode = True
 import component_smoke as component
 
 REGISTRY_IMAGE = "registry:3.1.2@sha256:01cd312e67026f06f5d89c3e133a4a9adc7cb9eeb9b1194e0b2954dfd770efd2"
+PLATFORM_OVERRIDE_ENV = "SELFRUN_REGISTRY_SMOKE_PLATFORM"
+# Docker platform -> `uname -m` reported by a native host of that platform.
+PLATFORM_MACHINES = {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}
+ARCHITECTURE_PLATFORMS = {"amd64": "linux/amd64", "x86_64": "linux/amd64", "arm64": "linux/arm64", "aarch64": "linux/arm64"}
+
+
+def select_platform(server_architecture, override=None):
+    """Return (platform, uname machine). Defaults to the Docker server's native architecture."""
+    if override:
+        if override not in PLATFORM_MACHINES:
+            raise ValueError(f"{PLATFORM_OVERRIDE_ENV} must be one of {', '.join(PLATFORM_MACHINES)}; got {override!r}")
+        platform = override
+    else:
+        platform = ARCHITECTURE_PLATFORMS.get((server_architecture or "").strip().lower())
+        if platform is None:
+            raise ValueError(f"Unsupported Docker server architecture {server_architecture!r}; registry smoke supports "
+                             f"{', '.join(PLATFORM_MACHINES)}. Set {PLATFORM_OVERRIDE_ENV} to choose a platform explicitly.")
+    return platform, PLATFORM_MACHINES[platform]
 
 
 def main():
+    server_architecture = component.run("docker", "version", "--format", "{{.Server.Arch}}").stdout.strip()
+    platform, machine = select_platform(server_architecture, os.environ.get(PLATFORM_OVERRIDE_ENV))
+    print(f"Registry smoke platform: {platform} (Docker server architecture {server_architecture})", file=sys.stderr)
     fixture_user = f"{os.getuid()}:{os.getgid()}"
     with tempfile.TemporaryDirectory(prefix="selfrun-registry-smoke-", dir=component.ARTIFACTS) as temp:
         directory = Path(temp)
@@ -69,7 +90,7 @@ def main():
       Registry__CertificatePath: /auth/cert.pem
       Registry__KeyPath: /auth/key.pem
       Registry__StoragePath: /registry-data
-      Registry__PlannedPlatforms__Hetzner_cx23: linux/amd64
+      Registry__PlannedPlatforms__Hetzner_cx23: {platform}
     volumes:
       - {temp}/auth:/auth:ro
       - {temp}/data:/registry-data:ro
@@ -124,6 +145,7 @@ networks:
             foreign_app, foreign_token = seed("f" + component.RUN_ID)
             status, target = request(f"/api/environments/{app}/image-build-target", token=token)
             assert status == 200, (status, target)
+            assert target["platform"] == platform, (target, platform)
             assert request(f"/api/environments/{app}/image-build-target", token=foreign_token)[0] == 403
             # Real PostgreSQL app-row locking serializes competing CLI reservations.
             preparation_app, preparation_token = seed("p" + component.RUN_ID)
@@ -277,7 +299,7 @@ services:
             runtime_source = (component.ROOT / "scripts/github-actions/selfrun-deploy/remote-deploy.sh").read_text()
             prepare = runtime_source[runtime_source.index("prepare_managed_images() ("):runtime_source.index("\nwait_for_rollout_gate()", runtime_source.index("prepare_managed_images() ("))]
             fixture = directory / "prepare.sh"
-            fixture.write_text('set -Eeuo pipefail\nphase() { :; }\nworker_lease_valid() { return 0; }\nuname() { echo x86_64; }\ntimeout() { shift; "$@"; }\n' + prepare + '\nprepare_managed_images\n')
+            fixture.write_text('set -Eeuo pipefail\nphase() { :; }\nworker_lease_valid() { return 0; }\nuname() { echo ' + machine + '; }\ntimeout() { shift; "$@"; }\n' + prepare + '\nprepare_managed_images\n')
             runtime_env = build_env.copy()
             runtime_env.update({"PAYLOAD_FILE": str(payload), "APP_DIR": str(directory)})
             pulled = subprocess.run(["bash", str(fixture)], env=runtime_env, text=True, capture_output=True, timeout=120)
@@ -367,9 +389,9 @@ services:
             component.until(lambda: request("/internal/registry/maintenance", "POST", {"action": "finish", "ownerToken": state["ownerToken"]}, headers={"X-Selfrun-Registry-Operator": operator})[0] == 200, 30, "registry GC recovery")
             assert sql("SELECT count(*) FROM image_publications WHERE retired_at IS NOT NULL") == "1"
             # An authorized push session can check repository blobs after GC; the retired graph cannot.
-            sql(f"UPDATE server_instances SET build_platform='linux/amd64', build_platform_observed_at=now() WHERE id='srv_{component.RUN_ID}'")
+            sql(f"UPDATE server_instances SET build_platform='{platform}', build_platform_observed_at=now() WHERE id='srv_{component.RUN_ID}'")
             status, target = request(f"/api/environments/{app}/image-build-target", token=token)
-            assert status == 200
+            assert status == 200 and target["platform"] == platform, (status, target, platform)
             status, candidate = request(f"/api/environments/{app}/image-publications", "POST", {"serviceName": "api", "inputSha256": "c"*64, "target": target, "idempotencyKey": str(__import__("uuid").uuid4())}, token)
             assert status == 201
             status, probe = request(f"/api/environments/{app}/image-publications/{candidate['id']}/credentials", "POST", token=token)
@@ -381,7 +403,8 @@ services:
             assert request(f"/api/environments/{app}/image-publications/{candidate['id']}/credentials", "POST", token=token)[0] == 200
             assert request(f"/api/environments/{app}/image-publications/{candidate['id']}/credentials", "POST", token=token)[0] == 429
             stats = component.run("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", registry_container).stdout.strip()
-            print(json.dumps({"registryImage": REGISTRY_IMAGE, "status": "passed", "pushes": evidence, "sourceZipCount": 0, "deploymentAdmission": "digest-pinned", "cliLocalPublication": "passed; monitoring canceled after queue admission", "localBuildPreparation": "visible_before_build_same_record_admission_and_concurrent_exclusion", "dockerPullAndHttp": "passed", "runtimeImagePreparation": "passed; fixture lease and host architecture", "tenantIsolation": "passed", "isolatedMetadataAndBlobRestore": "passed", "fencedGc": "passed", "expiredOrphanCollected": "passed", "workerAndServerScope": "passed", "uploadSessionQuota": "passed", "managedRedispatch": "passed", "registryMemory": stats}))
+            print(json.dumps({"registryImage": REGISTRY_IMAGE, "status": "passed", "platform": platform, "dockerServerArchitecture": server_architecture,
+                              "platformOverride": bool(os.environ.get(PLATFORM_OVERRIDE_ENV)), "pushes": evidence, "sourceZipCount": 0, "deploymentAdmission": "digest-pinned", "cliLocalPublication": "passed; monitoring canceled after queue admission", "localBuildPreparation": "visible_before_build_same_record_admission_and_concurrent_exclusion", "dockerPullAndHttp": "passed", "runtimeImagePreparation": "passed; fixture lease and host architecture", "tenantIsolation": "passed", "isolatedMetadataAndBlobRestore": "passed", "fencedGc": "passed", "expiredOrphanCollected": "passed", "workerAndServerScope": "passed", "uploadSessionQuota": "passed", "managedRedispatch": "passed", "registryMemory": stats}))
         except Exception:
             for name in extras:
                 logs = component.run("docker", "logs", "--tail", "25", name, check=False)

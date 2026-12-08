@@ -54,6 +54,7 @@ public sealed class DeploymentIntegrationTests
         using var evidence = JsonDocument.Parse(result.StandardOutput);
         var root = evidence.RootElement;
         Assert.Equal("passed", root.GetProperty("status").GetString());
+        Assert.Contains(root.GetProperty("platform").GetString(), new[] { "linux/amd64", "linux/arm64" });
         Assert.Equal(0, root.GetProperty("sourceZipCount").GetInt32());
         Assert.Equal("visible_before_build_same_record_admission_and_concurrent_exclusion", root.GetProperty("localBuildPreparation").GetString());
         Assert.Equal("passed", root.GetProperty("dockerPullAndHttp").GetString());

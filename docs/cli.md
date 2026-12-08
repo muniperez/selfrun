@@ -817,6 +817,16 @@ prints its API error code and exits non-zero. Deploying to a sleeping environmen
 requests a wake automatically; the CLI says when it is asleep or already waking.
 Wake retries may resume the original acknowledged operation. Polling follows the
 requested operation, ignoring stale terminal state from an earlier attempt.
+If an acknowledged restore server stays missing or its status cannot be
+retrieved for 30 consecutive seconds by default, wake reports a reconciliation
+error and exits while background discovery continues. Brief provider errors or
+missing observations remain retryable and do not end the wait. The grace period
+resets when the exact server is observed again or a worker claim restarts.
+Repeated failures in other restore steps also report a reconciliation warning;
+the warning does not mean the acknowledged server is missing.
+Check provider account access, inspect the reported server ID and retain the snapshot; Selfrun will
+not submit a second restore create while its outcome is uncertain. Operators can
+adjust the grace period with `Worker:EnvironmentPower:RestoreMissingServerTimeout`.
 
 Sleep-enabled environments derive their address mode from their hostnames:
 `dynamic` means Selfrun-managed hostnames follow the server's address after

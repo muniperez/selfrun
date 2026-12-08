@@ -114,4 +114,6 @@ dotnet run --project modules/cli -- --help
 
 Some integration tests require Docker. Start local PostgreSQL and OpenBao with `docker compose -f compose.dev.yml up -d postgres openbao openbao-init`. This Compose file is for development only.
 
+To choose between local end-to-end tests on disposable local VMs and a live VPS, see [test tiers](docs/local-e2e.md).
+
 [Licensing](docs/licensing.md) · [Report a vulnerability](SECURITY.md)

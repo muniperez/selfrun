@@ -26,6 +26,7 @@ public sealed class EnvironmentPowerOptions
     public TimeSpan SnapshotTimeout { get; set; } = TimeSpan.FromHours(1);
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(2);
     public TimeSpan RestoreDiscoveryTimeout { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan RestoreMissingServerTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public TimeSpan SshReadyTimeout { get; set; } = TimeSpan.FromMinutes(10);
     public int SnapshotDeleteAttempts { get; set; } = 3;
 }
