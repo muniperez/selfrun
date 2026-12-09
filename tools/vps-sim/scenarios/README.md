@@ -140,6 +140,10 @@ candidate `dd2248d`, previous `d5deffb`), including explicit recovery
 confirmation and manifest-owned teardown. This is not provider or staging
 qualification.
 
+The CLI scenario does not run the direct-maintenance fixture's package/key
+provisioning or pre-stage candidate assets on the target. The CLI must prepare
+its own host prerequisites, source assets and recovery material.
+
 The CLI operations use the supervised emulator and durable guest-operation
 guard described below. A receipt requires the CLI's operation result and
 subsequent status to agree, including an explicit known maintenance fence

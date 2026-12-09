@@ -36,7 +36,9 @@ class CliUpgradeRollbackTests(UpgradeRollbackTests):
     def test_registered_sequence_uses_real_cli_and_existing_data_probes(self):
         self.assertIs(registry()[cur.NAME], cur)
         steps = {s.name: s for s in cur.build().steps}
-        self.assertEqual(steps["candidate-cli"].requires, ("candidate-assets",))
+        self.assertEqual(steps["candidate-cli"].requires, ("deploy-app", "package-candidate"))
+        self.assertFalse(any(step.run is cur.br.step_maintenance_inputs or step.run is cur.ur.step_candidate_assets
+                             for step in steps.values()))
         self.assertEqual(steps["cli-upgrade"].requires, ("state-baseline",))
         self.assertEqual(steps["cli-restore"].requires, ("upgraded-state",))
         self.assertEqual(steps["cli-restore-confirm"].requires, ("rolled-back-state",))

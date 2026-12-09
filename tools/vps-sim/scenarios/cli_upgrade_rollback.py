@@ -31,6 +31,8 @@ def step_candidate_cli(state):
         wrapper = handle.read()
     state.runner.upload(wrapper, sd.WORKDIR + "/cli-upgrade/maintenance_op.py")
     state.cli_upgrade = {"wrapper_sha256": hashlib.sha256(wrapper).hexdigest()}
+    state.markers = {kind: "vps-sim-{}-{}".format(kind, state.seed_id[:10])
+                     for kind in ("keep", "drop", "fence", "open")}
     state.runner.check(
         'set -eu; mkdir -p "$HOME/.ssh"; chmod 0700 "$HOME/.ssh"; '
         'test ! -e "$HOME/.ssh/known_hosts"; '
@@ -145,9 +147,7 @@ def step_restored(state):
 
 
 STEPS = [Step("prerequisites", ur.step_prerequisites)] + ur._seed_steps() + [
-    Step("maintenance-inputs", br.step_maintenance_inputs, ("deploy-app",)),
-    Step("candidate-assets", ur.step_candidate_assets, ("maintenance-inputs", "package-candidate")),
-    Step("candidate-cli", step_candidate_cli, ("candidate-assets",)),
+    Step("candidate-cli", step_candidate_cli, ("deploy-app", "package-candidate")),
     Step("cli-check", step_check, ("candidate-cli",)),
     Step("state-baseline", step_baseline, ("cli-check",)),
     Step("cli-upgrade", step_upgrade, ("state-baseline",)),
