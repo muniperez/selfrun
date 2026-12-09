@@ -128,6 +128,30 @@ for one continuous sleep/wake and redeploy/rollback validation.
 
 ## `backup-restore`
 
+### CLI upgrade and recovery
+
+`cli-upgrade-rollback` is an experimental, opt-in counterpart to
+`upgrade-rollback`. It seeds `--previous-source`, builds the candidate CLI from
+`--source`, and uses `selfrun instance upgrade` over pinned SSH to upgrade,
+restore the retained checkpoint, and explicitly confirm recovery. It checks
+the control-plane marker records and the deployed application's durable value
+before and after recovery. No live pass is claimed yet.
+
+The CLI operations use the supervised emulator and durable guest-operation
+guard described below. A receipt requires the CLI's operation result and
+subsequent status to agree, including an explicit known maintenance fence
+state. Failed or unknown status blocks teardown instead of guessing that
+maintenance ended.
+
+```sh
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
+  tools/vps-sim/vps-sim --checkout /path/to/main/checkout \
+  run cli-upgrade-rollback --source /path/to/clean/candidate \
+  --previous-source /path/to/clean/previous
+```
+
+### Direct maintenance backup and restore
+
 `vps-sim run backup-restore` runs `seed-deploy`, then backs up, verifies and
 restores the control plane through the real on-host
 `local_source.py maintenance <operation>` path
