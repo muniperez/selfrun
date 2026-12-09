@@ -1813,9 +1813,9 @@ class LimaSeedTests(unittest.TestCase):
             if argv[1] == "-xf":
                 for name in ("user-data", "meta-data", "boot.sh", "lima.env"):
                     (Path(argv[-1]) / name).write_bytes(b"")
-            elif argv[1] == "makehybrid":
+            elif argv[0] in ("/usr/bin/hdiutil", "/usr/bin/xorriso"):
                 seen["vendor"] = (Path(argv[-1]) / "vendor-data").read_text()
-                Path(argv[-2]).write_bytes(b"image")
+                Path(argv[argv.index("-o" if "-o" in argv else "-output") + 1]).write_bytes(b"image")
             else:
                 return b"#cloud-config\n"
             return b""
@@ -1824,6 +1824,14 @@ class LimaSeedTests(unittest.TestCase):
             lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {})
         hook = base64.b64decode(seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
         self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
+
+    def test_iso_command_uses_hdiutil_on_macos_and_xorriso_elsewhere(self):
+        mac = lima_seed.iso_command("out.iso", "tree", system="Darwin")
+        linux = lima_seed.iso_command("out.iso", "tree", system="Linux")
+        self.assertEqual(["/usr/bin/hdiutil", "makehybrid"], mac[:2])
+        self.assertEqual(["/usr/bin/xorriso", "-as", "mkisofs"], linux[:3])
+        self.assertEqual(["-volid", "cidata"], linux[linux.index("-volid"):linux.index("-volid") + 2])
+        self.assertEqual(["-output", "out.iso", "tree"], linux[-3:])
 
     def test_vendor_data_routes_only_the_test_zone_when_a_resolver_is_set(self):
         plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()
