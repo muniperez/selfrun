@@ -141,6 +141,86 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.compatible(self.contract, "compose-v1", self.installed,
                                    {**self.target, key: 999 if key != "dependencies" else {"new": "image"}})
 
+    def test_prepare_provisions_only_missing_declared_backup_package(self):
+        manifest = copy.deepcopy(self.contract)
+        manifest["hostPrerequisites"]["ubuntu"]["packages"]["already-present"] = ["existing-helper"]
+        engine = self.engine("checked")
+        engine.contract = manifest
+        engine.discover, engine.recheck, engine.authority = mock.Mock(), mock.Mock(), mock.Mock()
+        missing, commands = {"age-keygen"}, []
+
+        def which(name):
+            return None if name in missing else "/usr/bin/" + name
+
+        def run(command, **kwargs):
+            commands.append(command)
+            if "install" in command:
+                missing.clear()
+            return b""
+
+        with mock.patch.object(upgrade.shutil, "which", side_effect=which), \
+                mock.patch.object(upgrade.platform, "freedesktop_os_release",
+                                  return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}), \
+                mock.patch.object(upgrade, "run", side_effect=run), \
+                mock.patch.object(upgrade, "crypto", side_effect=upgrade.Refused("Bootstrap checkpoint reached.")):
+            with self.assertRaisesRegex(upgrade.Refused, "Bootstrap checkpoint reached"):
+                engine.prepare()
+            self.assertEqual(["age"], commands[-1][commands[-1].index("--no-install-recommends") + 1:])
+            self.assertIn("APT::Get::AllowUnauthenticated=false", commands[-1])
+            self.assertIn("Acquire::AllowInsecureRepositories=false", commands[0])
+            upgrade.provision_host_prerequisites(manifest)
+            self.assertEqual(2, len(commands))
+        engine.local.build_images.assert_not_called()
+        engine.authority.assert_not_called()
+
+    def test_missing_package_failure_and_unsupported_host_refuse_before_crypto_build_or_fence(self):
+        engine = self.engine("checked")
+        engine.discover, engine.recheck, engine.authority = mock.Mock(), mock.Mock(), mock.Mock()
+        with mock.patch.object(upgrade.shutil, "which", side_effect=lambda name: "/usr/bin/apt-get" if name == "apt-get" else None), \
+                mock.patch.object(upgrade.platform, "freedesktop_os_release",
+                                  return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}), \
+                mock.patch.object(upgrade, "run", side_effect=upgrade.Refused("Signed package update failed.")), \
+                mock.patch.object(upgrade, "crypto") as encryption:
+            with self.assertRaisesRegex(upgrade.Refused, "Signed package update failed"):
+                engine.prepare()
+        encryption.assert_not_called()
+        engine.local.build_images.assert_not_called()
+        engine.authority.assert_not_called()
+        self.assertEqual("checked", engine.record["phase"])
+        for release in ({"ID": "debian", "VERSION_ID": "12"}, {"ID": "ubuntu", "VERSION_ID": "22.04"}):
+            with self.subTest(release=release), mock.patch.object(upgrade.shutil, "which", return_value=None), \
+                    mock.patch.object(upgrade.platform, "freedesktop_os_release", return_value=release), \
+                    mock.patch.object(upgrade, "run") as mutation:
+                with self.assertRaisesRegex(upgrade.Refused, "supported Ubuntu"):
+                    upgrade.provision_host_prerequisites(self.contract)
+                mutation.assert_not_called()
+
+    def test_check_and_status_never_provision_packages(self):
+        engine = upgrade.Engine(self.request, self.source, self.metadata, self.contract, self.local)
+        engine.authority = mock.Mock(return_value={"authority": {"state": "open"}})
+        with mock.patch.object(upgrade, "compose_discover", return_value=self.discovery), \
+                mock.patch.object(upgrade, "public_revision"), \
+                mock.patch.object(upgrade, "provision_host_prerequisites") as packages:
+            self.assertEqual("checked", engine.execute("check")["state"])
+            engine.execute("status")
+        packages.assert_not_called()
+
+    def test_authority_uses_real_nested_drain_status_and_refuses_unauthorized_host(self):
+        engine = self.engine()
+        result = {"operation": "drain-status", "result": "drained",
+                  "status": {"authority": {"localHostAuthorized": True, "state": "fenced"}}}
+        engine.compose = mock.Mock(return_value=json.dumps(result).encode())
+        self.assertEqual("drained", engine.authority("drain-status")["result"])
+        result["status"]["authority"]["localHostAuthorized"] = False
+        engine.compose.return_value = json.dumps(result).encode()
+        with self.assertRaisesRegex(upgrade.Refused, "hold installation authority"):
+            engine.authority("drain-status")
+        del result["status"]
+        result["authority"] = {"localHostAuthorized": True}
+        engine.compose.return_value = json.dumps(result).encode()
+        with self.assertRaises(upgrade.Refused):
+            engine.authority("drain-status")
+
     def test_safe_archive_checks_runner_identity_and_traversal_before_importing_helper(self):
         for name, runner_bytes in (("normal", b"another runner"), ("../escape", None)):
             path = self.base / (name.replace("/", "_") + ".tar.gz")
@@ -557,7 +637,7 @@ class UpgradeTests(unittest.TestCase):
         content = io.BytesIO()
         with tarfile.open(fileobj=content, mode="w") as archive:
             for name, kind, uid, gid, mode, link in (
-                ("0", tarfile.DIRTYPE, 999, 1000, 0o750, ""),
+                ("0", tarfile.DIRTYPE, 999, 1000, 0o1777, ""),
                 ("0/database", tarfile.DIRTYPE, 1234, 2345, 0o750, ""),
                 ("0/database/payload", tarfile.REGTYPE, 1234, 2345, 0o640, ""),
                 ("0/database/also-payload", tarfile.LNKTYPE, 1234, 2345, 0o640, "0/database/payload"),
@@ -611,6 +691,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual((destination / "database/payload").stat().st_ino,
                          (destination / "database/also-payload").stat().st_ino)
         self.assertEqual(0o750, stat.S_IMODE((destination / "database").stat().st_mode))
+        self.assertEqual(0o1777, stat.S_IMODE(destination.stat().st_mode))
         self.assertEqual(0o640, stat.S_IMODE((destination / "database/payload").stat().st_mode))
         self.assertEqual(1234567890, int((destination / "database").stat().st_mtime))
 
@@ -762,6 +843,98 @@ class UpgradeTests(unittest.TestCase):
             metadata[barrier.parent] = (501, stat.S_IFDIR | 0o755)
             with self.assertRaises(upgrade.Refused):
                 upgrade.compose_input(config, upgrade.deployment_ownership(cwd), False)
+
+    def test_opaque_runtime_leaf_preserves_sticky_mode_but_not_unsafe_parents_or_foreign_writers(self):
+        self.data.chmod(0o1777)
+        policy = upgrade.deployment_ownership(self.base)
+        selected = [{"Id": "writer", "Mounts": [{"Type": "bind", "RW": True, "Source": str(self.data)}]}]
+        self.assertEqual([str(self.data)], upgrade.persistent_paths(selected, selected, policy))
+        self.assertEqual(0o1777, policy["storage"][str(self.data)]["mode"])
+        with self.assertRaises(upgrade.Refused):
+            upgrade.mount_path(self.data)
+        foreign = {"Id": "foreign", "Mounts": [{"RW": True, "Source": str(self.data / "shared")}]}
+        with self.assertRaisesRegex(upgrade.Refused, "shared"):
+            upgrade.persistent_paths(selected, [*selected, foreign], policy)
+        self.data.chmod(0o777)
+        with self.assertRaisesRegex(upgrade.Refused, "changed"):
+            upgrade.mount_path(self.data, policy, pin=False)
+        self.data.chmod(0o1777)
+        self.base.chmod(0o777)
+        with self.assertRaises(upgrade.Refused):
+            upgrade.mount_path(self.data, policy)
+        self.base.chmod(0o700)
+
+    def test_group_writable_configs_pin_exclusive_supplementary_and_primary_principals(self):
+        cwd = Path("/opt/deployment/product")
+        config = cwd / "settings.yml"
+        metadata = {cwd: (1000, stat.S_IFDIR | 0o775), config: (1000, stat.S_IFREG | 0o664)}
+        root = types.SimpleNamespace(pw_name="root", pw_uid=0, pw_gid=0)
+        operator = types.SimpleNamespace(pw_name="operator", pw_uid=1000, pw_gid=1000)
+        foreign = types.SimpleNamespace(pw_name="foreign", pw_uid=2000, pw_gid=2000)
+        users = [root, operator, foreign]
+        group = types.SimpleNamespace(gr_gid=1000, gr_name="deployment", gr_mem=["root"])
+
+        def info(path):
+            uid, mode = metadata.get(path, (0, stat.S_IFDIR | 0o755))
+            return types.SimpleNamespace(st_uid=uid, st_gid=uid, st_mode=mode)
+
+        with mock.patch.object(Path, "lstat", info), mock.patch.object(upgrade.grp, "getgrgid", return_value=group), \
+                mock.patch.object(upgrade.pwd, "getpwall", return_value=users), \
+                mock.patch.object(upgrade.pwd, "getpwnam", side_effect=lambda name: next(user for user in users if user.pw_name == name)):
+            policy = upgrade.deployment_ownership(cwd)
+            upgrade.compose_input(config, policy, False)
+            self.assertIn(["operator", 1000, 1000], policy["groups"]["1000"]["principals"])
+            discovery = {"cwd": str(cwd), "externalOwnership": policy}
+            upgrade.recheck_ownership(discovery)
+            group.gr_mem.append("foreign")
+            with self.assertRaisesRegex(upgrade.Refused, "principals"):
+                upgrade.recheck_ownership(discovery)
+            group.gr_mem.remove("foreign")
+            foreign.pw_gid = 1000
+            with self.assertRaisesRegex(upgrade.Refused, "principals"):
+                upgrade.recheck_ownership(discovery)
+            foreign.pw_gid = 2000
+            group.gr_name = "changed"
+            with self.assertRaisesRegex(upgrade.Refused, "membership changed"):
+                upgrade.recheck_ownership(discovery)
+            group.gr_name = "deployment"
+            metadata[config] = (1000, stat.S_IFREG | 0o666)
+            with self.assertRaises(upgrade.Refused):
+                upgrade.compose_input(config, policy, False)
+
+    def test_recovery_discovery_uses_referenced_config_and_dependency_bind_parents(self):
+        cwd, config_parent, dependency = self.base / "cwd", self.base / "referenced-state", self.base / "dependency"
+        for path in (cwd, config_parent, dependency / "config"):
+            path.mkdir(parents=True)
+        configuration = config_parent / "effective.compose.json"
+        configuration.write_text("{}")
+        selected = [{"Id": "bao", "Config": {"Image": "openbao/openbao:fixture",
+                     "Labels": {"com.docker.compose.service": "vault"}},
+                     "Mounts": [{"Type": "bind", "Source": str(dependency / "config"), "RW": True}]}]
+        api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
+        policy = upgrade.deployment_ownership(cwd)
+        for parent in (config_parent, dependency):
+            recovery = parent / "bootstrap.json"
+            recovery.write_text(json.dumps({"unseal_keys_b64": ["synthetic-share"]}))
+            paths = [configuration]
+            with mock.patch.object(upgrade, "json_run", return_value={
+                    "initialized": True, "sealed": False, "type": "shamir", "t": 1}):
+                result = upgrade.recovery_inventory(selected, api, cwd, paths, policy)
+            self.assertEqual(str(recovery), result["recoveryFile"])
+            self.assertEqual(upgrade.sha(recovery), result["recoverySha256"])
+            self.assertIn(recovery, paths)
+            duplicate = parent / "duplicate.json"
+            duplicate.write_bytes(recovery.read_bytes())
+            with mock.patch.object(upgrade, "json_run", return_value={
+                    "initialized": True, "sealed": False, "type": "shamir", "t": 1}):
+                with self.assertRaisesRegex(upgrade.Refused, "uniquely"):
+                    upgrade.recovery_inventory(selected, api, cwd, [configuration], policy)
+            duplicate.unlink()
+            with mock.patch.object(upgrade, "json_run", return_value={
+                    "initialized": True, "sealed": False, "type": "shamir", "t": 2}):
+                with self.assertRaisesRegex(upgrade.Refused, "incomplete"):
+                    upgrade.recovery_inventory(selected, api, cwd, [configuration], policy)
+            recovery.unlink()
 
     def test_persistent_parent_policy_does_not_adopt_foreign_configuration_owners(self):
         cwd = Path("/opt/deployment/apps/product")

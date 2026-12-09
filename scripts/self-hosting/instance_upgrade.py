@@ -5,6 +5,7 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import grp
 import hashlib
 import importlib.util
 import ipaddress
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import pwd
 import re
 import shutil
 import stat
@@ -172,6 +174,26 @@ def pin_ownership(policy, section, path, info, pin):
         entries[key] = current
 
 
+def qualify_group(gid, policy, *, pin):
+    try:
+        group = grp.getgrgid(gid)
+        explicit = [pwd.getpwnam(name) for name in group.gr_mem]
+        primary = [user for user in pwd.getpwall() if user.pw_gid == gid]
+    except KeyError:
+        raise Refused("Cannot verify the writable Compose group.") from None
+    principals = explicit + primary
+    need(all(user.pw_uid in (0, policy["operatorUid"]) for user in principals),
+         "Writable Compose groups cannot include principals other than root and the deployment operator.")
+    entry = {"gid": group.gr_gid, "name": group.gr_name, "explicitMembers": sorted(group.gr_mem),
+             "principals": [list(user) for user in sorted({
+                 (user.pw_name, user.pw_uid, user.pw_gid) for user in principals})]}
+    groups, key = policy.setdefault("groups", {}), str(gid)
+    if key in groups:
+        need(groups[key] == entry, "Original Compose group identity or membership changed.")
+    elif pin:
+        groups[key] = entry
+
+
 def compose_input(path, policy, directory=None, *, pin=True):
     """Qualify external Compose inputs without relaxing private upgrade-state guards."""
     path = Path(path)
@@ -184,8 +206,10 @@ def compose_input(path, policy, directory=None, *, pin=True):
         info = current.lstat()
         need((stat.S_ISDIR(info.st_mode) or current == path and stat.S_ISREG(info.st_mode))
              and (info.st_uid in (0, policy["operatorUid"]) or root_private)
-             and not info.st_mode & 0o022,
-             "Compose inputs require root/operator ownership or root-private containment, without shared writes.")
+             and not info.st_mode & 0o002,
+             "Compose inputs require root/operator ownership or root-private containment, without other writes.")
+        if info.st_mode & 0o020:
+            qualify_group(info.st_gid, policy, pin=pin)
         if current == path:
             need(directory is None or (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
                  "Compose input has an unsupported type.")
@@ -197,7 +221,7 @@ def compose_input(path, policy, directory=None, *, pin=True):
 
 def deployment_ownership(cwd):
     cwd = Path(cwd)
-    policy = {"schemaVersion": 1, "operatorUid": cwd.lstat().st_uid, "paths": {}, "storage": {}}
+    policy = {"schemaVersion": 1, "operatorUid": cwd.lstat().st_uid, "paths": {}, "storage": {}, "groups": {}}
     compose_input(cwd, policy, True)
     return policy
 
@@ -205,6 +229,8 @@ def deployment_ownership(cwd):
 def recheck_ownership(discovery):
     policy = discovery["externalOwnership"]
     need(str(Path(discovery["cwd"])) in policy["paths"], "Original Compose ownership inventory is incomplete.")
+    for gid in tuple(policy.get("groups", {})):
+        qualify_group(int(gid), policy, pin=False)
     for path in tuple(policy["paths"]):
         compose_input(Path(path), policy, pin=False)
     for path in tuple(policy["storage"]):
@@ -517,7 +543,7 @@ def bao_command(container, api):
     return flags
 
 
-def recovery_inventory(selected, api, cwd, config_paths, policy):
+def recovery_inventory(selected, api, cwd, config_paths, policy, *, referenced_roots=()):
     dependencies = [item for item in selected if re.search(r"(?:^|/)openbao(?:[:/@]|$)",
                                                            item["Config"].get("Image", ""))]
     need(len(dependencies) == 1, "Cannot uniquely identify the OpenBao recovery dependency.")
@@ -532,11 +558,19 @@ def recovery_inventory(selected, api, cwd, config_paths, policy):
         need(isinstance(status.get("type"), str) and status["type"], "Unknown OpenBao seal type.")
         inventory["autoUnseal"] = True
         return inventory
-    candidates = set(config_paths)
-    candidates.update(cwd.glob("*.json"))
-    candidates.update(cwd.glob("*/*.json"))
-    candidates.update(cwd.glob(".*/*.json"))
+    candidates = {Path(path) for path in config_paths}
     need(len(candidates) <= 2000, "OpenBao recovery discovery exceeds bounds.")
+    roots = {cwd, *(Path(path).parent for path in config_paths)}
+    roots.update(Path(path) for path in referenced_roots)
+    roots.update(Path(mount["Source"]).parent for mount in bao.get("Mounts", [])
+                 if mount.get("Type") == "bind")
+    need(len(roots) <= 200, "OpenBao recovery config-parent discovery exceeds bounds.")
+    for root in sorted(roots):
+        compose_input(root, policy, True)
+        for pattern in (("*.json", "*/*.json") if root == cwd else ("*.json",)):
+            for path in root.glob(pattern):
+                candidates.add(path)
+                need(len(candidates) <= 2000, "OpenBao recovery discovery exceeds bounds.")
     matches = []
     for path in sorted(candidates):
         if not path.is_file() or path.suffix != ".json" or path.stat().st_size > 1024**2:
@@ -578,8 +612,11 @@ def compatible(contract, layout, installed, target):
         need(transition.get("dependencyChanges") is False
              and installed.get("dependencies") == target.get("dependencies"),
              "Dependency changes require a qualified transition before build or downtime.")
-        need(transition.get("externalInputOwnership") == "root-operator-or-root-private-v1",
+        need(transition.get("externalInputOwnership") == "root-operator-group-or-root-private-v1",
              "Target release has not qualified external Compose input ownership.")
+        need(transition.get("runtimeDataOwnership") == "opaque-leaf-pinned-v1"
+             and transition.get("recoveryDiscovery") == "verified-config-and-dependency-bind-parents-v1",
+             "Target release has not qualified runtime data ownership and bounded recovery discovery.")
         need(transition.get("historicalOrphans") == "quiescent-readonly-pinned-v1",
              "Target release has not qualified historical Compose orphan retention.")
     else:
@@ -642,7 +679,8 @@ def mount_path(path, policy=None, *, pin=True):
     else:
         compose_input(path.parent, policy, True, pin=pin)
     info = path.lstat()
-    need((stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)) and not info.st_mode & 0o022,
+    need((stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+         and (policy is not None or not info.st_mode & 0o022),
          "Persistent storage must be a non-symlink protected file or directory.")
     if policy is not None:
         # Container-managed data may retain a database UID; only an inspected
@@ -772,6 +810,7 @@ def compose_discover(request):
     data = persistent_paths(selected, inventory, policy)
     need(data, "Selected stack has no discoverable persistent storage.")
     config_paths = [*configs, *env_files, manifest]
+    recovery_roots = set()
     for container in selected:
         for mount in container.get("Mounts", []):
             if mount.get("Type") == "bind" and not mount.get("RW"):
@@ -780,12 +819,14 @@ def compose_discover(request):
                     continue
                 if any(path.is_relative_to(Path(root)) for root in data):
                     continue
+                compose_input(path.parent, policy, True)
+                recovery_roots.add(path.parent)
                 compose_input(path, policy)
                 if path.is_file():
                     config_paths.append(compose_input(path, policy, False))
                 elif path.is_dir():
                     config_paths.extend(compose_input(p, policy, False) for p in path.rglob("*") if p.is_file())
-    recovery = recovery_inventory(selected, api, cwd, config_paths, policy)
+    recovery = recovery_inventory(selected, api, cwd, config_paths, policy, referenced_roots=recovery_roots)
     return {"layout": "compose-v1", "installed": installed, "model": model, "roles": roles,
             "apiService": api_service, "apiUrl": api_url, "installationId": identity, "project": project,
             "cwd": str(cwd), "manifest": str(manifest), "dataPaths": data,
@@ -859,8 +900,35 @@ def restore_copy(source, destination, hardlinks=None):
     shutil.copystat(source, destination, follow_symlinks=False)
 
 
+def provision_host_prerequisites(contract):
+    prerequisites = contract.get("hostPrerequisites", {})
+    ubuntu = prerequisites.get("ubuntu", {})
+    packages = ubuntu.get("packages", {})
+    need(prerequisites.get("schemaVersion") == 1 and isinstance(packages, dict)
+         and packages.get("age") == ["age", "age-keygen"]
+         and all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name) and isinstance(commands, list) and commands
+                 and all(isinstance(command, str) and re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", command)
+                         for command in commands) for name, commands in packages.items()),
+         "Target release has not declared qualified host backup prerequisites.")
+    missing = [name for name, commands in packages.items() if not all(shutil.which(command) for command in commands)]
+    if not missing:
+        return
+    release = platform.freedesktop_os_release()
+    need(release.get("ID") == "ubuntu" and release.get("VERSION_ID") in ubuntu.get("versions", [])
+         and shutil.which("apt-get"), "Missing backup prerequisites require a declared supported Ubuntu apt host.")
+    apt = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get",
+           "-o", "Acquire::AllowInsecureRepositories=false",
+           "-o", "Acquire::AllowWeakRepositories=false",
+           "-o", "Acquire::AllowDowngradeToInsecureRepositories=false",
+           "-o", "APT::Get::AllowUnauthenticated=false", "-o", "DPkg::Lock::Timeout=120"]
+    run([*apt, "update"], timeout=600)
+    run([*apt, "install", "--yes", "--no-install-recommends", *missing], timeout=600)
+    need(all(shutil.which(command) for commands in packages.values() for command in commands),
+         "Declared signed Ubuntu packages did not provide the required backup executables.")
+
+
 def crypto():
-    need(shutil.which("age") and shutil.which("age-keygen"), "Install age and age-keygen independently before upgrading.")
+    need(shutil.which("age") and shutil.which("age-keygen"), "Backup executables are unavailable; prepare the operation first.")
     directory = mkdir(ROOT / "keys")
     identity, recipients = directory / "identity.txt", directory / "recipients.txt"
     if not identity.exists():
@@ -949,7 +1017,8 @@ class Engine:
         need(value.get("operation") == action and value.get("result") in ("ok", "drained", "not_drained"),
              "Maintenance authority refused this operation; nothing further was changed.")
         if action in ("status", "fence", "drain-status"):
-            authority = value.get("authority", {})
+            authority = (value.get("status", {}).get("authority", {}) if action == "drain-status"
+                         else value.get("authority", {}))
             need(authority.get("localHostAuthorized") is True, "This host does not hold installation authority.")
         return value
 
@@ -1092,6 +1161,7 @@ class Engine:
             return self.response()
         need(self.record["phase"] in ("checked", "building"), "Interrupted activation requires explicit recovery.")
         self.recheck()
+        provision_host_prerequisites(self.contract)
         crypto()
         d = self.record["discovery"]
         if d["layout"] == "compose-v1":
