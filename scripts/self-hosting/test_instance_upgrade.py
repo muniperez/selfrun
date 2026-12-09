@@ -619,6 +619,68 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.Refused):
                 upgrade.compose_input(env, policy, False)
 
+    def test_root_private_archive_owners_are_qualified_and_ancestry_is_rechecked(self):
+        cwd = Path("/opt/deployment/apps/product")
+        barrier = Path("/opt/deployment/private-instance/revision/project")
+        hosting, config = barrier / "hosting", barrier / "hosting/candidate.compose.yml"
+        metadata = {
+            cwd: (1000, stat.S_IFDIR | 0o755),
+            barrier: (0, stat.S_IFDIR | 0o700),
+            hosting: (501, stat.S_IFDIR | 0o700),
+            config: (501, stat.S_IFREG | 0o600),
+        }
+
+        def info(path):
+            uid, mode = metadata.get(path, (0, stat.S_IFDIR | 0o755))
+            return types.SimpleNamespace(st_uid=uid, st_gid=uid, st_mode=mode)
+
+        with mock.patch.object(Path, "lstat", info):
+            policy = upgrade.deployment_ownership(cwd)
+            upgrade.compose_input(config, policy, False)
+            self.assertEqual(1000, policy["operatorUid"])
+            for path in (config, *config.parents):
+                self.assertIn(str(path), policy["paths"])
+            discovery = {"cwd": str(cwd), "externalOwnership": policy}
+            upgrade.recheck_ownership(discovery)
+            for path, replacement in (
+                    (barrier, (0, stat.S_IFDIR | 0o755)),
+                    (barrier, (1000, stat.S_IFDIR | 0o700)),
+                    (barrier, (0, stat.S_IFREG | 0o600)),
+                    (barrier.parent, (0, stat.S_IFDIR | 0o750)),
+                    (hosting, (501, stat.S_IFDIR | 0o720)),
+                    (config, (501, stat.S_IFLNK | 0o777))):
+                original = metadata.get(path)
+                metadata[path] = replacement
+                with self.subTest(path=path, replacement=replacement), self.assertRaises(upgrade.Refused):
+                    upgrade.recheck_ownership(discovery)
+                if original is None:
+                    del metadata[path]
+                else:
+                    metadata[path] = original
+
+    def test_foreign_archive_owners_require_a_preceding_root_private_barrier(self):
+        cwd = Path("/opt/deployment/apps/product")
+        barrier = Path("/opt/deployment/archive/project")
+        config = barrier / "hosting/candidate.compose.yml"
+        metadata = {cwd: (1000, stat.S_IFDIR | 0o755),
+                    config.parent: (501, stat.S_IFDIR | 0o700),
+                    config: (501, stat.S_IFREG | 0o600)}
+
+        def info(path):
+            uid, mode = metadata.get(path, (0, stat.S_IFDIR | 0o755))
+            return types.SimpleNamespace(st_uid=uid, st_gid=uid, st_mode=mode)
+
+        with mock.patch.object(Path, "lstat", info):
+            for barrier_owner, barrier_mode in ((0, 0o755), (0, 0o750), (1000, 0o700), (501, 0o700)):
+                metadata[barrier] = (barrier_owner, stat.S_IFDIR | barrier_mode)
+                policy = upgrade.deployment_ownership(cwd)
+                with self.subTest(owner=barrier_owner, mode=barrier_mode), self.assertRaises(upgrade.Refused):
+                    upgrade.compose_input(config, policy, False)
+            metadata[barrier] = (0, stat.S_IFDIR | 0o700)
+            metadata[barrier.parent] = (501, stat.S_IFDIR | 0o755)
+            with self.assertRaises(upgrade.Refused):
+                upgrade.compose_input(config, upgrade.deployment_ownership(cwd), False)
+
     def test_persistent_parent_policy_does_not_adopt_foreign_configuration_owners(self):
         cwd = Path("/opt/deployment/apps/product")
         data, config = cwd / "database", cwd / "foreign.json"

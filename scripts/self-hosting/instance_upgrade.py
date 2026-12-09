@@ -163,15 +163,19 @@ def compose_input(path, policy, directory=None, *, pin=True):
          and policy["operatorUid"] >= 0, "Unknown Compose ownership policy.")
     need(path.is_absolute() and ".." not in path.parts and path == path.resolve(),
          "Compose inputs must use canonical non-symlink absolute paths.")
-    for current in (path, *path.parents):
+    root_private = False
+    for current in reversed((path, *path.parents)):
         info = current.lstat()
         need((stat.S_ISDIR(info.st_mode) or current == path and stat.S_ISREG(info.st_mode))
-             and info.st_uid in (0, policy["operatorUid"]) and not info.st_mode & 0o022,
-             "Compose inputs and ancestors must belong to root or the pinned deployment operator, without shared writes.")
+             and (info.st_uid in (0, policy["operatorUid"]) or root_private)
+             and not info.st_mode & 0o022,
+             "Compose inputs require root/operator ownership or root-private containment, without shared writes.")
         if current == path:
             need(directory is None or (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
                  "Compose input has an unsupported type.")
         pin_ownership(policy, "paths", current, info, pin)
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o011:
+            root_private = True
     return path
 
 
@@ -508,7 +512,7 @@ def compatible(contract, layout, installed, target):
         need(transition.get("dependencyChanges") is False
              and installed.get("dependencies") == target.get("dependencies"),
              "Dependency changes require a qualified transition before build or downtime.")
-        need(transition.get("externalInputOwnership") == "root-or-deployment-operator-v1",
+        need(transition.get("externalInputOwnership") == "root-operator-or-root-private-v1",
              "Target release has not qualified external Compose input ownership.")
     need(target.get("applicationMigration", "") >= installed.get("applicationMigration", ""),
          "Application migration downgrade requires an explicit backup restore.")
