@@ -14,8 +14,11 @@ VMs. The standalone Hetzner CLI still uses the fake driver.
   the installed executable separately.
 - A pinned `ubuntu-24.04-server-cloudimg-arm64.img` from Ubuntu, SHA-256
   `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`.
-  Lima verifies the digest. An isolated run can download it again into its
-  run-private cache; see [#549](https://github.com/muniperez/selfrun/issues/549).
+  It is downloaded once over normal TLS into the owner's shared, git-ignored
+  `.local/artifacts/vps-sim-cache/` and copied into each run's private
+  `LIMA_HOME/_images/`. The SHA-256 is checked on download, on every reuse and
+  by Lima. Mismatched or partial entries are discarded and fetched again; see
+  [Base image cache](#base-image-cache).
 - The **main owning checkout**, with an existing git-ignored
   `.local/artifacts/`. A unique one-character `LIMA_HOME` is created directly
   beneath it. The network name is one character and instances are five bytes;
@@ -187,3 +190,25 @@ Provider volumes and networks are not implemented, and Windows is not
 validated. The driver alone does not establish a full Selfrun deployment;
 two combined Mac runs passed, without establishing broad reliability.
 `restart_for_validation` is only a smoke helper.
+
+## Base image cache
+
+The cache holds only the verified base image, named `sha256-<digest>.img`.
+It never holds instance disks, snapshots or other run state. Every operation
+holds an exclusive `flock` on its `.lock`, so concurrent runs download once.
+A download goes to a private partial file and is renamed only after its digest
+matches. Each use APFS-clones the entry into the run home and verifies the
+copy before Lima sees it. An entry that fails verification is removed and
+downloaded again once. Symlinked or foreign-owned cache state is refused.
+Run teardown removes the run's copy with its `LIMA_HOME` and never touches the
+shared cache. Inspect or empty it explicitly:
+
+```sh
+tools/vps-sim/vps-sim --checkout OWNER cache status
+tools/vps-sim/vps-sim --checkout OWNER cache prune
+```
+
+Each create records `lima_vms` timings in the step evidence: the image source
+(`miss`, `hit`, `repaired`, `run` or `snapshot`), image preparation, `limactl
+create` and start seconds. `seed-install` also reports best-effort guest
+`phases` for the package install and image builds.

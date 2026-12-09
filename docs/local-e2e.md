@@ -41,7 +41,9 @@ redispatch of the first version with data passed; manifest-owned resources
 were cleaned up. These Mac passes do not establish broad reliability or
 qualify a provider. In `d19b4e`, the runner's empty run-private Lima cache
 caused a fresh download of the pinned approximately 617 MB image before
-conversion; see [#549](https://github.com/muniperez/selfrun/issues/549). See
+conversion. Runs now share a digest-verified image cache; see
+[#549](https://github.com/muniperez/selfrun/issues/549) and
+[Base image cache](../tools/vps-sim/LIMA.md#base-image-cache). See
 [#474](https://github.com/muniperez/selfrun/issues/474) and
 [#475](https://github.com/muniperez/selfrun/issues/475) for sanitized evidence.
 
@@ -186,6 +188,11 @@ home, manifest and ownership metadata until the operation and its descendants
 are verified and the outcome is known. See
 [LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup). Never delete another
 run's home, prune Docker or Lima state, or kill processes by name.
+
+The pinned base image is cached once per owner checkout in the git-ignored
+`.local/artifacts/vps-sim-cache/` and verified by SHA-256 on every use.
+`down` never removes it. Use `vps-sim --checkout OWNER cache status` to list it
+and `vps-sim --checkout OWNER cache prune` to delete the cached images.
 
 The Docker DNS/ACME fixture has its own teardown:
 `python3 -B tools/vps-sim/dns-acme/fixture.py down --state .local/artifacts/vps-sim/dns-acme/RUN`.
