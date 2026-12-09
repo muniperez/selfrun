@@ -135,7 +135,10 @@ for one continuous sleep/wake and redeploy/rollback validation.
 `--source`, and uses `selfrun instance upgrade` over pinned SSH to upgrade,
 restore the retained checkpoint, and explicitly confirm recovery. It checks
 the control-plane marker records and the deployed application's durable value
-before and after recovery. No live pass is claimed yet.
+before and after recovery. One Mac local-e2e run passed (`662da2`, 468.0s,
+candidate `dd2248d`, previous `d5deffb`), including explicit recovery
+confirmation and manifest-owned teardown. This is not provider or staging
+qualification.
 
 The CLI operations use the supervised emulator and durable guest-operation
 guard described below. A receipt requires the CLI's operation result and
