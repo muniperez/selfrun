@@ -1084,9 +1084,10 @@ class Engine:
         return run(["docker", "compose", "--project-name", d["project"], "--project-directory", d["cwd"],
                     "-f", self.directory / model, *arguments], input=input)
 
-    def authority(self, action, model="previous.json"):
+    def authority(self, action, model="previous.json", operation_id=None):
         d = self.record["discovery"]
-        payload = {"installationId": d["installationId"], "operationId": self.request["operationId"]}
+        payload = {"installationId": d["installationId"],
+                   "operationId": self.request["operationId"] if operation_id is None else operation_id}
         value = json.loads(self.compose(model, "run", "--rm", "-T", "--no-deps", d["apiService"],
                                         "maintenance", action, "--stdin", input=json.dumps(payload).encode())
                            .decode().strip().splitlines()[-1], object_pairs_hook=unique)
@@ -1517,9 +1518,15 @@ class Engine:
             return {"archive": last.get("archive"), "backupId": last["backupId"]}
         return None
 
-    def drain(self, model):
+    def drain(self, model, operation_id=None):
         deadline = time.monotonic() + 1800
-        while self.authority("drain-status", model)["result"] != "drained":
+        while True:
+            result = (self.authority("drain-status", model) if operation_id is None
+                      else self.authority("drain-status", model, operation_id))
+            if operation_id is not None:
+                self.require_restore_fence(result.get("status", {}).get("authority", {}), operation_id)
+            if result["result"] == "drained":
+                return
             need(time.monotonic() < deadline, "Accepted work did not drain; no migration or restore was attempted.")
             time.sleep(2)
 
@@ -1674,6 +1681,48 @@ class Engine:
         self.save("restored_fenced", restoredRevision=previous["sourceRevision"], restoreResult=result)
         return self.response()
 
+    def restore_authority_identity(self, authority):
+        need(authority.get("installationId") == self.record["discovery"]["installationId"]
+             and authority.get("localHostAuthorized") is True
+             and type(authority.get("epoch")) is int and authority["epoch"] >= 0,
+             "Restore installation authority differs; operator reconciliation is required.")
+        identity = {key: authority.get(key) for key in ("installationId", "epoch", "hostId", "localHostId")}
+        expected = self.record.get("restoreAuthorityIdentity")
+        need(expected is None or expected == identity,
+             "Restore authority identity changed; operator reconciliation is required.")
+        return identity
+
+    def require_restore_fence(self, authority, operation_id):
+        self.restore_authority_identity(authority)
+        need(isinstance(self.record.get("restoreAuthorityIdentity"), dict)
+             and authority.get("state") == "fenced" and authority.get("holderOperationId") == operation_id,
+             "Expected restore fence is not held; operator reconciliation is required.")
+
+    def acquire_restore_fence(self):
+        authority = self.authority("status", "candidate.json").get("authority", {})
+        identity = self.restore_authority_identity(authority)
+        original = self.request["operationId"]
+        # A released upgrade UUID is terminal. Pin a separate candidate fence
+        # before acquisition; restoring the database reinstates the original UUID.
+        derived = str(uuid.uuid5(uuid.UUID(original), "selfrun:compose-v1:restore-fence:v1"))
+        operation = self.record.get("restoreFenceOperationId")
+        need((operation is None) == (self.record.get("restoreAuthorityIdentity") is None),
+             "Incomplete durable restore fence identity; operator reconciliation is required.")
+        if operation is None:
+            need(authority.get("holderOperationId") == original
+                 and authority.get("state") in ("open", "fenced"),
+                 "Another operation holds installation authority; nothing was stopped.")
+            operation = original if authority["state"] == "fenced" else derived
+        need(operation in (original, derived), "Invalid durable restore fence identity.")
+        need((authority.get("state") == "fenced" and authority.get("holderOperationId") == operation)
+             or (operation == derived and authority.get("state") == "open"
+                 and authority.get("holderOperationId") == original),
+             "Durable restore fence no longer matches authority; operator reconciliation is required.")
+        self.save(self.record["phase"], restoreFenceOperationId=operation, restoreAuthorityIdentity=identity)
+        fenced = self.authority("fence", "candidate.json", operation)
+        self.require_restore_fence(fenced.get("authority", {}), operation)
+        self.drain("candidate.json", operation)
+
     def restore(self, confirm=False):
         need(self.record is not None, "Unknown operation.")
         need(self.record["creatorRunnerSha256"] == sha(Path(__file__)), "Restore requires the retained backup-creator runner.")
@@ -1684,7 +1733,11 @@ class Engine:
             need(self.record["phase"] == "restored_fenced", "No restore awaits confirmation.")
             self.verify_restore_scope()
             self.verify_live(self.request["expectedRevision"], "previous.json")
-            self.authority("release")
+            self.require_restore_fence(self.authority("status").get("authority", {}), self.request["operationId"])
+            released = self.authority("release").get("authority", {})
+            self.restore_authority_identity(released)
+            need(released.get("state") == "open" and released.get("holderOperationId") == self.request["operationId"],
+                 "Restored snapshot authority release did not verify.")
             self.save("restored")
             return self.response()
         if self.record["phase"] in ("restored_fenced", "restored"):
@@ -1714,8 +1767,7 @@ class Engine:
         backup_directory(stage, policy, create=True)
         self.authenticated_snapshot(archive, expected_paths, stage)
         try:
-            self.authority("fence", "candidate.json")
-            self.drain("candidate.json")
+            self.acquire_restore_fence()
             self.save("restoring")
             running = [name for name, value in d["containers"].items() if value["running"]]
             self.compose("candidate.json", "stop", *running)
@@ -1730,6 +1782,7 @@ class Engine:
                 restore_copy(staged, target)
             self.restart_previous(running)
             self.verify_live(self.request["expectedRevision"], "previous.json")
+            self.require_restore_fence(self.authority("status").get("authority", {}), self.request["operationId"])
             self.save("restored_fenced", restoredRevision=self.request["expectedRevision"])
         except BaseException:
             self.save("failed", recoveryRequired=True)

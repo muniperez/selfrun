@@ -127,6 +127,44 @@ class UpgradeTests(unittest.TestCase):
     def encode(self, value=None):
         return base64.b64encode(json.dumps(self.request if value is None else value).encode()).decode()
 
+    def restore_runtime(self, engine, authority=None):
+        authority = authority if authority is not None else {
+            "installationId": self.discovery["installationId"], "epoch": 1,
+            "hostId": "fixture-host", "localHostId": "fixture-host",
+            "localHostAuthorized": True, "state": "open", "holderOperationId": self.request["operationId"]}
+        events = []
+
+        def compose(model, *arguments, input=None):
+            events.append((model, arguments))
+            if "maintenance" not in arguments:
+                return b""
+            action = arguments[-2]
+            operation = json.loads(input)["operationId"]
+            if action == "fence":
+                if authority["state"] == "open" and authority["holderOperationId"] == operation:
+                    raise upgrade.Refused("maintenance_operation_completed")
+                if authority["state"] == "fenced" and authority["holderOperationId"] != operation:
+                    raise upgrade.Refused("maintenance_fence_held")
+                authority.update(state="fenced", holderOperationId=operation)
+            elif action == "release":
+                if authority["holderOperationId"] != operation:
+                    raise upgrade.Refused("maintenance_holder_mismatch")
+                authority["state"] = "open"
+            if action == "drain-status":
+                drained = authority["state"] == "fenced" and authority["holderOperationId"] == operation
+                result = {"result": "drained" if drained else "not_drained",
+                          "status": {"authority": authority}}
+            else:
+                result = {"result": "ok", "authority": authority}
+            return json.dumps({"operation": action, **result}).encode()
+
+        engine.compose = mock.Mock(side_effect=compose)
+        engine.verify_restore_scope = mock.Mock()
+        engine.verify_live = mock.Mock()
+        engine.restart_previous = mock.Mock(side_effect=lambda *args: authority.update(
+            state="fenced", holderOperationId=self.request["operationId"]))
+        return authority, events
+
     def test_request_rejects_protocol_unknown_fields_and_noncanonical_identity(self):
         self.assertEqual(self.request, upgrade.request_value(self.encode()))
         for value in ({**self.request, "protocolVersion": True}, {**self.request, "protocolVersion": 2},
@@ -685,11 +723,7 @@ class UpgradeTests(unittest.TestCase):
         (self.data / "customer.txt").write_text("new post-upgrade write")
         (self.data / "new.txt").write_text("must not survive explicit snapshot restore")
         self.manifest.write_text(json.dumps({**self.installed, "sourceRevision": "c" * 40}))
-        engine.verify_restore_scope = mock.Mock()
-        engine.authority = mock.Mock(return_value={"result": "drained"})
-        engine.compose = mock.Mock(return_value=b"")
-        engine.restart_previous = mock.Mock()
-        engine.verify_live = mock.Mock()
+        authority, events = self.restore_runtime(engine)
         with mock.patch.object(upgrade.os, "chown"):
             result = engine.restore()
         self.assertEqual("restored_fenced", result["state"])
@@ -697,9 +731,125 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual("customer data before upgrade", (self.data / "customer.txt").read_text())
         self.assertFalse((self.data / "new.txt").exists())
         self.assertEqual("a" * 40, upgrade.read(self.manifest)["sourceRevision"])
-        self.assertNotIn(mock.call("release"), engine.authority.call_args_list)
+        restore_operation = engine.record["restoreFenceOperationId"]
+        self.assertNotEqual(self.request["operationId"], restore_operation)
+        self.assertEqual(self.request, upgrade.read(engine.directory / "request.json"))
+        self.assertEqual(self.request["operationId"], upgrade.read(directory / "complete.json")["operationId"])
+        self.assertEqual("fenced", authority["state"])
+        self.assertEqual(self.request["operationId"], authority["holderOperationId"])
+        self.assertFalse(any("release" in args for _, args in events))
         self.assertEqual("restored", engine.restore(confirm=True)["state"])
-        self.assertIn(mock.call("release"), engine.authority.call_args_list)
+        self.assertEqual("open", authority["state"])
+        self.assertEqual(self.request["operationId"], authority["holderOperationId"])
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_restore_reuses_durable_fence_after_interrupted_acquisition(self):
+        engine = self.engine()
+        engine.save("upgraded", backup=engine.capture())
+        authority, _ = self.restore_runtime(engine)
+        compose = engine.compose.side_effect
+
+        def disconnected(model, *args, **kwargs):
+            result = compose(model, *args, **kwargs)
+            if "fence" in args:
+                self.assertEqual(authority["holderOperationId"],
+                                 upgrade.read(engine.record_path)["restoreFenceOperationId"])
+                raise upgrade.Refused("synthetic disconnect after fencing")
+            return result
+
+        engine.compose.side_effect = disconnected
+        with self.assertRaisesRegex(upgrade.Refused, "synthetic disconnect"):
+            engine.restore()
+        restore_operation = authority["holderOperationId"]
+        resumed = upgrade.Engine(self.request, self.source, self.metadata, self.contract, self.local)
+        self.restore_runtime(resumed, authority)
+        with mock.patch.object(upgrade.os, "chown"):
+            self.assertEqual("restored_fenced", resumed.restore()["state"])
+        self.assertEqual(restore_operation, resumed.record["restoreFenceOperationId"])
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_restore_retains_original_held_fence_after_failed_activation(self):
+        engine = self.engine()
+        engine.save("failed", backup=engine.capture(), recoveryRequired=True)
+        authority, _ = self.restore_runtime(engine)
+        authority["state"] = "fenced"
+        with mock.patch.object(upgrade.os, "chown"):
+            self.assertEqual("restored_fenced", engine.restore()["state"])
+        self.assertEqual(self.request["operationId"], engine.record["restoreFenceOperationId"])
+        self.assertEqual("restored", engine.restore(confirm=True)["state"])
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_restore_refuses_foreign_or_invalid_durable_authority_before_stopping(self):
+        engine = self.engine()
+        engine.save("upgraded", backup=engine.capture())
+        authority, events = self.restore_runtime(engine)
+        original = dict(authority)
+        cases = [
+            {"holderOperationId": str(uuid.uuid4()), "state": "fenced"},
+            {"holderOperationId": str(uuid.uuid4()), "state": "open"},
+            {"localHostAuthorized": False},
+            {"installationId": str(uuid.uuid4())},
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                authority.clear()
+                authority.update(original, **changes)
+                events.clear()
+                with self.assertRaises(upgrade.Refused):
+                    engine.restore()
+                self.assertFalse(any("stop" in args or "fence" in args for _, args in events))
+        authority.clear()
+        authority.update(original)
+        engine.save("failed", restoreFenceOperationId=str(uuid.uuid4()))
+        with self.assertRaisesRegex(upgrade.Refused, "restore fence"):
+            engine.restore()
+        self.assertEqual("customer data before upgrade", (self.data / "customer.txt").read_text())
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_restore_and_confirmation_require_original_snapshot_fence(self):
+        engine = self.engine()
+        engine.save("upgraded", backup=engine.capture())
+        authority, events = self.restore_runtime(engine)
+        engine.restart_previous.side_effect = lambda *args: authority.update(state="open")
+        with mock.patch.object(upgrade.os, "chown"), self.assertRaises(upgrade.Refused):
+            engine.restore()
+        self.assertEqual("failed", engine.record["phase"])
+        engine.save("restored_fenced")
+        authority.update(state="fenced", holderOperationId=engine.record["restoreFenceOperationId"])
+        with self.assertRaises(upgrade.Refused):
+            engine.restore(confirm=True)
+        self.assertFalse(any("release" in args for _, args in events))
+
+    def test_durable_restore_fence_rejects_released_changed_or_foreign_authority(self):
+        engine = self.engine("failed")
+        authority, events = self.restore_runtime(engine)
+        engine.acquire_restore_fence()
+        held = dict(authority)
+        for changes in ({"state": "open"}, {"epoch": 2}, {"hostId": "foreign"},
+                        {"holderOperationId": str(uuid.uuid4())},
+                        {"holderOperationId": self.request["operationId"]}):
+            with self.subTest(changes=changes):
+                authority.clear()
+                authority.update(held, **changes)
+                events.clear()
+                with self.assertRaises(upgrade.Refused):
+                    engine.acquire_restore_fence()
+                self.assertFalse(any("fence" in args for _, args in events))
+
+    def test_restore_drain_rechecks_the_persisted_fence_before_downtime(self):
+        engine = self.engine("failed")
+        authority, events = self.restore_runtime(engine)
+        compose = engine.compose.side_effect
+
+        def changed_holder(model, *args, **kwargs):
+            if "drain-status" in args:
+                authority["holderOperationId"] = str(uuid.uuid4())
+            return compose(model, *args, **kwargs)
+
+        engine.compose.side_effect = changed_holder
+        with self.assertRaisesRegex(upgrade.Refused, "restore fence"):
+            engine.acquire_restore_fence()
+        self.assertFalse(any("stop" in args for _, args in events))
 
     @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
     def test_cross_device_restore_preserves_numeric_owners_and_symbolic_and_hard_links(self):
