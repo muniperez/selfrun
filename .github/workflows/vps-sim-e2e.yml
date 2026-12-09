@@ -31,7 +31,7 @@ jobs:
     env:
       LIMA_VERSION: 2.3.0
       LIMA_SHA256: cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9
-      SCENARIO: ${{ inputs.scenario || 'seed-deploy' }}
+      SCENARIO: ${{ inputs.scenario || 'sleep-wake-lifecycle' }}
       VPS_SIM: tools/vps-sim/vps-sim --checkout ${{ github.workspace }}
       EVIDENCE: ${{ github.workspace }}/.local/artifacts/vps-sim-ci
     steps:
