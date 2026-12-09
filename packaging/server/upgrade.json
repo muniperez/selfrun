@@ -17,7 +17,8 @@
       "identitySchemaVersions": [1],
       "engine": "compose-snapshot-v1",
       "dependencyChanges": false,
-      "externalInputOwnership": "root-operator-or-root-private-v1"
+      "externalInputOwnership": "root-operator-or-root-private-v1",
+      "historicalOrphans": "quiescent-readonly-pinned-v1"
     }
   }
 }

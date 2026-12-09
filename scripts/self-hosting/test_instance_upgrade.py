@@ -341,6 +341,18 @@ class UpgradeTests(unittest.TestCase):
         self.assertNotIn("--test-acme-directory", command)
         self.assertNotIn("--test-hetzner-api", command)
 
+    def historical_orphan(self):
+        return {"Id": "retired-container", "Image": "sha256:" + "8" * 64, "RestartCount": 0,
+                "Path": "dotnet", "Args": ["Minicloud.RetiredComponent.dll"],
+                "Config": {"Image": "retained-local:history", "Entrypoint": ["dotnet", "Minicloud.RetiredComponent.dll"],
+                           "Labels": {"com.docker.compose.project": self.discovery["project"],
+                                      "com.docker.compose.service": "removed-component"}},
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}},
+                "State": {"Status": "exited", "Running": False, "Restarting": False, "Pid": 0,
+                          "Paused": False, "Dead": False, "StartedAt": "earlier", "FinishedAt": "stopped"},
+                "Mounts": [{"Type": "bind", "RW": False, "Source": str(self.base / "old-credential"),
+                            "Destination": "/run/secrets/retired-credential"}]}
+
     def test_generic_compose_discovery_preserves_unrelated_services_and_immutable_images(self):
         project = "arbitrary"
         recovery = self.base / "original-recovery.json"
@@ -369,6 +381,8 @@ class UpgradeTests(unittest.TestCase):
                 item["Mounts"].append({"Type": "bind", "RW": False, "Source": str(self.manifest),
                                        "Destination": "/etc/selfrun/release.json"})
             inventory.append(item)
+        orphan = self.historical_orphan()
+        inventory.append(orphan)
         model = copy.deepcopy(self.discovery["model"])
         model["services"]["logs"] = {"image": "fixture:mutable", "environment": {"KEEP": "yes"}}
         commands = []
@@ -393,9 +407,60 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(str(recovery), result["openbaoRecovery"]["recoveryFile"])
         for item in inventory:
             service = item["Config"]["Labels"]["com.docker.compose.service"]
+            if service == "removed-component":
+                continue
             self.assertEqual(item["Image"], result["model"]["services"][service]["image"])
+        self.assertIn(orphan["Id"], result["excludedOrphans"])
+        self.assertNotIn("removed-component", result["containers"])
+        self.assertNotIn("removed-component", result["roles"])
         self.assertIn("--project-directory", commands[0])
         self.assertIn("--env-file", commands[0])
+
+    def test_historical_orphans_refuse_active_restarting_unsafe_policy_and_writable_storage(self):
+        original = self.historical_orphan()
+        cases = []
+        for key, value in (("Running", True), ("Restarting", True), ("Paused", True), ("Dead", True),
+                           ("Pid", 7), ("Status", "restarting")):
+            cases.append({**original, "State": {**original["State"], key: value}})
+        for policy in ("always", "on-failure", ""):
+            cases.append({**original, "HostConfig": {"RestartPolicy": {"Name": policy}}})
+        for kind in ("bind", "volume"):
+            cases.append({**original, "Mounts": [{"Type": kind, "RW": True, "Source": str(self.data)}]})
+        cases.append({**original, "RestartCount": None})
+        for index, orphan in enumerate(cases):
+            with self.subTest(case=index), self.assertRaises(upgrade.Refused):
+                upgrade.compose_participants([orphan], self.discovery["project"], self.discovery["model"]["services"])
+
+    def test_restore_rechecks_exact_historical_orphan_identity_configuration_and_state(self):
+        orphan = self.historical_orphan()
+        _, excluded = upgrade.compose_participants([orphan], self.discovery["project"], self.discovery["model"]["services"])
+        engine = self.engine()
+        engine.record["discovery"]["excludedOrphans"] = excluded
+        inventory = [{"Id": value["id"], "Image": value["image"],
+                      "Config": {"Labels": {"com.docker.compose.project": self.discovery["project"],
+                                             "com.docker.compose.service": name}},
+                      "Mounts": [{"Type": "bind", "RW": True, "Source": str(self.data)}]}
+                     for name, value in self.discovery["containers"].items()]
+        with mock.patch.object(upgrade, "containers", return_value=[*inventory, orphan]):
+            engine.verify_restore_scope()
+        changed = [
+            {**orphan, "Id": "replacement"},
+            {**orphan, "Image": "sha256:" + "9" * 64},
+            {**orphan, "Config": {**orphan["Config"], "Env": ["SYNTHETIC=changed"]}},
+            {**orphan, "State": {**orphan["State"], "FinishedAt": "changed"}},
+            {**orphan, "RestartCount": 1},
+            {**orphan, "Mounts": [{**orphan["Mounts"][0], "Source": str(self.base / "changed-credential")}]},
+            {**orphan, "HostConfig": {"RestartPolicy": {"Name": "no"}}},
+        ]
+        for index, value in enumerate([None, *changed]):
+            with self.subTest(case=index), \
+                    mock.patch.object(upgrade, "containers", return_value=[*inventory, *([value] if value else [])]), \
+                    mock.patch.object(upgrade, "persistent_paths") as paths, \
+                    mock.patch.object(upgrade, "run") as mutation:
+                with self.assertRaises(upgrade.Refused):
+                    engine.verify_restore_scope()
+                paths.assert_not_called()
+                mutation.assert_not_called()
 
     def test_seeded_interrupted_migration_is_not_replayed(self):
         engine = self.engine("prepared")

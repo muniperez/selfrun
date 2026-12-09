@@ -460,6 +460,44 @@ def seed_participant_identity(item):
                 configuration, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 
 
+def compose_participants(inventory, project, services):
+    selected, excluded = [], {}
+    for item in inventory:
+        labels = item["Config"].get("Labels") or {}
+        if labels.get("com.docker.compose.project") != project:
+            continue
+        service = labels.get("com.docker.compose.service")
+        need(isinstance(service, str) and service, "Compose participant lacks a service identity.")
+        if service in services:
+            selected.append(item)
+            continue
+        state = item.get("State", {})
+        need(state.get("Status") in ("created", "exited") and state.get("Running") is False
+             and state.get("Restarting") is False and not state.get("Paused") and not state.get("Dead")
+             and state.get("Pid") == 0
+             and type(item.get("RestartCount")) is int and item["RestartCount"] >= 0
+             and item.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") in ("no", "unless-stopped"),
+             "Historical Compose orphans must be quiescent, stopped and unable to restart automatically.")
+        need(all((mount.get("Type") in ("bind", "volume") and mount.get("RW") is False)
+                 or mount.get("Type") == "tmpfs" for mount in item.get("Mounts", [])),
+             "Historical Compose orphans cannot retain writable persistent storage.")
+        need(IMAGE.fullmatch(item.get("Image", "")), "Historical Compose orphan image identity is not immutable.")
+        excluded[item["Id"]] = {
+            "service": service, **seed_participant_identity(item),
+            "stateSha256": hashlib.sha256(json.dumps(
+                {"state": state, "restartCount": item["RestartCount"]},
+                sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+    return selected, excluded
+
+
+def recheck_compose_orphans(discovery, inventory=None):
+    inventory = containers() if inventory is None else inventory
+    selected, excluded = compose_participants(inventory, discovery["project"], discovery["model"]["services"])
+    need(excluded == discovery.get("excludedOrphans", {}),
+         "Historical Compose orphan identity, configuration or state changed; nothing was stopped.")
+    return selected
+
+
 def bao_command(container, api):
     env = environments(api)
     address = env.get("OpenBao__Address")
@@ -539,6 +577,8 @@ def compatible(contract, layout, installed, target):
              "Dependency changes require a qualified transition before build or downtime.")
         need(transition.get("externalInputOwnership") == "root-operator-or-root-private-v1",
              "Target release has not qualified external Compose input ownership.")
+        need(transition.get("historicalOrphans") == "quiescent-readonly-pinned-v1",
+             "Target release has not qualified historical Compose orphan retention.")
     else:
         need(transition.get("composeParticipantIdentity") == "verified-prior-and-target-v1"
              and transition.get("composeConfigurationHash") == "resolved-env-files-v1",
@@ -667,7 +707,6 @@ def compose_discover(request):
     need(len(matches) == 1, "Cannot uniquely identify a matching Compose API; select a project or reconcile identity.")
     api, labels, manifest, installed, cwd, policy = matches[0]
     project = labels["com.docker.compose.project"]
-    selected = [x for x in inventory if (x["Config"].get("Labels") or {}).get("com.docker.compose.project") == project]
     configs = [compose_input(Path(x), policy, False) for x in labels["com.docker.compose.project.config_files"].split(",")]
     env_files = [compose_input(Path(x), policy, False) for x in labels.get("com.docker.compose.project.environment_file", "").split(",") if x]
     if not env_files and (cwd / ".env").exists():
@@ -679,6 +718,7 @@ def compose_discover(request):
         command += ["-f", str(path)]
     model = json.loads(run([*command, "config", "--format", "json"]), object_pairs_hook=unique)
     services = model.get("services", {})
+    selected, excluded = compose_participants(inventory, project, services)
     by_service, roles = {}, {}
     for container in selected:
         service = container["Config"]["Labels"]["com.docker.compose.service"]
@@ -747,6 +787,7 @@ def compose_discover(request):
             "apiService": api_service, "apiUrl": api_url, "installationId": identity, "project": project,
             "cwd": str(cwd), "manifest": str(manifest), "dataPaths": data,
             "externalOwnership": policy,
+            "excludedOrphans": excluded,
             "openbaoRecovery": recovery,
             "configFiles": {str(x): sha(x) for x in sorted(set(config_paths))},
             "containers": {name: {"id": item["Id"], "image": item["Image"],
@@ -1142,6 +1183,7 @@ class Engine:
                  and installed.get("sourceArchiveSha256") == self.request["sourceSha256"],
                  "Completed operation no longer matches the installed source.")
         else:
+            recheck_compose_orphans(d)
             public_revision(d["apiUrl"], self.metadata["sourceRevision"])
             authority = self.authority("status", "candidate.json").get("authority", {})
             need(authority.get("state") == "open", "Completed operation is no longer clear of maintenance fencing.")
@@ -1550,8 +1592,7 @@ class Engine:
         d = self.record["discovery"]
         recheck_ownership(d)
         inventory = containers()
-        selected = [item for item in inventory
-                    if (item["Config"].get("Labels") or {}).get("com.docker.compose.project") == d["project"]]
+        selected = recheck_compose_orphans(d, inventory)
         services = [item["Config"]["Labels"]["com.docker.compose.service"] for item in selected]
         need(len(services) == len(set(services)) and set(services) == set(d["containers"]),
              "Compose participants changed; restore requires operator reconciliation before stopping.")
