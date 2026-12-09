@@ -23,7 +23,7 @@ qualification.
 | --- | --- |
 | Fresh VM lifecycle: raw cloud-init user data, first boot, reboot, stop/start, authenticated SSH, run isolation and cleanup | Available as an opt-in smoke ([LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup)). |
 | Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Experimental application-proxy test ACME passed in the combined runs below. |
-| Seed an exact local source revision and deploy an ARM64 sample | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed in the combined runs below, not yet established as reliable. |
+| Seed an exact local source revision and deploy a sample (ARM64 on Mac, x86-64 on Linux KVM) | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed in the combined runs below, not yet established as reliable. |
 | Redeploy and manual redispatch | Experimental `sleep-wake-lifecycle` passed these steps in the combined runs below ([#536](https://github.com/muniperez/selfrun/issues/536)); this is not automatic rollback. Standalone `redeploy-rollback` has not been live-validated. |
 | Migration, upgrade, backup and restore | Backup and restore: experimental `backup-restore` passed one live Mac run (`daef53` at `9837ba3`) with the [#546](https://github.com/muniperez/selfrun/issues/546) guest-operation guard and the [#547](https://github.com/muniperez/selfrun/issues/547) supervised emulator driving Lima. Upgrade and rollback: experimental `upgrade-rollback` passed one live Mac run (`b16493`, 506.9s). It upgraded `7d96888` to candidate `ed0347c` through local-source `maintenance upgrade`. It then rolled back with the previous release's restore of the pre-upgrade backup and `restore-confirm` ([#540](https://github.com/muniperez/selfrun/issues/540), [scenarios](../tools/vps-sim/scenarios/README.md#upgrade-rollback)). |
 | Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); its steps passed in the combined runs below. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
@@ -62,7 +62,8 @@ Use a real provider and VPS for:
 - **Signed releases.** This includes the signed installer, release
   verification and release qualification. Simulator options are refused on
   signed paths.
-- **x86-64 behavior.** The Mac simulator runs only ARM64 guests.
+- **x86-64 behavior on a real provider.** The Mac simulator runs only ARM64 guests. The Linux
+  CI tier runs x86-64 guests only against the emulator.
 - **Staging validation.** The validator deploys the final revision to staging,
   as described in [AGENTS.md](../AGENTS.md#independent-validation-and-final-merge).
 - **Pending local-e2e scenarios.** Use a live VPS for a scenario above only
@@ -202,11 +203,36 @@ python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-si
 These create no VMs. The .NET emulator contract tests are in the
 [simulator README](../tools/vps-sim/README.md#tests).
 
-## Windows, WSL2 and Linux
+## Linux and GitHub-hosted KVM runners
 
-Windows 11 with WSL2 on Ryzen is **not yet validated**. Its nested-KVM validation is
-tracked in [#473](https://github.com/muniperez/selfrun/issues/473), and the
-Linux QEMU/KVM driver for WSL2 and CI is tracked in
-[#478](https://github.com/muniperez/selfrun/issues/478). Do not infer
-Windows, Linux or CI support from macOS results. Use the live provider tier
-for those hosts until they are validated.
+[`vps-sim-e2e.yml`](../.github/workflows/vps-sim-e2e.yml) runs a real scenario
+on a GitHub-hosted `ubuntu-24.04` x86_64 runner. It runs on pull requests
+that change `tools/vps-sim/**` or the workflow, and through `workflow_dispatch`
+with a choice of scenario. Pull requests run `sleep-wake-lifecycle`, which
+includes every `seed-deploy` step. It is not a required check, uses no
+provider secrets and has a 60-minute timeout. The job:
+
+- Enables `/dev/kvm` with a udev rule and fails unless the KVM API answers.
+- Installs QEMU, `xorriso` and `bsdtar`, and the pinned, checksum-verified
+  Lima 2.3.0.
+- Runs `vps-sim doctor` and the scenario with `--min-ram-gib 15`. Hosted
+  runners report about 15.6 GiB.
+- Records the QEMU `-machine` options, which must show `accel=kvm`.
+- Always tears down and fails if Lima or QEMU processes remain.
+- Uploads only the scenario JSON reports, harness logs, doctor output and
+  accelerator samples.
+
+Each run downloads the digest-pinned image into its own Lima cache; no cache
+is shared between runs. See [LIMA.md](../tools/vps-sim/LIMA.md#linux-x86_64-with-kvm-ci)
+for the Linux driver. A Linux x86_64 workstation with the same tools and
+read/write `/dev/kvm` uses the same commands as the Mac quickstart. Hosted
+`ubuntu-24.04-arm` runners expose no `/dev/kvm` and are unsupported. A CI
+pass is local-e2e evidence, not provider qualification.
+
+## Windows and WSL2
+
+Windows 11 with WSL2 on Ryzen is **not yet validated**. Its nested-KVM
+validation is tracked in [#473](https://github.com/muniperez/selfrun/issues/473),
+and the WSL2 part of the Linux QEMU/KVM driver in
+[#478](https://github.com/muniperez/selfrun/issues/478). Do not infer WSL2
+support from the Linux CI tier.

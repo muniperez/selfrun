@@ -9,7 +9,7 @@ on:
       scenario:
         description: Registered vps-sim scenario
         type: choice
-        default: seed-deploy
+        default: sleep-wake-lifecycle
         options: [seed-deploy, sleep-wake, sleep-wake-lifecycle, redeploy-rollback, backup-restore]
   pull_request:
     paths:
@@ -27,7 +27,7 @@ jobs:
   scenario:
     # ubuntu-24.04-arm runners expose no /dev/kvm; only x86_64 runners can host Lima guests.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       LIMA_VERSION: 2.3.0
       LIMA_SHA256: cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9

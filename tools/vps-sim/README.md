@@ -1,6 +1,6 @@
 # Hetzner API simulator: fake-driver foundation
 
-For the test-tier policy and the Mac quickstart, see
+For the test-tier policy, the Mac quickstart and the Linux KVM CI tier, see
 [Test tiers and local end-to-end tests](../../docs/local-e2e.md).
 
 This is a local, synthetic test double, not Hetzner or a provider qualification.
