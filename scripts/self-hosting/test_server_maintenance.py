@@ -1038,6 +1038,36 @@ class LocalSourceMaintenanceTests(CoordinatedFixture):
                          (state["artifactTrust"], state["sourceArchiveSha256"]))
         self.assertEqual("open", self.authority.state)
 
+    def test_guided_seed_supports_backup_and_an_explicit_numeric_upgrade(self):
+        revision = self.state["sourceRevision"]
+        version = "0.1.0-local." + revision
+        guided = {"serverVersion": version, "releaseTag": "server-v" + version}
+        self.state.update(guided)
+        self.old_manifest.update(guided)
+        self.runtime.manifest.update(guided)
+        (self.root / "installation.json").write_text(json.dumps(self.state))
+        backup = self.run_operation("backup")
+        self.assertEqual("backup_saved", backup["state"])
+        self.assertEqual("backup_verified", self.run_operation(
+            "verify-backup", archive=Path(backup["archive"]))["state"])
+        subject = maintenance.Maintenance(self.runtime, vars(installer))
+        target = self.release("0.1.0-local.2", "20261201000000_Next")
+        subject.compatible(self.old_manifest, target)
+        with self.assertRaisesRegex(installer.InstallError, "Downgrade refused"):
+            subject.compatible(self.old_manifest, self.release("0.0.9-local.3", "20261201000000_Next"))
+
+    def test_guided_suffix_is_not_an_ordered_upgrade_target(self):
+        version = "0.1.0-local." + self.state["sourceRevision"]
+        with self.assertRaisesRegex(installer.InstallError, "ordered X.Y.Z-local.N"):
+            self.run_operation("upgrade", **self.upgrade_target(version))
+        self.assert_untouched(recorded=True)
+
+    def test_guided_authority_must_name_its_exact_source_revision(self):
+        release = self.release("0.1.0-local." + "a" * 40, "20261111134441_MaintenanceAuthority")
+        with self.assertRaisesRegex(installer.InstallError, "guided version differs"):
+            maintenance.Maintenance(self.runtime, vars(installer)).require_authority(release, "The installed release")
+        self.assert_untouched()
+
     TEST_OVERLAYS = {"testAcme": {"directory": "https://pebble.vps-sim.example.com:14000/dir",
                                   "directoryCaSha256": "e" * 64},
                      "testHetzner": {"baseUrl": "http://192.168.5.2:18480/v1/"}}

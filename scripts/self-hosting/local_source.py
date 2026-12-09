@@ -34,9 +34,13 @@ TEST_HETZNER_API = re.compile(r"http://(?P<host>[0-9.]+):(?P<port>[1-9][0-9]{0,4
 TEST_HETZNER_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
+class LocalSourceError(ValueError):
+    pass
+
+
 def require(value, message):
     if not value:
-        raise ValueError(message)
+        raise LocalSourceError(message)
 
 
 def digest(path):
@@ -521,7 +525,7 @@ LOCAL_MAINTENANCE = (
     "status", "backup", "verify-backup", "remove-backup", "upgrade", "restore", "restore-confirm",
     "transfer", "release", "backup-recovery", "verify-recovery", "rehearse-recovery",
     "retention-plan", "remove-recovery")
-LOCAL_VERSION = r"\d+\.\d+\.\d+-local\.\d+"
+LOCAL_VERSION = r"\d+\.\d+\.\d+-local\.(?:\d+|[0-9a-f]{40})"
 
 
 def _maintenance_source(archive, expected, operation_root):
@@ -535,7 +539,10 @@ def _maintenance_source(archive, expected, operation_root):
                 "Source inputs must have protected root-owned ancestors.")
     metadata = extract_source(archive, expected, archive.parent / "source")
     require(re.fullmatch(LOCAL_VERSION, metadata["serverVersion"]),
-            "Local-source maintenance requires an X.Y.Z-local.N source version.")
+            "Local-source maintenance requires an X.Y.Z-local.N or guided X.Y.Z-local.<commit> source version.")
+    suffix = metadata["serverVersion"].split("-local.", 1)[1]
+    require(len(suffix) != 40 or suffix == metadata["sourceRevision"],
+            "Guided local-source version must match its source revision.")
     return metadata
 
 
@@ -760,6 +767,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except LocalSourceError as error:
+        print(f"Local source deployment refused: {error}", file=sys.stderr)
+        sys.exit(1)
     except Exception:
         print("Local source deployment failed; retain target, source hash, protected build logs and recovery material.", file=sys.stderr)
         sys.exit(1)

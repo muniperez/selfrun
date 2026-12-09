@@ -309,6 +309,15 @@ class LocalSourceTests(unittest.TestCase):
         with self.root_owned(), self.assertRaisesRegex(ValueError, "X.Y.Z-local.N"):
             local._maintenance_source(archive, expected, operation)
 
+    def test_guided_source_version_is_accepted_only_for_its_exact_commit(self):
+        archive, expected = self.reviewed(version="0.0.1-local." + "a" * 40)
+        with self.root_owned():
+            result = local._maintenance_source(archive, expected, self.base / "operation")
+        self.assertEqual("a" * 40, result["sourceRevision"])
+        archive, expected = self.reviewed(version="0.0.1-local." + "b" * 40)
+        with self.root_owned(), self.assertRaisesRegex(ValueError, "must match its source revision"):
+            local._maintenance_source(archive, expected, self.base / "operation")
+
     def test_maintenance_hash_binding_requires_restated_installed_source_for_upgrade(self):
         operation, old, new = self.base / "operation", "a" * 64, "b" * 64
         installed = {"artifactTrust": local.TRUST, "sourceArchiveSha256": old}

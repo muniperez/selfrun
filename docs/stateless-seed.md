@@ -221,6 +221,14 @@ that upgrade. `restore` requires the exact source that created the backup.
 Scheduled units, `stop` and `remove` are unavailable.
 Neither path transitions between local-source and signed authority.
 
+Guided seed versions of the form `X.Y.Z-local.<40-character commit>` are also
+valid for maintenance when the suffix equals the recorded source revision.
+They are an unordered baseline: an explicitly reviewed upgrade can select a
+numeric `X.Y.Z-local.N` of the same or a newer base version, with a different
+source archive. A commit-suffixed version is not an ordered upgrade target.
+The installed identities, credentials, data volumes and previous source remain
+unchanged by version selection.
+
 For a disposable simulator installation created with test overlays, restate
 the **original independently reviewed** values on every local-source
 maintenance operation, including backup, verification and restore:
