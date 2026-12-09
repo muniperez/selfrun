@@ -557,6 +557,28 @@ def bao_process(command):
     return None
 
 
+def bao_child_process(identity):
+    output = run(["docker", "top", identity, "-eo", "pid,comm,args"], timeout=20, allowed=(0, 1))
+    need(len(output) <= 65536, "Container process table exceeds discovery bounds.")
+    rows = output.decode("utf-8").splitlines()
+    need(len(rows) <= 257, "Container process count exceeds discovery bounds.")
+    processes = []
+    for row in rows[1:]:
+        if not row.strip():
+            continue
+        fields = row.split(None, 2)
+        need(len(fields) == 3 and fields[0].isdecimal(), "Unrecognized container process table.")
+        if fields[1] != "bao":
+            continue
+        command = fields[2].split(None, 2)
+        if command and PurePosixPath(command[0]).name == "bao":
+            process = bao_process(command)
+            if process:
+                processes.append(process)
+    need(len(processes) <= 1, "Cannot uniquely verify the container's OpenBao runtime role.")
+    return processes[0] if processes else None
+
+
 def bao_server(selected, api):
     need(len(selected) <= 200, "OpenBao runtime discovery exceeds bounds.")
     address = urllib.parse.urlsplit(environments(api).get("OpenBao__Address", ""))
@@ -568,7 +590,7 @@ def bao_server(selected, api):
                       timeout=20, allowed=(0, 1, 126, 127))
         need(len(command) <= 65536, "Container runtime command exceeds discovery bounds.")
         arguments = command.rstrip(b"\0").decode("utf-8").split("\0") if command.endswith(b"\0") else []
-        process = bao_process(arguments)
+        process = bao_process(arguments) or bao_child_process(item["Id"])
         if process:
             need(item.get("State", {}).get("Running") is True, "OpenBao runtime must already be running.")
             processes.append((item, process))

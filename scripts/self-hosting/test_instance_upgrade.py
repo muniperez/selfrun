@@ -95,12 +95,15 @@ class UpgradeTests(unittest.TestCase):
         upgrade.mount_path(self.data, policy)
         self.discovery["externalOwnership"] = policy
         self.bao_processes = {"bao": b"/bin/bao\0server\0", "vault": b"/bin/bao\0server\0"}
+        self.bao_children = {}
 
     def bao_probe(self, command, **kwargs):
         if command[:2] == ["docker", "exec"] and command[3:] == ["cat", "/proc/1/cmdline"]:
             return self.bao_processes.get(command[2], b"/usr/bin/unrelated\0")
         if command[:2] == ["docker", "exec"] and command[-1] == "version":
             return b"OpenBao v2.5.0 (synthetic-build)\n"
+        if command[:2] == ["docker", "top"] and command[3:] == ["-eo", "pid,comm,args"]:
+            return self.bao_children.get(command[2], b"PID COMMAND COMMAND\n")
         self.fail("Unexpected runtime discovery command: " + repr(command))
 
     def bao_container(self, identity="bao", reference="openbao/openbao:fixture", image=None, service="vault"):
@@ -938,6 +941,60 @@ class UpgradeTests(unittest.TestCase):
                                       "-address=http://secret-store:8200", "-format=json"],
                                      status.call_args.args[0])
                     self.assertTrue(all(call.args[0][:2] == ["docker", "exec"] for call in probe.call_args_list))
+
+    def test_official_openbao_shell_wrappers_use_verified_running_server_and_agent_children(self):
+        image = "sha256:" + "6" * 64
+        server = self.bao_container(reference=image, image=image, service="secret-store")
+        agent = self.bao_container("agent", image, image, "secret-agent")
+        self.bao_processes["bao"] = b"dumb-init\0sh\0docker-entrypoint.sh\0server\0"
+        self.bao_processes["agent"] = b"dumb-init\0sh\0docker-entrypoint.sh\0agent\0"
+        self.bao_children["bao"] = (b"PID COMMAND COMMAND\n120 dumb-init dumb-init sh docker-entrypoint.sh server\n"
+                                    b"121 sh sh docker-entrypoint.sh server\n122 bao bao server -config=/etc/bao\n")
+        self.bao_children["agent"] = b"PID COMMAND COMMAND\n130 bao bao agent -config=/etc/agent\n"
+        api = {"Config": {"Env": ["OpenBao__Address=http://secret-store:8200"]}}
+        policy = upgrade.deployment_ownership(self.base)
+        recovery = self.base / "bootstrap.json"
+        recovery.write_text(json.dumps({"unseal_keys_b64": ["synthetic-share-1", "synthetic-share-2"]}))
+        with mock.patch.object(upgrade, "run", side_effect=self.bao_probe) as probe, \
+                mock.patch.object(upgrade, "json_run", return_value={
+                    "initialized": True, "sealed": False, "type": "shamir", "t": 2}):
+            result = upgrade.recovery_inventory([agent, server], api, self.base, [], policy)
+            self.assertEqual("secret-store", result["service"])
+            self.assertEqual(upgrade.sha(recovery), result["recoverySha256"])
+            self.assertFalse(result["autoUnseal"])
+            for identity in ("bao", "agent"):
+                self.assertIn(mock.call(["docker", "exec", identity, "bao", "version"], timeout=20),
+                              probe.call_args_list)
+            recovery.unlink()
+            with self.assertRaisesRegex(upgrade.Refused, "retained OpenBao unseal recovery"):
+                upgrade.recovery_inventory([agent, server], api, self.base, [], policy)
+
+    def test_openbao_child_fallback_rejects_shell_claims_and_ambiguous_or_unverified_roles(self):
+        self.bao_processes["bao"] = b"dumb-init\0sh\0docker-entrypoint.sh\0server\0"
+        server = self.bao_container(reference="sha256:" + "5" * 64)
+        api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
+        cases = {
+            "shell-command": b"PID COMMAND COMMAND\n120 sh sh -c bao server\n",
+            "spoofed-command": b"PID COMMAND COMMAND\n120 bao sh -c bao server\n",
+            "two-servers": b"PID COMMAND COMMAND\n120 bao bao server\n121 bao /bin/bao server\n",
+            "server-and-agent": b"PID COMMAND COMMAND\n120 bao bao server\n121 bao bao agent\n",
+            "wrong-product": b"PID COMMAND COMMAND\n120 bao bao server\n",
+        }
+        for failure, table in cases.items():
+            self.bao_children["bao"] = table
+
+            def probe(command, **kwargs):
+                if failure == "wrong-product" and command[-1] == "version":
+                    return b"Vault v1.2.3\n"
+                return self.bao_probe(command, **kwargs)
+
+            with self.subTest(failure=failure), mock.patch.object(upgrade, "run", side_effect=probe), \
+                    mock.patch.object(upgrade, "json_run") as status, \
+                    mock.patch.object(upgrade, "compose_input") as files:
+                with self.assertRaises(upgrade.Refused):
+                    upgrade.recovery_inventory([server], api, self.base, [], {})
+                status.assert_not_called()
+                files.assert_not_called()
 
     def test_openbao_recovery_refuses_ambiguous_servers_before_status_or_recovery_files(self):
         server = self.bao_container()
