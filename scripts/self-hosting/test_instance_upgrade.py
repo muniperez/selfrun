@@ -94,6 +94,18 @@ class UpgradeTests(unittest.TestCase):
             upgrade.compose_input(Path(path), policy, False)
         upgrade.mount_path(self.data, policy)
         self.discovery["externalOwnership"] = policy
+        self.bao_processes = {"bao": b"/bin/bao\0server\0", "vault": b"/bin/bao\0server\0"}
+
+    def bao_probe(self, command, **kwargs):
+        if command[:2] == ["docker", "exec"] and command[3:] == ["cat", "/proc/1/cmdline"]:
+            return self.bao_processes.get(command[2], b"/usr/bin/unrelated\0")
+        if command[:2] == ["docker", "exec"] and command[-1] == "version":
+            return b"OpenBao v2.5.0 (synthetic-build)\n"
+        self.fail("Unexpected runtime discovery command: " + repr(command))
+
+    def bao_container(self, identity="bao", reference="openbao/openbao:fixture", image=None, service="vault"):
+        return {"Id": identity, "Image": image or "sha256:" + "5" * 64, "State": {"Running": True},
+                "Config": {"Image": reference, "Labels": {"com.docker.compose.service": service}}}
 
     def engine(self, phase="prepared"):
         engine = upgrade.Engine(self.request, self.source, self.metadata, self.contract, self.local)
@@ -482,7 +494,7 @@ class UpgradeTests(unittest.TestCase):
                 return json.dumps(model).encode()
             if "status" in command:
                 return json.dumps({"initialized": True, "sealed": False, "type": "shamir", "t": 2}).encode()
-            self.fail("Unexpected discovery command: " + repr(command))
+            return self.bao_probe(command, **kwargs)
 
         with mock.patch.object(upgrade, "containers", return_value=inventory), \
                 mock.patch.object(upgrade, "run", side_effect=fake_run):
@@ -902,14 +914,105 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(upgrade.Refused):
                 upgrade.compose_input(config, policy, False)
 
+    def test_openbao_recovery_discovers_verified_server_independent_of_image_reference_and_agent(self):
+        image = "sha256:" + "6" * 64
+        references = (image, "openbao/openbao:2.5.0", "registry.example.test/openbao@sha256:" + "6" * 64)
+        api = {"Config": {"Env": ["OpenBao__Address=http://secret-store:8200"]}}
+        policy = upgrade.deployment_ownership(self.base)
+        for reference in references:
+            for agent in (False, True):
+                with self.subTest(reference=reference, agent=agent):
+                    server = self.bao_container(reference=reference, image=image, service="secret-store")
+                    selected = [server]
+                    self.bao_processes["bao"] = b"/usr/bin/dumb-init\0--\0/bin/bao\0server\0-config=/etc/bao/config.hcl\0"
+                    if agent:
+                        selected.append(self.bao_container("agent", reference, image, "secret-agent"))
+                        self.bao_processes["agent"] = b"/usr/bin/tini\0-g\0--\0/bin/bao\0agent\0-config=/etc/bao/agent.hcl\0"
+                    with mock.patch.object(upgrade, "run", side_effect=self.bao_probe) as probe, \
+                            mock.patch.object(upgrade, "json_run", return_value={
+                                "initialized": True, "sealed": False, "type": "transit"}) as status:
+                        result = upgrade.recovery_inventory(selected, api, self.base, [], policy)
+                    self.assertEqual("secret-store", result["service"])
+                    self.assertTrue(result["autoUnseal"])
+                    self.assertEqual(["docker", "exec", "bao", "bao", "status",
+                                      "-address=http://secret-store:8200", "-format=json"],
+                                     status.call_args.args[0])
+                    self.assertTrue(all(call.args[0][:2] == ["docker", "exec"] for call in probe.call_args_list))
+
+    def test_openbao_recovery_refuses_ambiguous_servers_before_status_or_recovery_files(self):
+        server = self.bao_container()
+        second = self.bao_container("second", "sha256:" + "7" * 64, "sha256:" + "7" * 64, "other")
+        self.bao_processes["second"] = b"/bin/bao\0server\0"
+        api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
+        for image in (server["Image"], second["Image"]):
+            with self.subTest(image=image):
+                second["Image"] = image
+                with mock.patch.object(upgrade, "run", side_effect=self.bao_probe), \
+                        mock.patch.object(upgrade, "json_run") as status, \
+                        mock.patch.object(upgrade, "compose_input") as files:
+                    with self.assertRaisesRegex(upgrade.Refused, "uniquely"):
+                        upgrade.recovery_inventory([server, second], api, self.base, [], {})
+                status.assert_not_called()
+                files.assert_not_called()
+
+    def test_openbao_recovery_refuses_unknown_roles_untrusted_product_or_endpoint_before_downtime(self):
+        api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
+        for failure in ("unknown-server", "unknown-same-image-agent", "wrong-product", "mutable-identity", "wrong-endpoint"):
+            with self.subTest(failure=failure):
+                selected = [self.bao_container()]
+                self.bao_processes["bao"] = b"/bin/bao\0server\0"
+                if failure == "unknown-server":
+                    self.bao_processes["bao"] = b"/bin/sh\0-c\0bao server -config=/config\0"
+                if failure == "unknown-same-image-agent":
+                    selected.append(self.bao_container("agent", "sha256:" + "5" * 64, service="sidecar"))
+                    self.bao_processes["agent"] = b"/bin/sh\0-c\0bao agent -config=/config\0"
+                if failure == "mutable-identity":
+                    selected[0]["Image"] = "openbao/openbao:latest"
+                if failure == "wrong-endpoint":
+                    selected[0]["Config"]["Labels"]["com.docker.compose.service"] = "another-store"
+
+                def probe(command, **kwargs):
+                    if failure == "wrong-product" and command[-1] == "version":
+                        return b"Vault v1.2.3\n"
+                    return self.bao_probe(command, **kwargs)
+
+                with mock.patch.object(upgrade, "run", side_effect=probe), \
+                        mock.patch.object(upgrade, "json_run") as status, \
+                        mock.patch.object(upgrade, "compose_input") as files:
+                    with self.assertRaises(upgrade.Refused):
+                        upgrade.recovery_inventory(selected, api, self.base, [], {})
+                status.assert_not_called()
+                files.assert_not_called()
+
+    def test_openbao_recovery_maps_custom_alias_only_on_shared_api_network(self):
+        server = self.bao_container(service="different-service")
+        server["NetworkSettings"] = {"Networks": {"shared": {"Aliases": ["selected-vault"], "IPAddress": "192.0.2.4"}}}
+        api = {"Config": {"Env": ["OpenBao__Address=http://selected-vault:8200"]},
+               "NetworkSettings": {"Networks": {"shared": {}}}}
+        with mock.patch.object(upgrade, "run", side_effect=self.bao_probe):
+            self.assertEqual(server, upgrade.bao_server([server], api))
+            api["NetworkSettings"]["Networks"] = {"foreign": {}}
+            with self.assertRaisesRegex(upgrade.Refused, "topology"):
+                upgrade.bao_server([server], api)
+
+    def test_immutable_openbao_server_still_requires_unseal_recovery_before_downtime(self):
+        server = self.bao_container(reference="sha256:" + "5" * 64)
+        api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
+        policy = upgrade.deployment_ownership(self.base)
+        with mock.patch.object(upgrade, "run", side_effect=self.bao_probe) as probe, \
+                mock.patch.object(upgrade, "json_run", return_value={
+                    "initialized": True, "sealed": False, "type": "shamir", "t": 2}):
+            with self.assertRaisesRegex(upgrade.Refused, "retained OpenBao unseal recovery"):
+                upgrade.recovery_inventory([server], api, self.base, [], policy)
+        self.assertTrue(all(call.args[0][:2] == ["docker", "exec"] for call in probe.call_args_list))
+
     def test_recovery_discovery_uses_referenced_config_and_dependency_bind_parents(self):
         cwd, config_parent, dependency = self.base / "cwd", self.base / "referenced-state", self.base / "dependency"
         for path in (cwd, config_parent, dependency / "config"):
             path.mkdir(parents=True)
         configuration = config_parent / "effective.compose.json"
         configuration.write_text("{}")
-        selected = [{"Id": "bao", "Config": {"Image": "openbao/openbao:fixture",
-                     "Labels": {"com.docker.compose.service": "vault"}},
+        selected = [{**self.bao_container(),
                      "Mounts": [{"Type": "bind", "Source": str(dependency / "config"), "RW": True}]}]
         api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
         policy = upgrade.deployment_ownership(cwd)
@@ -917,7 +1020,8 @@ class UpgradeTests(unittest.TestCase):
             recovery = parent / "bootstrap.json"
             recovery.write_text(json.dumps({"unseal_keys_b64": ["synthetic-share"]}))
             paths = [configuration]
-            with mock.patch.object(upgrade, "json_run", return_value={
+            with mock.patch.object(upgrade, "run", side_effect=self.bao_probe), \
+                    mock.patch.object(upgrade, "json_run", return_value={
                     "initialized": True, "sealed": False, "type": "shamir", "t": 1}):
                 result = upgrade.recovery_inventory(selected, api, cwd, paths, policy)
             self.assertEqual(str(recovery), result["recoveryFile"])
@@ -925,12 +1029,14 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn(recovery, paths)
             duplicate = parent / "duplicate.json"
             duplicate.write_bytes(recovery.read_bytes())
-            with mock.patch.object(upgrade, "json_run", return_value={
+            with mock.patch.object(upgrade, "run", side_effect=self.bao_probe), \
+                    mock.patch.object(upgrade, "json_run", return_value={
                     "initialized": True, "sealed": False, "type": "shamir", "t": 1}):
                 with self.assertRaisesRegex(upgrade.Refused, "uniquely"):
                     upgrade.recovery_inventory(selected, api, cwd, [configuration], policy)
             duplicate.unlink()
-            with mock.patch.object(upgrade, "json_run", return_value={
+            with mock.patch.object(upgrade, "run", side_effect=self.bao_probe), \
+                    mock.patch.object(upgrade, "json_run", return_value={
                     "initialized": True, "sealed": False, "type": "shamir", "t": 2}):
                 with self.assertRaisesRegex(upgrade.Refused, "incomplete"):
                     upgrade.recovery_inventory(selected, api, cwd, [configuration], policy)
@@ -995,10 +1101,10 @@ class UpgradeTests(unittest.TestCase):
                 return os.stat_result(values)
             return info
 
-        selected = [{"Id": "bao", "Config": {"Image": "openbao/openbao:fixture",
-                     "Labels": {"com.docker.compose.service": "vault"}}}]
+        selected = [self.bao_container()]
         api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
         with mock.patch.object(Path, "lstat", lstat), \
+                mock.patch.object(upgrade, "run", side_effect=self.bao_probe), \
                 mock.patch.object(upgrade, "json_run", return_value={"initialized": True, "sealed": False, "type": "shamir", "t": 2}), \
                 mock.patch.object(upgrade, "read", wraps=upgrade.read) as reads:
             result = upgrade.recovery_inventory(selected, api, self.base, [], policy)

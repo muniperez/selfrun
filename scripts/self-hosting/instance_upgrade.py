@@ -543,11 +543,65 @@ def bao_command(container, api):
     return flags
 
 
-def recovery_inventory(selected, api, cwd, config_paths, policy, *, referenced_roots=()):
-    dependencies = [item for item in selected if re.search(r"(?:^|/)openbao(?:[:/@]|$)",
-                                                           item["Config"].get("Image", ""))]
+def bao_process(command):
+    if not command:
+        return None
+    if PurePosixPath(command[0]).name in ("dumb-init", "tini", "docker-init"):
+        command = command[1:]
+        while command and command[0] in ("--single-child", "-g", "-s"):
+            command = command[1:]
+        if command and command[0] == "--":
+            command = command[1:]
+    if len(command) >= 2 and PurePosixPath(command[0]).name == "bao" and command[1] in ("server", "agent"):
+        return command[0], command[1]
+    return None
+
+
+def bao_server(selected, api):
+    need(len(selected) <= 200, "OpenBao runtime discovery exceeds bounds.")
+    address = urllib.parse.urlsplit(environments(api).get("OpenBao__Address", ""))
+    need(address.scheme in ("http", "https") and address.hostname, "Cannot derive the existing OpenBao address.")
+    processes, unknown = [], []
+    for item in selected:
+        need(IMAGE.fullmatch(item.get("Image", "")), "OpenBao runtime discovery requires immutable image identities.")
+        command = run(["docker", "exec", item["Id"], "cat", "/proc/1/cmdline"],
+                      timeout=20, allowed=(0, 1, 126, 127))
+        need(len(command) <= 65536, "Container runtime command exceeds discovery bounds.")
+        arguments = command.rstrip(b"\0").decode("utf-8").split("\0") if command.endswith(b"\0") else []
+        process = bao_process(arguments)
+        if process:
+            need(item.get("State", {}).get("Running") is True, "OpenBao runtime must already be running.")
+            processes.append((item, process))
+        else:
+            unknown.append(item)
+    dependencies = [(item, process) for item, process in processes if process[1] == "server"]
     need(len(dependencies) == 1, "Cannot uniquely identify the OpenBao recovery dependency.")
-    bao = dependencies[0]
+    bao, process = dependencies[0]
+    for item in unknown:
+        labels = item["Config"].get("Labels") or {}
+        need(item["Image"] != bao["Image"]
+             and not re.search(r"(?:^|/)openbao(?:[:/@]|$)", item["Config"].get("Image", ""))
+             and labels.get("com.docker.compose.service") != address.hostname,
+             "Cannot verify an OpenBao dependency runtime role before downtime.")
+    for item, runtime in processes:
+        version = run(["docker", "exec", item["Id"], runtime[0], "version"], timeout=20)
+        need(len(version) <= 4096 and re.match(rb"\AOpenBao v[0-9]+\.[0-9]+\.[0-9]+(?:[ .+\r\n-]|$)", version),
+             "Container runtime does not identify as OpenBao.")
+    labels = bao["Config"].get("Labels") or {}
+    names = {labels.get("com.docker.compose.service"), bao.get("Name", "").lstrip("/")}
+    networks = bao.get("NetworkSettings", {}).get("Networks", {})
+    api_networks = api.get("NetworkSettings", {}).get("Networks", {})
+    for name in set(networks) & set(api_networks):
+        network = networks[name]
+        names.update(network.get("Aliases") or [])
+        names.update(network.get(key) for key in ("IPAddress", "GlobalIPv6Address"))
+    need(address.hostname in names and (not networks and not api_networks or set(networks) & set(api_networks)),
+         "OpenBao server runtime does not match the API dependency topology.")
+    return bao
+
+
+def recovery_inventory(selected, api, cwd, config_paths, policy, *, referenced_roots=()):
+    bao = bao_server(selected, api)
     flags = bao_command(bao, api)
     status = json_run(["docker", "exec", bao["Id"], "bao", "status", *flags], allowed=(0, 2))
     need(status.get("initialized") is True and status.get("sealed") is False,
