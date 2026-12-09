@@ -675,6 +675,12 @@ WantedBy=timers.target
 MAINTENANCE_TIMER
   sudo systemctl daemon-reload
   sudo systemctl restart systemd-journald
+  # Hosts migrated from Minicloud keep its maintenance timer. That job ignores the
+  # Selfrun deploy lock and removes Selfrun images it does not know about.
+  if [ -e /etc/systemd/system/minicloud-maintenance.timer ]; then
+    sudo systemctl disable --now minicloud-maintenance.timer
+    sudo systemctl stop minicloud-maintenance.service
+  fi
   sudo systemctl enable --now selfrun-maintenance.timer
   if ! python3 "$helper" --lock-held --files-only --preserve "${APP_DIR}/builds/${DEPLOYMENT_ID}" --preserve "$(dirname "${PAYLOAD_FILE}")"; then
     echo "WARNING: Pre-build directory cleanup failed; periodic maintenance will retry."
