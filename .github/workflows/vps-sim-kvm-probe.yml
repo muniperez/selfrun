@@ -1,0 +1,106 @@
+name: vps-sim KVM probe (temporary)
+
+on:
+  push:
+    branches: [ci/476-vps-sim-kvm]
+    paths: [.github/workflows/vps-sim-kvm-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      LIMA_VERSION: 2.3.0
+    steps:
+      - name: Host facts
+        run: |
+          set -x
+          uname -a; nproc; free -g; df -h / /mnt || true
+          grep -m1 'model name' /proc/cpuinfo || true
+          grep -cE 'vmx|svm' /proc/cpuinfo || true
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          id
+      - name: Enable /dev/kvm for the runner user
+        run: |
+          if [ ! -e /dev/kvm ]; then echo "::error::/dev/kvm absent"; exit 1; fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          python3 -c 'import os,fcntl; fd=os.open("/dev/kvm",os.O_RDWR); print("KVM_GET_API_VERSION", fcntl.ioctl(fd,0xAE00)); os.close(fd)'
+      - name: Install QEMU and Lima
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-utils ovmf qemu-efi-aarch64 cpu-checker libarchive-tools xorriso >/dev/null
+          kvm-ok || true
+          qemu-system-$(uname -m) --version
+          arch=$(uname -m)
+          case "$arch" in x86_64) sum=cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9;; aarch64) sum=7e295d243d9b9439fa05628500daff4371a6861cc7e995ac4af4a0781f736cc6;; esac
+          curl -fsSL -o lima.tgz "https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}/lima-${LIMA_VERSION}-Linux-${arch}.tar.gz"
+          echo "$sum  lima.tgz" | sha256sum --check --strict
+          sudo tar -C /usr/local -xzf lima.tgz
+          limactl --version
+      - name: Boot two Lima qemu VMs on user-v2
+        run: |
+          set -euo pipefail
+          export LIMA_HOME="$PWD/lh"
+          mkdir -p "$LIMA_HOME"
+          if [ "$(uname -m)" = x86_64 ]; then
+            img=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
+            digest=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94; arch=x86_64
+          else
+            img=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img
+            digest=50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e; arch=aarch64
+          fi
+          limactl network create n --mode user-v2 --gateway 192.168.160.1/24
+          cat > vm.yaml <<EOF
+          vmType: qemu
+          arch: $arch
+          images:
+          - location: $img
+            arch: $arch
+            digest: sha256:$digest
+          cpus: 2
+          memory: 3GiB
+          disk: 12GiB
+          mounts: []
+          networks:
+          - lima: n
+          containerd: {system: false, user: false}
+          EOF
+          for vm in a b; do
+            start=$(date +%s)
+            limactl start --tty=false --name "$vm" vm.yaml 2>&1 | tail -n 15
+            echo "VM $vm started in $(( $(date +%s) - start ))s"
+          done
+          ps -eo args | grep -E '^qemu-system|/qemu-system' | grep -v grep | grep -oE -- '-(accel|machine|cpu) [^ ]+' | sort -u
+          for vm in a b; do limactl shell "$vm" -- sh -c 'systemd-detect-virt; ip -4 -o addr show scope global; sudo dmesg | grep -i "hypervisor detected"' ; done
+          ipa=$(limactl shell a -- ip -4 -o addr show | awk '/192\.168\.160\./{split($4,a,"/");print a[1]}')
+          echo "a ip=$ipa"
+          limactl shell a -- sh -c 'nohup python3 -m http.server 8088 >/dev/null 2>&1 &'
+          sleep 2
+          limactl shell b -- curl -fsS -o /dev/null -w 'b->a HTTP %{http_code}\n' "http://$ipa:8088/"
+          python3 -m http.server 8099 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          limactl shell b -- getent hosts host.lima.internal
+          limactl shell b -- curl -fsS -o /dev/null -w 'b->host loopback HTTP %{http_code}\n' "http://host.lima.internal:8099/"
+          limactl shell b -- curl -fsS -o /dev/null -w 'b->internet HTTP %{http_code}\n' https://cloud-images.ubuntu.com/
+          ping -c1 -W2 "$ipa" && echo "host->vm direct route OK" || echo "host->vm direct route unavailable (expected for user-v2)"
+          limactl list
+          ls -la "$LIMA_HOME/a"
+          du -sh "$LIMA_HOME"/* ; df -h /
+      - name: Teardown
+        if: always()
+        run: |
+          export LIMA_HOME="$PWD/lh"
+          limactl delete --force a b || true
+          limactl network delete n || true
+          limactl list || true
