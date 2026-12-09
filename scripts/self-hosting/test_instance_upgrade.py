@@ -297,6 +297,62 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual("all$$literal$$bytes", saved["services"]["control"]["environment"]["KEEP"])
         self.assertEqual(self.discovery["model"]["volumes"], saved["volumes"])
 
+    def test_apply_publishes_selected_release_identity_only_after_backing_up_previous_manifest(self):
+        self.installed.update(releaseTag="server-v1.0.0-local.1", cliCompatibility={
+            "protocolVersion": 1, "minimumVersion": None, "maximumExclusiveVersion": None,
+            "sourceRevisions": [self.installed["sourceRevision"]]})
+        self.discovery["installed"] = copy.deepcopy(self.installed)
+        self.manifest.write_text(json.dumps(self.installed))
+        previous = self.manifest.read_bytes()
+        self.metadata["cliCompatibility"] = {
+            "protocolVersion": 1, "minimumVersion": None, "maximumExclusiveVersion": None,
+            "sourceRevisions": [self.metadata["sourceRevision"]]}
+        engine = self.engine()
+        engine.recheck = mock.Mock()
+        engine.authority = mock.Mock(return_value={"result": "drained"})
+        events = []
+        backup = self.root / "backups" / self.request["operationId"]
+
+        def capture():
+            self.assertEqual("capturing", engine.record["phase"])
+            self.assertEqual(previous, self.manifest.read_bytes())
+            backup.mkdir(parents=True)
+            shutil.copyfile(self.manifest, backup / "previous-manifest.json")
+            events.append("backup")
+            return str(backup)
+
+        def compose(*args, **kwargs):
+            if "migrate" in args:
+                self.assertEqual(previous, self.manifest.read_bytes())
+                self.assertEqual(["backup"], events)
+                events.append("migrate")
+            elif args[:2] == ("candidate.json", "up"):
+                manifest = upgrade.read(self.manifest)
+                self.assertEqual(self.request["tag"], manifest["releaseTag"])
+                self.assertEqual("server-v" + manifest["serverVersion"], manifest["releaseTag"])
+                self.assertEqual(self.metadata["serverVersion"], manifest["serverVersion"])
+                self.assertRegex(manifest["sourceRevision"], r"^[0-9a-f]{40}$")
+                self.assertEqual(self.metadata["sourceRevision"], manifest["sourceRevision"])
+                self.assertEqual(1, manifest["schemaVersion"])
+                self.assertEqual(self.metadata["cliCompatibility"], manifest["cliCompatibility"])
+                self.assertEqual(1, manifest["cliCompatibility"]["protocolVersion"])
+                self.assertEqual([manifest["sourceRevision"]], manifest["cliCompatibility"]["sourceRevisions"])
+                self.assertEqual(["backup", "migrate"], events)
+                events.append("start")
+            return b""
+
+        engine.capture = mock.Mock(side_effect=capture)
+        engine.compose = mock.Mock(side_effect=compose)
+        engine.verify_live = mock.Mock(side_effect=lambda *args: events.append("verified"))
+        with mock.patch.object(upgrade, "run", return_value=b""):
+            result = engine.apply()
+        self.assertEqual("upgraded", result["state"])
+        self.assertEqual(["backup", "migrate", "start", "verified"], events)
+        self.assertEqual(previous, (backup / "previous-manifest.json").read_bytes())
+        self.assertEqual(self.installed, engine.record["discovery"]["installed"])
+        engine.verify_live.assert_called_once_with(self.metadata["sourceRevision"], "candidate.json")
+        engine.authority.assert_called_with("release", "candidate.json")
+
     def test_backup_failure_resumes_originals_but_never_advances_to_migration(self):
         engine = self.engine()
         events = []

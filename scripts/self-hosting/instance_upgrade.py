@@ -1579,6 +1579,7 @@ class Engine:
             manifest = {**d["installed"], **read(self.source / "packaging/server/release.json"),
                         "sourceRevision": self.metadata["sourceRevision"],
                         "serverVersion": self.metadata["serverVersion"],
+                        "releaseTag": self.request["tag"],
                         "cliCompatibility": self.metadata["cliCompatibility"]}
             publish_compose_manifest(Path(d["manifest"]), manifest, d["externalOwnership"])
             self.save("starting")
