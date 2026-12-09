@@ -479,7 +479,8 @@ class PlanMarkerTests(unittest.TestCase):
                  ("GET", "/api/providers?organizationId=org"): [{"id": "prov", "providerType": "hetzner"}]}
         client.call.side_effect = lambda method, path, body=None, **kw: calls.get((method, path), reply)
         args = SimpleNamespace(command=command, name=name, api="a", console="c", email="e", secret_dir="d",
-                               region="fsn1", sku="cax11", image="ubuntu-24.04")
+                               region="fsn1", sku="cax11", image="ubuntu-24.04",
+                               build_platform="linux/arm64")
         out = io.StringIO()
         with mock.patch.object(owner, "_owner_session", return_value=(client, "org")), \
              contextlib.redirect_stdout(out):

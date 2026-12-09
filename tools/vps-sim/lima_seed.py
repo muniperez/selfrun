@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import ssl
@@ -328,8 +329,18 @@ def _run(argv, env, cwd=None):
     return result.stdout
 
 
+def iso_command(image, tree, system=None):
+    """Volume `cidata` ISO from `tree`: hdiutil on macOS, xorriso on Linux."""
+    if (system or platform.system()) == "Darwin":
+        return ["/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
+                "-iso-volume-name", "cidata", "-joliet-volume-name", "cidata",
+                "-o", str(image), str(tree)]
+    return ["/usr/bin/xorriso", "-as", "mkisofs", "-quiet", "-volid", "cidata", "-joliet", "-rock",
+            "-output", str(image), str(tree)]
+
+
 def prepare_iso(home, instance, state, port, env):
-    """Replace only this instance's generated seed before its VZ driver starts."""
+    """Replace only this instance's generated seed before its Lima driver (vz or qemu) starts."""
     home, state = Path(home), Path(state)
     instance_dir = home / instance
     iso = instance_dir / "cidata.iso"
@@ -375,11 +386,7 @@ def prepare_iso(home, instance, state, port, env):
         (extracted / "vendor-data").write_bytes(
             vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver, test_ca)
         )
-        _run([
-            "/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
-            "-iso-volume-name", "cidata", "-joliet-volume-name", "cidata",
-            "-o", str(image), str(extracted),
-        ], env)
+        _run(iso_command(image, extracted), env)
         if _run(["/usr/bin/bsdtar", "-xOf", str(image), "user-data"], env) != user_data:
             raise SeedError("NoCloud user-data verification failed")
         os.replace(str(image), str(iso))

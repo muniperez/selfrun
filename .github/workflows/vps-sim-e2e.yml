@@ -1,0 +1,161 @@
+name: vps-sim e2e (Linux KVM)
+
+# Real vps-sim scenario on a GitHub-hosted x86_64 runner with hardware KVM (Lima qemu).
+# Not a required check. Uses no provider secrets: the Hetzner API is the local emulator.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Registered vps-sim scenario
+        type: choice
+        default: sleep-wake-lifecycle
+        options: [seed-deploy, sleep-wake, sleep-wake-lifecycle, redeploy-rollback, backup-restore]
+  pull_request:
+    paths:
+      - tools/vps-sim/**
+      - .github/workflows/vps-sim-e2e.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vps-sim-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scenario:
+    # ubuntu-24.04-arm runners expose no /dev/kvm; only x86_64 runners can host Lima guests.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LIMA_VERSION: 2.3.0
+      LIMA_SHA256: cc8ba97f1c801b899f7c9eda9919dfc4ce4fa2c140c53e5add15aa2d0a1936f9
+      SCENARIO: ${{ inputs.scenario || 'sleep-wake-lifecycle' }}
+      VPS_SIM: tools/vps-sim/vps-sim --checkout ${{ github.workspace }}
+      EVIDENCE: ${{ github.workspace }}/.local/artifacts/vps-sim-ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Host facts
+        run: |
+          uname -srm
+          nproc
+          free -h
+          df -h / /mnt
+          grep -m1 'model name' /proc/cpuinfo
+
+      - name: Require hardware KVM
+        run: |
+          set -euo pipefail
+          if [ ! -c /dev/kvm ]; then
+            echo "::error::/dev/kvm is absent on this runner; hardware virtualization is required (no TCG fallback)"
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          ls -l /dev/kvm
+          python3 -c 'import fcntl, os; fd = os.open("/dev/kvm", os.O_RDWR); v = fcntl.ioctl(fd, 0xAE00); os.close(fd); print("KVM_GET_API_VERSION", v); raise SystemExit(v != 12)'
+
+      - name: Install QEMU and pinned Lima
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf xorriso libarchive-tools cpu-checker >/dev/null
+          kvm-ok
+          qemu-system-x86_64 --version | head -1
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/lima.tgz" \
+            "https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}/lima-${LIMA_VERSION}-Linux-x86_64.tar.gz"
+          echo "$LIMA_SHA256  $RUNNER_TEMP/lima.tgz" | sha256sum --check --strict
+          sudo tar -C /usr/local -xzf "$RUNNER_TEMP/lima.tgz"
+          rm "$RUNNER_TEMP/lima.tgz"
+          limactl --version
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Doctor
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          # Hosted runners report ~15.6 GiB; the scenario's three 4-GiB guests fit.
+          $VPS_SIM doctor --min-ram-gib 15 | tee "$EVIDENCE/doctor.txt"
+
+      - name: Sample qemu accelerator
+        run: |
+          # Records only each guest's -machine/-accel/-cpu options (no paths or credentials).
+          nohup bash -c 'while sleep 10; do
+            pgrep -a qemu-system | grep -oE -- "-(machine|accel|cpu) [^ ]+" | sort -u
+          done' > "$EVIDENCE/qemu-accel.txt" 2>/dev/null &
+
+      - name: Run scenario
+        id: scenario
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          status=0
+          $VPS_SIM run "$SCENARIO" --min-ram-gib 15 || status=$?
+          duration=$(( $(date +%s) - start ))
+          echo "duration=$duration" >> "$GITHUB_OUTPUT"
+          echo "scenario $SCENARIO exited $status after ${duration}s"
+          exit "$status"
+
+      - name: Teardown and verify cleanup
+        if: always()
+        run: |
+          set -uo pipefail
+          pkill -f 'pgrep -a qemu-system' || true
+          for run in $($VPS_SIM list 2>/dev/null | grep -oE '^[0-9a-f]{6}' || true); do
+            $VPS_SIM down --run-id "$run" || echo "::warning::down failed for run $run"
+          done
+          $VPS_SIM list || true
+          if pgrep -a 'qemu-system|limactl' ; then
+            echo "::error::Lima/QEMU processes remain after teardown"
+            exit 1
+          fi
+          echo "no Lima or QEMU processes remain"
+
+      - name: Summarize
+        if: always()
+        run: |
+          set -uo pipefail
+          out="$EVIDENCE/upload"
+          mkdir -p "$out"
+          cp "$EVIDENCE/doctor.txt" "$EVIDENCE/qemu-accel.txt" "$out/" 2>/dev/null || true
+          # Sanitized evidence only: scenario JSON reports and the redacted harness log.
+          for dir in .local/artifacts/vps-sim/*/; do
+            id=$(basename "$dir")
+            [[ "$id" =~ ^[0-9a-f]{6}$ ]] || continue
+            mkdir -p "$out/$id"
+            cp "$dir"scenario-*.json "$dir"harness.log "$out/$id/" 2>/dev/null || true
+          done
+          {
+            echo "### vps-sim \`$SCENARIO\` on $(uname -m) Linux (Lima qemu)"
+            echo "- duration: ${{ steps.scenario.outputs.duration || 'n/a' }}s, outcome: ${{ steps.scenario.outcome }}"
+            echo "- accelerator options seen: $(sort -u "$EVIDENCE/qemu-accel.txt" 2>/dev/null | tr '\n' ' ')"
+            for report in "$out"/*/scenario-*.json; do
+              [ -f "$report" ] || continue
+              python3 - "$report" <<'EOF'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          print("- report `{}`: {} in {}s (teardown: {})".format(
+              data.get("scenario"), data.get("status"), data.get("seconds"), data.get("teardown")))
+          for step in data.get("steps") or []:
+              print("  - {}: {} ({}s)".format(step.get("name"), step.get("status"), step.get("seconds")))
+          EOF
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: vps-sim-${{ env.SCENARIO }}-evidence
+          path: .local/artifacts/vps-sim-ci/upload/
+          if-no-files-found: warn
+          retention-days: 14

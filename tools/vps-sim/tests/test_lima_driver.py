@@ -150,6 +150,9 @@ class FakeRunner:
             if self.fail == "stop-then-interrupt":
                 self.fail = "start-interrupt"
             return b""
+        if args[:2] == ["/usr/bin/qemu-img", "convert"]:
+            shutil.copyfile(args[-2], args[-1])
+            return b""
         if args[:2] == ["/bin/cp", "-c"]:
             shutil.copyfile(args[2], args[3])
             if self.fail == "cp-timeout":
@@ -171,7 +174,8 @@ class FakeRunner:
                      if (driver.INSTANCE.fullmatch(entry.name) or entry.name == "r") and entry.is_dir()]
             names += self.foreign
             return b"\n".join(json.dumps({
-                "name": name, "dir": str(home / name), "vmType": "vz", "arch": "aarch64",
+                "name": name, "dir": str(home / name), "vmType": driver._guest().vm_type,
+                "arch": driver._guest().lima_arch,
                 "status": self.statuses.get(name, "Running"), "sshLocalPort": 2222, "sshAddress": "127.0.0.1",
             }).encode() for name in names)
         if args[0] == "/usr/bin/ssh":
@@ -1809,9 +1813,9 @@ class LimaSeedTests(unittest.TestCase):
             if argv[1] == "-xf":
                 for name in ("user-data", "meta-data", "boot.sh", "lima.env"):
                     (Path(argv[-1]) / name).write_bytes(b"")
-            elif argv[1] == "makehybrid":
+            elif argv[0] in ("/usr/bin/hdiutil", "/usr/bin/xorriso"):
                 seen["vendor"] = (Path(argv[-1]) / "vendor-data").read_text()
-                Path(argv[-2]).write_bytes(b"image")
+                Path(argv[argv.index("-o" if "-o" in argv else "-output") + 1]).write_bytes(b"image")
             else:
                 return b"#cloud-config\n"
             return b""
@@ -1820,6 +1824,14 @@ class LimaSeedTests(unittest.TestCase):
             lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {})
         hook = base64.b64decode(seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
         self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
+
+    def test_iso_command_uses_hdiutil_on_macos_and_xorriso_elsewhere(self):
+        mac = lima_seed.iso_command("out.iso", "tree", system="Darwin")
+        linux = lima_seed.iso_command("out.iso", "tree", system="Linux")
+        self.assertEqual(["/usr/bin/hdiutil", "makehybrid"], mac[:2])
+        self.assertEqual(["/usr/bin/xorriso", "-as", "mkisofs"], linux[:3])
+        self.assertEqual(["-volid", "cidata"], linux[linux.index("-volid"):linux.index("-volid") + 2])
+        self.assertEqual(["-output", "out.iso", "tree"], linux[-3:])
 
     def test_vendor_data_routes_only_the_test_zone_when_a_resolver_is_set(self):
         plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()
@@ -1958,6 +1970,92 @@ class LimaSeedTests(unittest.TestCase):
 def contextlib_stack():
     import contextlib
     return contextlib.ExitStack()
+
+
+class LinuxKvmDriverTests(unittest.TestCase):
+    """The same driver on an x86_64 Linux host: Lima qemu, the amd64 image and hardware KVM only."""
+
+    setUpClass = classmethod(lambda cls: LimaDriverTests.setUpClass.__func__(cls))
+    tearDownClass = classmethod(lambda cls: LimaDriverTests.tearDownClass.__func__(cls))
+
+    def setUp(self):
+        LimaDriverTests.setUp(self)
+        self.stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
+        self.stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="x86_64"))
+        self.kvm = self.stack.enter_context(mock.patch.object(driver, "_check_kvm"))
+        self.accelerated = self.stack.enter_context(mock.patch.object(driver, "_check_kvm_accelerated"))
+
+    new = LimaDriverTests.new
+
+    def test_qemu_kvm_create_snapshot_and_restore(self):
+        run = self.new()
+        self.kvm.assert_called()
+        self.assertFalse(any(args[0] == "/usr/sbin/sysctl" for args, _ in self.runner.calls))
+        self.runner.leases = {}
+        simulator = HetznerSimulator(driver.LimaVmDriver(run), create_runner=lambda job: job())
+        server = simulator.create_server({"name": "x86", "location": "fsn1", "server_type": "cx23",
+                                          "image": 1001})["server"]
+        state = next(path.parent for path in (run.home / ".s").glob("*/instance.json")
+                     if json.loads(path.read_text())["server_id"] == server["id"])
+        config = json.loads((state / "lima.yaml").read_text())
+        self.assertEqual((config["vmType"], config["arch"], config["vmOpts"]), ("qemu", "x86_64", {}))
+        self.assertEqual(config["images"], [{
+            "location": driver.host_platform.LINUX_KVM_AMD64.image_url, "arch": "x86_64",
+            "digest": "sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"}])
+        self.accelerated.assert_called_with(run.home / state.name)
+        self.assertTrue(run.path.startswith("/usr/local/bin:"))
+
+        (run.home / state.name / "disk").write_bytes(b"qcow2 root disk")
+        action = simulator.server_action(server["id"], "create_image", {"type": "snapshot"})
+        image_id = action["image"]["id"]
+        self.assertEqual("success", simulator.get_action(action["action"]["id"])["action"]["status"])
+        clone = run.home / "_snapshots" / "{}.qcow2".format(image_id)
+        self.assertEqual(b"qcow2 root disk", clone.read_bytes())
+        self.assertIn(["/usr/bin/qemu-img", "convert", "-U", "-O", "qcow2", str(run.home / state.name / "disk"),
+                       str(clone.with_suffix(".partial"))], [args for args, _ in self.runner.calls])
+        image, _ = run._lifecycle_inputs([], image_id, None, 40)
+        self.assertEqual(image, {"location": str(clone), "arch": "x86_64"})
+
+    def test_arm_server_types_are_unsupported_on_an_x86_host(self):
+        adapter = driver.LimaVmDriver(self.new())
+        request = vm_contract.VmCreateRequest(9, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None)
+        with self.assertRaises(vm_contract.DriverError) as error:
+            adapter.create(request)
+        self.assertEqual(str(error.exception), "unsupported")
+
+    def test_kvm_preflight_failure_refuses_tcg_before_home_creation(self):
+        self.kvm.side_effect = driver.UnsupportedFeature("TCG emulation is refused")
+        with self.assertRaises(driver.UnsupportedFeature):
+            self.new()
+        self.assertEqual([], [path.name for path in (self.root / ".local" / "artifacts").iterdir()
+                              if len(path.name) == 1])
+
+
+class KvmCheckTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[3] / ".local" / "artifacts"
+        self.base = root / ("kvm-tests-" + secrets.token_hex(6))
+        (self.base / "proc" / "42").mkdir(parents=True)
+        (self.base / "vm").mkdir()
+        (self.base / "vm" / "qemu.pid").write_text("42\n")
+        self.addCleanup(shutil.rmtree, self.base)
+
+    def accelerated(self, *argv):
+        (self.base / "proc" / "42" / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+        driver._check_kvm_accelerated(self.base / "vm", proc=self.base / "proc")
+
+    def test_running_qemu_must_use_kvm(self):
+        self.accelerated("qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host")
+        for machine in ("q35,accel=tcg", "q35", "q35,accel=kvm:tcg"):
+            with self.subTest(machine), self.assertRaisesRegex(driver.UnsupportedFeature, "TCG is refused"):
+                self.accelerated("qemu-system-x86_64", "-machine", machine)
+        (self.base / "vm" / "qemu.pid").unlink()
+        with self.assertRaises(driver.DriverError):
+            self.accelerated("qemu-system-x86_64", "-machine", "q35,accel=kvm")
+
+    def test_unusable_kvm_device_is_unsupported(self):
+        with self.assertRaisesRegex(driver.UnsupportedFeature, "TCG emulation is refused"):
+            driver._check_kvm(str(self.base / "missing-kvm"))
 
 
 if __name__ == "__main__":

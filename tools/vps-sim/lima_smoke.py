@@ -17,6 +17,7 @@ import urllib.request
 
 import driver as vm_contract
 import hetzner
+import host_platform
 import lima_driver
 import lima_seed
 
@@ -170,7 +171,7 @@ def create_vm(run, adapter, server_id, name, payload=None, keys=(), emulator=Non
         return run.create(name, user_data=payload, ssh_public_keys=keys)
     if emulator is None:
         request = vm_contract.VmCreateRequest(
-            server_id, name, "synthetic-smoke", "synthetic", "ubuntu-24.04", "arm", 2, 2048, 8,
+            server_id, name, "synthetic-smoke", "synthetic", "ubuntu-24.04", run.guest.api_arch, 2, 2048, 8,
             tuple(keys), None if payload is None else payload.decode("utf-8"),
         )
         info = adapter.create(request)
@@ -178,7 +179,7 @@ def create_vm(run, adapter, server_id, name, payload=None, keys=(), emulator=Non
     else:
         if keys and key_id is None:
             raise SmokeFailure("The emulator SSH key was not registered")
-        body = {"name": name, "server_type": "cax11", "location": "fsn1", "image": "ubuntu-24.04",
+        body = {"name": name, "server_type": run.guest.server_type, "location": "fsn1", "image": "ubuntu-24.04",
                 "ssh_keys": [key_id] if keys else []}
         if payload is not None:
             body["user_data"] = payload.decode("utf-8")
@@ -218,7 +219,7 @@ def main():
     parser.add_argument("--owner", required=True, help="Absolute path of the main owning product checkout")
     parser.add_argument("--run", action="store_true", help="Explicitly authorize synthetic disposable VMs")
     parser.add_argument("--harness", action="store_true", help="Use the manifest-owned #472 driver seam")
-    parser.add_argument("--emulator", action="store_true", help="Use the loopback API and 40-GiB cax11 fixture")
+    parser.add_argument("--emulator", action="store_true", help="Use the loopback API and the 40-GiB host-architecture fixture (cax11 or cx23)")
     parser.add_argument("--scenario", choices=("both", "script", "cloud-config", "root-disabled", "peer", "isolation"),
                         default="both")
     args = parser.parse_args()
@@ -233,7 +234,7 @@ def main():
     report = {"revision": revision, "worktree_dirty": dirty, "lima": "2.3.0",
               "lima_sha256": lima_seed.digest(lima_binary) if lima_binary else None,
               "python": platform.python_version(), "macos": platform.mac_ver()[0],
-              "architecture": platform.machine(), "image_sha256": lima_driver.IMAGE_SHA256,
+              "architecture": platform.machine(), "image_sha256": host_platform.current().image_sha256,
               "harness": args.harness, "emulator": args.emulator, "scenarios": []}
     run = None
     other = None
@@ -335,7 +336,7 @@ def main():
                 name = instance["id"]
                 scenario.update({"instance": name, "ipv4": instance["ipv4"]})
                 if emulator is not None:
-                    scenario["emulator_catalog"] = "cax11"
+                    scenario["emulator_catalog"] = run.guest.server_type
                     scenario["emulator_create_and_inspect"] = True
                 if kind == "root-disabled":
                     report["stage"] = kind + ":user-override"
