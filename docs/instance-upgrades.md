@@ -17,6 +17,17 @@ on a clean committed checkout. Select a numeric version such as
 `1.0.0-local.2`, newer than the installed numeric local version. Review the
 commit and archive hash before granting root SSH access to its code.
 
+With Git available locally, the CLI can package that checkout
+itself; no local Python or published release is needed:
+
+```sh
+selfrun instance upgrade cloud.example.com \
+  --ssh root@server.example.com --ssh-key "$HOME/.ssh/selfrun" \
+  --source-dir /path/to/clean/selfrun --version 1.0.0-local.2 --check
+```
+
+Alternatively, transfer an already reviewed archive:
+
 ```sh
 selfrun instance upgrade cloud.example.com \
   --ssh root@server.example.com --ssh-key "$HOME/.ssh/selfrun" \

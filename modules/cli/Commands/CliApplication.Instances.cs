@@ -71,6 +71,8 @@ public sealed partial class CliApplication
                 if (_environment.HasApiOverride) _console.WriteLine("Unset SELFRUN_API_URL to use the saved active instance in subsequent commands.");
                 else _environment.SelectInstance(selected);
                 return CliExitCodes.Success;
+            case "upgrade":
+                return await RunInstanceUpgradeAsync(args[1..], ct);
             default:
                 PrintCommandHelp("instance");
                 return CliExitCodes.ValidationError;

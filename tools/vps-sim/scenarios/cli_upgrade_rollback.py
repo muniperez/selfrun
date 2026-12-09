@@ -2,8 +2,8 @@
 """Upgrade and restore a seeded installation through the real SSH CLI protocol."""
 
 import hashlib
+import json
 import shlex
-import uuid
 
 from harness import runs
 
@@ -30,9 +30,7 @@ def step_candidate_cli(state):
     with open(br.WRAPPER, "rb") as handle:
         wrapper = handle.read()
     state.runner.upload(wrapper, sd.WORKDIR + "/cli-upgrade/maintenance_op.py")
-    state.cli_upgrade = {
-        "operation": str(uuid.uuid4()), "wrapper_sha256": hashlib.sha256(wrapper).hexdigest(),
-    }
+    state.cli_upgrade = {"wrapper_sha256": hashlib.sha256(wrapper).hexdigest()}
     state.runner.check(
         'set -eu; mkdir -p "$HOME/.ssh"; chmod 0700 "$HOME/.ssh"; '
         'test ! -e "$HOME/.ssh/known_hosts"; '
@@ -42,13 +40,29 @@ def step_candidate_cli(state):
     return built
 
 
+def step_check(state):
+    argv = command(state, "upgrade") + ["--check"]
+    result = state.runner.sh(shlex.join(argv), timeout=600)
+    try:
+        report = json.loads(result.output.strip().splitlines()[-1])
+        operation = report["operationId"]
+    except (ValueError, KeyError, IndexError):
+        raise StepFailed("CLI check did not return an operation ID") from None
+    if result.returncode != 0 or report.get("state") != "checked":
+        raise StepFailed("CLI compatibility check failed")
+    state.cli_upgrade["operation"] = operation
+    return report
+
+
 def command(state, action):
     u = state.cli_upgrade
     args = [sd.WORKDIR + "/bin/selfrun-upgrade", "instance", "upgrade"]
     if action != "upgrade":
         args.append("restore")
     args += ["https://" + sd.DOMAIN, "--ssh", "root@" + state.target["ipv4"],
-             "--ssh-key", sd.WORKDIR + "/keys/seed", "--operation", u["operation"], "--json"]
+             "--ssh-key", sd.WORKDIR + "/keys/seed", "--json"]
+    if "operation" in u:
+        args += ["--operation", u["operation"]]
     if action == "upgrade":
         args += ["--source", sd.WORKDIR + "/cli-upgrade/source.tar.gz",
                  "--sha256", state.candidate["archive_sha256"]]
@@ -134,7 +148,8 @@ STEPS = [Step("prerequisites", ur.step_prerequisites)] + ur._seed_steps() + [
     Step("maintenance-inputs", br.step_maintenance_inputs, ("deploy-app",)),
     Step("candidate-assets", ur.step_candidate_assets, ("maintenance-inputs", "package-candidate")),
     Step("candidate-cli", step_candidate_cli, ("candidate-assets",)),
-    Step("state-baseline", step_baseline, ("candidate-cli",)),
+    Step("cli-check", step_check, ("candidate-cli",)),
+    Step("state-baseline", step_baseline, ("cli-check",)),
     Step("cli-upgrade", step_upgrade, ("state-baseline",)),
     Step("upgraded-state", step_upgraded, ("cli-upgrade",)),
     Step("cli-restore", step_restore, ("upgraded-state",)),

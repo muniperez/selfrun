@@ -58,6 +58,109 @@ without configuring an instance. HTTP is supported only for local development,
 e.g. `http://localhost:3210` with the API reachable at
 `http://api.localhost:3210`.
 
+### Upgrade an instance from reviewed source
+
+Upgrade directly from a reviewed, clean local Git checkout, without external
+packaging tools or workstation Python:
+
+```sh
+selfrun instance upgrade cloud.example.com --ssh root@cloud.example.com \
+  --source-dir ./selfrun --version 1.2.3-local.1 --check
+```
+
+`--source-dir` explicitly approves that checkout's exact committed HEAD. The CLI
+requires Git, refuses tracked/untracked changes and unsafe archive members, and
+packages the reviewed commit using .NET into the checkout's ignored
+`.local/artifacts/instance-upgrade/<operation>/` directory. Add
+`--revision <full-lowercase-commit-sha>` to guard against selecting another HEAD.
+The commit must not change during packaging. Archives are deterministic and
+retained for resume; a conflicting existing archive is never overwritten.
+Use the same checkout commit, version and `--operation` UUID to resume.
+
+Alternatively, select an explicitly trusted local-source archive produced by
+this CLI or the [local-source packager](stateless-seed.md). It must include its descriptor,
+`scripts/self-hosting/instance_upgrade.py`, and `packaging/server/upgrade.json`.
+No operator-installed wrapper, source checkout, Python or .NET SDK is required
+on your workstation in archive mode (OpenSSH is required in both modes).
+`--source-dir`/`--version` and `--source`/`--sha256` are mutually exclusive.
+The target host needs Python and systemd. Both modes are explicit source trust,
+**not** signature verification.
+
+For example, the normal source-packaging path from a clean, committed checkout
+is below (Python is needed only on the packaging machine, not the CLI machine):
+
+```sh
+umask 077
+python3 -B scripts/self-hosting/local_source.py package \
+  --version 1.2.3-local.1 \
+  --output "$PWD/.local/artifacts/instance-upgrade/source.tar.gz"
+```
+
+Transfer that archive and its independently approved SHA256 to the CLI machine,
+then run:
+
+```sh
+selfrun instance upgrade cloud.example.com --ssh root@cloud.example.com \
+  --source ./source.tar.gz --sha256 "$approved_sha256" --check
+```
+
+In archive mode, review the archive and approve its lowercase SHA256 separately. Keep the
+archive protected (`chmod 600 source.tar.gz` on Unix), under non-writable,
+non-symlink ancestors. The CLI verifies the entire bounded archive before
+uploading anything. Version and target revision come from its descriptor.
+Use a root SSH target (or root SSH alias) whose host key is already in your
+trusted `known_hosts`; unknown/changed keys fail closed. Add `--ssh-key <path>`
+if needed. No host-key bypass is provided.
+
+`--check` stages the verified bytes and checks compatibility, without building
+or changing live services. Use `--prepare-only` to build the candidate without
+activation. Omit both flags to prepare, back up and apply. The selected
+release's runner validates the installation and preserves persistent data;
+unsupported or ambiguous layouts fail closed. For an ambiguous Compose host,
+explicitly select `--project <name>` rather than adapting the host.
+The CLI never changes the saved instance, active profile or tokens.
+
+Every invocation records a protected local receipt under the CLI configuration
+directory's `upgrades/receipts/` and prints its UUID and a recovery command
+(unless `--json` is selected). Preparation,
+activation and restore run in systemd units independent of SSH; losing the
+connection or cancelling is **not** success and does not imply host work stopped.
+Protected archives, runners, operation records and logs remain under
+`/var/lib/selfrun-upgrade/`. Never remove them while recovery might be needed.
+
+```sh
+selfrun instance upgrade status cloud.example.com --ssh root@cloud.example.com \
+  --operation "$operation"
+selfrun instance upgrade cloud.example.com --ssh root@cloud.example.com \
+  --source ./source.tar.gz --sha256 "$approved_sha256" --operation "$operation"
+selfrun instance upgrade restore cloud.example.com --ssh root@cloud.example.com \
+  --operation "$operation" --confirm-operation "$operation"
+```
+
+Status and restore use the retained request and original runner, without a
+local archive, rebuild, API availability or downloading secrets. Resume uses
+the same archive and UUID; a UUID cannot be rebound to a different source or
+project. Resume resolves the retained request over SSH without requiring the
+public API until final apply verification. Add `--json` to upgrade, status or restore for a single final JSON
+object with `protocolVersion`, `state`, `operationId`, and `sourceRevision`;
+status also preserves an optional `maintenance` value (`clear`, `fenced`, or
+`unknown`) reported by the host;
+progress prose is suppressed. Inspect both JSON and the exit code: pending,
+running and failed status return nonzero. After application, the CLI verifies
+the public API reports the target revision and
+`/api/account/capabilities` reports `bootstrapState: "ready"`. A
+mismatch fails, even if the host reports `upgraded`.
+Restores may remain `restored_fenced`: verify the recovered installation before
+explicitly releasing the recovery fence by repeating the restore command with
+`--confirm-restored`. Never confirm recovery merely to silence an error.
+
+A protocol-compatible CLI can load a reviewed target runner from another source
+revision; the local-source descriptor's seed-only CLI source pin does not block
+this upgrade path. An unsupported protocol fails before staging. Update the CLI
+itself using the [matching release or pinned-source installer](cli-distribution.md),
+then retry with the same operation UUID and archive. Instance upgrade updates
+the host's installed machinery, not your workstation's executable.
+
 ## Authenticate
 
 Create an API key in the Selfrun console with these scopes:
