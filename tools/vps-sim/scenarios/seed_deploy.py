@@ -881,8 +881,11 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
                              input_bytes=probe.encode())
     read = state.runner.sh("curl -fsS --max-time 20 {}".format(data_url), timeout=60)
     if stored.returncode != 0 or read.returncode != 0 or read.output.strip() != probe:
-        raise StepFailed("app data path did not return the stored value (put exit {}, get exit {})".format(
-            stored.returncode, read.returncode))
+        got = read.output.strip()
+        raise StepFailed("app data path did not return the stored value (put exit {}, get exit {}, put output {!r}, "
+                         "got {} bytes {!r}, prefix match {})".format(
+                             stored.returncode, read.returncode, stored.output.strip()[:120], len(got), got[:120],
+                             bool(got) and probe.startswith(got)))
     evidence["app"] = dict(state.app)
     evidence["data_roundtrip"] = "ok"
     return evidence
