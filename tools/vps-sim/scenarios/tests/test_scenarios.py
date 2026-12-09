@@ -63,6 +63,24 @@ class FrameworkTests(unittest.TestCase):
         self.assertEqual([r.status for r in partial.records], ["passed", "not-run"])
         self.assertEqual(partial.status, "partial")
 
+    def test_vms_created_by_a_step_add_their_driver_timings(self):
+        class State:
+            timings = []
+
+            def driver_timings(self):
+                return self.timings
+
+        def create(state):
+            state.timings.append({"name": "r", "image": "hit", "create_seconds": 1.5})
+            return {"value": 1}
+
+        state = State()
+        state.timings.append({"name": "earlier"})
+        result = framework.run_scenario(Scenario("t", [Step("a", ok), Step("b", create)]), state,
+                                        log=self.messages.append)
+        self.assertEqual(result.records[0].evidence, {"value": 1})
+        self.assertEqual(result.records[1].evidence["lima_vms"], [{"name": "r", "image": "hit", "create_seconds": 1.5}])
+
     def test_evidence_is_private_and_redacted(self):
         def leaky(_):
             raise StepFailed("Authorization: Bearer abc123 token=hunter2")

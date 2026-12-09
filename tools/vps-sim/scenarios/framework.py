@@ -221,6 +221,13 @@ class _StepHeartbeat:
         self._thread.join()
 
 
+def _vm_timings(state: Any) -> Optional[List[Dict[str, Any]]]:
+    """Per-VM phase timings the state's driver recorded so far (#549), or None if it keeps none."""
+    method = getattr(type(state), "driver_timings", None)
+    timings = method(state) if callable(method) else None
+    return timings if isinstance(timings, list) else None
+
+
 def run_scenario(scenario: Scenario, state: Any, *, log: Callable[[str], None],
                  evidence_path: Optional[str] = None, meta: Optional[Dict[str, Any]] = None,
                  clock: Callable[[], float] = time.monotonic, stop_on_failure: bool = False,
@@ -259,9 +266,14 @@ def run_scenario(scenario: Scenario, state: Any, *, log: Callable[[str], None],
         else:
             log("step {}: start".format(step.name))
             t0 = clock()
+            before = _vm_timings(state)
+            mark = len(before) if before is not None else None
             try:
                 with _StepHeartbeat(step.name, log):
                     evidence = step.run(state) or {}
+                after = _vm_timings(state) if mark is not None else None
+                if after and len(after) > mark and isinstance(evidence, dict):
+                    evidence = dict(evidence, lima_vms=list(after[mark:]))
                 record = StepRecord(step.name, PASSED, evidence=sanitize(evidence))
             except Blocked as error:
                 record = StepRecord(step.name, BLOCKED, detail=_message(error), issues=error.issues)

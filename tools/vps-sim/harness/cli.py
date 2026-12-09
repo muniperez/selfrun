@@ -271,6 +271,32 @@ def cmd_list(host: Host, args) -> int:
     return EXIT_OK
 
 
+def _image_cache():
+    if components.TOOLS_DIR not in sys.path:
+        sys.path.insert(0, components.TOOLS_DIR)
+    import image_cache  # beside the harness package (#549)
+    return image_cache
+
+
+def cmd_cache(host: Host, args) -> int:
+    checkout = resolve_checkout(host, args.checkout or _default_checkout(host))
+    module = _image_cache()
+    cache = module.ImageCache(checkout.artifacts)
+    try:
+        if args.action == "prune":
+            removed = cache.prune()
+            print("removed {} cached image(s) from {}".format(len(removed), cache.root))
+        else:
+            entries = cache.entries()
+            print("{}: {} cached image(s)".format(cache.root, len(entries)))
+            for name, size in entries:
+                print("  {}  {} bytes".format(name, size))
+    except (module.ImageCacheError, OSError) as error:
+        print("vps-sim: image cache: {}".format(error), file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator harness (macOS Lima/VZ).")
     parser.add_argument("--checkout", help="owning git checkout (default: VPS_SIM_CHECKOUT or this checkout)")
@@ -336,6 +362,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("list", help="list runs in this checkout")
     p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("cache", help="show or prune the shared, digest-verified base image cache")
+    p.add_argument("action", choices=("status", "prune"))
+    p.set_defaults(func=cmd_cache)
     return parser
 
 

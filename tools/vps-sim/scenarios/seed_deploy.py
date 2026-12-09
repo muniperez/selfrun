@@ -92,6 +92,11 @@ class SeedDeployState:
         self.target: Optional[Dict[str, str]] = None
         self.target_host_key: Optional[str] = None
 
+    def driver_timings(self) -> Optional[List[Dict[str, Any]]]:
+        """Per-VM Lima phase timings for step evidence; only the in-process driver records them."""
+        timings = getattr(getattr(self.driver, "run", None), "timings", None)
+        return timings if isinstance(timings, list) else None
+
     @property
     def log(self):
         return self.context.log
@@ -609,7 +614,50 @@ def step_seed_install(state: SeedDeployState) -> Dict[str, Any]:
         raise StepFailed("seed apply install failed (exit {}, result {}, progress {}): {} | {}".format(
             applied["exit"], applied.get("result"), progress, applied.get("reasons"),
             applied["output_tail"].strip().splitlines()[-3:] if applied.get("output_tail") else ""))
-    return {"plan": plan, "apply": applied}
+    return {"plan": plan, "apply": applied, "phases": _install_phases(state)}
+
+
+# Read-only: guest file times bracket the installer's package install, image builds and the rest.
+INSTALL_PHASES_PROBE = r"""
+import glob, json, os, re, subprocess, time
+from datetime import datetime, timezone
+def birth(path):
+    value = subprocess.run(["stat", "-c", "%W", path], capture_output=True, text=True).stdout.strip()
+    return float(value) if value.isdigit() and value != "0" else None
+out, marks, now = {}, {}, time.time()
+for block in open("/var/log/apt/history.log").read().split("\n\n"):
+    found = dict(re.findall(r"^(Start-Date|End-Date|Commandline): (.*)$", block, re.M))
+    if "docker.io" in found.get("Commandline", "") and "End-Date" in found:
+        start, end = (datetime.strptime(found[k], "%Y-%m-%d  %H:%M:%S").astimezone(timezone.utc).timestamp()
+                      for k in ("Start-Date", "End-Date"))
+        out["packages"], marks["packages"] = (start, end), end
+seeds = glob.glob("/var/lib/selfrun-seed/*/**/.local/artifacts/local-seed", recursive=True)
+if len(seeds) == 1:
+    base = seeds[0]
+    previous = birth(base + "/build.log") if os.path.exists(base + "/build.log") else None
+    if previous is not None and "packages" in marks:
+        out["before_build"] = (marks["packages"], previous)
+    for name in ("api", "dashboard", "worker"):
+        path = "{}/{}.iid".format(base, name)
+        if previous is not None and os.path.exists(path):
+            out["build_" + name] = (previous, os.stat(path).st_mtime)
+            previous = os.stat(path).st_mtime
+    if os.path.exists(base + "/images.json"):
+        out["after_build"] = (os.stat(base + "/images.json").st_mtime, now)
+print(json.dumps({k: round(v[1] - v[0], 1) for k, v in out.items()}))
+"""
+
+
+def _install_phases(state: SeedDeployState) -> Dict[str, Any]:
+    """Best-effort seed-install phase durations from the target (#549); never fails the step."""
+    try:
+        result = _target_root(state, "python3 -B -c " + shlex.quote(INSTALL_PHASES_PROBE), timeout=60)
+        phases = json.loads(result.output.strip().splitlines()[-1]) if result.returncode == 0 else None
+        if isinstance(phases, dict) and all(isinstance(v, (int, float)) for v in phases.values()):
+            return phases
+        return {"unavailable": "probe exit {}".format(result.returncode)}
+    except Exception as error:  # noqa: BLE001 - evidence only
+        return {"unavailable": type(error).__name__}
 
 
 def _https(state: SeedDeployState, host: str, path: str) -> Dict[str, Any]:
