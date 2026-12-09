@@ -335,9 +335,12 @@ def run(command, *, input=None, timeout=3600, allowed=(0,)):
 
 
 def json_run(command, **kwargs):
-    lines = run(command, **kwargs).decode().strip().splitlines()
-    need(lines, "Host command returned no structured result.")
-    return json.loads(lines[-1], object_pairs_hook=unique)
+    output = run(command, **kwargs).decode().strip()
+    need(output, "Host command returned no structured result.")
+    try:
+        return json.loads(output, object_pairs_hook=unique)
+    except json.JSONDecodeError:
+        return json.loads(output.splitlines()[-1], object_pairs_hook=unique)
 
 
 def origin(value):

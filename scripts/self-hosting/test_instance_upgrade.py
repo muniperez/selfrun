@@ -353,6 +353,15 @@ class UpgradeTests(unittest.TestCase):
                 "Mounts": [{"Type": "bind", "RW": False, "Source": str(self.base / "old-credential"),
                             "Destination": "/run/secrets/retired-credential"}]}
 
+    def test_native_pretty_json_and_final_protocol_json_are_both_parsed_safely(self):
+        status = {"initialized": True, "sealed": False, "type": "shamir", "t": 2}
+        for output in (json.dumps(status, indent=2), "maintenance diagnostic\n" + json.dumps(status)):
+            with self.subTest(output=output), mock.patch.object(upgrade, "run", return_value=output.encode()):
+                self.assertEqual(status, upgrade.json_run(["native-status"]))
+        with mock.patch.object(upgrade, "run", return_value=b'{"state":"clear","state":"fenced"}'):
+            with self.assertRaises(upgrade.Refused):
+                upgrade.json_run(["native-status"])
+
     def test_generic_compose_discovery_preserves_unrelated_services_and_immutable_images(self):
         project = "arbitrary"
         recovery = self.base / "original-recovery.json"
