@@ -771,14 +771,15 @@ class UpgradeTests(unittest.TestCase):
                 engine.recheck()
         inventory.assert_not_called()
 
-    def test_seed_participants_accept_real_compose_labels_and_reject_foreign_bundle_or_bindings(self):
+    def seed_runtime_fixture(self):
         engine = self.engine("upgraded")
         bundle = upgrade.INSTALLATION.parent / "bundle"
         bundle.mkdir(parents=True)
         config, env = bundle / "compose.yml", bundle / "images.env"
         config.write_text("synthetic: fixture")
         env.write_text("SYNTHETIC=true")
-        current = {"bundlePath": str(bundle), "installationId": str(uuid.uuid4())}
+        current = {"bundlePath": str(bundle), "installationId": str(uuid.uuid4()),
+                   "sourceRevision": self.metadata["sourceRevision"], "dependencies": {}}
         model = {"services": {}}
         hashes, inventory = {}, []
         for index, name in enumerate(("postgres", "openbao", "api", "worker")):
@@ -790,10 +791,15 @@ class UpgradeTests(unittest.TestCase):
                       "com.docker.compose.project.config_files": str(config),
                       "com.docker.compose.project.environment_file": str(env),
                       "com.docker.compose.config-hash": hashes[name]}
-            inventory.append({"Id": name, "Config": {"Labels": labels}, "Image": image, "State": {"Running": True}})
+            inventory.append({"Id": name, "Config": {"Labels": labels, "Image": image},
+                              "Image": image, "State": {"Running": True}})
         result = {"state": "maintenance_idle", "model": model, "hashes": hashes,
                   "configFiles": [str(config)], "envFiles": [str(env)]}
         engine.seed_command = mock.Mock(return_value=["python3", "-EsB", "/verified/local_source.py", "maintenance", "status"])
+        return engine, current, result, inventory
+
+    def test_seed_participants_accept_real_compose_labels_and_reject_foreign_bundle_or_bindings(self):
+        engine, current, result, inventory = self.seed_runtime_fixture()
         with mock.patch.object(upgrade, "json_run", return_value=result), \
                 mock.patch.object(upgrade, "containers", return_value=inventory), \
                 mock.patch.object(upgrade, "inspect_image", side_effect=lambda value: value):
@@ -806,6 +812,153 @@ class UpgradeTests(unittest.TestCase):
                 with self.subTest(label=label), self.assertRaises(upgrade.Refused):
                     engine.seed_participants(current)
                 inventory[0]["Config"]["Labels"][label] = original
+
+    def test_seed_retained_dependencies_require_the_exact_verified_prior_participant(self):
+        engine, current, result, inventory = self.seed_runtime_fixture()
+        dependency_image = "sha256:" + "6" * 64
+        current["dependencies"]["kratos"] = dependency_image
+        for service in ("kratos", "kratos-migrate"):
+            item = copy.deepcopy(inventory[0])
+            item.update(Id=service, Image=dependency_image, Mounts=[{
+                "Type": "bind", "Source": "/verified/kratos.yml", "Destination": "/etc/config/kratos.yml", "RW": False}])
+            item["Config"]["Image"] = dependency_image
+            item["Config"]["Labels"]["com.docker.compose.service"] = service
+            inventory.append(item)
+            result["model"]["services"][service] = {"image": dependency_image}
+            result["hashes"][service] = item["Config"]["Labels"]["com.docker.compose.config-hash"]
+        with mock.patch.object(upgrade, "json_run", return_value=result), \
+                mock.patch.object(upgrade, "containers", return_value=inventory), \
+                mock.patch.object(upgrade, "inspect_image", side_effect=lambda value: value):
+            previous = engine.seed_participants(current, previous=True)
+            engine.record["seedPreviousParticipants"] = {
+                item["Config"]["Labels"]["com.docker.compose.service"]: upgrade.seed_participant_identity(item)
+                for item in previous}
+            for name in ("kratos", "kratos-migrate"):
+                result["hashes"][name] = "9" * 64
+            self.assertEqual(6, len(engine.seed_participants(current)))
+            original = copy.deepcopy(inventory[-1])
+            for field, value in (
+                    ("Id", "foreign-container"),
+                    ("Image", "sha256:" + "8" * 64),
+                    ("Mounts", [{"Type": "bind", "Source": "/foreign", "Destination": "/etc/config/kratos.yml", "RW": False}]),
+                    ("HostConfig", {"Privileged": True}),
+                    ("Config", {**original["Config"], "Env": ["SYNTHETIC=changed"]}),
+                    ("Config", {**original["Config"], "Image": "other-reference"})):
+                inventory[-1] = {**original, field: value}
+                with self.subTest(field=field), self.assertRaises(upgrade.Refused):
+                    engine.seed_participants(current)
+            inventory[-1] = original
+            result["hashes"]["api"] = "9" * 64
+            with self.assertRaises(upgrade.Refused):
+                engine.seed_participants(current)
+            result["hashes"]["api"] = inventory[2]["Config"]["Labels"]["com.docker.compose.config-hash"]
+            del engine.record["seedPreviousParticipants"]["kratos"]
+            with self.assertRaises(upgrade.Refused):
+                engine.seed_participants(current)
+
+    def test_seed_apply_records_verified_previous_participants_before_upgrade(self):
+        engine, current, _, inventory = self.seed_runtime_fixture()
+        upgrade.INSTALLATION.write_text(json.dumps({
+            "sourceRevision": self.metadata["sourceRevision"], "sourceArchiveSha256": self.request["sourceSha256"]}))
+        engine.seed_journal = mock.Mock(return_value={})
+        engine.seed_participants = mock.Mock(return_value=inventory)
+        engine.seed_backup = mock.Mock(return_value={"archive": "verified-backup"})
+
+        def execute(command):
+            self.assertEqual("activating", engine.record["phase"])
+            self.assertEqual({item["Id"]: upgrade.seed_participant_identity(item) for item in inventory},
+                             engine.record["seedPreviousParticipants"])
+            engine.seed_participants.assert_called_once_with(engine.record["discovery"]["installed"], previous=True)
+            return {"state": "upgraded"}
+
+        with mock.patch.object(upgrade, "json_run", side_effect=execute):
+            self.assertEqual("upgraded", engine.seed_apply()["state"])
+        engine.record["phase"] = "prepared"
+        engine.seed_participants = mock.Mock(side_effect=upgrade.Refused("Previous runtime changed."))
+        with mock.patch.object(upgrade, "json_run") as mutation:
+            with self.assertRaisesRegex(upgrade.Refused, "Previous runtime changed"):
+                engine.seed_apply()
+        mutation.assert_not_called()
+        self.assertEqual("prepared", engine.record["phase"])
+
+    def test_seed_previous_guided_source_inspection_uses_its_exact_runner_and_revision(self):
+        engine, current, result, inventory = self.seed_runtime_fixture()
+        runner, revision = "/verified/previous/local_source.py", current["sourceRevision"]
+        engine.seed_command.return_value = ["python3", "-EsB", "-c", upgrade.GUIDED_RECOVERY,
+                                            runner, revision, "1.0.0-local." + revision, "maintenance", "status"]
+        with mock.patch.object(upgrade, "json_run", return_value=result) as inspect, \
+                mock.patch.object(upgrade, "containers", return_value=inventory), \
+                mock.patch.object(upgrade, "inspect_image", side_effect=lambda value: value):
+            self.assertEqual(4, len(engine.seed_participants(current, previous=True)))
+        self.assertEqual([runner, revision, "maintenance", "status"], inspect.call_args.args[0][4:])
+
+    @unittest.skipUnless(shutil.which("docker"), "Docker unavailable")
+    def test_real_compose_retained_env_file_dependencies_match_resolved_inspection(self):
+        image = "busybox:1.37.0"
+        probe = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+        if probe.returncode:
+            self.skipTest("Local busybox fixture image or Docker daemon unavailable")
+        executable = os.environ.get("SELFRUN_UPGRADE_TEST_COMPOSE")
+        prefix = ([executable] if executable else ["docker", "compose"]) + [
+            "--project-name", "selfrun-hash-test-" + uuid.uuid4().hex[:12],
+            "--project-directory", str(self.base), "--env-file", str(self.base / "images.env")]
+        (self.base / "images.env").write_text("SYNTHETIC=true\n")
+        (self.base / "dependency.env").write_text("SYNTHETIC_CREDENTIAL='fixture-$literal'\n")
+        config = self.base / "runtime.json"
+        services = {name: {"image": image, "command": ["sleep", "180"]} for name in ("api", "kratos", "kratos-migrate")}
+        for name in ("kratos", "kratos-migrate"):
+            services[name]["env_file"] = [str(self.base / "dependency.env")]
+        command = [*prefix, "-f", str(config)]
+
+        def docker(*arguments):
+            return subprocess.check_output([*command, *arguments], stderr=subprocess.PIPE)
+
+        def inventory():
+            return json.loads(subprocess.check_output(["docker", "inspect", *docker("ps", "-q").decode().split()]))
+
+        try:
+            config.write_text(json.dumps({"services": services}))
+            docker("up", "-d", "--pull", "never")
+            before = {item["Config"]["Labels"]["com.docker.compose.service"]: item["Id"] for item in inventory()}
+            services["api"]["environment"] = {"SYNTHETIC_RELEASE": "target"}
+            config.write_text(json.dumps({"services": services}))
+            docker("up", "-d", "--pull", "never", "--no-deps", "api")
+            actual = inventory()
+            after = {item["Config"]["Labels"]["com.docker.compose.service"]: item["Id"] for item in actual}
+            self.assertNotEqual(before["api"], after["api"])
+            self.assertEqual(before["kratos"], after["kratos"])
+            self.assertEqual(before["kratos-migrate"], after["kratos-migrate"])
+
+            inspected = {}
+            shared = types.SimpleNamespace(run=lambda args, env=None, input=None: subprocess.check_output(
+                args, env=env, input=input, stderr=subprocess.PIPE))
+            installer = types.SimpleNamespace(load_state=lambda: None, compose_invocation=lambda *args: (
+                [*command, *args], dict(os.environ)))
+            local = types.SimpleNamespace(_local_maintenance_installer=lambda *args, **kwargs: installer)
+
+            def main():
+                inspected.update(local._local_maintenance_installer(shared).execute())
+                return 0
+
+            local.main = main
+            loader = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda module: None))
+            with mock.patch.object(importlib.util, "spec_from_file_location", return_value=loader), \
+                    mock.patch.object(importlib.util, "module_from_spec", return_value=local), \
+                    mock.patch.object(sys, "argv", ["-c", "/verified/local_source.py", "c" * 40,
+                                                   "maintenance", "status", "--tag", "server-v1.0.0-local." + "c" * 40]):
+                with self.assertRaises(SystemExit) as result:
+                    exec(upgrade.SEED_INSPECTION, {})
+                self.assertEqual(0, result.exception.code)
+            for item in actual:
+                labels = item["Config"]["Labels"]
+                self.assertEqual(labels["com.docker.compose.config-hash"],
+                                 inspected["hashes"][labels["com.docker.compose.service"]])
+            if subprocess.check_output([*prefix, "version", "--short"]).decode().strip() == "2.40.3":
+                raw = dict(line.split() for line in docker("config", "--hash", "*").decode().splitlines())
+                self.assertNotEqual(inspected["hashes"]["kratos"], raw["kratos"])
+                self.assertNotEqual(inspected["hashes"]["kratos-migrate"], raw["kratos-migrate"])
+        finally:
+            docker("down", "--volumes")
 
     def test_seed_status_after_retained_transfer_reports_actual_fence_and_operation(self):
         engine = self.engine("upgraded")

@@ -78,10 +78,16 @@ sys.exit(local.main())
 '''
 
 SEED_INSPECTION = r'''
-import importlib.util, json, sys
+import importlib.util, json, re, sys
 spec = importlib.util.spec_from_file_location("verified_seed_inspection", sys.argv[1])
 local = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(local)
+revision = sys.argv[2]
+assert re.fullmatch(r"[0-9a-f]{40}", revision)
+version = sys.argv[sys.argv.index("--tag") + 1].removeprefix("server-v")
+if re.fullmatch(r"\d+\.\d+\.\d+-local\.[0-9a-f]{40}", version):
+    assert version.endswith("-local." + revision)
+    local.LOCAL_VERSION = re.escape(version)
 original = local._local_maintenance_installer
 def inspection(*args, **kwargs):
     installer = original(*args, **kwargs)
@@ -90,15 +96,25 @@ def inspection(*args, **kwargs):
         installer.load_state()
         command, environment = installer.compose_invocation("config", "--format", "json")
         model = json.loads(shared.run(command, env=environment))
-        hashes_command, _ = installer.compose_invocation("config", "--hash", "*")
-        hashes = dict(line.split() for line in shared.run(hashes_command, env=environment).decode().splitlines() if line.strip())
+        # Older Compose hashes omit service env_file values unless already resolved.
+        prefix, index = command[:command.index("config")], 0
+        hashes_command = []
+        while index < len(prefix):
+            if prefix[index] == "-f":
+                index += 2
+            else:
+                hashes_command.append(prefix[index])
+                index += 1
+        hashes_command += ["-f", "-", "config", "--hash", "*"]
+        hashes = dict(line.split() for line in shared.run(
+            hashes_command, env=environment, input=json.dumps(model).encode()).decode().splitlines() if line.strip())
         return {"state": "maintenance_idle", "model": model, "hashes": hashes,
                 "configFiles": [command[i + 1] for i, value in enumerate(command[:-1]) if value == "-f"],
                 "envFiles": [command[i + 1] for i, value in enumerate(command[:-1]) if value == "--env-file"]}
     installer.execute = execute
     return installer
 local._local_maintenance_installer = inspection
-sys.argv = [sys.argv[1], *sys.argv[2:]]
+sys.argv = [sys.argv[1], *sys.argv[3:]]
 sys.exit(local.main())
 '''
 
@@ -435,6 +451,15 @@ def inspect_image(reference):
     return image["Id"]
 
 
+def seed_participant_identity(item):
+    configuration = {key: item.get(key) for key in ("Config", "HostConfig", "Mounts", "Path", "Args")}
+    if isinstance(configuration["Mounts"], list):
+        configuration["Mounts"] = sorted(configuration["Mounts"], key=lambda mount: json.dumps(mount, sort_keys=True))
+    return {"containerId": item["Id"], "imageId": item["Image"],
+            "configurationSha256": hashlib.sha256(json.dumps(
+                configuration, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+
+
 def bao_command(container, api):
     env = environments(api)
     address = env.get("OpenBao__Address")
@@ -514,6 +539,10 @@ def compatible(contract, layout, installed, target):
              "Dependency changes require a qualified transition before build or downtime.")
         need(transition.get("externalInputOwnership") == "root-operator-or-root-private-v1",
              "Target release has not qualified external Compose input ownership.")
+    else:
+        need(transition.get("composeParticipantIdentity") == "verified-prior-and-target-v1"
+             and transition.get("composeConfigurationHash") == "resolved-env-files-v1",
+             "Target release has not qualified seeded prior/target Compose participant identities.")
     need(target.get("applicationMigration", "") >= installed.get("applicationMigration", ""),
          "Application migration downgrade requires an explicit backup restore.")
 
@@ -1211,12 +1240,19 @@ class Engine:
         path = INSTALLATION.parent / "maintenance.json"
         return read(protected(path, False)) if path.exists() else {}
 
-    def seed_participants(self, current):
+    def seed_participants(self, current, *, previous=False):
         bundle = protected(Path(current["bundlePath"]), True)
         need(bundle == INSTALLATION.parent / "bundle", "Seeded installation bundle identity differs.")
-        command = self.seed_command("status")
-        need(command[:2] == ["python3", "-EsB"] and command[2] != "-c", "Inspect the exact installed numeric target source.")
-        inspected = json_run(["python3", "-EsB", "-c", SEED_INSPECTION, command[2], *command[3:]])
+        command = self.seed_command("status", previous=previous)
+        need(command[:2] == ["python3", "-EsB"], "Inspect the exact installed source.")
+        if command[2] == "-c":
+            need(previous and command[3] == GUIDED_RECOVERY and command[5] == current["sourceRevision"],
+                 "Unknown previous-source inspection bridge.")
+            runner, arguments = command[4], command[7:]
+        else:
+            runner, arguments = command[2], command[3:]
+        inspected = json_run(["python3", "-EsB", "-c", SEED_INSPECTION, runner,
+                              current["sourceRevision"], *arguments])
         need(inspected.get("state") == "maintenance_idle", "Cannot inspect installed seeded Compose configuration.")
         configs, envs = inspected["configFiles"], inspected["envFiles"]
         need(configs and envs and all(protected(Path(path), False).parent == bundle for path in configs + envs),
@@ -1235,22 +1271,29 @@ class Engine:
                  "Seeded project contains foreign Compose configuration or participants.")
             need(labels.get("com.selfrun.installation-id", current["installationId"]) == current["installationId"],
                  "Seeded participant explicitly belongs to a different installation.")
-            need(service in hashes and HEX64.fullmatch(hashes[service])
-                 and labels.get("com.docker.compose.config-hash") == hashes[service],
-                 "Seeded service configuration or bindings differ from its verified installed source.")
             image = model["services"][service]["image"]
             if image not in image_ids:
                 image_ids[image] = inspect_image(image)
             need(item["Image"] == image_ids[image], "Seeded service image differs from the installed immutable inventory.")
+            retained = (not previous and image in current.get("dependencies", {}).values()
+                        and item["Config"].get("Image") == image
+                        and self.record.get("seedPreviousParticipants", {}).get(service) == seed_participant_identity(item))
+            need(service in hashes and HEX64.fullmatch(hashes[service])
+                 and (labels.get("com.docker.compose.config-hash") == hashes[service] or retained),
+                 "Seeded service configuration or bindings differ from its verified installed source and prior inventory.")
             seen.add(service)
             selected.append(item)
         need({"postgres", "openbao", "api", "worker"} <= seen, "Seeded runtime participants are incomplete.")
-        atomic(self.directory / "seed-runtime.json", inspected)
+        atomic(self.directory / ("seed-previous-runtime.json" if previous else "seed-runtime.json"), inspected)
         return selected
 
     def seed_apply(self):
         need(self.seed_journal().get("pendingUpgrade") is None,
              "Existing or interrupted maintenance requires explicit recovery; migrations are never blindly replayed.")
+        previous = self.seed_participants(self.record["discovery"]["installed"], previous=True)
+        self.save("prepared", seedPreviousParticipants={
+            item["Config"]["Labels"]["com.docker.compose.service"]: seed_participant_identity(item)
+            for item in previous})
         self.save("activating")
         try:
             result = json_run(self.seed_command("upgrade"))

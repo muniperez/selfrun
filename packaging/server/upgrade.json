@@ -8,7 +8,9 @@
       "configurationSchemaVersions": [1],
       "identitySchemaVersions": [1],
       "engine": "local-source-maintenance-v1",
-      "guidedSourceRecovery": "exact-source-revision-v1"
+      "guidedSourceRecovery": "exact-source-revision-v1",
+      "composeParticipantIdentity": "verified-prior-and-target-v1",
+      "composeConfigurationHash": "resolved-env-files-v1"
     },
     "compose-v1": {
       "configurationSchemaVersions": [1],
