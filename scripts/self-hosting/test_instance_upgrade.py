@@ -470,6 +470,14 @@ class UpgradeTests(unittest.TestCase):
                     engine.verify_restore_scope()
                 paths.assert_not_called()
                 mutation.assert_not_called()
+        engine.record["phase"] = "restored_fenced"
+        engine.verify_live = mock.Mock()
+        engine.authority = mock.Mock()
+        with mock.patch.object(upgrade, "containers", return_value=[*inventory, changed[0]]):
+            with self.assertRaises(upgrade.Refused):
+                engine.restore(confirm=True)
+        engine.authority.assert_not_called()
+        engine.verify_live.assert_not_called()
 
     def test_seeded_interrupted_migration_is_not_replayed(self):
         engine = self.engine("prepared")

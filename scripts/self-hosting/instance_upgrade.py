@@ -1535,7 +1535,7 @@ class Engine:
         d = self.record["discovery"]
         if confirm:
             need(self.record["phase"] == "restored_fenced", "No restore awaits confirmation.")
-            recheck_ownership(d)
+            self.verify_restore_scope()
             self.verify_live(self.request["expectedRevision"], "previous.json")
             self.authority("release")
             self.save("restored")
