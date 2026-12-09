@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MPL-2.0
-"""`seed-deploy`: seed a control plane from exact local source, then deploy an ARM64 app.
+"""`seed-deploy`: seed a control plane from exact local source, then deploy an app.
+
+Guests match the host architecture (`host_platform`): ARM64 (`cax11`) under macOS vz,
+x86-64 (`cx23`) under Linux qemu+KVM.
 
 Steps (requirements in brackets):
 
 1. `source` - exact source revision; the tree must be clean.
-2. `build-cli` [source] - Linux ARM64 single-file CLI with `-p:EnableVpsSimulator=true`
-   (or a supplied `--runner-cli`), checked to be an aarch64 ELF.
+2. `build-cli` [source] - Linux single-file CLI for the guest architecture with
+   `-p:EnableVpsSimulator=true` (or a supplied `--runner-cli`), checked to be a matching ELF.
 3. `package-source` [source] - reviewed `local_source.py package` archive and SHA256.
 4. `lima-driver` - the run's #487 Lima driver (creates the run network).
 5. `emulator` [lima-driver] - #482 Hetzner emulator on host loopback, backed by the driver.
@@ -28,7 +31,7 @@ Steps (requirements in brackets):
 19. `worker-test-ca-trust` [seed-install] - disposable-container fixture: the same issuing root
     appended to the single `selfrun` worker container's trust bundle (existing trust kept), then
     that container restarted. Container recreation drops it and needs a fresh scenario run.
-20. `deploy-app` [owner-bootstrap, worker-test-ca-trust] - ARM64 app deploy. Needs #485 routing and #471 app ACME.
+20. `deploy-app` [owner-bootstrap, worker-test-ca-trust] - app deploy on the guest architecture. Needs #485 routing and #471 app ACME.
 
 Seeding uses two VMs (runner and seed target); `deploy-app` adds a third, the app server. All evidence is sanitized.
 """
@@ -46,6 +49,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+import host_platform
 from harness import components
 
 from . import capabilities
@@ -56,9 +60,8 @@ NAME = "seed-deploy"
 LOCAL_VERSION = "0.0.1-local.1"
 DOMAIN = "cloud.vps-sim.example.com"
 APP_DOMAIN = "apps.vps-sim.example.com"
-REGION, SIZE = "fsn1", "cax11"
+REGION = "fsn1"
 SIM_TOKEN = "vps-sim-test-only"
-ELF_AARCH64 = 0xB7
 
 
 class SeedDeployState:
@@ -68,6 +71,8 @@ class SeedDeployState:
                  dotnet: str = "dotnet", comp=components, runner_factory=None,
                  caps=capabilities, port_picker=None):
         self.host = host
+        # The simulator catalog entry, CLI runtime and seed architecture for this host's guests.
+        self.guest = host_platform.select(host.system(), host.machine())
         self.context = context
         self.source_root = source_root
         self.runner_cli = runner_cli
@@ -147,9 +152,9 @@ def step_source(state: SeedDeployState) -> Dict[str, Any]:
             "capabilities": state.facts["capabilities"]}
 
 
-def _check_elf_aarch64(data: bytes) -> None:
-    if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != 2 or int.from_bytes(data[18:20], "little") != ELF_AARCH64:
-        raise StepFailed("runner CLI is not a 64-bit Linux aarch64 ELF executable")
+def _check_elf(data: bytes, guest: host_platform.GuestPlatform) -> None:
+    if not host_platform.check_elf(data, guest):
+        raise StepFailed("runner CLI is not a 64-bit Linux {} ELF executable".format(guest.lima_arch))
 
 
 def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
@@ -158,7 +163,7 @@ def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
     else:
         out = os.path.join(state.context.run_dir, "cli")
         result = state.host.run([state.dotnet, "publish", os.path.join(state.source_root, "modules/cli/Selfrun.Cli.csproj"),
-                                 "--configuration", "Release", "--runtime", "linux-arm64", "--output", out,
+                                 "--configuration", "Release", "--runtime", state.guest.dotnet_rid, "--output", out,
                                  "--artifacts-path", os.path.join(state.context.run_dir, "cli-build"),
                                  "-p:PublishProfile=Seed", "-p:EnableVpsSimulator=true",
                                  "-p:SourceRevisionId=" + state.facts["source_revision"]],
@@ -169,12 +174,12 @@ def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
         path, built = os.path.join(out, "selfrun"), True
     with open(path, "rb") as handle:
         data = handle.read()
-    _check_elf_aarch64(data)
+    _check_elf(data, state.guest)
     state.cli_bytes = data
     sha = hashlib.sha256(data).hexdigest()
     state.facts["cli_sha256"] = sha
     dotnet = state.host.run([state.dotnet, "--version"], timeout=30)
-    return {"built": built, "sha256": sha, "bytes": len(data), "elf": "aarch64",
+    return {"built": built, "sha256": sha, "bytes": len(data), "elf": state.guest.lima_arch,
             "simulator_build": built or "supplied", "dotnet_sdk": dotnet.stdout.strip() if dotnet.ok else None}
 
 
@@ -241,8 +246,8 @@ def step_runner(state: SeedDeployState) -> Dict[str, Any]:
     state.runner = state.runner_factory(state.driver.run)
     state.context.runner = state.runner
     facts = state.runner.facts()
-    if facts.get("machine") != "aarch64":
-        raise StepFailed("runner is not aarch64")
+    if facts.get("machine") != state.guest.lima_arch:
+        raise StepFailed("runner is not " + state.guest.lima_arch)
     return {"instance": state.runner.instance, "role": "r", "ipv4": state.runner.ipv4, **facts}
 
 
@@ -338,8 +343,8 @@ def step_emulator_private(state: SeedDeployState) -> Dict[str, Any]:
 def _config(state: SeedDeployState, *, initial: bool) -> Dict[str, Any]:
     config = {"schemaVersion": 1, "seedId": state.seed_id, "provider": "hetzner",
               "providerAccount": "hetzner-project:vps-sim-{}".format(state.context.run_id),
-              "region": REGION, "size": SIZE, "domain": DOMAIN, "appDomain": APP_DOMAIN,
-              "serverVersion": "server-v" + LOCAL_VERSION, "architecture": "linux/arm64"}
+              "region": REGION, "size": state.guest.server_type, "domain": DOMAIN, "appDomain": APP_DOMAIN,
+              "serverVersion": "server-v" + LOCAL_VERSION, "architecture": state.guest.container_platform}
     if initial:
         config["initialCreationIntent"] = "one-authorized-creator-no-unresolved-create"
     if state.target:
@@ -673,9 +678,10 @@ def step_owner_bootstrap(state: SeedDeployState) -> Dict[str, Any]:
 
 def _owner(state: SeedDeployState, command: str, extra: str = "", timeout: float = 300) -> Dict[str, Any]:
     script = "set -o pipefail; umask 077; python3 -B {w}/guest/owner.py {c} --api {api} --console {console} " \
-             "--email {email} --secret-dir {d} {x} </dev/null".format(
+             "--email {email} --secret-dir {d} --sku {s} --build-platform {p} {x} </dev/null".format(
                  w=WORKDIR, c=command, api="https://api." + DOMAIN, console="https://" + DOMAIN,
-                 email=OWNER_EMAIL, d=OWNER_DIR, x=extra)
+                 email=OWNER_EMAIL, d=OWNER_DIR, s=state.guest.server_type, p=state.guest.container_platform,
+                 x=extra)
     result = state.runner.sh(script, timeout=timeout)
     lines = result.output.strip().splitlines()
     try:
@@ -772,15 +778,15 @@ class DeployProgress:
 
 
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
-    """Provider, arm64 plan and app through the API, then `selfrun deploy` (source build mode; seed installs have
+    """Provider, guest-architecture plan and app through the API, then `selfrun deploy` (source build mode; seed installs have
     no managed image publication) from `r`. The worker creates the app server through the emulator and builds the
     image there. The app hostnames are published in the test zone at the app server's IP once both exist, then the
     page and a PUT/GET round trip on the data path are checked over HTTPS trusting the test root."""
     state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
     marker = "vps-sim app " + state.seed_id[:12]
     started = time.monotonic()
-    prepared = _owner(state, "prepare", "--credential-file {w}/seed/credential --region {r} --sku {s}".format(
-        w=WORKDIR, r=REGION, s=SIZE))
+    prepared = _owner(state, "prepare", "--credential-file {w}/seed/credential --region {r}".format(
+        w=WORKDIR, r=REGION))
     evidence: Dict[str, Any] = {k: prepared.get(k) for k in ("applicationId", "environmentId", "planName")}
     for name, data in app_source(marker, prepared["applicationId"], prepared["applicationSlug"]).items():
         state.runner.upload(data, APP_DIR + "/" + name, mode="0755" if name.startswith("www/cgi-bin/") else "0644")

@@ -292,7 +292,7 @@ class RunStore:
         require_ignored(self.host, self.checkout, os.path.join(".local", "artifacts", "x"))
         _, planned = sockets.planned_socket_paths(self.checkout.artifacts)
         if any(not p.ok for p in planned):
-            raise RunError("LIMA_HOME socket paths exceed the macOS limit; run `vps-sim doctor`")
+            raise RunError("LIMA_HOME socket paths exceed the socket path limit; run `vps-sim doctor`")
         candidates = list(SLOT_ALPHABET)
         secrets.SystemRandom().shuffle(candidates)
         for slot in candidates:
@@ -1240,6 +1240,8 @@ class RunStore:
         """Create and mount a sparse APFS image inside the run directory."""
         if not re.match(r"^[a-z][a-z0-9-]{0,15}$", name) or not (1 <= size_gib <= 512):
             raise RunError("invalid disk image name or size")
+        if self.host.system() != "Darwin":
+            raise RunError("run-scoped disk images (--registry-disk-gib) are supported only on macOS")
         run_dir = manifest["run_dir"]["path"]
         image = os.path.join(run_dir, name + ".sparseimage")
         mount = os.path.join(run_dir, name)

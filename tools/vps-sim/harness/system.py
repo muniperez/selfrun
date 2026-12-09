@@ -56,6 +56,27 @@ class Host:
         usage = shutil.disk_usage(path)
         return usage.total, usage.free
 
+    def read_text(self, path: str) -> Optional[str]:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def kvm_api_version(self, device: str = "/dev/kvm"):
+        """(KVM API version, None) if `device` opens read/write, else (None, reason)."""
+        import fcntl
+        try:
+            fd = os.open(device, os.O_RDWR | os.O_CLOEXEC)
+        except OSError as error:
+            return None, "{}: {}".format(device, error.strerror or type(error).__name__)
+        try:
+            return fcntl.ioctl(fd, 0xAE00), None  # KVM_GET_API_VERSION
+        except OSError as error:
+            return None, "KVM_GET_API_VERSION: {}".format(error.strerror or type(error).__name__)
+        finally:
+            os.close(fd)
+
     def is_executable(self, path: str) -> bool:
         return os.path.isfile(path) and os.access(path, os.X_OK)
 

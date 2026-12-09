@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Experimental, run-owned macOS Lima fresh-VM driver."""
+"""Experimental, run-owned Lima fresh-VM driver (macOS vz/arm64, Linux qemu+KVM/x86_64)."""
 
 import base64
 import contextlib
@@ -26,6 +26,7 @@ import time
 from urllib.parse import urlsplit
 
 import driver as vm_contract
+import host_platform
 import lima_seed
 
 
@@ -40,6 +41,8 @@ RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
 HARNESS_RUN_ID = re.compile(r"[0-9a-f]{6}\Z")
 SLOTS = "abcdefghijklmnopqrstuvwxyz0123456789"
 DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+LINUX_DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+KVM_GET_API_VERSION = 0xAE00
 RUNNER_DIR = "/home/" + lima_seed.USER + "/sim"
 
 
@@ -154,7 +157,7 @@ def _socket_paths(home, network, instance):
 
 def check_socket_paths(home, network, instance):
     if any(len(os.fsencode(str(path))) >= SOCKET_LIMIT for path in _socket_paths(home, network, instance)):
-        raise DriverError("The isolated Lima home or resource names exceed the macOS socket path limit")
+        raise DriverError("The isolated Lima home or resource names exceed the Unix socket path limit")
 
 
 def _public_keys(keys):
@@ -224,24 +227,75 @@ def _resources(cpus, memory_mib, disk_gib):
         raise UnsupportedFeature("Requested resources exceed the fresh-VM bounds")
 
 
+HOST_TOOLS = {
+    "vz": ("/usr/bin/ssh", "/usr/bin/bsdtar", "/usr/bin/hdiutil", "/usr/sbin/sysctl"),
+    "qemu": ("/usr/bin/ssh", "/usr/bin/bsdtar", "/usr/bin/xorriso", "/usr/bin/qemu-img",
+             "/usr/bin/qemu-system-x86_64"),
+}
+
+
 def _host_tools_available():
-    return all(Path(path).is_file() for path in (
-        "/usr/bin/ssh", "/usr/bin/bsdtar", "/usr/bin/hdiutil", "/usr/sbin/sysctl",
-    ))
+    return all(Path(path).is_file() for path in HOST_TOOLS[_guest().vm_type])
+
+
+def _guest():
+    try:
+        return host_platform.current()
+    except host_platform.UnsupportedPlatform as exc:
+        raise UnsupportedFeature(str(exc)) from exc
+
+
+def _default_path(guest):
+    return DEFAULT_PATH if guest.vm_type == "vz" else LINUX_DEFAULT_PATH
 
 
 def _check_platform():
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise UnsupportedFeature("Only Apple Silicon macOS is supported")
-    major = platform.mac_ver()[0].split(".", 1)[0]
-    if not major.isdecimal() or int(major) < 13:
-        raise UnsupportedFeature("Lima vz requires macOS 13 or later")
+    guest = _guest()
+    if guest.vm_type == "vz":
+        major = platform.mac_ver()[0].split(".", 1)[0]
+        if not major.isdecimal() or int(major) < 13:
+            raise UnsupportedFeature("Lima vz requires macOS 13 or later")
+    return guest
+
+
+def _check_kvm(device="/dev/kvm"):
+    """Hardware KVM must be usable by this user; the driver never runs guests under TCG."""
+    try:
+        fd = os.open(device, os.O_RDWR | os.O_CLOEXEC)
+    except OSError as exc:
+        raise UnsupportedFeature(
+            "Lima qemu requires read/write access to {} for hardware KVM ({}); "
+            "TCG emulation is refused".format(device, exc.strerror or exc)) from exc
+    try:
+        version = fcntl.ioctl(fd, KVM_GET_API_VERSION)
+    except OSError as exc:
+        raise UnsupportedFeature("KVM_GET_API_VERSION failed on " + device) from exc
+    finally:
+        os.close(fd)
+    if version != 12:
+        raise UnsupportedFeature("Unexpected KVM API version {}".format(version))
 
 
 def _check_hypervisor(runner, env):
+    if _guest().vm_type == "qemu":
+        _check_kvm()
+        return
     support = runner.run(["/usr/sbin/sysctl", "-n", "kern.hv_support"], env=env, timeout=10)
     if support.strip() != b"1":
         raise UnsupportedFeature("Lima vz requires macOS Hypervisor support")
+
+
+def _check_kvm_accelerated(instance_dir, proc="/proc"):
+    """Prove a running qemu guest uses KVM: its live command line must request accel=kvm."""
+    try:
+        pid = int((Path(instance_dir) / "qemu.pid").read_text().strip())
+        argv = (Path(proc) / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError) as exc:
+        raise DriverError("Cannot verify the qemu accelerator of the running VM") from exc
+    machine = [argv[index + 1] for index, arg in enumerate(argv[:-1]) if arg == b"-machine"]
+    if not machine or not all(b"accel=kvm" in value.split(b",") for value in machine) \
+            or any(b"tcg" in value for value in machine):
+        raise UnsupportedFeature("The qemu VM is not using hardware KVM acceleration; TCG is refused")
 
 
 def _parse_inventory(raw):
@@ -316,7 +370,9 @@ class LimaRun:
     """A single exclusive LIMA_HOME. Server names are not filesystem paths."""
 
     def __init__(self, root, home, run_id, limactl, runner, enroller_factory, *,
-                 network=None, owner=None, record=None, path=DEFAULT_PATH):
+                 network=None, owner=None, record=None, path=None):
+        self.guest = _guest()
+        path = path or _default_path(self.guest)
         self.root = root
         self.home = home
         self.run_id = run_id
@@ -400,15 +456,15 @@ class LimaRun:
         root = Path(product_root).absolute()
         if root.resolve() != root or not (root / ".git").is_dir() or (root / ".git").is_symlink():
             raise DriverError("Use the owning main product checkout, not a worktree or symlink")
-        _check_platform()
+        guest = _check_platform()
         limactl = limactl or shutil.which("limactl")
         if not limactl or not _host_tools_available():
-            raise DriverError("Stock Lima and macOS SSH/ISO tools are required")
+            raise DriverError("Stock Lima and host SSH/ISO/hypervisor tools are required")
         artifacts = root / ".local" / "artifacts"
         if artifacts.resolve() != artifacts or not artifacts.is_dir():
             raise DriverError("The ignored artifacts directory must exist and must not be a symlink")
         env = {
-            "PATH": DEFAULT_PATH,
+            "PATH": _default_path(guest),
             "HOME": str(artifacts),
             "TMPDIR": str(artifacts),
             "XDG_CACHE_HOME": str(artifacts),
@@ -503,11 +559,11 @@ class LimaRun:
 
     @staticmethod
     def _context_tools(context, root, home, manifest, runner, limactl):
-        _check_platform()
+        guest = _check_platform()
         if not _host_tools_available():
-            raise DriverError("macOS SSH/ISO tools are required")
+            raise DriverError("Host SSH/ISO/hypervisor tools are required")
         path_entries = [part for part in context.env.get("PATH", "").split(os.pathsep) if os.path.isabs(part)]
-        path = os.pathsep.join(path_entries + DEFAULT_PATH.split(os.pathsep))
+        path = os.pathsep.join(path_entries + _default_path(guest).split(os.pathsep))
         limactl = limactl or manifest.get("limactl") or shutil.which("limactl", path=path)
         if not limactl or not os.path.isabs(str(limactl)):
             raise DriverError("Stock Lima is required")
@@ -693,7 +749,8 @@ class LimaRun:
         if len(matches) != 1:
             raise DriverError("Instance is missing or ambiguous in Lima inventory")
         item = matches[0]
-        if item.get("dir") != str(self.home / instance) or item.get("vmType") != "vz" or item.get("arch") != "aarch64":
+        if item.get("dir") != str(self.home / instance) or item.get("vmType") != self.guest.vm_type \
+                or item.get("arch") != self.guest.lima_arch:
             raise OwnershipError("Lima inventory does not match the owned instance")
         return item
 
@@ -824,9 +881,9 @@ class LimaRun:
                     _write_new(state / "test-ca.pem", self.test_ca)
                 _write_new(state / "enrollment", secrets.token_bytes(32))
                 config = {
-                    "vmType": "vz", "arch": "aarch64", "cpus": cpus,
+                    "vmType": self.guest.vm_type, "arch": self.guest.lima_arch, "cpus": cpus,
                     "memory": "{}MiB".format(memory_mib), "disk": "{}GiB".format(disk_gib),
-                    "vmOpts": {"vz": {"diskImageFormat": "raw"}},
+                    "vmOpts": json.loads(json.dumps(self.guest.vm_opts)),
                     "images": [image],
                     "plain": True, "mounts": [], "containerd": {"system": False, "user": False},
                     "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
@@ -896,7 +953,8 @@ class LimaRun:
         if type(snapshot_id) is not int or snapshot_id < 1:
             raise DriverError("Invalid snapshot ID")
         directory = self._private_subdirectory("_snapshots")
-        return directory / "{}.raw".format(snapshot_id), directory / "{}.json".format(snapshot_id)
+        return (directory / "{}{}".format(snapshot_id, self.guest.snapshot_suffix),
+                directory / "{}.json".format(snapshot_id))
 
     def _address_path(self, ipv4):
         try:
@@ -922,7 +980,10 @@ class LimaRun:
 
     def _lifecycle_inputs(self, states, snapshot_id, ipv4, disk_gib):
         """Resolve the root image and, for a retained IPv4, the instance name that leased it."""
-        image = {"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
+        if self.guest.vm_type == "vz":
+            image = {"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
+        else:
+            image = self.guest.image
         if snapshot_id is not None:
             disk, record = self._snapshot_paths(snapshot_id)
             if not disk.is_file() or disk.is_symlink() or not record.is_file():
@@ -930,7 +991,7 @@ class LimaRun:
             size = _read_json(record).get("disk_gib")
             if type(size) is not int or size > disk_gib:
                 raise SnapshotUnavailable("Snapshot disk exceeds the requested disk")
-            image = {"location": str(disk), "arch": "aarch64"}
+            image = {"location": str(disk), "arch": self.guest.lima_arch}
         if ipv4 is None:
             return image, None
         path = self._address_path(ipv4)
@@ -1016,9 +1077,14 @@ class LimaRun:
             raise AlreadyExists("Snapshot ID is already used")
         try:
             with self._journal("snapshot"):
-                # APFS clonefile: atomic, instant and copy-on-write, so the source VM is unaffected.
-                self.runner.run(["/bin/cp", "-c", str(source), str(partial)], env=self._env(),
-                                cwd=str(self.home), timeout=600)
+                if self.guest.vm_type == "vz":
+                    # APFS clonefile: atomic, instant and copy-on-write, so the source VM is unaffected.
+                    argv = ["/bin/cp", "-c", str(source), str(partial)]
+                else:
+                    # A standalone qcow2 with no backing chain into the instance directory; -U reads
+                    # a running VM's disk without its lock (crash-consistent, like the APFS clone).
+                    argv = ["/usr/bin/qemu-img", "convert", "-U", "-O", "qcow2", str(source), str(partial)]
+                self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=600)
                 os.chmod(partial, 0o600)
                 os.rename(partial, disk)
                 _write_json(record, {"version": 1, "source": instance, "disk_gib": meta.get("disk_gib")})
@@ -1078,6 +1144,8 @@ class LimaRun:
                 raise CleanupRequired("The guest's final host key is unresolved; reconcile the VM") from exc
         finally:
             enrollment.close()
+        if self.guest.vm_type == "qemu":
+            _check_kvm_accelerated(self.home / instance)
         if not (state / "verified").is_file() or not (state / "iso.sha256").is_file():
             raise DriverError("NoCloud preparation or authenticated host-key enrollment was not verified")
         if lima_seed.digest(self.home / instance / "cidata.iso") != (state / "iso.sha256").read_text().strip():
@@ -1299,7 +1367,7 @@ class LimaVmDriver:
                 or not isinstance(request.ssh_public_keys, tuple)
                 or (request.user_data is not None and not isinstance(request.user_data, str))):
             raise vm_contract.DriverError("invalid_request")
-        if request.architecture != "arm" or request.image != "ubuntu-24.04":
+        if request.architecture != self.run.guest.api_arch or request.image != "ubuntu-24.04":
             raise vm_contract.DriverError("unsupported")
         with self._lock:
             try:
@@ -1369,8 +1437,8 @@ class LimaVmDriver:
             if len(items) != 1:
                 raise DriverError("Ambiguous Lima instance")
             item = items[0]
-            if item.get("dir") != str(self.run.home / instance) or item.get("vmType") != "vz" \
-                    or item.get("arch") != "aarch64":
+            if item.get("dir") != str(self.run.home / instance) or item.get("vmType") != self.run.guest.vm_type \
+                    or item.get("arch") != self.run.guest.lima_arch:
                 raise OwnershipError("Lima inventory does not match the owned instance")
             status = item.get("status")
             if mutating and phase in self.SETTLING:
