@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "protocolVersions": [1],
+  "operationSchemaVersion": 1,
+  "backupSchemaVersion": 1,
+  "transitions": {
+    "seeded-v1": {
+      "configurationSchemaVersions": [1],
+      "identitySchemaVersions": [1],
+      "engine": "local-source-maintenance-v1",
+      "guidedSourceRecovery": "exact-source-revision-v1"
+    },
+    "compose-v1": {
+      "configurationSchemaVersions": [1],
+      "identitySchemaVersions": [1],
+      "engine": "compose-snapshot-v1",
+      "dependencyChanges": false
+    }
+  }
+}

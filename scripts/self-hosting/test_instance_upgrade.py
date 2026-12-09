@@ -1,0 +1,581 @@
+import base64
+import copy
+import errno
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import types
+import unittest
+from unittest import mock
+import uuid
+
+
+REPOSITORY = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("instance_upgrade", Path(__file__).with_name("instance_upgrade.py"))
+upgrade = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(upgrade)
+LOCAL_SPEC = importlib.util.spec_from_file_location("upgrade_test_local", Path(__file__).with_name("local_source.py"))
+local = importlib.util.module_from_spec(LOCAL_SPEC)
+LOCAL_SPEC.loader.exec_module(local)
+
+
+class UpgradeTests(unittest.TestCase):
+    def setUp(self):
+        artifacts = REPOSITORY / ".local/artifacts/instance-upgrade-tests"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=artifacts)
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.root = self.base / "state"
+        self.root.mkdir()
+        self.source = self.base / "source"
+        self.source.mkdir()
+        self.request = {"protocolVersion": 1, "instanceUrl": "https://console.example.test",
+                        "expectedRevision": "a" * 40, "sourceSha256": "b" * 64,
+                        "tag": "server-v1.0.0-local.2", "operationId": str(uuid.uuid4())}
+        self.metadata = {"sourceRevision": "c" * 40, "serverVersion": "1.0.0-local.2",
+                         "cliCompatibility": {"protocolVersion": 1}}
+        self.contract = upgrade.read(REPOSITORY / "packaging/server/upgrade.json")
+        self.target = upgrade.read(REPOSITORY / "packaging/server/release.json")
+        release = self.source / "packaging/server"
+        release.mkdir(parents=True)
+        (release / "release.json").write_text(json.dumps(self.target))
+        self.patches = [
+            mock.patch.object(upgrade, "ROOT", self.root),
+            mock.patch.object(upgrade, "INSTALLATION", self.base / "installation/installation.json"),
+            mock.patch.object(upgrade, "protected", side_effect=lambda path, directory=None: Path(path)),
+        ]
+        for patch in self.patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(setattr, upgrade, "COMMAND_LOG", None)
+        self.local = mock.Mock()
+        self.data = self.base / "persistent"
+        self.data.mkdir()
+        (self.data / "customer.txt").write_text("customer data before upgrade")
+        self.configuration = self.base / "compose.json"
+        self.configuration.write_text('{"secret":"synthetic-only"}')
+        self.manifest = self.base / "server-release.json"
+        self.installed = {**self.target, "sourceRevision": "a" * 40, "serverVersion": "1.0.0-local.1"}
+        self.manifest.write_text(json.dumps(self.installed))
+        images = {"control": "sha256:" + "1" * 64, "jobs": "sha256:" + "2" * 64,
+                  "web": "sha256:" + "3" * 64, "storage": "sha256:" + "4" * 64,
+                  "vault": "sha256:" + "5" * 64}
+        self.discovery = {
+            "layout": "compose-v1", "installed": self.installed, "project": "arbitrary",
+            "cwd": str(self.base), "apiService": "control", "apiUrl": "https://api.example.test",
+            "installationId": str(uuid.uuid4()), "manifest": str(self.manifest),
+            "roles": {"control": "api", "jobs": "worker", "web": "dashboard"},
+            "dataPaths": [str(self.data)],
+            "configFiles": {str(self.configuration): upgrade.sha(self.configuration),
+                            str(self.manifest): upgrade.sha(self.manifest)},
+            "containers": {name: {"id": name, "image": image, "running": True} for name, image in images.items()},
+            "model": {"name": "arbitrary", "services": {
+                name: {"image": image, "environment": {"KEEP": "all$literal$bytes"},
+                       "volumes": [{"type": "bind", "source": str(self.data), "target": "/data"}],
+                       **({"ports": [{"target": 8080, "published": "9021", "host_ip": "127.0.0.1"}]} if name == "web" else {})}
+                for name, image in images.items()},
+                "volumes": {"existing": {"name": "retained-name"}}, "networks": {"default": {"name": "retained-net"}}},
+            "openbaoRecovery": {"service": "vault", "flags": ["-address=http://vault:8200", "-format=json"],
+                                "autoUnseal": True}
+        }
+
+    def engine(self, phase="prepared"):
+        engine = upgrade.Engine(self.request, self.source, self.metadata, self.contract, self.local)
+        engine.record = {"schemaVersion": 1, "phaseVersion": 1, "request": self.request,
+                         "discovery": copy.deepcopy(self.discovery), "targetRevision": self.metadata["sourceRevision"],
+                         "sourceSha256": self.request["sourceSha256"],
+                         "creatorRunnerSha256": upgrade.sha(Path(upgrade.__file__)), "backupSchemaVersion": 1,
+                         "backupRoot": str(self.root / "backups"), "backupExclusions": [], "planSha256": {}}
+        upgrade.atomic_compose(engine.directory / "previous.json", self.discovery["model"])
+        upgrade.atomic_compose(engine.directory / "candidate.json", self.discovery["model"])
+        engine.record["planSha256"] = {name: upgrade.sha(engine.directory / name)
+                                       for name in ("previous.json", "candidate.json")}
+        engine.save(phase)
+        return engine
+
+    def encode(self, value=None):
+        return base64.b64encode(json.dumps(self.request if value is None else value).encode()).decode()
+
+    def test_request_rejects_protocol_unknown_fields_and_noncanonical_identity(self):
+        self.assertEqual(self.request, upgrade.request_value(self.encode()))
+        for value in ({**self.request, "protocolVersion": True}, {**self.request, "protocolVersion": 2},
+                      {**self.request, "unexpected": "field"}, {**self.request, "operationId": "../escape"},
+                      {**self.request, "instanceUrl": "https://user:secret@example.test"},
+                      {**self.request, "instanceUrl": "https://console.example.test/path"}):
+            with self.subTest(value=value), self.assertRaises((ValueError, TypeError)):
+                upgrade.request_value(self.encode(value))
+
+    def test_operation_request_is_persistent_and_uuid_cannot_be_rebound(self):
+        engine = self.engine()
+        self.assertEqual(self.request, upgrade.read(engine.directory / "request.json"))
+        with self.assertRaisesRegex(upgrade.Refused, "pinned"):
+            upgrade.Engine({**self.request, "sourceSha256": "e" * 64},
+                           self.source, self.metadata, self.contract, self.local)
+
+    def test_unknown_transition_rejected_before_discovery_can_persist_plan(self):
+        with mock.patch.object(upgrade, "compose_discover", return_value=self.discovery), \
+                mock.patch.object(upgrade, "public_revision") as public:
+            engine = upgrade.Engine(self.request, self.source, self.metadata, {"transitions": {}}, self.local)
+            with self.assertRaisesRegex(upgrade.Refused, "qualified transition"):
+                engine.discover()
+            self.assertFalse(engine.record_path.exists())
+            public.assert_not_called()
+        for key in ("configurationSchemaVersion", "identitySchemaVersion", "dependencies"):
+            with self.subTest(key=key), self.assertRaises(upgrade.Refused):
+                upgrade.compatible(self.contract, "compose-v1", self.installed,
+                                   {**self.target, key: 999 if key != "dependencies" else {"new": "image"}})
+
+    def test_safe_archive_checks_runner_identity_and_traversal_before_importing_helper(self):
+        for name, runner_bytes in (("normal", b"another runner"), ("../escape", None)):
+            path = self.base / (name.replace("/", "_") + ".tar.gz")
+            with tarfile.open(path, "w:gz") as archive:
+                for member_name, data in [
+                    ("scripts/self-hosting/instance_upgrade.py", runner_bytes or Path(upgrade.__file__).read_bytes()),
+                    ("scripts/self-hosting/local_source.py", b"raise AssertionError('must not execute')"),
+                    *(([("../escape", b"unsafe")]) if name != "normal" else []),
+                ]:
+                    member = tarfile.TarInfo(member_name)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+            digest = upgrade.sha(path)
+            destination = self.root / "releases" / digest
+            destination.mkdir(parents=True)
+            shutil.copyfile(path, destination / "source.tar.gz")
+            with self.subTest(name=name), self.assertRaisesRegex(upgrade.Refused, "Runner|Unsafe"):
+                upgrade.selected_source({**self.request, "sourceSha256": digest}, Path(upgrade.__file__))
+
+    def test_archive_full_verification_uses_existing_safe_source_extractor(self):
+        archive = self.base / "valid.tar.gz"
+        descriptor = {"schemaVersion": 1, "kind": upgrade.TRUST, "sourceRevision": "c" * 40,
+                      "serverVersion": "1.0.0-local.2", "cliCompatibility": {"protocolVersion": 1}}
+        files = {
+            "scripts/self-hosting/instance_upgrade.py": Path(upgrade.__file__).read_bytes(),
+            "scripts/self-hosting/local_source.py": Path(local.__file__).read_bytes(),
+            "packaging/server/upgrade.json": json.dumps(self.contract).encode(),
+            "selfrun-local-source.json": json.dumps(descriptor).encode(),
+        }
+        with tarfile.open(archive, "w:gz") as target:
+            for name, data in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                target.addfile(member, io.BytesIO(data))
+        digest = upgrade.sha(archive)
+        release = self.root / "releases" / digest
+        release.mkdir(parents=True)
+        shutil.copyfile(archive, release / "source.tar.gz")
+        source, metadata, contract, helper = upgrade.selected_source({**self.request, "sourceSha256": digest},
+                                                                    Path(upgrade.__file__))
+        self.assertEqual(descriptor, metadata)
+        self.assertEqual(self.contract, contract)
+        self.assertTrue((source / "scripts/self-hosting/local_source.py").exists())
+        self.assertTrue(callable(helper.extract_source))
+
+    def test_shared_foreign_data_and_system_mounts_are_rejected(self):
+        selected = [{"Id": "ours", "Mounts": [{"Type": "bind", "RW": True, "Source": str(self.data)}]}]
+        foreign = {"Id": "foreign", "Mounts": [{"RW": True, "Source": str(self.data / "nested")}]}
+        with self.assertRaisesRegex(upgrade.Refused, "shared"):
+            upgrade.persistent_paths(selected, selected + [foreign])
+        for path in ("/", "/var", "/etc/private/credentials", "/dev/sda"):
+            with self.subTest(path=path), self.assertRaisesRegex(upgrade.Refused, "Unsafe"):
+                upgrade.mount_path(path)
+
+    def test_effective_compose_roundtrip_preserves_literal_dollars(self):
+        target = self.base / "frozen.json"
+        upgrade.atomic_compose(target, self.discovery["model"])
+        saved = upgrade.read(target)
+        self.assertEqual("all$$literal$$bytes", saved["services"]["control"]["environment"]["KEEP"])
+        self.assertEqual(self.discovery["model"]["volumes"], saved["volumes"])
+
+    def test_backup_failure_resumes_originals_but_never_advances_to_migration(self):
+        engine = self.engine()
+        events = []
+        engine.recheck = mock.Mock()
+        engine.authority = mock.Mock(side_effect=lambda action, *args: events.append(action) or {"result": "drained"})
+        engine.compose = mock.Mock(side_effect=lambda *args, **kwargs: events.append(args) or b"")
+        engine.capture = mock.Mock(side_effect=upgrade.Refused("synthetic capture failure"))
+        with mock.patch.object(upgrade, "run", side_effect=lambda command, **kwargs: events.append(tuple(command)) or b""):
+            with self.assertRaisesRegex(upgrade.Refused, "capture failure"):
+                engine.apply()
+        self.assertFalse(any(isinstance(event, tuple) and "migrate" in event for event in events))
+        self.assertIn(("previous.json", "stop", "control", "jobs", "web"), events)
+        self.assertIn(("previous.json", "up", "-d", "--no-deps", "control", "jobs", "web"), events)
+        self.assertIn(("docker", "unpause", "storage"), events)
+        self.assertIn("release", events)
+        self.assertFalse(engine.record["recoveryRequired"])
+
+    def test_migration_failure_stays_fenced_stopped_and_never_blindly_replays(self):
+        engine = self.engine()
+        engine.recheck = mock.Mock()
+        engine.authority = mock.Mock(return_value={"result": "drained"})
+        engine.capture = mock.Mock(return_value=str(self.root / "backups/complete"))
+        events = []
+
+        def compose(*args, **kwargs):
+            events.append(args)
+            if "migrate" in args:
+                raise upgrade.Refused("synthetic migration may have committed")
+            return b""
+
+        engine.compose = mock.Mock(side_effect=compose)
+        with mock.patch.object(upgrade, "run", return_value=b""):
+            with self.assertRaisesRegex(upgrade.Refused, "migration may"):
+                engine.apply()
+        self.assertTrue(engine.record["migrationMayHaveRun"])
+        self.assertTrue(engine.record["recoveryRequired"])
+        self.assertNotIn(mock.call("release", "candidate.json"), engine.authority.call_args_list)
+        self.assertEqual(("candidate.json", "stop", "control", "jobs", "web"), events[-1])
+        engine.compose.reset_mock()
+        with self.assertRaisesRegex(upgrade.Refused, "interrupted activation"):
+            engine.apply()
+        engine.compose.assert_not_called()
+        resumed = upgrade.Engine(self.request, self.source, self.metadata, self.contract, self.local)
+        self.assertEqual("failed", resumed.record["phase"])
+        with self.assertRaisesRegex(upgrade.Refused, "explicit recovery"):
+            resumed.prepare()
+
+    def test_snapshot_completes_before_migration_and_success_is_verified_before_release(self):
+        engine = self.engine()
+        events = []
+        engine.recheck = mock.Mock()
+        engine.authority = mock.Mock(side_effect=lambda action, *args: events.append(action) or {"result": "drained"})
+        engine.capture = mock.Mock(side_effect=lambda: events.append("backup-complete") or "backup")
+        engine.compose = mock.Mock(side_effect=lambda *args, **kwargs: events.append(args) or b"")
+        engine.verify_live = mock.Mock(side_effect=lambda *args: events.append("verified"))
+        with mock.patch.object(upgrade, "run", return_value=b""):
+            self.assertEqual("upgraded", engine.apply()["state"])
+        migration = ("candidate.json", "run", "--rm", "-T", "--no-deps", "control", "migrate")
+        self.assertLess(events.index("backup-complete"), events.index(migration))
+        self.assertLess(events.index("verified"), events.index("release"))
+        self.assertEqual("c" * 40, upgrade.read(self.manifest)["sourceRevision"])
+
+    def test_status_reads_current_authority_not_stale_success_record(self):
+        engine = self.engine("upgraded")
+        engine.authority = mock.Mock(return_value={"authority": {"state": "fenced", "localHostAuthorized": True}})
+        result = engine.status()
+        self.assertEqual("failed", result["state"])
+        self.assertEqual("fenced", result["maintenance"])
+        engine.authority.side_effect = upgrade.Refused("unavailable")
+        self.assertEqual("unknown", engine.status()["maintenance"])
+
+    def test_changed_prepared_plan_rejected_before_any_live_command(self):
+        engine = self.engine()
+        (engine.directory / "candidate.json").write_text("{}")
+        engine.recheck = mock.Mock()
+        engine.compose = mock.Mock()
+        with self.assertRaisesRegex(upgrade.Refused, "immutable plan"):
+            engine.apply()
+        engine.recheck.assert_not_called()
+        engine.compose.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_real_encrypted_snapshot_authenticates_all_data_and_excludes_own_destination(self):
+        engine = self.engine()
+        reserved = self.data / ".selfrun-upgrade-backups"
+        reserved.mkdir()
+        (reserved / "previous.age").write_bytes(b"not customer data")
+        engine.record["backupRoot"] = str(reserved)
+        engine.record["backupExclusions"] = [str(reserved)]
+        directory = Path(engine.capture())
+        manifest = upgrade.read(directory / "complete.json")
+        encrypted = directory / "snapshot.tar.age"
+        self.assertEqual(upgrade.sha(encrypted), manifest["sha256"])
+        self.assertNotIn("customer data", encrypted.read_bytes().decode(errors="ignore"))
+        plaintext = subprocess.check_output(["age", "-d", "-i", str(self.root / "keys/identity.txt"), str(encrypted)])
+        with tarfile.open(fileobj=io.BytesIO(plaintext)) as snapshot:
+            self.assertNotIn("0/.selfrun-upgrade-backups", snapshot.getnames())
+            self.assertEqual(b"customer data before upgrade", snapshot.extractfile("0/customer.txt").read())
+        encrypted.write_bytes(encrypted.read_bytes()[:-32] + b"corrupted authentication payload")
+        with self.assertRaises((upgrade.Refused, tarfile.TarError, EOFError)):
+            engine.authenticated_snapshot(encrypted, engine.snapshot_paths())
+
+    def test_restore_refuses_backup_from_different_source_before_stopping(self):
+        engine = self.engine("failed")
+        backup = self.root / "backups" / self.request["operationId"]
+        backup.mkdir(parents=True)
+        upgrade.atomic(backup / "complete.json", {"schemaVersion": 1, "operationId": self.request["operationId"],
+                                                "creatorRunnerSha256": "different", "sourceRevision": "a" * 40})
+        engine.record["backup"] = str(backup)
+        engine.compose = mock.Mock()
+        with self.assertRaisesRegex(upgrade.Refused, "creator"):
+            engine.restore()
+        engine.compose.assert_not_called()
+
+    def test_seed_delegation_keeps_original_config_public_addresses_and_source(self):
+        engine = self.engine()
+        seed = self.base / "seed"
+        seed.mkdir()
+        config = seed / "configuration.json"
+        config.write_bytes(b'{"consoleUrl":"https://console.example.test"}')
+        previous_archive = seed / "source.tar.gz"
+        previous_archive.write_bytes(b"synthetic reviewed archive")
+        previous_digest = upgrade.sha(previous_archive)
+        engine.record["discovery"] = {"layout": "seeded-v1", "config": str(config),
+                                      "configSha256": upgrade.sha(config), "archive": str(previous_archive),
+                                      "previousSourceSha256": previous_digest, "installed": {"configuration": upgrade.read(config)},
+                                      "recoveryDir": str(seed / "recovery"), "publicAddresses": ["192.0.2.41"]}
+        engine.local.extract_source.return_value = {"serverVersion": "1.0.0-local.1"}
+        with mock.patch.object(upgrade, "crypto", return_value=(self.root / "identity", self.root / "recipients", self.root / "backups")):
+            command = engine.seed_command("restore", previous=True)
+        self.assertIn(str(config), command)
+        self.assertIn("192.0.2.41", command)
+        self.assertIn(str(seed / "assets" / previous_digest / "source.tar.gz"), command)
+        self.assertEqual(b'{"consoleUrl":"https://console.example.test"}', config.read_bytes())
+        self.assertNotIn("--test-acme-directory", command)
+        self.assertNotIn("--test-hetzner-api", command)
+
+    def test_generic_compose_discovery_preserves_unrelated_services_and_immutable_images(self):
+        project = "arbitrary"
+        recovery = self.base / "original-recovery.json"
+        recovery.write_text(json.dumps({"unseal_keys_b64": ["synthetic-share-1", "synthetic-share-2"]}))
+        labels = {"com.docker.compose.project": project,
+                  "com.docker.compose.project.working_dir": str(self.base),
+                  "com.docker.compose.project.config_files": str(self.configuration),
+                  "com.docker.compose.project.environment_file": str(self.configuration)}
+        inventory = []
+        for service, component in (("control", "Api"), ("jobs", "Worker"), ("web", None),
+                                   ("storage", None), ("vault", None), ("logs", "Telemetry")):
+            environment = []
+            if service == "control":
+                environment = ["Console__BaseUrl=" + self.request["instanceUrl"],
+                               "ServerRelease__ManifestPath=/etc/selfrun/release.json",
+                               "GitHub__ApiUrl=https://api.example.test",
+                               "Bootstrap__InstallationId=" + self.discovery["installationId"],
+                               "OpenBao__Address=http://vault:8200"]
+            image = {"web": "example-dashboard:test", "vault": "openbao/openbao:test"}.get(service, "fixture:test")
+            item = {"Id": service, "Image": "sha256:" + hashlib.sha256(service.encode()).hexdigest(),
+                    "Config": {"Image": image, "Entrypoint": ["dotnet", "Selfrun." + component + ".dll"] if component else [],
+                               "Env": environment, "Labels": {**labels, "com.docker.compose.service": service}},
+                    "State": {"Running": True},
+                    "Mounts": [{"Type": "bind", "RW": True, "Source": str(self.data), "Destination": "/data"}]}
+            if service == "control":
+                item["Mounts"].append({"Type": "bind", "RW": False, "Source": str(self.manifest),
+                                       "Destination": "/etc/selfrun/release.json"})
+            inventory.append(item)
+        model = copy.deepcopy(self.discovery["model"])
+        model["services"]["logs"] = {"image": "fixture:mutable", "environment": {"KEEP": "yes"}}
+        commands = []
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            if "config" in command:
+                return json.dumps(model).encode()
+            if "status" in command:
+                return json.dumps({"initialized": True, "sealed": False, "type": "shamir", "t": 2}).encode()
+            self.fail("Unexpected discovery command: " + repr(command))
+
+        with mock.patch.object(upgrade, "containers", return_value=inventory), \
+                mock.patch.object(upgrade, "run", side_effect=fake_run):
+            result = upgrade.compose_discover(self.request)
+        self.assertEqual("compose-v1", result["layout"])
+        self.assertEqual("api", result["roles"]["control"])
+        self.assertEqual("telemetry", result["roles"]["logs"])
+        self.assertEqual(model["volumes"], result["model"]["volumes"])
+        self.assertEqual(model["networks"], result["model"]["networks"])
+        self.assertEqual("retained-net", result["model"]["networks"]["default"]["name"])
+        self.assertEqual(str(recovery), result["openbaoRecovery"]["recoveryFile"])
+        for item in inventory:
+            service = item["Config"]["Labels"]["com.docker.compose.service"]
+            self.assertEqual(item["Image"], result["model"]["services"][service]["image"])
+        self.assertIn("--project-directory", commands[0])
+        self.assertIn("--env-file", commands[0])
+
+    def test_seeded_interrupted_migration_is_not_replayed(self):
+        engine = self.engine("prepared")
+        engine.record["discovery"]["layout"] = "seeded-v1"
+        engine.recheck = mock.Mock()
+        engine.seed_journal = mock.Mock(return_value={"pendingUpgrade": {"phase": "migrating"}})
+        engine.seed_command = mock.Mock()
+        with self.assertRaisesRegex(upgrade.Refused, "never blindly replayed"):
+            engine.apply()
+        engine.seed_command.assert_not_called()
+
+    def test_seeded_backup_lookup_never_selects_an_unrelated_previous_backup(self):
+        engine = self.engine()
+        d = engine.record["discovery"]
+        d["previousSourceSha256"] = "f" * 64
+        d["installed"]["releaseTag"] = "server-v1.0.0-local.1"
+        unrelated = {"lastSuccessfulBackup": {"backupId": "old-backup", "archive": "/retained/old"},
+                     "pendingUpgrade": {"toTag": self.request["tag"], "backupId": None}}
+        self.assertIsNone(engine.seed_backup(unrelated))
+        pending = {"pendingUpgrade": {"toTag": self.request["tag"], "backupId": "current",
+                                     "backupArchive": "/retained/current",
+                                     "previousRelease": {"sourceArchiveSha256": "f" * 64}}}
+        self.assertEqual({"backupId": "current", "archive": "/retained/current"}, engine.seed_backup(pending))
+
+    def test_guided_recovery_bridge_qualifies_only_the_exact_reviewed_previous_revision(self):
+        previous = self.base / "previous-local-source.py"
+        revision = "d" * 40
+        previous.write_text(
+            "import json,re,sys\n"
+            "LOCAL_VERSION=r'\\d+\\.\\d+\\.\\d+-local\\.\\d+'\n"
+            "def module(name,path): raise AssertionError('not needed by this fixture')\n"
+            "def main():\n"
+            " assert re.fullmatch(LOCAL_VERSION,'1.0.0-local." + revision + "')\n"
+            " assert not re.fullmatch(LOCAL_VERSION,'1.0.0-local.'+'e'*40)\n"
+            " assert sys.argv[1:] == ['maintenance','status']\n"
+            " print(json.dumps({'state':'maintenance_idle'}))\n"
+            " return 0\n"
+        )
+        before = previous.read_bytes()
+        command = [sys.executable, "-EsB", "-c", upgrade.GUIDED_RECOVERY, str(previous),
+                   revision, "1.0.0-local." + revision, "maintenance", "status"]
+        self.assertEqual("maintenance_idle", json.loads(subprocess.check_output(command))["state"])
+        self.assertEqual(before, previous.read_bytes())
+        wrong = command.copy()
+        wrong[-3] = "1.0.0-local." + "e" * 40
+        result = subprocess.run(wrong, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(0, result.returncode)
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_explicit_restore_replaces_exact_snapshot_but_requires_separate_confirmation(self):
+        engine = self.engine()
+        directory = Path(engine.capture())
+        engine.save("upgraded", backup=str(directory))
+        (self.data / "customer.txt").write_text("new post-upgrade write")
+        (self.data / "new.txt").write_text("must not survive explicit snapshot restore")
+        self.manifest.write_text(json.dumps({**self.installed, "sourceRevision": "c" * 40}))
+        engine.verify_restore_scope = mock.Mock()
+        engine.authority = mock.Mock(return_value={"result": "drained"})
+        engine.compose = mock.Mock(return_value=b"")
+        engine.restart_previous = mock.Mock()
+        engine.verify_live = mock.Mock()
+        with mock.patch.object(upgrade.os, "chown"):
+            result = engine.restore()
+        self.assertEqual("restored_fenced", result["state"])
+        self.assertEqual("a" * 40, result["sourceRevision"])
+        self.assertEqual("customer data before upgrade", (self.data / "customer.txt").read_text())
+        self.assertFalse((self.data / "new.txt").exists())
+        self.assertEqual("a" * 40, upgrade.read(self.manifest)["sourceRevision"])
+        self.assertNotIn(mock.call("release"), engine.authority.call_args_list)
+        self.assertEqual("restored", engine.restore(confirm=True)["state"])
+        self.assertIn(mock.call("release"), engine.authority.call_args_list)
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "age tools unavailable")
+    def test_cross_device_restore_preserves_numeric_owners_and_symbolic_and_hard_links(self):
+        engine = self.engine()
+        identity, recipients, _ = upgrade.crypto()
+        content = io.BytesIO()
+        with tarfile.open(fileobj=content, mode="w") as archive:
+            for name, kind, uid, gid, mode, link in (
+                ("0", tarfile.DIRTYPE, 999, 1000, 0o750, ""),
+                ("0/database", tarfile.DIRTYPE, 1234, 2345, 0o750, ""),
+                ("0/database/payload", tarfile.REGTYPE, 1234, 2345, 0o640, ""),
+                ("0/database/also-payload", tarfile.LNKTYPE, 1234, 2345, 0o640, "0/database/payload"),
+                ("0/key-link", tarfile.SYMTYPE, 3456, 4567, 0o777, "database/payload"),
+            ):
+                member = tarfile.TarInfo(name)
+                member.type, member.uid, member.gid, member.mode = kind, uid, gid, mode
+                member.uname = member.gname = "root"
+                member.linkname, member.mtime = link, 1234567890
+                data = b"synthetic durable payload" if kind == tarfile.REGTYPE else None
+                member.size = len(data) if data else 0
+                archive.addfile(member, io.BytesIO(data) if data else None)
+        encrypted = self.base / "owners.tar.age"
+        encrypted.write_bytes(subprocess.check_output(["age", "-R", str(recipients)], input=content.getvalue()))
+        staged = self.base / "ownership-stage"
+        staged.mkdir()
+        destination = self.base / "different-device"
+        owners, chown_calls = {}, []
+        original_lstat = Path.lstat
+
+        def assigned_owner(path, uid, gid, *, follow_symlinks=True):
+            owners[Path(path)] = (uid, gid)
+            chown_calls.append((Path(path), uid, gid, follow_symlinks))
+
+        def lstat(path, *args, **kwargs):
+            info = original_lstat(path, *args, **kwargs)
+            if path in owners:
+                values = list(info)
+                values[4:6] = owners[path]
+                return os.stat_result(values)
+            return info
+
+        with mock.patch.object(upgrade.os, "geteuid", return_value=0), \
+                mock.patch.object(upgrade.os, "chown", side_effect=assigned_owner), \
+                mock.patch.object(upgrade.os, "lchown",
+                                  side_effect=lambda path, uid, gid: assigned_owner(path, uid, gid, follow_symlinks=False)), \
+                mock.patch.object(Path, "lstat", lstat), \
+                mock.patch.object(upgrade.os, "rename", side_effect=OSError(errno.EXDEV, "synthetic cross-device move")), \
+                mock.patch.object(upgrade.shutil, "move", side_effect=AssertionError("Restore must not use move fallback.")):
+            engine.authenticated_snapshot(encrypted, [str(self.data)])
+            engine.authenticated_snapshot(encrypted, [str(self.data)], staged)
+            upgrade.restore_copy(staged / "0", destination)
+        for relative, expected in (("", (999, 1000)), ("database", (1234, 2345)),
+                                   ("database/payload", (1234, 2345)), ("database/also-payload", (1234, 2345)),
+                                   ("key-link", (3456, 4567))):
+            with self.subTest(relative=relative):
+                self.assertEqual(expected, owners[destination / relative])
+        self.assertIn((destination / "key-link", 3456, 4567, False), chown_calls)
+        self.assertEqual("database/payload", os.readlink(destination / "key-link"))
+        self.assertEqual(b"synthetic durable payload", (destination / "key-link").read_bytes())
+        self.assertEqual((destination / "database/payload").stat().st_ino,
+                         (destination / "database/also-payload").stat().st_ino)
+        self.assertEqual(0o750, stat.S_IMODE((destination / "database").stat().st_mode))
+        self.assertEqual(0o640, stat.S_IMODE((destination / "database/payload").stat().st_mode))
+        self.assertEqual(1234567890, int((destination / "database").stat().st_mtime))
+
+    def test_persistent_host_lock_is_nonblocking_and_never_deleted(self):
+        path = self.root / "host.lock"
+        metadata = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=0)
+        with mock.patch.object(upgrade.os, "fstat", return_value=metadata):
+            with upgrade.locked(path):
+                inode = path.stat().st_ino
+                with self.assertRaisesRegex(upgrade.Refused, "holds"):
+                    with upgrade.locked(path):
+                        self.fail("Lock must be nonblocking.")
+            self.assertTrue(path.exists())
+            with upgrade.locked(path):
+                self.assertEqual(inode, path.stat().st_ino)
+
+    def test_prepare_builds_same_source_and_preserves_nonproduct_model(self):
+        engine = self.engine("checked")
+        engine.recheck = mock.Mock()
+        engine.authority = mock.Mock(return_value={"authority": {"state": "open"}})
+        engine.hold_images = mock.Mock()
+        engine.choose_backup = mock.Mock(return_value=(str(self.root / "backups"), []))
+        engine.local.build_images.return_value = {"api": "sha256:" + "6" * 64, "worker": "sha256:" + "7" * 64,
+                                                 "dashboard": "sha256:" + "8" * 64}
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command[:2] == ["docker", "inspect"]:
+                return json.dumps([{"Config": {"Env": ["ManagedDomains__Suffix=apps.example.test"]}}]).encode()
+            if "--iidfile" in command:
+                Path(command[command.index("--iidfile") + 1]).write_text("sha256:" + "9" * 64)
+            return b""
+
+        def inspect(reference):
+            return "sha256:" + ("8" if reference.startswith("selfrun-upgrade-dashboard:") else "9") * 64
+
+        with mock.patch.object(upgrade, "crypto"), mock.patch.object(upgrade, "load_module"), \
+                mock.patch.object(upgrade, "run", side_effect=fake_run), \
+                mock.patch.object(upgrade.platform, "machine", return_value="x86_64"), \
+                mock.patch.object(upgrade, "inspect_image", side_effect=inspect):
+            self.assertEqual("prepared", engine.prepare()["state"])
+        candidate = upgrade.read(engine.directory / "candidate.json")
+        previous = upgrade.read(engine.directory / "previous.json")
+        self.assertEqual(previous["services"]["storage"], candidate["services"]["storage"])
+        self.assertEqual(previous["services"]["vault"], candidate["services"]["vault"])
+        self.assertEqual(previous["volumes"], candidate["volumes"])
+        self.assertEqual(previous["networks"], candidate["networks"])
+        self.assertEqual("sha256:" + "6" * 64, candidate["services"]["control"]["image"])
+        self.assertEqual("sha256:" + "9" * 64, candidate["services"]["web"]["image"])
+        self.assertEqual("8080", candidate["services"]["web"]["environment"]["SELFRUN_DASHBOARD_PORT"])
+        self.assertEqual(self.discovery["installationId"],
+                         candidate["services"]["control"]["environment"]["Bootstrap__InstallationId"])
+        self.assertFalse(any("stop" in command or "migrate" in command for command in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1422 @@
+#!/usr/bin/env python3
+"""Release-owned dedicated-host upgrade protocol; stdout contains safe JSON only."""
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+
+ROOT = Path("/var/lib/selfrun-upgrade")
+INSTALLATION = Path("/opt/selfrun/installation.json")
+SEEDS = Path("/var/lib/selfrun-seed")
+TRUST = "operator-pinned-local-source"
+ACTIONS = ("discover", "check", "prepare", "apply", "status", "restore", "restore-confirm")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
+COMMAND_LOG = None
+
+# Guided installers predate the numeric maintenance-version parser fix. Qualify
+# that *syntax only* at execution time, leaving previous source/bundles untouched.
+# All restore code, backup authentication and image checks remain release-owned.
+GUIDED_RECOVERY = r'''
+import importlib.util, re, sys, tarfile, hashlib
+spec = importlib.util.spec_from_file_location("retained_local_source", sys.argv[1])
+local = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(local)
+revision, version = sys.argv[2:4]
+assert re.fullmatch(r"[0-9a-f]{40}", revision)
+assert version.endswith("-local." + revision)
+local.LOCAL_VERSION = re.escape(version)
+original_module = local.module
+def selected_module(name, path):
+    shared = original_module(name, path)
+    if name != "local_server_install":
+        return shared
+    base = shared.Installer
+    class GuidedRecoveryInstaller(base):
+        def execute(self):
+            operation = self.args.maintenance_operation
+            shared.require(operation in ("restore", "restore-confirm", "status"), "Recovery-only bridge.")
+            if operation == "restore":
+                with tarfile.open(self.args.assets_dir / self.manifest["bundle"]["name"], "r:gz") as archive:
+                    code = archive.extractfile("server_maintenance.py").read()
+            else:
+                self.load_state()
+                shared.require(self.state is not None and self.state["credentialsComplete"], "Complete original state required.")
+                self.verify_installed_bundle()
+                code = (self.root / "bundle/server_maintenance.py").read_bytes()
+            shared.require(hashlib.sha256(code).hexdigest() == self.manifest["files"]["server_maintenance.py"],
+                           "Retained maintenance bytes differ.")
+            namespace = {"__name__": "selfrun_verified_maintenance"}
+            exec(compile(code, "verified-previous-source/server_maintenance.py", "exec"), namespace)
+            namespace["LOCAL_SOURCE_VERSION"] = r"(\d+)\.(\d+)\.(\d+)-local\.(?:\d+|" + revision + ")"
+            return namespace["execute"](self, vars(shared))
+    shared.Installer = GuidedRecoveryInstaller
+    return shared
+local.module = selected_module
+sys.argv = [sys.argv[1], *sys.argv[4:]]
+sys.exit(local.main())
+'''
+
+
+class Refused(ValueError):
+    pass
+
+
+def need(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def unique(pairs):
+    value = {}
+    for key, item in pairs:
+        need(key not in value, "Duplicate JSON property.")
+        value[key] = item
+    return value
+
+
+def read(path):
+    return json.loads(path.read_text(), object_pairs_hook=unique)
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def protected(path, directory=None):
+    path = Path(path)
+    need(path.is_absolute() and ".." not in path.parts, "Use canonical absolute protected paths.")
+    for current in (path, *path.parents):
+        info = current.lstat()
+        need(not stat.S_ISLNK(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+             "Paths and ancestors must be root-owned, non-symlink and not writable by others.")
+    info = path.stat()
+    need(directory is None or (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
+         "Protected path has an unsupported type.")
+    return path
+
+
+def mkdir(path):
+    path = Path(path)
+    if not path.exists():
+        mkdir(path.parent)
+        path.mkdir(mode=0o700)
+    protected(path, True)
+    return path
+
+
+def atomic(path, value):
+    data = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
+    pending = path.with_name(path.name + ".pending")
+    protected(path.parent, True)
+    fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(pending, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_compose(path, model):
+    # Compose interpolates even resolved JSON a second time; preserve literal dollars.
+    def literal(value):
+        if isinstance(value, str):
+            return value.replace("$", "$$")
+        if isinstance(value, list):
+            return [literal(item) for item in value]
+        if isinstance(value, dict):
+            return {key: literal(item) for key, item in value.items()}
+        return value
+    atomic(path, literal(model))
+
+
+@contextlib.contextmanager
+def locked(path):
+    protected(path.parent, True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
+             "Unsafe persistent lock.")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("Another operation holds the persistent host lock.") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def run(command, *, input=None, timeout=3600, allowed=(0,)):
+    result = subprocess.run([str(x) for x in command], input=input, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout)
+    if COMMAND_LOG is not None:
+        with COMMAND_LOG.open("ab") as log:
+            log.write(json.dumps([str(x) for x in command]).encode() + b"\n")
+            log.write(result.stdout)
+            log.write(result.stderr)
+        COMMAND_LOG.chmod(0o600)
+    need(result.returncode in allowed, "A host command failed; inspect the protected operation diagnostics.")
+    return result.stdout
+
+
+def json_run(command, **kwargs):
+    lines = run(command, **kwargs).decode().strip().splitlines()
+    need(lines, "Host command returned no structured result.")
+    return json.loads(lines[-1], object_pairs_hook=unique)
+
+
+def origin(value):
+    parsed = urllib.parse.urlsplit(value)
+    need(parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
+         and parsed.path in ("", "/") and not parsed.query and not parsed.fragment,
+         "Instance URL must be a main HTTPS origin.")
+    return "https://" + parsed.netloc.lower()
+
+
+def request_value(encoded):
+    need(len(encoded) <= 16384, "Protocol request exceeds safety bounds.")
+    value = json.loads(base64.b64decode(encoded, validate=True), object_pairs_hook=unique)
+    required = {"protocolVersion", "instanceUrl", "expectedRevision", "sourceSha256", "tag", "operationId"}
+    need(isinstance(value, dict) and required <= set(value) <= required | {"project"},
+         "Unknown or missing protocol request fields.")
+    need(type(value["protocolVersion"]) is int and value["protocolVersion"] == 1, "Unsupported protocol version.")
+    need(isinstance(value["expectedRevision"], str) and HEX40.fullmatch(value["expectedRevision"])
+         and isinstance(value["sourceSha256"], str) and HEX64.fullmatch(value["sourceSha256"]),
+         "Full source revision and archive SHA256 are required.")
+    need(str(uuid.UUID(value["operationId"])) == value["operationId"], "Use a canonical operation UUID.")
+    need(isinstance(value["tag"], str) and re.fullmatch(r"server-v[0-9][A-Za-z0-9.+-]{0,100}", value["tag"]),
+         "Invalid source release tag.")
+    need(origin(value["instanceUrl"]) == value["instanceUrl"], "Normalize the main instance HTTPS URL.")
+    need("project" not in value or isinstance(value["project"], str)
+         and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", value["project"]), "Invalid Compose project selection.")
+    return value
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+def selected_source(request, runner=None):
+    release = protected(ROOT / "releases" / request["sourceSha256"], True)
+    archive = protected(release / "source.tar.gz", False)
+    runner = protected(runner or Path(__file__).absolute(), False)
+    need(0 < archive.stat().st_size <= 256 * 1024**2 and sha(archive) == request["sourceSha256"],
+         "Uploaded archive differs from the selected SHA256.")
+    helper = None
+    seen, expanded = set(), 0
+    with tarfile.open(archive, "r:gz") as source:
+        for member in source:
+            parts = member.name.rstrip("/").split("/")
+            name = member.name.rstrip("/")
+            need(not name.startswith("/") and all(x not in ("", ".", "..", ".git", ".local") for x in parts)
+                 and re.fullmatch(r"[A-Za-z0-9._/-]+", name)
+                 and name not in seen and (member.isfile() or member.isdir()),
+                 "Unsafe source archive member.")
+            expanded += member.size
+            seen.add(name)
+            need(len(seen) <= 20000 and 0 <= member.size <= 64 * 1024**2 and expanded <= 1024**3,
+                 "Source archive exceeds safety bounds.")
+            if name == "scripts/self-hosting/instance_upgrade.py":
+                need(member.isfile() and source.extractfile(member).read() == runner.read_bytes(),
+                     "Runner must be exact bytes from the selected archive.")
+            if name == "scripts/self-hosting/local_source.py":
+                need(member.isfile(), "Invalid source helper.")
+                helper = source.extractfile(member).read()
+    need("scripts/self-hosting/instance_upgrade.py" in seen and helper is not None,
+         "Selected source lacks its release-owned upgrade engine.")
+    helper_path = release / "local-source.py"
+    if helper_path.exists():
+        protected(helper_path, False)
+        need(helper_path.read_bytes() == helper, "Retained source helper differs.")
+    else:
+        with helper_path.open("xb") as stream:
+            stream.write(helper)
+        helper_path.chmod(0o600)
+    local = load_module("upgrade_local_source", helper_path)
+    metadata = local.extract_source(archive, request["sourceSha256"], release / "source")
+    need(request["tag"] == "server-v" + metadata["serverVersion"], "Tag differs from selected source descriptor.")
+    need(metadata.get("cliCompatibility", {}).get("protocolVersion") == 1,
+         "Selected source descriptor has an unsupported CLI protocol.")
+    source = release / "source"
+    contract = read(source / "packaging/server/upgrade.json")
+    need(contract.get("schemaVersion") == 1 and 1 in contract.get("protocolVersions", [])
+         and contract.get("operationSchemaVersion") == 1 and contract.get("backupSchemaVersion") == 1,
+         "Unsupported target upgrade contract.")
+    return source, metadata, contract, local
+
+
+def environments(container):
+    return dict(item.split("=", 1) for item in container["Config"].get("Env", []) if "=" in item)
+
+
+def role(container):
+    entry = container["Config"].get("Entrypoint") or []
+    entry = entry if isinstance(entry, list) else entry.split()
+    if len(entry) == 2 and entry[0] == "dotnet":
+        match = re.fullmatch(r"(?:Selfrun|Minicloud)\.(Api|Worker|Telemetry)\.dll", entry[1])
+        if match:
+            return match[1].lower()
+        raise Refused("Unrecognized product runtime; a qualified transition is required.")
+    return None
+
+
+def containers():
+    identities = run(["docker", "ps", "-aq"]).decode().split()
+    if not identities:
+        return []
+    return json.loads(run(["docker", "inspect", *identities]), object_pairs_hook=unique)
+
+
+def inspect_image(reference):
+    image = json.loads(run(["docker", "image", "inspect", reference]))[0]
+    need(IMAGE.fullmatch(image["Id"]), "Docker image lacks an immutable content identity.")
+    return image["Id"]
+
+
+def bao_command(container, api):
+    env = environments(api)
+    address = env.get("OpenBao__Address")
+    need(isinstance(address, str) and urllib.parse.urlsplit(address).scheme in ("http", "https"),
+         "Cannot derive the existing OpenBao address.")
+    # The CLI accepts TLS options after its subcommand, not before it.
+    flags = ["-address=" + address, "-format=json"]
+    ca = env.get("OpenBao__CaCertificateFile")
+    if ca:
+        api_ca = [x["Source"] for x in api.get("Mounts", []) if x.get("Destination") == ca]
+        bao_ca = [x["Destination"] for x in container.get("Mounts", []) if x.get("Source") in api_ca]
+        need(len(bao_ca) == 1, "Cannot map the existing OpenBao trust certificate.")
+        flags.append("-ca-cert=" + bao_ca[0])
+    return flags
+
+
+def recovery_inventory(selected, api, cwd, config_paths):
+    dependencies = [item for item in selected if re.search(r"(?:^|/)openbao(?:[:/@]|$)",
+                                                           item["Config"].get("Image", ""))]
+    need(len(dependencies) == 1, "Cannot uniquely identify the OpenBao recovery dependency.")
+    bao = dependencies[0]
+    flags = bao_command(bao, api)
+    status = json_run(["docker", "exec", bao["Id"], "bao", "status", *flags], allowed=(0, 2))
+    need(status.get("initialized") is True and status.get("sealed") is False,
+         "OpenBao must already be initialized and unsealed before upgrade.")
+    service = bao["Config"]["Labels"]["com.docker.compose.service"]
+    inventory = {"service": service, "flags": flags, "sealType": status.get("type"), "threshold": status.get("t")}
+    if status.get("type") != "shamir":
+        need(isinstance(status.get("type"), str) and status["type"], "Unknown OpenBao seal type.")
+        inventory["autoUnseal"] = True
+        return inventory
+    candidates = set(config_paths)
+    candidates.update(cwd.glob("*.json"))
+    candidates.update(cwd.glob("*/*.json"))
+    candidates.update(cwd.glob(".*/*.json"))
+    need(len(candidates) <= 2000, "OpenBao recovery discovery exceeds bounds.")
+    matches = []
+    for path in sorted(candidates):
+        if not path.is_file() or path.suffix != ".json" or path.stat().st_size > 1024**2:
+            continue
+        protected(path, False)
+        try:
+            value = read(path)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(value, dict) or not isinstance(value.get("unseal_keys_b64"), list):
+            continue
+        shares = value["unseal_keys_b64"]
+        threshold = status.get("t")
+        need(type(threshold) is int and threshold > 0 and len(shares) >= threshold
+             and all(isinstance(item, str) and item for item in shares),
+             "Retained OpenBao recovery inventory is incomplete.")
+        matches.append(path)
+    need(len(matches) == 1, "Cannot uniquely identify retained OpenBao unseal recovery JSON before downtime.")
+    recovery = matches[0]
+    inventory.update(recoveryFile=str(recovery), recoverySha256=sha(recovery), autoUnseal=False)
+    config_paths.append(recovery)
+    return inventory
+
+
+def compatible(contract, layout, installed, target):
+    transition = contract.get("transitions", {}).get(layout)
+    engines = {"seeded-v1": "local-source-maintenance-v1", "compose-v1": "compose-snapshot-v1"}
+    need(isinstance(transition, dict) and transition.get("engine") == engines.get(layout),
+         "Target release has no qualified transition for this installation layout.")
+    for name in ("configuration", "identity"):
+        key = name + "SchemaVersion"
+        need(installed.get(key) in transition.get(name + "SchemaVersions", [])
+             and target.get(key) == installed.get(key), "Unsupported configuration or identity schema transition.")
+    if layout == "compose-v1":
+        need(transition.get("dependencyChanges") is False
+             and installed.get("dependencies") == target.get("dependencies"),
+             "Dependency changes require a qualified transition before build or downtime.")
+    need(target.get("applicationMigration", "") >= installed.get("applicationMigration", ""),
+         "Application migration downgrade requires an explicit backup restore.")
+
+
+def seed_discover(request):
+    installed = read(protected(INSTALLATION, False))
+    need(installed.get("schemaVersion") == 1 and installed.get("artifactTrust") == TRUST,
+         "Unknown installation metadata or artifact authority.")
+    need(installed.get("sourceRevision") == request["expectedRevision"], "Installed revision differs from public revision.")
+    need(installed.get("configuration", {}).get("consoleUrl") == request["instanceUrl"],
+         "Installed identity differs from the selected instance.")
+    digest = installed.get("sourceArchiveSha256")
+    need(isinstance(digest, str) and HEX64.fullmatch(digest), "Installation lacks retained source identity.")
+    protected(SEEDS, True)
+    candidates = []
+    operations = list(SEEDS.iterdir())
+    need(len(operations) <= 1000, "Retained seed inventory exceeds discovery bounds.")
+    for operation in operations:
+        if not operation.is_dir() or operation.is_symlink():
+            continue
+        for archive in (operation / "assets" / digest / "source.tar.gz", operation / "source.tar.gz"):
+            if not archive.exists():
+                continue
+            protected(archive, False)
+            if sha(archive) != digest:
+                continue
+            for name in ("configuration.json", "config.json"):
+                config = operation / name
+                if config.exists() and read(protected(config, False)) == installed.get("configuration"):
+                    candidates.append((archive, config))
+    need(len(candidates) == 1, "Cannot uniquely resolve the original retained source and configuration.")
+    archive, config = candidates[0]
+    recovery = protected(Path(installed["recoveryDir"]), True)
+    protected(recovery / installed["installationId"] / "openbao-recovery.json", False)
+    previous_assets = config.parent / "assets" / digest / "local-assets"
+    protected(previous_assets, True)
+    addresses = installed.get("publicAddresses")
+    need(isinstance(addresses, list) and addresses and all(isinstance(x, str) for x in addresses),
+         "Original public addresses are missing.")
+    return {"layout": "seeded-v1", "installed": installed, "archive": str(archive), "config": str(config),
+            "configSha256": sha(config), "recoveryDir": str(recovery), "publicAddresses": addresses,
+            "previousSourceSha256": digest}
+
+
+def mount_path(path):
+    path = Path(path)
+    need(path.is_absolute() and path == path.resolve() and len(path.parts) >= 4
+         and path.parts[1] not in ("proc", "sys", "dev", "bin", "sbin", "usr", "etc", "run"),
+         "Unsafe persistent data path; use a dedicated non-system storage directory.")
+    need(not ROOT.is_relative_to(path) and not path.is_relative_to(ROOT),
+         "Upgrade state and backup destination must not overlap stack storage.")
+    protected(path.parent, True)
+    info = path.lstat()
+    need((stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)) and not info.st_mode & 0o022,
+         "Persistent storage must be a non-symlink protected file or directory.")
+    return path
+
+
+def overlaps(left, right):
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def persistent_paths(selected, all_containers):
+    paths = []
+    selected_ids = {item["Id"] for item in selected}
+    for container in selected:
+        for mount in container.get("Mounts", []):
+            if mount.get("Type") not in ("bind", "volume"):
+                need(mount.get("Type") == "tmpfs", "Unsupported persistent mount type.")
+                continue
+            if not mount.get("RW", False):
+                continue
+            source = Path(mount["Source"])
+            if source == Path("/var/run/docker.sock"):
+                continue
+            path = mount_path(source)
+            for foreign in all_containers:
+                if foreign["Id"] in selected_ids:
+                    continue
+                for other in foreign.get("Mounts", []):
+                    if other.get("RW") and other.get("Source"):
+                        need(not overlaps(path, Path(other["Source"])),
+                             "Persistent storage is shared with another stack; nothing was stopped.")
+            paths.append(path)
+    roots = sorted(set(paths), key=lambda x: (len(x.parts), str(x)))
+    return [str(path) for index, path in enumerate(roots) if not any(path.is_relative_to(p) for p in roots[:index])]
+
+
+def compose_discover(request):
+    inventory = containers()
+    matches = []
+    for container in inventory:
+        entry = container["Config"].get("Entrypoint") or []
+        if entry not in (["dotnet", "Selfrun.Api.dll"], ["dotnet", "Minicloud.Api.dll"]):
+            continue
+        if not container.get("State", {}).get("Running"):
+            continue
+        labels = container["Config"].get("Labels") or {}
+        project = labels.get("com.docker.compose.project")
+        env = environments(container)
+        if not project or request.get("project", project) != project:
+            continue
+        if request["instanceUrl"] not in (env.get("Console__BaseUrl"), env.get("Cors__AllowedOrigins__0")):
+            continue
+        manifest_mounts = [x for x in container.get("Mounts", []) if x.get("Type") == "bind"
+                           and x.get("Destination") == env.get("ServerRelease__ManifestPath") and not x.get("RW")]
+        need(len(manifest_mounts) == 1, "API release manifest must have one read-only file binding.")
+        manifest = protected(Path(manifest_mounts[0]["Source"]), False)
+        release = read(manifest)
+        need(release.get("sourceRevision") == request["expectedRevision"],
+             "Installed release manifest differs from public revision.")
+        matches.append((container, labels, manifest, release))
+    need(len(matches) == 1, "Cannot uniquely identify a matching Compose API; select a project or reconcile identity.")
+    api, labels, manifest, installed = matches[0]
+    project = labels["com.docker.compose.project"]
+    selected = [x for x in inventory if (x["Config"].get("Labels") or {}).get("com.docker.compose.project") == project]
+    cwd = protected(Path(labels["com.docker.compose.project.working_dir"]), True)
+    configs = [protected(Path(x), False) for x in labels["com.docker.compose.project.config_files"].split(",")]
+    env_files = [protected(Path(x), False) for x in labels.get("com.docker.compose.project.environment_file", "").split(",") if x]
+    if not env_files and (cwd / ".env").exists():
+        env_files = [protected(cwd / ".env", False)]
+    command = ["docker", "compose", "--project-name", project, "--project-directory", str(cwd)]
+    for path in env_files:
+        command += ["--env-file", str(path)]
+    for path in configs:
+        command += ["-f", str(path)]
+    model = json.loads(run([*command, "config", "--format", "json"]), object_pairs_hook=unique)
+    services = model.get("services", {})
+    by_service, roles = {}, {}
+    for container in selected:
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        need(service in services and service not in by_service, "Scaled or missing Compose services are unsupported.")
+        by_service[service] = container
+        current_role = role(container)
+        if current_role:
+            roles[service] = current_role
+    api_service = api["Config"]["Labels"]["com.docker.compose.service"]
+    need(roles.get(api_service) == "api", "API role identity changed.")
+    for name, service in services.items():
+        need("image" in service, "All Compose services require retained image identities.")
+        service["image"] = by_service[name]["Image"] if name in by_service else inspect_image(service["image"])
+        need(IMAGE.fullmatch(service["image"]), "Compose image identity is not immutable.")
+        service.pop("build", None)
+        service.pop("pull_policy", None)
+        for mount in service.get("volumes", []):
+            need(isinstance(mount, dict), "Compose mounts must be normalized.")
+            if mount.get("type") == "bind":
+                need(Path(mount["source"]).is_absolute(), "Compose binding was not resolved to an absolute path.")
+    frontend = [name for name, item in by_service.items() if name not in roles
+                and re.search(r"(?:dashboard|frontend)", name + " " + item["Config"].get("Image", ""), re.I)]
+    need(len(frontend) == 1, "Cannot uniquely identify the resident dashboard service.")
+    roles[frontend[0]] = "dashboard"
+    env = environments(api)
+    frontend_env = environments(by_service[frontend[0]])
+    api_origins = {value.rstrip("/") for value in (env.get("GitHub__ApiUrl"),
+                   frontend_env.get("SELFRUN_API_URL")) if value}
+    need(len(api_origins) == 1, "Public API origins in the existing stack are missing or disagree.")
+    api_url = api_origins.pop()
+    need(api_url and origin(api_url) == api_url, "Cannot derive the public API origin from the existing configuration.")
+    identity = env.get("Bootstrap__InstallationId")
+    if not identity:
+        connection = env.get("ConnectionStrings__Selfrun", env.get("ConnectionStrings__DefaultConnection", ""))
+        fields = dict(part.split("=", 1) for part in connection.split(";") if "=" in part)
+        database = fields.get("Database", "")
+        need(re.fullmatch(r"[A-Za-z0-9_-]+", database), "Cannot derive the existing application database identity.")
+        databases = [x for x in selected if "POSTGRES_DB" in environments(x)]
+        need(len(databases) == 1, "Cannot uniquely identify the application database.")
+        db = databases[0]
+        user = environments(db).get("POSTGRES_USER", "postgres")
+        identities = run(["docker", "exec", db["Id"], "psql", "-U", user, "-d", database, "-At",
+                          "-c", 'SELECT "InstallationId" FROM "BootstrapRecords" LIMIT 2']).decode().splitlines()
+        need(len(identities) == 1 and identities[0], "Cannot uniquely identify the installation authority.")
+        identity = identities[0]
+    need(isinstance(identity, str) and 0 < len(identity) <= 128 and not any(ord(c) < 32 for c in identity),
+         "Invalid installation authority identity.")
+    data = persistent_paths(selected, inventory)
+    need(data, "Selected stack has no discoverable persistent storage.")
+    config_paths = [*configs, *env_files, manifest]
+    for container in selected:
+        for mount in container.get("Mounts", []):
+            if mount.get("Type") == "bind" and not mount.get("RW"):
+                path = Path(mount["Source"])
+                if path.is_file():
+                    config_paths.append(protected(path, False))
+                elif path.is_dir():
+                    config_paths.extend(protected(p, False) for p in path.rglob("*") if p.is_file())
+    recovery = recovery_inventory(selected, api, cwd, config_paths)
+    return {"layout": "compose-v1", "installed": installed, "model": model, "roles": roles,
+            "apiService": api_service, "apiUrl": api_url, "installationId": identity, "project": project,
+            "cwd": str(cwd), "manifest": str(manifest), "dataPaths": data,
+            "openbaoRecovery": recovery,
+            "configFiles": {str(x): sha(x) for x in sorted(set(config_paths))},
+            "containers": {name: {"id": item["Id"], "image": item["Image"],
+                                     "running": item.get("State", {}).get("Running", False)}
+                           for name, item in by_service.items()}}
+
+
+def public_json(url):
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        need(response.status == 200 and response.url == url, "Public identity endpoint redirected or failed.")
+        return json.loads(response.read(1024 * 1024), object_pairs_hook=unique)
+
+
+def public_revision(api_url, revision):
+    value = public_json(api_url + "/api/instance")
+    need(value.get("product") == "selfrun" and value.get("sourceRevision") == revision,
+         "Public instance source identity differs from the selected revision.")
+
+
+def tree_size(paths, exclusions=()):
+    total = 0
+    for value in paths:
+        root = Path(value)
+        for path in [root, *root.rglob("*")] if root.is_dir() else [root]:
+            if any(path.is_relative_to(Path(excluded)) for excluded in exclusions):
+                continue
+            info = path.lstat()
+            need(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode),
+                 "Persistent data contains sockets or devices; qualify its backup strategy first.")
+            if path.is_symlink():
+                need(not os.path.isabs(os.readlink(path)) and path.resolve().is_relative_to(root),
+                     "Persistent data links outside its captured storage root.")
+            elif path.is_file():
+                total += info.st_size
+    return total
+
+
+def restore_copy(source, destination, hardlinks=None):
+    """Copy authenticated staging data without filesystem-dependent ownership loss."""
+    hardlinks = {} if hardlinks is None else hardlinks
+    info = source.lstat()
+    need(not destination.is_symlink(), "Refusing to restore through an existing symbolic link.")
+    if stat.S_ISLNK(info.st_mode):
+        os.symlink(os.readlink(source), destination)
+    elif stat.S_ISDIR(info.st_mode):
+        destination.mkdir(mode=0o700, exist_ok=True)
+        need(destination.is_dir(), "Restore directory conflicts with an existing file.")
+        for child in source.iterdir():
+            restore_copy(child, destination / child.name, hardlinks)
+    elif stat.S_ISREG(info.st_mode):
+        if destination.exists():
+            need(destination.is_file(), "Restore file conflicts with an existing directory.")
+            destination.unlink()
+        identity = (info.st_dev, info.st_ino)
+        if info.st_nlink > 1 and identity in hardlinks:
+            os.link(hardlinks[identity], destination, follow_symlinks=False)
+        else:
+            shutil.copyfile(source, destination, follow_symlinks=False)
+            if info.st_nlink > 1:
+                hardlinks[identity] = destination
+    else:
+        raise Refused("Unsupported authenticated restore item.")
+    os.chown(destination, info.st_uid, info.st_gid, follow_symlinks=False)
+    # chown can clear mode bits, so ownership must precede mode/timestamp/xattr restoration.
+    shutil.copystat(source, destination, follow_symlinks=False)
+
+
+def crypto():
+    need(shutil.which("age") and shutil.which("age-keygen"), "Install age and age-keygen independently before upgrading.")
+    directory = mkdir(ROOT / "keys")
+    identity, recipients = directory / "identity.txt", directory / "recipients.txt"
+    if not identity.exists():
+        data = run(["age-keygen"])
+        with identity.open("xb") as stream:
+            stream.write(data)
+        identity.chmod(0o600)
+    protected(identity, False)
+    need(not identity.stat().st_mode & 0o077, "Backup identity must be owner-only.")
+    recipient = run(["age-keygen", "-y", identity])
+    if recipients.exists():
+        protected(recipients, False)
+        need(recipients.read_bytes() == recipient, "Backup recipients differ from the escrowed identity.")
+    else:
+        with recipients.open("xb") as stream:
+            stream.write(recipient)
+        recipients.chmod(0o600)
+    backup = mkdir(ROOT / "backups")
+    return identity, recipients, backup
+
+
+class Engine:
+    def __init__(self, request, source, metadata, contract, local):
+        global COMMAND_LOG
+        self.request, self.source, self.metadata, self.contract, self.local = request, source, metadata, contract, local
+        self.directory = mkdir(ROOT / "operations" / request["operationId"])
+        COMMAND_LOG = self.directory / "commands.log"
+        request_path = self.directory / "request.json"
+        if request_path.exists():
+            need(read(protected(request_path, False)) == request, "Operation UUID is already pinned to another request.")
+        else:
+            atomic(request_path, request)
+        self.record_path = self.directory / "operation.json"
+        self.record = read(protected(self.record_path, False)) if self.record_path.exists() else None
+        if self.record:
+            need(self.record.get("schemaVersion") == 1 and self.record.get("phaseVersion") == 1
+                 and self.record.get("request") == request, "Unknown or mismatched operation record.")
+
+    def save(self, phase, **updates):
+        need(self.record is not None, "Operation has not been discovered.")
+        self.record.update(updates, phase=phase)
+        atomic(self.record_path, self.record)
+
+    def response(self, state=None, **extra):
+        record = self.record or {}
+        phase = record.get("phase", "idle")
+        default = {"checked": "checked", "prepared": "prepared", "upgraded": "upgraded",
+                   "restored_fenced": "restored_fenced", "restored": "restored", "failed": "failed"}.get(phase, "running")
+        return {"protocolVersion": 1, "state": state or default, "operationId": self.request["operationId"],
+                "sourceRevision": (record.get("restoredRevision") if phase in ("restored", "restored_fenced") else
+                                   self.metadata["sourceRevision"] if phase == "upgraded" else
+                                   record.get("discovery", {}).get("installed", {}).get("sourceRevision",
+                                                                                     self.request["expectedRevision"])),
+                "phase": phase, "maintenance": "unknown", **extra}
+
+    def discover(self):
+        if self.record:
+            if self.record["phase"] in ("checked", "prepared", "building"):
+                self.recheck()
+            elif self.record["phase"] == "upgraded":
+                self.verify_completed()
+            return self.response("checked", layout=self.record["discovery"]["layout"])
+        discovery = seed_discover(self.request) if INSTALLATION.exists() else compose_discover(self.request)
+        target = read(self.source / "packaging/server/release.json")
+        compatible(self.contract, discovery["layout"], discovery["installed"], target)
+        if discovery["layout"] == "compose-v1":
+            public_revision(discovery["apiUrl"], self.request["expectedRevision"])
+        self.record = {"schemaVersion": 1, "phaseVersion": 1, "request": self.request,
+                       "discovery": discovery, "targetRevision": self.metadata["sourceRevision"],
+                       "sourceSha256": self.request["sourceSha256"], "creatorRunnerSha256": sha(Path(__file__)),
+                       "backupSchemaVersion": 1}
+        self.save("checked")
+        return self.response(layout=discovery["layout"])
+
+    def compose(self, model="previous.json", *arguments, input=None):
+        d = self.record["discovery"]
+        return run(["docker", "compose", "--project-name", d["project"], "--project-directory", d["cwd"],
+                    "-f", self.directory / model, *arguments], input=input)
+
+    def authority(self, action, model="previous.json"):
+        d = self.record["discovery"]
+        payload = {"installationId": d["installationId"], "operationId": self.request["operationId"]}
+        value = json.loads(self.compose(model, "run", "--rm", "-T", "--no-deps", d["apiService"],
+                                        "maintenance", action, "--stdin", input=json.dumps(payload).encode())
+                           .decode().strip().splitlines()[-1], object_pairs_hook=unique)
+        need(value.get("operation") == action and value.get("result") in ("ok", "drained", "not_drained"),
+             "Maintenance authority refused this operation; nothing further was changed.")
+        if action in ("status", "fence", "drain-status"):
+            authority = value.get("authority", {})
+            need(authority.get("localHostAuthorized") is True, "This host does not hold installation authority.")
+        return value
+
+    def seed_inputs(self):
+        d = self.record["discovery"]
+        config = protected(Path(d["config"]), False)
+        need(sha(config) == d["configSha256"] and read(config) == d["installed"]["configuration"],
+             "Original installation configuration changed.")
+        archive = config.parent / "assets" / self.request["sourceSha256"] / "source.tar.gz"
+        mkdir(archive.parent)
+        original = ROOT / "releases" / self.request["sourceSha256"] / "source.tar.gz"
+        if not archive.exists():
+            shutil.copyfile(original, archive)
+            archive.chmod(0o600)
+        protected(archive, False)
+        need(sha(archive) == self.request["sourceSha256"], "Canonical operation source archive differs.")
+        self.local.extract_source(archive, self.request["sourceSha256"], archive.parent / "source")
+        return archive
+
+    def seed_command(self, action, *, previous=False):
+        d = self.record["discovery"]
+        archive = Path(d["archive"]) if previous else self.seed_inputs()
+        digest = d["previousSourceSha256"] if previous else self.request["sourceSha256"]
+        canonical = Path(d["config"]).parent / "assets" / digest / "source.tar.gz"
+        if archive != canonical:
+            mkdir(canonical.parent)
+            if not canonical.exists():
+                shutil.copyfile(archive, canonical)
+                canonical.chmod(0o600)
+            archive = canonical
+        need(sha(protected(archive, False)) == digest, "Retained maintenance source hash differs.")
+        metadata = self.local.extract_source(archive, digest, archive.parent / "source")
+        runner = archive.parent / "source/scripts/self-hosting/local_source.py"
+        protected(runner, False)
+        identity, recipients, default_backups = crypto()
+        backups = Path(self.record.get("backupRoot", str(default_backups)))
+        executable = ["python3", "-EsB", str(runner)]
+        if previous and re.fullmatch(r"\d+\.\d+\.\d+-local\.[0-9a-f]{40}", metadata["serverVersion"]):
+            need(metadata["serverVersion"].endswith("-local." + metadata["sourceRevision"])
+                 and self.contract["transitions"]["seeded-v1"].get("guidedSourceRecovery") == "exact-source-revision-v1",
+                 "Previous guided source recovery is not qualified by this target.")
+            executable = ["python3", "-EsB", "-c", GUIDED_RECOVERY, str(runner),
+                          metadata["sourceRevision"], metadata["serverVersion"]]
+        command = [*executable, "maintenance", action, "--source-archive", str(archive),
+                   "--sha256", digest, "--tag", "server-v" + metadata["serverVersion"], "--config", d["config"],
+                   "--recovery-dir", d["recoveryDir"], "--backup-dir", str(backups),
+                   "--identity-file", str(identity), "--recipients-file", str(recipients)]
+        for address in d["publicAddresses"]:
+            command += ["--public-address", address]
+        state = d["installed"]
+        if state.get("testAcme"):
+            overlay = state["testAcme"]
+            archive_dir = Path(d["archive"]).parent
+            possible = [archive_dir / name for name in ("test-acme-directory-ca.pem", "test-acme-ca.pem")]
+            cas = [path for path in possible if path.exists() and sha(protected(path, False)) == overlay["directoryCaSha256"]]
+            need(len(cas) == 1, "Cannot identify the stored test ACME certificate.")
+            command += ["--test-acme-directory", overlay["directory"], "--test-acme-directory-ca", str(cas[0]),
+                        "--test-acme-directory-ca-sha256", overlay["directoryCaSha256"]]
+        if state.get("testHetzner"):
+            command += ["--test-hetzner-api", state["testHetzner"]["baseUrl"]]
+            addresses = d["publicAddresses"]
+            if len(addresses) == 1:
+                address = ipaddress.ip_address(addresses[0])
+                private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+                if address.version == 4 and any(address in ipaddress.ip_network(network) for network in private):
+                    command += ["--vps-simulator-ipv4", str(address)]
+        if action == "upgrade":
+            command += ["--previous-source-sha256", d["previousSourceSha256"]]
+        return command
+
+    def recheck(self):
+        d = self.record["discovery"]
+        if d["layout"] == "seeded-v1":
+            current = read(protected(INSTALLATION, False))
+            need(current == d["installed"], "Installation changed after discovery; create a new operation.")
+            need(sha(Path(d["config"])) == d["configSha256"], "Original configuration changed after discovery.")
+        else:
+            for path, digest in d["configFiles"].items():
+                need(sha(protected(Path(path), False)) == digest, "Compose configuration changed after preparation.")
+            current = compose_discover(self.request)
+            need(current == d, "Compose stack or storage changed after preparation; create a new operation.")
+
+    def choose_backup(self):
+        d = self.record["discovery"]
+        _, _, default = crypto()
+        exclusions = []
+        for path in d["dataPaths"]:
+            reserved = Path(path) / ".selfrun-upgrade-backups"
+            if reserved.exists():
+                protected(reserved, True)
+                need(not reserved.stat().st_mode & 0o077, "Backup subtree must be owner-only.")
+                exclusions.append(str(reserved))
+        size = tree_size(d["dataPaths"] + list(d["configFiles"]), exclusions)
+        # Retain the encrypted original and enough space to stage an authenticated restore.
+        required = size * 2 + size // 5 + 1024**3
+        destination = default
+        if shutil.disk_usage(default).free <= required:
+            options = [Path(path) for path in d["dataPaths"] if Path(path).is_dir()]
+            options.sort(key=lambda path: shutil.disk_usage(path).free, reverse=True)
+            need(options and shutil.disk_usage(options[0]).free > required,
+                 "Insufficient backup disk space; provision capacity on the stack filesystem before upgrading.")
+            reserved = mkdir(options[0] / ".selfrun-upgrade-backups")
+            reserved.chmod(0o700)
+            destination = mkdir(reserved / hashlib.sha256(d["installationId"].encode()).hexdigest())
+            if str(reserved) not in exclusions:
+                exclusions.append(str(reserved))
+        return str(destination), exclusions
+
+    def hold_images(self, images):
+        holds = self.record.get("imageHolds", {})
+        for image in sorted(set(images)):
+            need(IMAGE.fullmatch(image), "Cannot retain a mutable image reference.")
+            name = "selfrun-upgrade-" + self.request["operationId"] + "-" + image[7:23]
+            exists = run(["docker", "container", "ls", "-aq", "--filter", "name=^/" + name + "$"]).decode().strip()
+            if exists:
+                container = json.loads(run(["docker", "inspect", exists]))[0]
+                need(container["Image"] == image and not container["State"]["Running"],
+                     "Conflicting image-retention container.")
+            else:
+                run(["docker", "create", "--name", name, "--label", "com.selfrun.upgrade.image-hold=true",
+                     "--entrypoint", "/selfrun-image-hold-never-start", image])
+            holds[image] = name
+        self.save(self.record["phase"], imageHolds=holds)
+
+    def prepare(self):
+        self.discover()
+        if self.record["phase"] in ("prepared", "upgraded"):
+            self.verify_plan()
+            if self.record["phase"] == "upgraded":
+                self.verify_completed()
+            return self.response()
+        need(self.record["phase"] in ("checked", "building"), "Interrupted activation requires explicit recovery.")
+        self.recheck()
+        crypto()
+        d = self.record["discovery"]
+        if d["layout"] == "compose-v1":
+            backup_root, exclusions = self.choose_backup()
+            self.save(self.record["phase"], backupRoot=backup_root, backupExclusions=exclusions)
+            atomic_compose(self.directory / "previous.json", d["model"])
+            self.authority("status")
+            self.hold_images(service["image"] for service in d["model"]["services"].values())
+        else:
+            status = json_run(self.seed_command("status", previous=True), allowed=(0, 2))
+            need(status.get("state") == "maintenance_idle"
+                 and (status.get("authority") or {}).get("state") == "open",
+                 "Original source cannot verify idle maintenance authority before build.")
+            self.hold_images(d["installed"]["images"].values())
+        self.save("building")
+        archive = self.seed_inputs() if d["layout"] == "seeded-v1" else None
+        source = archive.parent / "source" if archive else self.source
+        output = mkdir(source / ".local/artifacts/local-seed")
+        native = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(platform.machine())
+        need(native, "Unsupported native build architecture.")
+        release = load_module("upgrade_release", source / "scripts/server-release/release.py")
+        images = self.local.build_images(source, output, self.metadata, native, release)
+        self.hold_images(images.values())
+        if d["layout"] == "compose-v1":
+            candidate = json.loads(json.dumps(d["model"]))
+            for service, component in d["roles"].items():
+                if component == "telemetry":
+                    iid = output / "telemetry.iid"
+                    run(["docker", "build", "--platform", native, "--file", source / "modules/telemetry/Dockerfile",
+                         "--label", "org.opencontainers.image.revision=" + self.metadata["sourceRevision"],
+                         "--iidfile", iid, source])
+                    images[component] = inspect_image(iid.read_text().strip())
+                candidate["services"][service]["image"] = images.get(component, "")
+            dashboard = next(name for name, value in d["roles"].items() if value == "dashboard")
+            service = candidate["services"][dashboard]
+            old = d["model"]["services"][dashboard]
+            ports = [int(x["target"]) for x in old.get("ports", [])]
+            if not ports:
+                ports = [int(str(x).split("/")[0]) for x in old.get("expose", [])]
+            if not ports:
+                item = json.loads(run(["docker", "inspect", d["containers"][dashboard]["id"]]))[0]
+                ports = [int(x.split("/")[0]) for x in item["Config"].get("ExposedPorts", {})]
+            need(len(set(ports)) == 1, "Cannot uniquely derive the resident dashboard port.")
+            standalone = output / "dashboard-standalone.iid"
+            dependencies = read(source / "packaging/server/release.json")["dependencies"]
+            dashboard_tag = "selfrun-upgrade-dashboard:" + images["dashboard"].removeprefix("sha256:")
+            run(["docker", "image", "tag", images["dashboard"], dashboard_tag])
+            need(inspect_image(dashboard_tag) == images["dashboard"], "Standalone dashboard source image differs.")
+            run(["docker", "build", "--platform", native, "--file",
+                 source / "scripts/self-hosting/dashboard-standalone.Dockerfile",
+                 "--build-arg", "DASHBOARD_IMAGE=" + dashboard_tag,
+                 "--build-arg", "CADDY_IMAGE=" + dependencies["caddy"],
+                 "--label", "org.opencontainers.image.revision=" + self.metadata["sourceRevision"],
+                 "--iidfile", standalone, source])
+            need(inspect_image(dashboard_tag) == images["dashboard"], "Standalone dashboard source image changed during build.")
+            service["image"] = inspect_image(standalone.read_text().strip())
+            service.pop("entrypoint", None)
+            service.pop("command", None)
+            service.pop("healthcheck", None)
+            service["environment"] = {**service.get("environment", {}), "SELFRUN_DASHBOARD_PORT": str(ports[0])}
+            runtime = {"apiBaseUrl": d["apiUrl"], "appDomain": environments(
+                json.loads(run(["docker", "inspect", d["containers"][d["apiService"]]["id"]]))[0]
+            ).get("ManagedDomains__Suffix"), "sourceUrl": "https://github.com/muniperez/selfrun/tree/" + self.metadata["sourceRevision"],
+                       "auth": {"origin": d["apiUrl"], "capabilitiesUrl": d["apiUrl"] + "/api/account/capabilities"}}
+            need(runtime["appDomain"], "Cannot derive public dashboard application domain.")
+            runtime_dir = mkdir(self.directory / "dashboard")
+            atomic(runtime_dir / "runtime-config.json", runtime)
+            service.setdefault("volumes", []).append({"type": "bind", "source": str(runtime_dir),
+                                                      "target": "/etc/selfrun-dashboard", "read_only": True})
+            api_env = candidate["services"][d["apiService"]].setdefault("environment", {})
+            api_env["Database__RunMigrationsOnStartup"] = "false"
+            api_env["Bootstrap__InstallationId"] = d["installationId"]
+            atomic_compose(self.directory / "candidate.json", candidate)
+            self.hold_images(service["image"] for service in candidate["services"].values())
+        plan = {name: sha(self.directory / name) for name in ("previous.json", "candidate.json")} if d["layout"] == "compose-v1" else {}
+        self.save("prepared", images=images, planSha256=plan)
+        return self.response()
+
+    def verify_plan(self):
+        if self.record["discovery"]["layout"] == "compose-v1":
+            need(set(self.record.get("planSha256", {})) == {"previous.json", "candidate.json"},
+                 "Prepared immutable plan inventory is incomplete.")
+        for name, digest in self.record.get("planSha256", {}).items():
+            need(sha(protected(self.directory / name, False)) == digest,
+                 "Prepared immutable plan changed; nothing was stopped.")
+
+    def verify_completed(self):
+        d = self.record["discovery"]
+        if d["layout"] == "seeded-v1":
+            installed = read(protected(INSTALLATION, False))
+            need(installed.get("sourceRevision") == self.metadata["sourceRevision"]
+                 and installed.get("sourceArchiveSha256") == self.request["sourceSha256"],
+                 "Completed operation no longer matches the installed source.")
+        else:
+            public_revision(d["apiUrl"], self.metadata["sourceRevision"])
+            authority = self.authority("status", "candidate.json").get("authority", {})
+            need(authority.get("state") == "open", "Completed operation is no longer clear of maintenance fencing.")
+
+    @staticmethod
+    def verify_tar(archive, paths):
+        seen = set()
+        for item in archive:
+            parts = PurePosixPath(item.name).parts
+            need(parts and parts[0].isdigit() and int(parts[0]) < len(paths)
+                 and not item.name.startswith("/") and ".." not in parts and item.name not in seen
+                 and (item.isdir() or item.isfile() or item.issym() or item.islnk()),
+                 "Unsafe backup archive member.")
+            seen.add(item.name)
+            if item.issym():
+                target = PurePosixPath(item.name).parent / item.linkname
+                need(not item.linkname.startswith("/") and ".." not in target.parts,
+                     "Unsafe snapshot symbolic link.")
+            if item.islnk():
+                need(not item.linkname.startswith("/") and ".." not in PurePosixPath(item.linkname).parts
+                     and PurePosixPath(item.linkname).parts[0] == parts[0], "Unsafe snapshot hard link.")
+        need(all(str(index) in seen for index in range(len(paths))), "Snapshot is incomplete.")
+
+    def snapshot_paths(self):
+        d = self.record["discovery"]
+        return d["dataPaths"] + [path for path in d["configFiles"]
+                                if not any(Path(path).is_relative_to(Path(p)) for p in d["dataPaths"])]
+
+    def authenticated_snapshot(self, archive, paths, destination=None):
+        identity, _, _ = crypto()
+        process = subprocess.Popen(["age", "-d", "-i", str(identity), str(archive)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|") as snapshot:
+                if destination is None:
+                    self.verify_tar(snapshot, paths)
+                else:
+                    # The complete stream was authenticated and checked in a separate pass.
+                    snapshot.extractall(destination, numeric_owner=True, filter="fully_trusted")
+            while process.stdout.read(1024 * 1024):
+                pass
+            need(process.wait(timeout=60) == 0, "Backup authentication failed; no migration is permitted.")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+            process.stderr.close()
+
+    def capture(self):
+        _, recipients, _ = crypto()
+        destination = mkdir(Path(self.record["backupRoot"]) / self.request["operationId"])
+        encrypted = destination / "snapshot.tar.age"
+        need(not encrypted.exists(), "Incomplete snapshot exists; preserve it and create a new operation.")
+        paths = self.snapshot_paths()
+        exclusions = [Path(path) for path in self.record["backupExclusions"]]
+        tree_size(paths, exclusions)
+        with encrypted.open("xb") as target:
+            encrypted.chmod(0o600)
+            process = subprocess.Popen(["age", "-R", str(recipients)], stdin=subprocess.PIPE, stdout=target,
+                                       stderr=subprocess.PIPE)
+            try:
+                with tarfile.open(fileobj=process.stdin, mode="w|", format=tarfile.PAX_FORMAT) as snapshot:
+                    for index, value in enumerate(paths):
+                        root = Path(value)
+
+                        def include(member):
+                            relative = PurePosixPath(member.name).parts[1:]
+                            path = root.joinpath(*relative)
+                            return None if any(path.is_relative_to(excluded) for excluded in exclusions) else member
+
+                        snapshot.add(root, arcname=str(index), recursive=True, filter=include)
+                process.stdin.close()
+                need(process.wait(timeout=60) == 0, "Encrypted snapshot capture failed; no migration was started.")
+                target.flush()
+                os.fsync(target.fileno())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                if not process.stdin.closed:
+                    process.stdin.close()
+                process.stderr.close()
+        self.authenticated_snapshot(encrypted, paths)
+        manifest = {"schemaVersion": 1, "operationId": self.request["operationId"], "paths": paths,
+                    "exclusions": self.record["backupExclusions"], "sha256": sha(encrypted),
+                    "sourceRevision": self.request["expectedRevision"],
+                    "creatorRunnerSha256": self.record["creatorRunnerSha256"],
+                    "previousModelSha256": sha(self.directory / "previous.json"),
+                    "consistency": "writers-stopped-data-services-paused-crash-consistent"}
+        atomic(destination / "complete.json", manifest)
+        return str(destination)
+
+    def seed_journal(self):
+        path = INSTALLATION.parent / "maintenance.json"
+        return read(protected(path, False)) if path.exists() else {}
+
+    def seed_apply(self):
+        need(self.seed_journal().get("pendingUpgrade") is None,
+             "Existing or interrupted maintenance requires explicit recovery; migrations are never blindly replayed.")
+        self.save("activating")
+        try:
+            result = json_run(self.seed_command("upgrade"))
+            need(result.get("state") == "upgraded", "Maintenance did not report a completed upgrade.")
+            current = read(protected(INSTALLATION, False))
+            need(current.get("sourceRevision") == self.metadata["sourceRevision"]
+                 and current.get("sourceArchiveSha256") == self.request["sourceSha256"],
+                 "Installed source identity differs after maintenance.")
+            backup = self.seed_backup(self.seed_journal(), result)
+            self.save("upgraded", maintenanceResult=result, seedBackup=backup)
+        except BaseException:
+            journal = self.seed_journal()
+            self.save("failed", recoveryRequired=True, maintenanceJournal=journal,
+                      seedBackup=self.seed_backup(journal))
+            raise
+        return self.response()
+
+    def seed_backup(self, journal, result=None):
+        d = self.record["discovery"]
+        pending = journal.get("pendingUpgrade") or {}
+        if (pending.get("toTag") == self.request["tag"]
+                and pending.get("previousRelease", {}).get("sourceArchiveSha256") == d["previousSourceSha256"]
+                and pending.get("backupArchive") and pending.get("backupId")):
+            return {"archive": pending["backupArchive"], "backupId": pending["backupId"]}
+        successful = result or journal.get("lastSuccessfulUpgrade") or {}
+        last = journal.get("lastSuccessfulBackup") or {}
+        if (successful.get("toTag") == self.request["tag"]
+                and successful.get("fromTag") == d["installed"]["releaseTag"]
+                and successful.get("backupId") and successful.get("backupId") == last.get("backupId")):
+            return {"archive": last.get("archive"), "backupId": last["backupId"]}
+        return None
+
+    def drain(self, model):
+        deadline = time.monotonic() + 1800
+        while self.authority("drain-status", model)["result"] != "drained":
+            need(time.monotonic() < deadline, "Accepted work did not drain; no migration or restore was attempted.")
+            time.sleep(2)
+
+    def apply(self):
+        need(self.record and self.record["phase"] in ("prepared", "upgraded"),
+             "Apply requires this exact prepared operation; interrupted activation requires explicit restore.")
+        if self.record["phase"] == "upgraded":
+            self.verify_completed()
+            return self.response()
+        self.verify_plan()
+        self.recheck()
+        if self.record["discovery"]["layout"] == "seeded-v1":
+            return self.seed_apply()
+        d = self.record["discovery"]
+        writers = [name for name in d["roles"] if d["containers"][name]["running"]]
+        dependencies = [value["id"] for name, value in d["containers"].items()
+                        if name not in writers and value["running"]]
+        paused, fenced, stopped = [], False, False
+        self.save("fencing")
+        try:
+            self.authority("fence")
+            fenced = True
+            self.save("draining")
+            self.drain("previous.json")
+            self.save("stopping")
+            stopped = True
+            self.compose("previous.json", "stop", *writers)
+            self.save("capturing")
+            for identity in dependencies:
+                run(["docker", "pause", identity])
+                paused.append(identity)
+            backup = self.capture()
+            self.save("backed_up", backup=backup)
+        except BaseException:
+            self.save("failed", recoveryRequired=stopped)
+            raise
+        finally:
+            unpause_failed = False
+            for identity in reversed(paused):
+                try:
+                    run(["docker", "unpause", identity])
+                except BaseException:
+                    unpause_failed = True
+            if self.record["phase"] == "failed" and fenced and not unpause_failed:
+                try:
+                    if stopped:
+                        self.compose("previous.json", "up", "-d", "--no-deps", *writers)
+                    self.authority("release")
+                    self.save("failed", recoveryRequired=False)
+                except BaseException:
+                    pass
+            need(not unpause_failed, "Dependency unpause failed; services remain fenced and require recovery.")
+        try:
+            self.save("migrating")
+            self.compose("candidate.json", "run", "--rm", "-T", "--no-deps", d["apiService"], "migrate")
+            self.save("migrated")
+            manifest = {**d["installed"], **read(self.source / "packaging/server/release.json"),
+                        "sourceRevision": self.metadata["sourceRevision"],
+                        "serverVersion": self.metadata["serverVersion"],
+                        "cliCompatibility": self.metadata["cliCompatibility"]}
+            atomic(Path(d["manifest"]), manifest)
+            self.save("starting")
+            self.compose("candidate.json", "up", "-d", "--no-deps", *writers)
+            self.verify_live(self.metadata["sourceRevision"], "candidate.json")
+            self.save("verified")
+            self.authority("release", "candidate.json")
+            self.save("upgraded")
+        except BaseException:
+            self.save("failed", recoveryRequired=True, migrationMayHaveRun=True)
+            try:
+                self.compose("candidate.json", "stop", *writers)
+            except BaseException:
+                pass
+            raise
+        return self.response()
+
+    def verify_live(self, revision, model):
+        d = self.record["discovery"]
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                public_revision(d["apiUrl"], revision)
+                runtime = public_json(self.request["instanceUrl"] + "/runtime-config.json")
+                need(runtime.get("apiBaseUrl") == d["apiUrl"], "Dashboard API origin differs from the selected instance.")
+                with urllib.request.urlopen(self.request["instanceUrl"] + "/", timeout=20) as response:
+                    need(response.status == 200 and response.url == self.request["instanceUrl"] + "/",
+                         "Dashboard is not ready.")
+                payload = json.dumps({"installationId": d["installationId"]}).encode()
+                bootstrap = json.loads(self.compose(model, "run", "--rm", "-T", "--no-deps", d["apiService"],
+                                                    "bootstrap", "status", "--stdin", input=payload)
+                                       .decode().strip().splitlines()[-1])
+                need(bootstrap.get("state") == "ready", "Bootstrap is not ready.")
+                return
+            except (OSError, ValueError, KeyError):
+                if time.monotonic() >= deadline:
+                    raise Refused("Public revision, dashboard or bootstrap readiness did not verify.") from None
+                time.sleep(3)
+
+    def seed_restore(self, confirm=False):
+        journal = self.seed_journal()
+        if confirm:
+            pending = journal.get("pendingRestore")
+            need(self.record["phase"] == "restored_fenced" and isinstance(pending, dict),
+                 "No verified restore awaits explicit confirmation.")
+            result = json_run(self.seed_command("restore-confirm", previous=True)
+                              + ["--confirm-operation-id", pending["operationId"]])
+            need(result.get("state") == "restore_confirmed", "Restore confirmation failed.")
+            self.save("restored")
+            return self.response()
+        if self.record["phase"] in ("restored_fenced", "restored"):
+            return self.response()
+        need(self.record["phase"] in ("failed", "activating", "upgraded"), "No activation backup is available to restore.")
+        backup = self.record.get("seedBackup") or self.seed_backup(journal)
+        need(isinstance(backup, dict), "Cannot identify a retained pre-upgrade backup.")
+        archive = backup.get("archive")
+        need(isinstance(archive, str), "Pre-upgrade backup archive is missing.")
+        previous = self.record["discovery"]["installed"]
+        # A previous release cannot authenticate a different currently installed
+        # bundle. Establish/drain authority with the current source, then stop
+        # only this installation's participants before its offline restore.
+        current = read(protected(INSTALLATION, False))
+        if current.get("sourceArchiveSha256") != self.record["discovery"]["previousSourceSha256"]:
+            if not journal.get("pendingUpgrade") and self.record["phase"] == "upgraded":
+                transfer = json_run(self.seed_command("transfer") + ["--keep-fenced"])
+                need(transfer.get("state") == "transferred" and transfer.get("released") is False,
+                     "Current source did not establish a retained restore fence.")
+            status = json_run(self.seed_command("status"), allowed=(0, 2))
+            authority = status.get("authority") or {}
+            need(authority.get("state") == "fenced" and authority.get("localHostAuthorized") is True,
+                 "Previous-source restore requires the current source's authorized fence.")
+            held = self.seed_journal().get("heldFence", {}).get("operationId")
+            pending = self.seed_journal().get("pendingUpgrade", {})
+            need(authority.get("holderOperationId") in (held, pending.get("operationId"))
+                 and authority.get("holderOperationId") is not None,
+                 "Restore fence belongs to an unknown operation.")
+            stop = []
+            for container in containers():
+                labels = container["Config"].get("Labels") or {}
+                if labels.get("com.docker.compose.project") != "selfrun":
+                    continue
+                need(labels.get("com.selfrun.installation-id") == previous["installationId"],
+                     "Seeded project contains foreign installation containers.")
+                service = labels.get("com.docker.compose.service")
+                if service not in ("postgres", "openbao", "openbao-agent", "caddy") and container["State"].get("Running"):
+                    stop.append(container["Id"])
+            if stop:
+                run(["docker", "stop", *stop])
+        result = json_run(self.seed_command("restore", previous=True)
+                          + ["--archive", str(protected(Path(archive), True)),
+                             "--confirm-replace-live", previous["installationId"]], allowed=(0, 2))
+        need(result.get("state") == "restored_fenced", "Restore did not verify; keep the installation fenced.")
+        current = read(protected(INSTALLATION, False))
+        need(current.get("sourceRevision") == previous["sourceRevision"]
+             and current.get("sourceArchiveSha256") == self.record["discovery"]["previousSourceSha256"],
+             "Restored installation source identity differs.")
+        self.save("restored_fenced", restoredRevision=previous["sourceRevision"], restoreResult=result)
+        return self.response()
+
+    def restore(self, confirm=False):
+        need(self.record is not None, "Unknown operation.")
+        need(self.record["creatorRunnerSha256"] == sha(Path(__file__)), "Restore requires the retained backup-creator runner.")
+        if self.record["discovery"]["layout"] == "seeded-v1":
+            return self.seed_restore(confirm)
+        d = self.record["discovery"]
+        if confirm:
+            need(self.record["phase"] == "restored_fenced", "No restore awaits confirmation.")
+            self.verify_live(self.request["expectedRevision"], "previous.json")
+            self.authority("release")
+            self.save("restored")
+            return self.response()
+        if self.record["phase"] in ("restored_fenced", "restored"):
+            return self.response()
+        need(self.record["phase"] in ("failed", "migrating", "migrated", "starting", "verified", "upgraded",
+                                     "backed_up", "restoring"), "No complete activation backup is available.")
+        destination = protected(Path(self.record["backup"]), True)
+        manifest = read(protected(destination / "complete.json", False))
+        need(manifest.get("schemaVersion") == 1 and manifest.get("operationId") == self.request["operationId"]
+             and manifest.get("creatorRunnerSha256") == self.record["creatorRunnerSha256"]
+             and manifest.get("sourceRevision") == self.request["expectedRevision"]
+             and manifest.get("previousModelSha256") == sha(self.directory / "previous.json"),
+             "Backup creator, source identity or previous model mismatch.")
+        archive = protected(destination / "snapshot.tar.age", False)
+        need(sha(archive) == manifest["sha256"], "Backup checksum mismatch; nothing was stopped.")
+        expected_paths = self.snapshot_paths()
+        need(manifest["paths"] == expected_paths and manifest.get("exclusions") == self.record["backupExclusions"],
+             "Backup storage inventory differs.")
+        for path in d["dataPaths"]:
+            mount_path(path)
+        self.verify_restore_scope()
+        self.authenticated_snapshot(archive, expected_paths)
+        stage = destination / "restore-stage"
+        need(not stage.exists(), "Interrupted restore staging requires operator reconciliation.")
+        mkdir(stage)
+        self.authenticated_snapshot(archive, expected_paths, stage)
+        try:
+            self.authority("fence", "candidate.json")
+            self.drain("candidate.json")
+            self.save("restoring")
+            running = [name for name, value in d["containers"].items() if value["running"]]
+            self.compose("candidate.json", "stop", *running)
+            for index, path in enumerate(expected_paths):
+                target, staged = Path(path), stage / str(index)
+                need(not target.is_symlink(), "Restore root changed to a symbolic link; keep services stopped.")
+                if target.is_dir():
+                    for child in target.iterdir():
+                        if any(child == Path(exclusion) for exclusion in self.record["backupExclusions"]):
+                            continue
+                        shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+                restore_copy(staged, target)
+            self.restart_previous(running)
+            self.verify_live(self.request["expectedRevision"], "previous.json")
+            self.save("restored_fenced", restoredRevision=self.request["expectedRevision"])
+        except BaseException:
+            self.save("failed", recoveryRequired=True)
+            raise
+        finally:
+            shutil.rmtree(stage)
+        return self.response()
+
+    def verify_restore_scope(self):
+        d = self.record["discovery"]
+        inventory = containers()
+        selected = [item for item in inventory
+                    if (item["Config"].get("Labels") or {}).get("com.docker.compose.project") == d["project"]]
+        services = [item["Config"]["Labels"]["com.docker.compose.service"] for item in selected]
+        need(len(services) == len(set(services)) and set(services) == set(d["containers"]),
+             "Compose participants changed; restore requires operator reconciliation before stopping.")
+        need(persistent_paths(selected, inventory) == d["dataPaths"],
+             "Persistent bindings or foreign writers changed; nothing was stopped.")
+
+    def restart_previous(self, running):
+        recovery = self.record["discovery"]["openbaoRecovery"]
+        service = recovery["service"]
+        others = [name for name in running if name != service]
+        self.compose("previous.json", "up", "-d", "--no-deps", service)
+        identity = self.compose("previous.json", "ps", "-q", service).decode().strip()
+        need(re.fullmatch(r"[0-9a-f]{12,64}", identity), "Restored OpenBao container identity is missing.")
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                status = json_run(["docker", "exec", identity, "bao", "status", *recovery["flags"]], allowed=(0, 2))
+                need(status.get("initialized") is True, "Restored OpenBao must never be reinitialized.")
+                if status.get("sealed") and not recovery["autoUnseal"]:
+                    path = protected(Path(recovery["recoveryFile"]), False)
+                    need(sha(path) == recovery["recoverySha256"], "Restored OpenBao recovery material differs.")
+                    shares = read(path)["unseal_keys_b64"]
+                    for share in shares[:recovery["threshold"]]:
+                        run(["docker", "exec", "-i", identity, "bao", "write", *recovery["flags"], "sys/unseal", "-"],
+                            input=json.dumps({"key": share}).encode())
+                    status = json_run(["docker", "exec", identity, "bao", "status", *recovery["flags"]], allowed=(0, 2))
+                need(status.get("sealed") is False, "Restored OpenBao did not unseal.")
+                break
+            except (OSError, ValueError):
+                if time.monotonic() >= deadline:
+                    raise Refused("Restored OpenBao could not be verified; application services remain stopped.") from None
+                time.sleep(2)
+        if others:
+            self.compose("previous.json", "up", "-d", "--no-deps", *others)
+
+    def execute(self, action):
+        if action == "status":
+            return self.status()
+        if action in ("discover", "check"):
+            return self.discover()
+        if action == "prepare":
+            return self.prepare()
+        if action == "apply":
+            return self.apply()
+        return self.restore(action == "restore-confirm")
+
+    def status(self):
+        if self.record is None:
+            return self.response("idle", maintenance="unknown")
+        maintenance = "unknown"
+        try:
+            if self.record["discovery"]["layout"] == "seeded-v1":
+                current = read(protected(INSTALLATION, False))
+                previous = current.get("sourceArchiveSha256") == self.record["discovery"]["previousSourceSha256"]
+                result = json_run(self.seed_command("status", previous=previous), allowed=(0, 2))
+                authority = result.get("authority") or {}
+            else:
+                model = "previous.json" if self.record["phase"] in ("checked", "prepared", "building", "restored",
+                                                                    "restored_fenced") else "candidate.json"
+                authority = self.authority("status", model).get("authority", {})
+            maintenance = {"open": "clear", "fenced": "fenced"}.get(authority.get("state"), "unknown")
+        except Exception:
+            pass
+        state = None
+        if self.record["phase"] in ("upgraded", "restored") and maintenance != "clear":
+            state = "failed"
+        return self.response(state, maintenance=maintenance)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=ACTIONS)
+    parser.add_argument("--request", required=True)
+    args = parser.parse_args(argv)
+    request = None
+    try:
+        need(os.geteuid() == 0, "Host upgrades require root.")
+        os.umask(0o077)
+        request = request_value(args.request)
+        mkdir(ROOT)
+        mkdir(ROOT / "operations")
+        source, metadata, contract, local = selected_source(request)
+        if args.action == "status":
+            result = Engine(request, source, metadata, contract, local).execute(args.action)
+        else:
+            with locked(ROOT / "host.lock"):
+                engine = Engine(request, source, metadata, contract, local)
+                result = engine.execute(args.action)
+                expected = {"upgraded": "clear", "restored_fenced": "fenced", "restored": "clear"}
+                if result["state"] in expected:
+                    verified = engine.status()
+                    need(verified["state"] == result["state"]
+                         and verified["maintenance"] == expected[result["state"]],
+                         "Final maintenance authority did not verify; preserve the operation for recovery.")
+                    result = verified
+        print(json.dumps(result, sort_keys=True))
+        return 2 if result["state"] in ("failed", "running") else 0
+    except Exception as error:
+        result = {"protocolVersion": 1, "state": "failed", "sourceRevision": request["expectedRevision"] if request else None,
+                  "operationId": request["operationId"] if request else None, "maintenance": "unknown",
+                  "error": str(error) if isinstance(error, Refused) else
+                           "Host upgrade failed; protected inputs and operation state were retained."}
+        print(json.dumps(result, sort_keys=True))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
