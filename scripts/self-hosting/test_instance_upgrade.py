@@ -26,6 +26,7 @@ SPEC.loader.exec_module(upgrade)
 LOCAL_SPEC = importlib.util.spec_from_file_location("upgrade_test_local", Path(__file__).with_name("local_source.py"))
 local = importlib.util.module_from_spec(LOCAL_SPEC)
 LOCAL_SPEC.loader.exec_module(local)
+STRICT_PROTECTED = upgrade.protected
 
 
 class UpgradeTests(unittest.TestCase):
@@ -88,6 +89,11 @@ class UpgradeTests(unittest.TestCase):
             "openbaoRecovery": {"service": "vault", "flags": ["-address=http://vault:8200", "-format=json"],
                                 "autoUnseal": True}
         }
+        policy = upgrade.deployment_ownership(self.base)
+        for path in self.discovery["configFiles"]:
+            upgrade.compose_input(Path(path), policy, False)
+        upgrade.mount_path(self.data, policy)
+        self.discovery["externalOwnership"] = policy
 
     def engine(self, phase="prepared"):
         engine = upgrade.Engine(self.request, self.source, self.metadata, self.contract, self.local)
@@ -285,7 +291,9 @@ class UpgradeTests(unittest.TestCase):
         (reserved / "previous.age").write_bytes(b"not customer data")
         engine.record["backupRoot"] = str(reserved)
         engine.record["backupExclusions"] = [str(reserved)]
-        directory = Path(engine.capture())
+        with mock.patch.object(upgrade, "backup_directory",
+                               side_effect=lambda path, policy, create=False: upgrade.mkdir(path) if create else Path(path)):
+            directory = Path(engine.capture())
         manifest = upgrade.read(directory / "complete.json")
         encrypted = directory / "snapshot.tar.age"
         self.assertEqual(upgrade.sha(encrypted), manifest["sha256"])
@@ -575,6 +583,183 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.discovery["installationId"],
                          candidate["services"]["control"]["environment"]["Bootstrap__InstallationId"])
         self.assertFalse(any("stop" in command or "migrate" in command for command in calls))
+
+    def test_operator_compose_policy_accepts_pinned_owner_without_relaxing_root_guard(self):
+        cwd = Path("/opt/deployment/apps/product")
+        config, env = cwd / "compose.yml", cwd / ".env"
+        metadata = {
+            cwd.parent: (1000, 1000, stat.S_IFDIR | 0o755),
+            cwd: (1000, 1000, stat.S_IFDIR | 0o755),
+            config: (0, 0, stat.S_IFREG | 0o644),
+            env: (1000, 1000, stat.S_IFREG | 0o600),
+        }
+
+        def info(path):
+            uid, gid, mode = metadata.get(path, (0, 0, stat.S_IFDIR | 0o755))
+            return types.SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=mode)
+
+        with mock.patch.object(Path, "lstat", info):
+            policy = upgrade.deployment_ownership(cwd)
+            upgrade.compose_input(config, policy, False)
+            upgrade.compose_input(env, policy, False)
+            self.assertEqual(1000, policy["operatorUid"])
+            self.assertEqual(0o600, policy["paths"][str(env)]["mode"])
+            with self.assertRaisesRegex(upgrade.Refused, "root-owned"):
+                STRICT_PROTECTED(env, False)
+            for value in ((2000, 2000, stat.S_IFREG | 0o600), (1000, 1000, stat.S_IFREG | 0o620),
+                          (1000, 1000, stat.S_IFLNK | 0o777)):
+                metadata[env] = value
+                with self.subTest(value=value), self.assertRaises(upgrade.Refused):
+                    upgrade.compose_input(env, policy, False)
+            metadata[env] = (1000, 1000, stat.S_IFREG | 0o640)
+            with self.assertRaisesRegex(upgrade.Refused, "changed"):
+                upgrade.recheck_ownership({"cwd": str(cwd), "externalOwnership": policy})
+            metadata[env] = (1000, 1000, stat.S_IFREG | 0o600)
+            metadata[cwd.parent] = (2000, 2000, stat.S_IFDIR | 0o755)
+            with self.assertRaises(upgrade.Refused):
+                upgrade.compose_input(env, policy, False)
+
+    def test_persistent_parent_policy_does_not_adopt_foreign_configuration_owners(self):
+        cwd = Path("/opt/deployment/apps/product")
+        data, config = cwd / "database", cwd / "foreign.json"
+        metadata = {
+            cwd: (1000, stat.S_IFDIR | 0o755),
+            data: (999, stat.S_IFDIR | 0o700),
+            config: (999, stat.S_IFREG | 0o600),
+        }
+
+        def info(path, **kwargs):
+            uid, mode = metadata.get(path, (0, stat.S_IFDIR | 0o755))
+            return types.SimpleNamespace(st_uid=uid, st_gid=uid, st_mode=mode)
+
+        with mock.patch.object(Path, "lstat", info), mock.patch.object(Path, "stat", info):
+            policy = upgrade.deployment_ownership(cwd)
+            upgrade.mount_path(data, policy)
+            self.assertEqual(999, policy["storage"][str(data)]["uid"])
+            with self.assertRaises(upgrade.Refused):
+                upgrade.compose_input(config, policy, False)
+            metadata[data] = (1001, stat.S_IFDIR | 0o700)
+            with self.assertRaisesRegex(upgrade.Refused, "changed"):
+                upgrade.mount_path(data, policy, pin=False)
+
+    def test_external_backup_boundary_stays_root_private_under_operator_storage(self):
+        cwd = Path("/opt/deployment/apps/product")
+        directory, archive = cwd / ".selfrun-upgrade-backups", cwd / ".selfrun-upgrade-backups/snapshot.age"
+        metadata = {cwd: (1000, stat.S_IFDIR | 0o755), directory: (0, stat.S_IFDIR | 0o700),
+                    archive: (0, stat.S_IFREG | 0o600)}
+
+        def info(path, **kwargs):
+            uid, mode = metadata.get(path, (0, stat.S_IFDIR | 0o755))
+            return types.SimpleNamespace(st_uid=uid, st_gid=uid, st_mode=mode)
+
+        with mock.patch.object(Path, "lstat", info), mock.patch.object(Path, "stat", info):
+            policy = upgrade.deployment_ownership(cwd)
+            self.assertEqual(directory, upgrade.backup_directory(directory, policy))
+            self.assertEqual(archive, upgrade.backup_file(archive, policy))
+            metadata[archive] = (1000, stat.S_IFREG | 0o600)
+            with self.assertRaisesRegex(upgrade.Refused, "root-owned"):
+                upgrade.backup_file(archive, policy)
+            metadata[directory] = (0, stat.S_IFDIR | 0o750)
+            with self.assertRaisesRegex(upgrade.Refused, "owner-only"):
+                upgrade.backup_directory(directory, policy)
+
+    def test_recovery_glob_never_reads_or_adopts_a_foreign_owner(self):
+        recovery, foreign = self.base / "openbao-recovery.json", self.base / "foreign-recovery.json"
+        for path in (recovery, foreign):
+            path.write_text(json.dumps({"unseal_keys_b64": ["synthetic-share-1", "synthetic-share-2"]}))
+        policy = upgrade.deployment_ownership(self.base)
+        original_lstat = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            info = original_lstat(path, *args, **kwargs)
+            if path == foreign:
+                values = list(info)
+                values[4] = policy["operatorUid"] + 1
+                return os.stat_result(values)
+            return info
+
+        selected = [{"Id": "bao", "Config": {"Image": "openbao/openbao:fixture",
+                     "Labels": {"com.docker.compose.service": "vault"}}}]
+        api = {"Config": {"Env": ["OpenBao__Address=http://vault:8200"]}}
+        with mock.patch.object(Path, "lstat", lstat), \
+                mock.patch.object(upgrade, "json_run", return_value={"initialized": True, "sealed": False, "type": "shamir", "t": 2}), \
+                mock.patch.object(upgrade, "read", wraps=upgrade.read) as reads:
+            result = upgrade.recovery_inventory(selected, api, self.base, [], policy)
+        self.assertEqual(str(recovery), result["recoveryFile"])
+        self.assertNotIn(mock.call(foreign), reads.call_args_list)
+        self.assertNotIn(str(foreign), policy["paths"])
+
+    def test_manifest_publication_preserves_external_owner_group_and_mode(self):
+        self.manifest.chmod(0o600)
+        policy = upgrade.deployment_ownership(self.base)
+        upgrade.compose_input(self.manifest, policy, False)
+        previous = upgrade.ownership_entry(self.manifest.stat())
+        with mock.patch.object(upgrade.os, "fchown", wraps=os.fchown) as owner:
+            upgrade.publish_compose_manifest(self.manifest, {"sourceRevision": "e" * 40}, policy)
+        self.assertEqual(previous, upgrade.ownership_entry(self.manifest.stat()))
+        self.assertEqual("e" * 40, upgrade.read(self.manifest)["sourceRevision"])
+        self.assertEqual((previous["uid"], previous["gid"]), owner.call_args.args[1:])
+        self.assertFalse(list(self.base.glob("*.selfrun-upgrade-*")))
+
+    def test_ownership_change_is_rejected_before_prepared_stack_commands(self):
+        engine = self.engine()
+        self.configuration.chmod(0o640)
+        with mock.patch.object(upgrade, "containers") as inventory:
+            with self.assertRaisesRegex(upgrade.Refused, "changed"):
+                engine.recheck()
+        inventory.assert_not_called()
+
+    def test_seed_participants_accept_real_compose_labels_and_reject_foreign_bundle_or_bindings(self):
+        engine = self.engine("upgraded")
+        bundle = upgrade.INSTALLATION.parent / "bundle"
+        bundle.mkdir(parents=True)
+        config, env = bundle / "compose.yml", bundle / "images.env"
+        config.write_text("synthetic: fixture")
+        env.write_text("SYNTHETIC=true")
+        current = {"bundlePath": str(bundle), "installationId": str(uuid.uuid4())}
+        model = {"services": {}}
+        hashes, inventory = {}, []
+        for index, name in enumerate(("postgres", "openbao", "api", "worker")):
+            image = "sha256:" + str(index + 1) * 64
+            hashes[name] = hashlib.sha256(name.encode()).hexdigest()
+            model["services"][name] = {"image": image}
+            labels = {"com.docker.compose.project": "selfrun", "com.docker.compose.service": name,
+                      "com.docker.compose.project.working_dir": str(bundle),
+                      "com.docker.compose.project.config_files": str(config),
+                      "com.docker.compose.project.environment_file": str(env),
+                      "com.docker.compose.config-hash": hashes[name]}
+            inventory.append({"Id": name, "Config": {"Labels": labels}, "Image": image, "State": {"Running": True}})
+        result = {"state": "maintenance_idle", "model": model, "hashes": hashes,
+                  "configFiles": [str(config)], "envFiles": [str(env)]}
+        engine.seed_command = mock.Mock(return_value=["python3", "-EsB", "/verified/local_source.py", "maintenance", "status"])
+        with mock.patch.object(upgrade, "json_run", return_value=result), \
+                mock.patch.object(upgrade, "containers", return_value=inventory), \
+                mock.patch.object(upgrade, "inspect_image", side_effect=lambda value: value):
+            self.assertEqual(4, len(engine.seed_participants(current)))
+            for label, value in (("com.docker.compose.project.config_files", "/foreign/compose.yml"),
+                                 ("com.docker.compose.project.working_dir", "/foreign/bundle"),
+                                 ("com.docker.compose.config-hash", "0" * 64)):
+                original = inventory[0]["Config"]["Labels"][label]
+                inventory[0]["Config"]["Labels"][label] = value
+                with self.subTest(label=label), self.assertRaises(upgrade.Refused):
+                    engine.seed_participants(current)
+                inventory[0]["Config"]["Labels"][label] = original
+
+    def test_seed_status_after_retained_transfer_reports_actual_fence_and_operation(self):
+        engine = self.engine("upgraded")
+        installed = upgrade.INSTALLATION
+        installed.parent.mkdir()
+        installed.write_text(json.dumps({"sourceArchiveSha256": self.request["sourceSha256"]}))
+        engine.record["discovery"].update(layout="seeded-v1", previousSourceSha256="f" * 64)
+        engine.seed_command = mock.Mock(return_value=["verified-status"])
+        with mock.patch.object(upgrade, "json_run", return_value={
+            "state": "fenced", "authority": {"state": "fenced", "localHostAuthorized": True},
+        }):
+            result = engine.status()
+        self.assertEqual("fenced", result["maintenance"])
+        self.assertEqual("failed", result["state"])
+        self.assertEqual(self.request["operationId"], result["operationId"])
+        self.assertEqual("c" * 40, result["sourceRevision"])
 
 
 if __name__ == "__main__":

@@ -77,6 +77,31 @@ sys.argv = [sys.argv[1], *sys.argv[4:]]
 sys.exit(local.main())
 '''
 
+SEED_INSPECTION = r'''
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("verified_seed_inspection", sys.argv[1])
+local = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(local)
+original = local._local_maintenance_installer
+def inspection(*args, **kwargs):
+    installer = original(*args, **kwargs)
+    shared = args[0]
+    def execute():
+        installer.load_state()
+        command, environment = installer.compose_invocation("config", "--format", "json")
+        model = json.loads(shared.run(command, env=environment))
+        hashes_command, _ = installer.compose_invocation("config", "--hash", "*")
+        hashes = dict(line.split() for line in shared.run(hashes_command, env=environment).decode().splitlines() if line.strip())
+        return {"state": "maintenance_idle", "model": model, "hashes": hashes,
+                "configFiles": [command[i + 1] for i, value in enumerate(command[:-1]) if value == "-f"],
+                "envFiles": [command[i + 1] for i, value in enumerate(command[:-1]) if value == "--env-file"]}
+    installer.execute = execute
+    return installer
+local._local_maintenance_installer = inspection
+sys.argv = [sys.argv[1], *sys.argv[2:]]
+sys.exit(local.main())
+'''
+
 
 class Refused(ValueError):
     pass
@@ -117,6 +142,81 @@ def protected(path, directory=None):
     return path
 
 
+def ownership_entry(info):
+    return {"uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode),
+            "kind": "directory" if stat.S_ISDIR(info.st_mode) else "file"}
+
+
+def pin_ownership(policy, section, path, info, pin):
+    entries = policy[section]
+    key, current = str(path), ownership_entry(info)
+    if key in entries:
+        need(entries[key] == current, "Original Compose input ownership or permissions changed.")
+    elif pin:
+        entries[key] = current
+
+
+def compose_input(path, policy, directory=None, *, pin=True):
+    """Qualify external Compose inputs without relaxing private upgrade-state guards."""
+    path = Path(path)
+    need(policy.get("schemaVersion") == 1 and type(policy.get("operatorUid")) is int
+         and policy["operatorUid"] >= 0, "Unknown Compose ownership policy.")
+    need(path.is_absolute() and ".." not in path.parts and path == path.resolve(),
+         "Compose inputs must use canonical non-symlink absolute paths.")
+    for current in (path, *path.parents):
+        info = current.lstat()
+        need((stat.S_ISDIR(info.st_mode) or current == path and stat.S_ISREG(info.st_mode))
+             and info.st_uid in (0, policy["operatorUid"]) and not info.st_mode & 0o022,
+             "Compose inputs and ancestors must belong to root or the pinned deployment operator, without shared writes.")
+        if current == path:
+            need(directory is None or (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)),
+                 "Compose input has an unsupported type.")
+        pin_ownership(policy, "paths", current, info, pin)
+    return path
+
+
+def deployment_ownership(cwd):
+    cwd = Path(cwd)
+    policy = {"schemaVersion": 1, "operatorUid": cwd.lstat().st_uid, "paths": {}, "storage": {}}
+    compose_input(cwd, policy, True)
+    return policy
+
+
+def recheck_ownership(discovery):
+    policy = discovery["externalOwnership"]
+    need(str(Path(discovery["cwd"])) in policy["paths"], "Original Compose ownership inventory is incomplete.")
+    for path in tuple(policy["paths"]):
+        compose_input(Path(path), policy, pin=False)
+    for path in tuple(policy["storage"]):
+        mount_path(Path(path), policy, pin=False)
+
+
+def backup_directory(path, policy, *, create=False):
+    path = Path(path)
+    if path.is_relative_to(ROOT):
+        return mkdir(path) if create else protected(path, True)
+    if create and not path.exists():
+        compose_input(path.parent, policy, True, pin=False)
+        path.mkdir(mode=0o700)
+    compose_input(path, policy, True, pin=False)
+    info = path.stat()
+    need(info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
+         "External backup directories must remain root-owned and owner-only.")
+    return path
+
+
+def backup_file(path, policy):
+    path = Path(path)
+    if path.is_relative_to(ROOT):
+        return protected(path, False)
+    backup_directory(path.parent, policy)
+    compose_input(path, policy, False, pin=False)
+    info = path.stat()
+    need(info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+         "External backup files must remain root-owned and owner-only.")
+    return path
+
+
 def mkdir(path):
     path = Path(path)
     if not path.exists():
@@ -126,10 +226,13 @@ def mkdir(path):
     return path
 
 
-def atomic(path, value):
+def atomic(path, value, *, backup_policy=None):
     data = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
     pending = path.with_name(path.name + ".pending")
-    protected(path.parent, True)
+    if backup_policy is None:
+        protected(path.parent, True)
+    else:
+        backup_directory(path.parent, backup_policy)
     fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         os.fchmod(stream.fileno(), 0o600)
@@ -155,6 +258,30 @@ def atomic_compose(path, model):
             return {key: literal(item) for key, item in value.items()}
         return value
     atomic(path, literal(model))
+
+
+def publish_compose_manifest(path, value, policy):
+    """Replace release metadata while retaining the external input's original ownership."""
+    path = compose_input(path, policy, False, pin=False)
+    original = policy["paths"][str(path)]
+    pending = path.with_name("." + path.name + ".selfrun-upgrade-" + uuid.uuid4().hex)
+    fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write((json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
+            stream.flush()
+            os.fchown(stream.fileno(), original["uid"], original["gid"])
+            os.fchmod(stream.fileno(), original["mode"])
+            os.fsync(stream.fileno())
+        compose_input(path, policy, False, pin=False)
+        os.replace(pending, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
@@ -320,7 +447,7 @@ def bao_command(container, api):
     return flags
 
 
-def recovery_inventory(selected, api, cwd, config_paths):
+def recovery_inventory(selected, api, cwd, config_paths, policy):
     dependencies = [item for item in selected if re.search(r"(?:^|/)openbao(?:[:/@]|$)",
                                                            item["Config"].get("Image", ""))]
     need(len(dependencies) == 1, "Cannot uniquely identify the OpenBao recovery dependency.")
@@ -344,7 +471,11 @@ def recovery_inventory(selected, api, cwd, config_paths):
     for path in sorted(candidates):
         if not path.is_file() or path.suffix != ".json" or path.stat().st_size > 1024**2:
             continue
-        protected(path, False)
+        try:
+            compose_input(path, policy, False, pin=False)
+        except Refused:
+            # A bounded glob is not authority to adopt another user's recovery material.
+            continue
         try:
             value = read(path)
         except (ValueError, UnicodeDecodeError):
@@ -358,7 +489,7 @@ def recovery_inventory(selected, api, cwd, config_paths):
              "Retained OpenBao recovery inventory is incomplete.")
         matches.append(path)
     need(len(matches) == 1, "Cannot uniquely identify retained OpenBao unseal recovery JSON before downtime.")
-    recovery = matches[0]
+    recovery = compose_input(matches[0], policy, False)
     inventory.update(recoveryFile=str(recovery), recoverySha256=sha(recovery), autoUnseal=False)
     config_paths.append(recovery)
     return inventory
@@ -377,6 +508,8 @@ def compatible(contract, layout, installed, target):
         need(transition.get("dependencyChanges") is False
              and installed.get("dependencies") == target.get("dependencies"),
              "Dependency changes require a qualified transition before build or downtime.")
+        need(transition.get("externalInputOwnership") == "root-or-deployment-operator-v1",
+             "Target release has not qualified external Compose input ownership.")
     need(target.get("applicationMigration", "") >= installed.get("applicationMigration", ""),
          "Application migration downgrade requires an explicit backup restore.")
 
@@ -421,17 +554,24 @@ def seed_discover(request):
             "previousSourceSha256": digest}
 
 
-def mount_path(path):
+def mount_path(path, policy=None, *, pin=True):
     path = Path(path)
     need(path.is_absolute() and path == path.resolve() and len(path.parts) >= 4
          and path.parts[1] not in ("proc", "sys", "dev", "bin", "sbin", "usr", "etc", "run"),
          "Unsafe persistent data path; use a dedicated non-system storage directory.")
     need(not ROOT.is_relative_to(path) and not path.is_relative_to(ROOT),
          "Upgrade state and backup destination must not overlap stack storage.")
-    protected(path.parent, True)
+    if policy is None:
+        protected(path.parent, True)
+    else:
+        compose_input(path.parent, policy, True, pin=pin)
     info = path.lstat()
     need((stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)) and not info.st_mode & 0o022,
          "Persistent storage must be a non-symlink protected file or directory.")
+    if policy is not None:
+        # Container-managed data may retain a database UID; only an inspected
+        # persistent mount can pin this leaf, never an arbitrary configuration glob.
+        pin_ownership(policy, "storage", path, info, pin)
     return path
 
 
@@ -439,7 +579,7 @@ def overlaps(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def persistent_paths(selected, all_containers):
+def persistent_paths(selected, all_containers, policy=None, *, pin=True):
     paths = []
     selected_ids = {item["Id"] for item in selected}
     for container in selected:
@@ -452,7 +592,7 @@ def persistent_paths(selected, all_containers):
             source = Path(mount["Source"])
             if source == Path("/var/run/docker.sock"):
                 continue
-            path = mount_path(source)
+            path = mount_path(source, policy, pin=pin)
             for foreign in all_containers:
                 if foreign["Id"] in selected_ids:
                     continue
@@ -484,20 +624,21 @@ def compose_discover(request):
         manifest_mounts = [x for x in container.get("Mounts", []) if x.get("Type") == "bind"
                            and x.get("Destination") == env.get("ServerRelease__ManifestPath") and not x.get("RW")]
         need(len(manifest_mounts) == 1, "API release manifest must have one read-only file binding.")
-        manifest = protected(Path(manifest_mounts[0]["Source"]), False)
+        cwd = Path(labels["com.docker.compose.project.working_dir"])
+        policy = deployment_ownership(cwd)
+        manifest = compose_input(Path(manifest_mounts[0]["Source"]), policy, False)
         release = read(manifest)
         need(release.get("sourceRevision") == request["expectedRevision"],
              "Installed release manifest differs from public revision.")
-        matches.append((container, labels, manifest, release))
+        matches.append((container, labels, manifest, release, cwd, policy))
     need(len(matches) == 1, "Cannot uniquely identify a matching Compose API; select a project or reconcile identity.")
-    api, labels, manifest, installed = matches[0]
+    api, labels, manifest, installed, cwd, policy = matches[0]
     project = labels["com.docker.compose.project"]
     selected = [x for x in inventory if (x["Config"].get("Labels") or {}).get("com.docker.compose.project") == project]
-    cwd = protected(Path(labels["com.docker.compose.project.working_dir"]), True)
-    configs = [protected(Path(x), False) for x in labels["com.docker.compose.project.config_files"].split(",")]
-    env_files = [protected(Path(x), False) for x in labels.get("com.docker.compose.project.environment_file", "").split(",") if x]
+    configs = [compose_input(Path(x), policy, False) for x in labels["com.docker.compose.project.config_files"].split(",")]
+    env_files = [compose_input(Path(x), policy, False) for x in labels.get("com.docker.compose.project.environment_file", "").split(",") if x]
     if not env_files and (cwd / ".env").exists():
-        env_files = [protected(cwd / ".env", False)]
+        env_files = [compose_input(cwd / ".env", policy, False)]
     command = ["docker", "compose", "--project-name", project, "--project-directory", str(cwd)]
     for path in env_files:
         command += ["--env-file", str(path)]
@@ -552,21 +693,27 @@ def compose_discover(request):
         identity = identities[0]
     need(isinstance(identity, str) and 0 < len(identity) <= 128 and not any(ord(c) < 32 for c in identity),
          "Invalid installation authority identity.")
-    data = persistent_paths(selected, inventory)
+    data = persistent_paths(selected, inventory, policy)
     need(data, "Selected stack has no discoverable persistent storage.")
     config_paths = [*configs, *env_files, manifest]
     for container in selected:
         for mount in container.get("Mounts", []):
             if mount.get("Type") == "bind" and not mount.get("RW"):
                 path = Path(mount["Source"])
+                if path == Path("/var/run/docker.sock"):
+                    continue
+                if any(path.is_relative_to(Path(root)) for root in data):
+                    continue
+                compose_input(path, policy)
                 if path.is_file():
-                    config_paths.append(protected(path, False))
+                    config_paths.append(compose_input(path, policy, False))
                 elif path.is_dir():
-                    config_paths.extend(protected(p, False) for p in path.rglob("*") if p.is_file())
-    recovery = recovery_inventory(selected, api, cwd, config_paths)
+                    config_paths.extend(compose_input(p, policy, False) for p in path.rglob("*") if p.is_file())
+    recovery = recovery_inventory(selected, api, cwd, config_paths, policy)
     return {"layout": "compose-v1", "installed": installed, "model": model, "roles": roles,
             "apiService": api_service, "apiUrl": api_url, "installationId": identity, "project": project,
             "cwd": str(cwd), "manifest": str(manifest), "dataPaths": data,
+            "externalOwnership": policy,
             "openbaoRecovery": recovery,
             "configFiles": {str(x): sha(x) for x in sorted(set(config_paths))},
             "containers": {name: {"id": item["Id"], "image": item["Image"],
@@ -803,8 +950,10 @@ class Engine:
             need(current == d["installed"], "Installation changed after discovery; create a new operation.")
             need(sha(Path(d["config"])) == d["configSha256"], "Original configuration changed after discovery.")
         else:
+            recheck_ownership(d)
             for path, digest in d["configFiles"].items():
-                need(sha(protected(Path(path), False)) == digest, "Compose configuration changed after preparation.")
+                need(sha(compose_input(Path(path), d["externalOwnership"], False, pin=False)) == digest,
+                     "Compose configuration changed after preparation.")
             current = compose_discover(self.request)
             need(current == d, "Compose stack or storage changed after preparation; create a new operation.")
 
@@ -815,21 +964,28 @@ class Engine:
         for path in d["dataPaths"]:
             reserved = Path(path) / ".selfrun-upgrade-backups"
             if reserved.exists():
-                protected(reserved, True)
-                need(not reserved.stat().st_mode & 0o077, "Backup subtree must be owner-only.")
+                backup_directory(reserved, d["externalOwnership"])
                 exclusions.append(str(reserved))
         size = tree_size(d["dataPaths"] + list(d["configFiles"]), exclusions)
         # Retain the encrypted original and enough space to stage an authenticated restore.
         required = size * 2 + size // 5 + 1024**3
         destination = default
         if shutil.disk_usage(default).free <= required:
-            options = [Path(path) for path in d["dataPaths"] if Path(path).is_dir()]
+            options = []
+            for path in d["dataPaths"]:
+                if not Path(path).is_dir():
+                    continue
+                try:
+                    compose_input(Path(path), d["externalOwnership"], True, pin=False)
+                except Refused:
+                    continue
+                options.append(Path(path))
             options.sort(key=lambda path: shutil.disk_usage(path).free, reverse=True)
             need(options and shutil.disk_usage(options[0]).free > required,
                  "Insufficient backup disk space; provision capacity on the stack filesystem before upgrading.")
-            reserved = mkdir(options[0] / ".selfrun-upgrade-backups")
-            reserved.chmod(0o700)
-            destination = mkdir(reserved / hashlib.sha256(d["installationId"].encode()).hexdigest())
+            reserved = backup_directory(options[0] / ".selfrun-upgrade-backups", d["externalOwnership"], create=True)
+            destination = backup_directory(reserved / hashlib.sha256(d["installationId"].encode()).hexdigest(),
+                                           d["externalOwnership"], create=True)
             if str(reserved) not in exclusions:
                 exclusions.append(str(reserved))
         return str(destination), exclusions
@@ -1004,7 +1160,8 @@ class Engine:
 
     def capture(self):
         _, recipients, _ = crypto()
-        destination = mkdir(Path(self.record["backupRoot"]) / self.request["operationId"])
+        policy = self.record["discovery"]["externalOwnership"]
+        destination = backup_directory(Path(self.record["backupRoot"]) / self.request["operationId"], policy, create=True)
         encrypted = destination / "snapshot.tar.age"
         need(not encrypted.exists(), "Incomplete snapshot exists; preserve it and create a new operation.")
         paths = self.snapshot_paths()
@@ -1043,12 +1200,49 @@ class Engine:
                     "creatorRunnerSha256": self.record["creatorRunnerSha256"],
                     "previousModelSha256": sha(self.directory / "previous.json"),
                     "consistency": "writers-stopped-data-services-paused-crash-consistent"}
-        atomic(destination / "complete.json", manifest)
+        atomic(destination / "complete.json", manifest, backup_policy=policy)
         return str(destination)
 
     def seed_journal(self):
         path = INSTALLATION.parent / "maintenance.json"
         return read(protected(path, False)) if path.exists() else {}
+
+    def seed_participants(self, current):
+        bundle = protected(Path(current["bundlePath"]), True)
+        need(bundle == INSTALLATION.parent / "bundle", "Seeded installation bundle identity differs.")
+        command = self.seed_command("status")
+        need(command[:2] == ["python3", "-EsB"] and command[2] != "-c", "Inspect the exact installed numeric target source.")
+        inspected = json_run(["python3", "-EsB", "-c", SEED_INSPECTION, command[2], *command[3:]])
+        need(inspected.get("state") == "maintenance_idle", "Cannot inspect installed seeded Compose configuration.")
+        configs, envs = inspected["configFiles"], inspected["envFiles"]
+        need(configs and envs and all(protected(Path(path), False).parent == bundle for path in configs + envs),
+             "Seeded Compose configuration escaped its verified installed bundle.")
+        model, hashes = inspected["model"], inspected["hashes"]
+        image_ids, seen, selected = {}, set(), []
+        for item in containers():
+            labels = item["Config"].get("Labels") or {}
+            if labels.get("com.docker.compose.project") != "selfrun":
+                continue
+            service = labels.get("com.docker.compose.service")
+            need(labels.get("com.docker.compose.project.working_dir") == str(bundle)
+                 and labels.get("com.docker.compose.project.config_files", "").split(",") == configs
+                 and labels.get("com.docker.compose.project.environment_file", "").split(",") == envs
+                 and service in model["services"] and service not in seen,
+                 "Seeded project contains foreign Compose configuration or participants.")
+            need(labels.get("com.selfrun.installation-id", current["installationId"]) == current["installationId"],
+                 "Seeded participant explicitly belongs to a different installation.")
+            need(service in hashes and HEX64.fullmatch(hashes[service])
+                 and labels.get("com.docker.compose.config-hash") == hashes[service],
+                 "Seeded service configuration or bindings differ from its verified installed source.")
+            image = model["services"][service]["image"]
+            if image not in image_ids:
+                image_ids[image] = inspect_image(image)
+            need(item["Image"] == image_ids[image], "Seeded service image differs from the installed immutable inventory.")
+            seen.add(service)
+            selected.append(item)
+        need({"postgres", "openbao", "api", "worker"} <= seen, "Seeded runtime participants are incomplete.")
+        atomic(self.directory / "seed-runtime.json", inspected)
+        return selected
 
     def seed_apply(self):
         need(self.seed_journal().get("pendingUpgrade") is None,
@@ -1148,7 +1342,7 @@ class Engine:
                         "sourceRevision": self.metadata["sourceRevision"],
                         "serverVersion": self.metadata["serverVersion"],
                         "cliCompatibility": self.metadata["cliCompatibility"]}
-            atomic(Path(d["manifest"]), manifest)
+            publish_compose_manifest(Path(d["manifest"]), manifest, d["externalOwnership"])
             self.save("starting")
             self.compose("candidate.json", "up", "-d", "--no-deps", *writers)
             self.verify_live(self.metadata["sourceRevision"], "candidate.json")
@@ -1224,13 +1418,8 @@ class Engine:
                  and authority.get("holderOperationId") is not None,
                  "Restore fence belongs to an unknown operation.")
             stop = []
-            for container in containers():
-                labels = container["Config"].get("Labels") or {}
-                if labels.get("com.docker.compose.project") != "selfrun":
-                    continue
-                need(labels.get("com.selfrun.installation-id") == previous["installationId"],
-                     "Seeded project contains foreign installation containers.")
-                service = labels.get("com.docker.compose.service")
+            for container in self.seed_participants(current):
+                service = container["Config"]["Labels"]["com.docker.compose.service"]
                 if service not in ("postgres", "openbao", "openbao-agent", "caddy") and container["State"].get("Running"):
                     stop.append(container["Id"])
             if stop:
@@ -1254,6 +1443,7 @@ class Engine:
         d = self.record["discovery"]
         if confirm:
             need(self.record["phase"] == "restored_fenced", "No restore awaits confirmation.")
+            recheck_ownership(d)
             self.verify_live(self.request["expectedRevision"], "previous.json")
             self.authority("release")
             self.save("restored")
@@ -1262,25 +1452,27 @@ class Engine:
             return self.response()
         need(self.record["phase"] in ("failed", "migrating", "migrated", "starting", "verified", "upgraded",
                                      "backed_up", "restoring"), "No complete activation backup is available.")
-        destination = protected(Path(self.record["backup"]), True)
-        manifest = read(protected(destination / "complete.json", False))
+        policy = d["externalOwnership"]
+        recheck_ownership(d)
+        destination = backup_directory(Path(self.record["backup"]), policy)
+        manifest = read(backup_file(destination / "complete.json", policy))
         need(manifest.get("schemaVersion") == 1 and manifest.get("operationId") == self.request["operationId"]
              and manifest.get("creatorRunnerSha256") == self.record["creatorRunnerSha256"]
              and manifest.get("sourceRevision") == self.request["expectedRevision"]
              and manifest.get("previousModelSha256") == sha(self.directory / "previous.json"),
              "Backup creator, source identity or previous model mismatch.")
-        archive = protected(destination / "snapshot.tar.age", False)
+        archive = backup_file(destination / "snapshot.tar.age", policy)
         need(sha(archive) == manifest["sha256"], "Backup checksum mismatch; nothing was stopped.")
         expected_paths = self.snapshot_paths()
         need(manifest["paths"] == expected_paths and manifest.get("exclusions") == self.record["backupExclusions"],
              "Backup storage inventory differs.")
         for path in d["dataPaths"]:
-            mount_path(path)
+            mount_path(path, policy, pin=False)
         self.verify_restore_scope()
         self.authenticated_snapshot(archive, expected_paths)
         stage = destination / "restore-stage"
         need(not stage.exists(), "Interrupted restore staging requires operator reconciliation.")
-        mkdir(stage)
+        backup_directory(stage, policy, create=True)
         self.authenticated_snapshot(archive, expected_paths, stage)
         try:
             self.authority("fence", "candidate.json")
@@ -1309,13 +1501,14 @@ class Engine:
 
     def verify_restore_scope(self):
         d = self.record["discovery"]
+        recheck_ownership(d)
         inventory = containers()
         selected = [item for item in inventory
                     if (item["Config"].get("Labels") or {}).get("com.docker.compose.project") == d["project"]]
         services = [item["Config"]["Labels"]["com.docker.compose.service"] for item in selected]
         need(len(services) == len(set(services)) and set(services) == set(d["containers"]),
              "Compose participants changed; restore requires operator reconciliation before stopping.")
-        need(persistent_paths(selected, inventory) == d["dataPaths"],
+        need(persistent_paths(selected, inventory, d["externalOwnership"], pin=False) == d["dataPaths"],
              "Persistent bindings or foreign writers changed; nothing was stopped.")
 
     def restart_previous(self, running):
@@ -1331,7 +1524,8 @@ class Engine:
                 status = json_run(["docker", "exec", identity, "bao", "status", *recovery["flags"]], allowed=(0, 2))
                 need(status.get("initialized") is True, "Restored OpenBao must never be reinitialized.")
                 if status.get("sealed") and not recovery["autoUnseal"]:
-                    path = protected(Path(recovery["recoveryFile"]), False)
+                    path = compose_input(Path(recovery["recoveryFile"]), self.record["discovery"]["externalOwnership"],
+                                         False, pin=False)
                     need(sha(path) == recovery["recoverySha256"], "Restored OpenBao recovery material differs.")
                     shares = read(path)["unseal_keys_b64"]
                     for share in shares[:recovery["threshold"]]:
