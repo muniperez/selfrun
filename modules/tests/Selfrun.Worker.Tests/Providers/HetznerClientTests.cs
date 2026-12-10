@@ -37,7 +37,7 @@ public class HetznerClientTests
                     "status": "running",
                     "public_net": {
                         "ipv4": { "ip": "159.69.1.2" },
-                        "ipv6": { "ip": "2a01:4f8:1c1c::1" }
+                        "ipv6": { "ip": "2a01:4f8:1c1c::/64" }
                     },
                     "labels": { "managed-by": "selfrun", "env": "prod" }
                 }

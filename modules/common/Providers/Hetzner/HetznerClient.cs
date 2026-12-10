@@ -194,7 +194,7 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         var status = server.Status ?? "unknown";
         var isRunning = string.Equals(status, "running", StringComparison.OrdinalIgnoreCase);
         var ipv4 = server.PublicNet?.Ipv4?.Ip;
-        var ipv6 = server.PublicNet?.Ipv6?.Ip;
+        var ipv6 = HostIpv6Address(server.PublicNet?.Ipv6?.Ip);
 
         return new ProviderServerStatus(serverId, status, ipv4, ipv6, isRunning, RawStatus: status);
     }
@@ -313,12 +313,24 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         return null;
     }
 
+    // Hetzner reports the server's /64 network; the server itself is configured with ::1 in it.
+    internal static string? HostIpv6Address(string? network)
+    {
+        if (string.IsNullOrWhiteSpace(network) || !network.Contains('/'))
+            return network;
+        if (!System.Net.IPNetwork.TryParse(network, out var parsed))
+            return null;
+        var bytes = parsed.BaseAddress.GetAddressBytes();
+        bytes[^1] |= 1;
+        return new System.Net.IPAddress(bytes).ToString();
+    }
+
     private static ProviderServerInfo MapServerInfo(HetznerServerDto server)
     {
         var id = server.Id.ToString();
         var name = server.Name ?? string.Empty;
         var ipv4 = server.PublicNet?.Ipv4?.Ip ?? string.Empty;
-        var ipv6 = server.PublicNet?.Ipv6?.Ip;
+        var ipv6 = HostIpv6Address(server.PublicNet?.Ipv6?.Ip);
         var status = server.Status ?? "unknown";
 
         return new ProviderServerInfo(id, name, ipv4, status, ipv6, server.Labels);
