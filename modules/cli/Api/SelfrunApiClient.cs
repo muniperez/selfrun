@@ -49,6 +49,14 @@ public sealed class SelfrunApiClient
         }
     }
 
+    public async Task<bool> IsInstanceBootstrapReadyAsync(string apiUrl, CancellationToken ct)
+    {
+        using var response = await _httpClient.GetAsync(apiUrl + "/api/account/capabilities", ct);
+        if (!response.IsSuccessStatusCode) return false;
+        var status = await response.Content.ReadFromJsonAsync<AccountCapabilitiesResponse>(JsonOptions, ct);
+        return status?.BootstrapState == "ready";
+    }
+
     public Task<MeResponse> GetMeAsync(CancellationToken cancellationToken) =>
         SendAsync<MeResponse>(HttpMethod.Get, "/api/me", null, cancellationToken);
 

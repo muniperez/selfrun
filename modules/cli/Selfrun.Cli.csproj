@@ -23,6 +23,7 @@
     <EmbeddedResource Include="Seed/prepare-host.sh" LogicalName="Selfrun.Cli.Seed.prepare-host.sh" />
     <EmbeddedResource Include="Seed/inspect-host.py" LogicalName="Selfrun.Cli.Seed.inspect-host.py" />
     <EmbeddedResource Include="Seed/provider-layout.py" LogicalName="Selfrun.Cli.Seed.provider-layout.py" />
+    <EmbeddedResource Include="Seed/instance-upgrade-transport.py" LogicalName="Selfrun.Cli.Seed.instance-upgrade-transport.py" />
     <ProjectReference Include="..\contracts\Selfrun.Contracts.csproj" />
   </ItemGroup>
 

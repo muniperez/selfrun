@@ -55,6 +55,27 @@ def command_sha256(argv):
 
 def status_argv(argv, operation):
     """The same maintenance invocation with `status` and without operation-specific options."""
+    if "instance" in argv and argv[argv.index("instance") + 1:argv.index("instance") + 2] == ["upgrade"]:
+        index = argv.index("instance") + 2
+        command = argv[index:]
+        restore = command[:1] == ["restore"]
+        if not command or (restore and len(command) < 2):
+            raise SystemExit("missing CLI instance URL")
+        expected = "restore-confirm" if "--confirm-restored" in command else "restore" if restore else "upgrade"
+        if expected != operation or ("--confirm-restored" in command and not restore):
+            raise SystemExit("CLI operation differs from the guarded operation")
+        url = command[1] if restore else command[0]
+        selected = {}
+        for option in ("--ssh", "--ssh-key", "--operation"):
+            if option in command:
+                pos = command.index(option)
+                if pos + 1 == len(command):
+                    raise SystemExit("missing CLI option value")
+                selected[option] = command[pos + 1]
+        if not {"--ssh", "--operation"} <= selected.keys() or "--json" not in command:
+            raise SystemExit("CLI operation needs SSH, operation ID and JSON")
+        return argv[:index] + ["status", url, "--json"] + [
+            item for pair in selected.items() for item in pair]
     try:
         index = argv.index("maintenance")
     except ValueError:
@@ -90,6 +111,19 @@ def derive_receipt(operation_id, operation, exit_code, result, status, keep_fenc
     """The #546 receipt from the tool's result and the following status, or None if unknown."""
     if not isinstance(status, dict) or not isinstance(status.get("state"), str):
         return None
+    if status.get("protocolVersion") == 1:
+        expected = {"upgrade": ("upgraded", "clear"), "restore": ("restored_fenced", "fenced"),
+                    "restore-confirm": ("restored", "clear")}
+        if operation not in expected or status.get("maintenance") not in ("clear", "fenced"):
+            return None
+        state, fence = expected[operation]
+        succeeded = (isinstance(result, dict) and result.get("protocolVersion") == 1 and exit_code == 0
+                     and result.get("state") == status["state"] == state
+                     and isinstance(status.get("operationId"), str) and bool(status["operationId"])
+                     and result.get("operationId") == status.get("operationId")
+                     and status.get("maintenance") == fence)
+        return {"schema": 1, "operation_id": operation_id, "operation": operation, "state": "completed",
+                "outcome": "succeeded" if succeeded else "failed", "maintenance": status["maintenance"]}
     state, code, settled = EXPECTED[operation]
     if operation == "transfer" and keep_fenced:
         settled = "fenced"

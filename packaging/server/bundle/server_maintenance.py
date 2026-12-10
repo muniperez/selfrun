@@ -33,7 +33,7 @@ RELEASE_FIELDS = ("releaseTag", "serverVersion", "sourceRevision", "images", "de
 # Present only on operator-pinned local-source artifacts; signed releases never carry them.
 AUTHORITY_FIELDS = ("artifactTrust", "sourceArchiveSha256")
 LOCAL_SOURCE_TRUST = "operator-pinned-local-source"
-LOCAL_SOURCE_VERSION = r"(\d+)\.(\d+)\.(\d+)-local\.(\d+)"
+LOCAL_SOURCE_VERSION = r"(\d+)\.(\d+)\.(\d+)-local\.(\d+|[0-9a-f]{40})"
 MAINTENANCE_MIGRATION = "20261111134441_MaintenanceAuthority"
 POLL_SECONDS = 10
 UNCERTAIN_GRACE_SECONDS = 60
@@ -91,6 +91,9 @@ class Maintenance:
                   and re.fullmatch(LOCAL_SOURCE_VERSION, value["serverVersion"]) is not None,
                   f"{subject} is not an operator-pinned local-source artifact; local-source maintenance "
                   "never adopts or produces a signed release.")
+        suffix = value["serverVersion"].split("-local.", 1)[1]
+        self.need(len(suffix) != 40 or suffix == value.get("sourceRevision"),
+                  f"{subject} guided version differs from its source revision.")
 
     # ----------------------------------------------------------------- shared path/crypto guards
 
@@ -780,9 +783,14 @@ class Maintenance:
         self.need(target["releaseTag"] != previous["releaseTag"], "The selected release is already installed.")
         before, after = self.version(previous["serverVersion"]), self.version(target["serverVersion"])
         if target.get("artifactTrust") is not None:
-            # Prereleases are otherwise unordered; local sources need an explicit increasing local.N.
-            before, after = (tuple(int(part) for part in re.fullmatch(LOCAL_SOURCE_VERSION, value).groups())
-                             for value in (previous["serverVersion"], target["serverVersion"]))
+            self.require_authority(target, "The selected release")
+            old_suffix, new_suffix = (value["serverVersion"].split("-local.", 1)[1]
+                                      for value in (previous, target))
+            self.need(new_suffix.isdecimal() and len(new_suffix) != 40,
+                      "An upgrade target needs an ordered X.Y.Z-local.N version, not a guided commit suffix.")
+            # A guided seed is an unordered baseline, below numeric upgrades of the same base version.
+            before = (*before, -1 if len(old_suffix) == 40 else int(old_suffix))
+            after = (*after, int(new_suffix))
             self.need(after > before and target["sourceArchiveSha256"] != previous["sourceArchiveSha256"],
                       "Downgrade refused: a local-source upgrade needs a newer X.Y.Z-local.N reviewed source.")
         self.need(before is not None and after is not None and after >= before
