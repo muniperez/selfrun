@@ -137,6 +137,19 @@ class SeamTests(unittest.TestCase):
                 seam.fetch_pebble(self.base / "n", fetch=bad)
         self.assertFalse((self.base / "n" / "pebble").exists())
 
+    def test_amd64_guest_uses_its_own_pins(self):
+        self.assertEqual(seam.pebble_pins("amd64")[0][:15], "sha256:b436c398")
+        with self.assertRaises(seam.SeamError):
+            seam.pebble_pins("riscv64")
+        registry = Registry(platform="arm64")
+        with registry.pins(), mock.patch.multiple(seam, PEBBLE_AMD64_MANIFEST=digest(registry.manifest),
+                                                  PEBBLE_AMD64_BINARY_SHA256=seam.PEBBLE_BINARY_SHA256):
+            # The synthetic index lists this manifest only as arm64, so an amd64 guest refuses it.
+            with self.assertRaisesRegex(seam.SeamError, "linux/amd64"):
+                seam.fetch_pebble(self.base / "run", fetch=registry, arch="amd64")
+        self.run.guest = types.SimpleNamespace(oci_arch="amd64")
+        self.assertEqual(seam.guest_arch(self.run), "amd64")
+
     def test_requires_the_runs_driver_and_runner_in_its_subnet(self):
         self.context.driver = None
         with self.assertRaises(seam.SeamError):

@@ -60,7 +60,7 @@ class Seam:
     issue: str
 
 
-LIMA_DRIVER = Seam("Lima/VZ VM driver", "lima_driver.py", "create_run_driver", "#487")
+LIMA_DRIVER = Seam("Lima VM driver", "lima_driver.py", "create_run_driver", "#487")
 RUNNER_VM = Seam("runner VM", "lima_driver.py", "start_runner", "#487")
 DNS_ACME = Seam("test DNS/ACME", os.path.join("dns-acme", "seam.py"), "start_for_run", "#471")
 RUNNER_CLI = "#468"

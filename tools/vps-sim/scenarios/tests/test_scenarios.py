@@ -616,6 +616,29 @@ elif a[0] == "exec":
         Path(cli_path).write_bytes(bytes(header))
         self.assertEqual(seed_deploy.step_build_cli(state)["elf"], "aarch64")
 
+    def test_linux_kvm_host_selects_x86_catalog_runtime_and_elf(self):
+        cli_path = os.path.join(self.root, "selfrun")
+        header = bytearray(64)
+        header[:5] = b"\x7fELF\x02"
+        header[18:20] = (0xB7).to_bytes(2, "little")
+        Path(cli_path).write_bytes(bytes(header))
+        state = make_state(self.root, runner_cli=cli_path, host=FakeHost(system="Linux", machine="x86_64"))
+        with self.assertRaisesRegex(StepFailed, "x86_64"):
+            seed_deploy.step_build_cli(state)
+        header[18:20] = (0x3E).to_bytes(2, "little")
+        Path(cli_path).write_bytes(bytes(header))
+        self.assertEqual(seed_deploy.step_build_cli(state)["elf"], "x86_64")
+        config = seed_deploy._config(state, initial=True)
+        self.assertEqual((config["architecture"], config["size"]), ("linux/amd64", "cx23"))
+        runner = FakeRunner({"owner.py": CommandResult(0, "{}")})
+        state.runner = runner
+        seed_deploy._owner(state, "identity")
+        self.assertIn("--sku cx23 --build-platform linux/amd64", runner.scripts[-1])
+
+    def test_unsupported_host_has_no_guest_platform(self):
+        with self.assertRaisesRegex(Exception, "unsupported"):
+            make_state(self.root, host=FakeHost(system="Linux", machine="aarch64"))
+
     def test_seed_plan_uses_simulator_endpoint_and_records_approval(self):
         report = {"approval": "d" * 64, "result": "planned", "classification": "absent", "target": None}
         runner = FakeRunner({"cat ": CommandResult(0, json.dumps(report))})

@@ -4,7 +4,7 @@
 `bootstrap` reads the one-time setup token from stdin and completes first operator
 setup over HTTPS. It then signs in through the dashboard's password flow and
 approves a CLI login session for an API token. `prepare` registers the emulator as a
-Hetzner provider with an arm64 plan and creates an app with SQLite storage; the CLI
+Hetzner provider with a plan for the guest architecture and creates an app with SQLite storage; the CLI
 then deploys it. `identity` resolves the test app's organization and environment;
 `dispatch` redispatches a numbered deployment. `plan-create`, `plan-delete` and `plan-list` manage
 named marker plans (`vps-sim-*`) for the backup/restore scenario; `plan-fenced-probe` asserts a governed
@@ -165,7 +165,8 @@ def prepare(args):
     if plan is None:
         plan = client.call("POST", "/api/plans", {
             "organizationId": organization, "providerAccountId": provider["id"], "region": args.region,
-            "sku": args.sku, "name": "vps-sim-arm64", "image": args.image, "buildPlatform": "linux/arm64"},
+            "sku": args.sku, "name": "vps-sim-" + args.build_platform.split("/")[-1], "image": args.image,
+            "buildPlatform": args.build_platform},
             expect=(201,))
     apps = client.call("GET", "/api/apps?organizationId=" + organization)
     application = first(apps, lambda a: a.get("slug") == args.app)
@@ -261,7 +262,7 @@ def _hetzner_provider(client, organization):
 
 def _marker_body(args, organization, provider):
     return {"organizationId": organization, "providerAccountId": provider["id"], "region": args.region,
-            "sku": args.sku, "name": args.name, "image": args.image, "buildPlatform": "linux/arm64"}
+            "sku": args.sku, "name": args.name, "image": args.image, "buildPlatform": args.build_platform}
 
 
 def plan_marker(args):
@@ -306,6 +307,7 @@ def main(argv=None):
     parser.add_argument("--credential-file")
     parser.add_argument("--region", default="fsn1")
     parser.add_argument("--sku", default="cax11")
+    parser.add_argument("--build-platform", default="linux/arm64", choices=["linux/arm64", "linux/amd64"])
     parser.add_argument("--image", default="ubuntu-24.04")
     parser.add_argument("--app", default="hello")
     parser.add_argument("--deployment")

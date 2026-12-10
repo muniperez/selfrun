@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""`vps-sim doctor`: host preflight for the macOS Lima/VZ simulator."""
+"""`vps-sim doctor`: host preflight for the Lima simulator (macOS vz/arm64 or Linux qemu+KVM/x86_64)."""
 
 import json
 import os
@@ -11,10 +11,17 @@ from . import sockets
 from .checkout import ARTIFACTS_RELATIVE, Checkout, CheckoutError, is_ignored, resolve_checkout
 from .system import Host
 
+import host_platform  # beside the harness package
+
 OK, WARN, FAIL = "ok", "warn", "fail"
 GIB = 1024 ** 3
 VERIFIED_LIMA = (2, 3, 0)
 MIN_MACOS_FOR_VZ = (13, 0)
+LINUX_HOST_TOOLS = ("/usr/bin/qemu-system-x86_64", "/usr/bin/qemu-img", "/usr/bin/xorriso", "/usr/bin/bsdtar",
+                    "/usr/bin/ssh")
+LINUX_TOOLS_HINT = "sudo apt-get install qemu-system-x86 qemu-utils xorriso libarchive-tools openssh-client"
+KVM_HINT = ("hardware KVM is required (TCG is refused); grant this user /dev/kvm read/write, e.g. membership "
+            "of the kvm group or a udev rule (see tools/vps-sim/README.md)")
 OPENSSL_HINT_DIRS = ("/opt/homebrew/opt/openssl@3/bin", "/usr/local/opt/openssl@3/bin")
 PYTHON_HINT_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 PYTHON_PROBE = ("import hashlib,sys;print('%d.%d.%d'%sys.version_info[:3]);"
@@ -145,11 +152,23 @@ def check_openssl(host: Host, report: Report) -> None:
                "`brew install openssl@3`, then PATH={}:$PATH".format(OPENSSL_HINT_DIRS[0]))
 
 
+def guest_platform(host: Host) -> Optional[host_platform.GuestPlatform]:
+    try:
+        return host_platform.select(host.system(), host.machine())
+    except host_platform.UnsupportedPlatform:
+        return None
+
+
 def check_virtualization(host: Host, report: Report) -> None:
     system, machine = host.system(), host.machine()
-    if system != "Darwin" or machine != "arm64":
-        report.add("virtualization", FAIL, "{} {} is unsupported; this slice targets macOS arm64 with Lima vz"
-                   .format(system, machine), "Windows/WSL2 and Linux/KVM CI are separate follow-ups")
+    guest = guest_platform(host)
+    if guest is None:
+        report.add("virtualization", FAIL, "{} {} is unsupported; supported hosts are macOS arm64 (Lima vz) "
+                   "and Linux x86_64 with KVM (Lima qemu)".format(system, machine),
+                   "Windows/WSL2 is a separate follow-up")
+        return
+    if guest.vm_type == "qemu":
+        check_kvm(host, report, machine)
         return
     mac = host.mac_version()
     version = _version_tuple(mac) or (0,)
@@ -162,10 +181,26 @@ def check_virtualization(host: Host, report: Report) -> None:
     report.add("virtualization", OK, "macOS {} arm64, kern.hv_support=1 (vz available)".format(mac))
 
 
+def check_kvm(host: Host, report: Report, machine: str) -> None:
+    version, error = host.kvm_api_version()
+    if version != 12:
+        report.add("virtualization", FAIL, "Linux {}: KVM unusable ({})".format(
+            machine, error or "API version {}".format(version)), KVM_HINT)
+        return
+    missing = [path for path in LINUX_HOST_TOOLS if not host.is_executable(path)]
+    if missing:
+        report.add("virtualization", FAIL, "Linux {}, /dev/kvm API 12; missing {}".format(
+            machine, ", ".join(missing)), LINUX_TOOLS_HINT)
+        return
+    report.facts["accelerator"] = "kvm"
+    report.add("virtualization", OK, "Linux {}, /dev/kvm API 12 read/write (Lima qemu+KVM available)".format(machine))
+
+
 def check_lima(host: Host, report: Report) -> None:
     limactl = host.environ().get("VPS_SIM_LIMACTL") or host.which("limactl")
     if not limactl:
-        report.add("lima", FAIL, "limactl not found", "`brew install lima` (stock 2.3.0 verified)")
+        report.add("lima", FAIL, "limactl not found", "`brew install lima` (stock 2.3.0 verified)"
+                   if host.system() == "Darwin" else "install the stock Lima 2.3.0 release tarball")
         return
     result = host.run([limactl, "--version"], timeout=15)
     version = _version_tuple(result.stdout) if result.ok else None
@@ -193,10 +228,12 @@ def check_docker(host: Host, report: Report) -> None:
         report.add("docker", FAIL, "docker daemon unreachable", "start Docker Desktop or the configured daemon")
         return
     platform_text = result.stdout.strip()
-    if platform_text.startswith("linux/arm64"):
+    guest = guest_platform(host)
+    expected = guest.container_platform if guest else "linux/arm64"
+    if platform_text.startswith(expected):
         report.add("docker", OK, "reachable, server {}".format(platform_text))
     else:
-        report.add("docker", WARN, "reachable, server {} (expected linux/arm64)".format(platform_text))
+        report.add("docker", WARN, "reachable, server {} (expected {})".format(platform_text, expected))
 
 
 def _available_ram(host: Host) -> Optional[int]:
@@ -239,17 +276,34 @@ def check_disk(host: Host, report: Report, path: str, limits: Thresholds) -> Non
         report.add("disk", OK, detail)
 
 
+def _linux_meminfo(host: Host) -> Tuple[Optional[int], Optional[int]]:
+    """(MemTotal, MemAvailable) bytes from /proc/meminfo."""
+    values = {}
+    for line in (host.read_text("/proc/meminfo") or "").splitlines():
+        match = re.fullmatch(r"(MemTotal|MemAvailable):\s+(\d+) kB", line.strip())
+        if match:
+            values[match.group(1)] = int(match.group(2)) * 1024
+    return values.get("MemTotal"), values.get("MemAvailable")
+
+
 def check_ram(host: Host, report: Report, limits: Thresholds) -> None:
-    total = host.run(["sysctl", "-n", "hw.memsize"], timeout=10)
-    try:
-        total_bytes = int(total.stdout.strip())
-    except ValueError:
-        report.add("ram", FAIL, "could not read hw.memsize")
-        return
-    available = _available_ram(host)
+    if host.system() == "Linux":
+        total_bytes, available = _linux_meminfo(host)
+        if total_bytes is None:
+            report.add("ram", FAIL, "could not read MemTotal from /proc/meminfo")
+            return
+    else:
+        total = host.run(["sysctl", "-n", "hw.memsize"], timeout=10)
+        try:
+            total_bytes = int(total.stdout.strip())
+        except ValueError:
+            report.add("ram", FAIL, "could not read hw.memsize")
+            return
+        available = _available_ram(host)
     detail = "{:.1f} GiB total".format(total_bytes / GIB)
     if available is not None:
-        detail += ", ~{:.1f} GiB free+inactive".format(available / GIB)
+        detail += ", ~{:.1f} GiB {}".format(available / GIB, "available" if host.system() == "Linux"
+                                             else "free+inactive")
     if total_bytes < limits.min_total_ram_gib * GIB:
         report.add("ram", FAIL, detail + " (need {:g} GiB total)".format(limits.min_total_ram_gib))
     elif available is None or available < limits.min_available_ram_gib * GIB:

@@ -112,5 +112,54 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(check(doctor.run_doctor(host, SHORT_ROOT), "ram").status, doctor.FAIL)
 
 
+def healthy_linux(**overrides):
+    meminfo = "MemTotal:       16374340 kB\nMemFree:         1000000 kB\nMemAvailable:   14680064 kB\n"
+    executables = set(doctor.LINUX_HOST_TOOLS) | {"/usr/bin/python3"}
+    host = FakeHost({
+        ("/usr/local/bin/limactl", "--version"): Result(0, "limactl version 2.3.0\n"),
+        ("/usr/bin/python3",): PY_NEW,
+        ("/usr/bin/openssl", "version"): Result(0, "OpenSSL 3.0.13 30 Jan 2024\n"),
+        ("/usr/bin/docker", "version"): Result(0, "linux/amd64 28.0.4\n"),
+        ("git", "-C", SHORT_ROOT, "rev-parse"): Result(0, SHORT_ROOT + "\n"),
+        ("git", "-C", SHORT_ROOT, "check-ignore"): Result(0),
+        ("df", "-P"): Result(0, "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 1 1 1 40% /\n"),
+    }, which={"python3": "/usr/bin/python3", "limactl": "/usr/local/bin/limactl", "openssl": "/usr/bin/openssl",
+              "docker": "/usr/bin/docker"}, executables=overrides.pop("executables", executables),
+        system="Linux", machine=overrides.pop("machine", "x86_64"), mac="", disk=(145 * GIB, 85 * GIB),
+        files={"/proc/meminfo": meminfo}, kvm=overrides.pop("kvm", (12, None)), **overrides)
+    host.realpath = lambda path: path
+    return host
+
+
+class LinuxDoctorTests(unittest.TestCase):
+    def test_healthy_kvm_runner_passes_with_15_gib_threshold(self):
+        report = doctor.run_doctor(healthy_linux(), SHORT_ROOT, doctor.Thresholds(min_total_ram_gib=15))
+        self.assertFalse(report.failed, report.render())
+        self.assertIn("/dev/kvm API 12", check(report, "virtualization").detail)
+        self.assertEqual(report.facts["accelerator"], "kvm")
+        self.assertEqual(check(report, "docker").status, doctor.OK)
+        self.assertIn("14.0 GiB available", check(report, "ram").detail)
+        # The default 16 GiB threshold rejects the ~15.6 GiB hosted runner.
+        self.assertEqual(check(doctor.run_doctor(healthy_linux(), SHORT_ROOT), "ram").status, doctor.FAIL)
+
+    def test_inaccessible_kvm_fails_without_tcg_fallback(self):
+        host = healthy_linux(kvm=(None, "/dev/kvm: Permission denied"))
+        result = check(doctor.run_doctor(host, SHORT_ROOT), "virtualization")
+        self.assertEqual(result.status, doctor.FAIL)
+        self.assertIn("Permission denied", result.detail)
+        self.assertIn("TCG is refused", result.hint)
+
+    def test_missing_qemu_fails(self):
+        host = healthy_linux(executables=set(doctor.LINUX_HOST_TOOLS) - {"/usr/bin/qemu-img"})
+        result = check(doctor.run_doctor(host, SHORT_ROOT), "virtualization")
+        self.assertEqual(result.status, doctor.FAIL)
+        self.assertIn("/usr/bin/qemu-img", result.detail)
+
+    def test_linux_arm64_is_unsupported(self):
+        result = check(doctor.run_doctor(healthy_linux(machine="aarch64"), SHORT_ROOT), "virtualization")
+        self.assertEqual(result.status, doctor.FAIL)
+        self.assertIn("Linux aarch64 is unsupported", result.detail)
+
+
 if __name__ == "__main__":
     unittest.main()

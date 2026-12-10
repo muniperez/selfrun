@@ -1,6 +1,6 @@
 # Hetzner API simulator: fake-driver foundation
 
-For the test-tier policy and the Mac quickstart, see
+For the test-tier policy, the Mac quickstart and the Linux KVM CI tier, see
 [Test tiers and local end-to-end tests](../../docs/local-e2e.md).
 
 This is a local, synthetic test double, not Hetzner or a provider qualification.
@@ -274,7 +274,7 @@ identifiers, not from untrusted API names or shell interpolation. This
 in-memory API does not provide that persistence; do not attach a real VM
 driver without a separate lifecycle/recovery harness. The experimental Lima
 driver uses the manifest-owned #472 context, as described in [LIMA.md](LIMA.md).
-Lima runs share only a digest-verified base image cache under the owner's
+Mac Lima runs share only a digest-verified base image cache under the owner's
 `.local/artifacts/vps-sim-cache/`; `vps-sim --checkout OWNER cache prune`
 empties it ([LIMA.md](LIMA.md#base-image-cache)).
 Stopping the standalone

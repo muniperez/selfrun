@@ -171,7 +171,8 @@ def _run_scenario(host: Host, args, module) -> int:
                          runner_cli=args.runner_cli, **options)
     evidence = os.path.join(run_dir, "scenario-{}.json".format(args.scenario))
     meta = {"run_id": manifest["run_id"], "scenario": args.scenario, "host": host.machine(),
-            "macos": host.mac_version(), "doctor": {k: report.facts.get(k) for k in ("python", "openssl_dir", "limactl")},
+            "system": host.system(), "macos": host.mac_version(),
+            "doctor": {k: report.facts.get(k) for k in ("python", "openssl_dir", "limactl", "accelerator")},
             "until": args.until, "kept": bool(args.keep)}
     result = None
     try:
@@ -298,7 +299,7 @@ def cmd_cache(host: Host, args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator harness (macOS Lima/VZ).")
+    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator harness (macOS Lima/VZ or Linux Lima/QEMU+KVM).")
     parser.add_argument("--checkout", help="owning git checkout (default: VPS_SIM_CHECKOUT or this checkout)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -315,9 +316,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("up", help="create an isolated run and start the simulator")
     p.add_argument("--isolation-only", action="store_true",
                    help="only create the run directory, LIMA_HOME and manifest (no VMs)")
-    p.add_argument("--runner-cli", help="Linux ARM64 Seed CLI built with EnableVpsSimulator=true (#468)")
+    p.add_argument("--runner-cli", help="Linux Seed CLI for the guest architecture built with EnableVpsSimulator=true (#468)")
     p.add_argument("--registry-disk-gib", type=int, default=0,
-                   help="mount a run-scoped sparse APFS image of this size for registry storage")
+                   help="mount a run-scoped sparse APFS image of this size for registry storage (macOS only)")
     p.add_argument("--keep-on-failure", action="store_true")
     thresholds(p)
     p.set_defaults(func=cmd_up)
@@ -325,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="run a scenario (registered scenarios create and remove their own run)")
     p.add_argument("scenario", choices=SCENARIOS + tuple(sorted(_scenarios())))
     p.add_argument("--run-id", help="existing run (only for `smoke`)")
-    p.add_argument("--runner-cli", help="prebuilt Linux ARM64 simulator CLI instead of building it")
+    p.add_argument("--runner-cli", help="prebuilt Linux simulator CLI for the guest architecture instead of building it")
     p.add_argument("--source", help="clean git checkout to build and package (default: this tool's checkout)")
     p.add_argument("--previous-source",
                    help="upgrade-rollback: clean git checkout of the previous (installed) revision; "

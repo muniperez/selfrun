@@ -37,6 +37,26 @@ It obtains the actual address from the guest rather than synthesizing one,
 and rejects ambiguous or duplicate active addresses. The Mac cannot assume
 direct routing to that address.
 
+### Linux x86_64 with KVM (CI)
+
+`host_platform.py` selects the guest from the host. macOS arm64 keeps `vz`,
+ARM64 guests and `cax11`. Linux x86_64 uses Lima `qemu` and Ubuntu 24.04
+amd64 guests. The pinned `ubuntu-24.04-server-cloudimg-amd64.img` has SHA-256
+`04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94`.
+It uses the catalog's `cx23`, a `linux-x64` CLI and `linux/amd64` app builds.
+Other hosts fail with an explicit unsupported-platform error.
+
+- Hardware KVM is required. `/dev/kvm` must be readable and writable by the
+  user, with `KVM_GET_API_VERSION` 12. After boot, the driver requires every
+  QEMU `-machine` option to include `accel=kvm`. TCG emulation is refused.
+- The host needs `/usr/bin` `ssh`, `bsdtar`, `xorriso`, `qemu-img` and
+  `qemu-system-x86_64`. The cidata ISO is built with `xorriso`. Snapshots are
+  `qemu-img convert -U` qcow2 copies.
+- The run uses the same `user-v2` network. The host still has no direct route
+  to guests.
+- `--registry-disk-gib` and other `hdiutil` disk images remain macOS-only and
+  fail explicitly.
+
 Lima derives the user-v2 NIC MAC from the instance name and ignores
 `macAddress` there; the network's persisted DHCP leases follow that MAC. A
 retained Primary IP is therefore recreated by reusing the original instance
@@ -193,7 +213,7 @@ two combined Mac runs passed, without establishing broad reliability.
 
 ## Base image cache
 
-The cache holds only the verified base image, named `sha256-<digest>.img`.
+On macOS, the cache holds only the verified base image, named `sha256-<digest>.img`.
 It never holds instance disks, snapshots or other run state. Every operation
 holds an exclusive `flock` on its `.lock`, so concurrent runs download once.
 A download goes to a private partial file and is renamed only after its digest
@@ -209,6 +229,7 @@ tools/vps-sim/vps-sim --checkout OWNER cache prune
 ```
 
 Each create records `lima_vms` timings in the step evidence: the image source
-(`miss`, `hit`, `repaired`, `run` or `snapshot`), image preparation, `limactl
+(`miss`, `hit`, `repaired`, `run`, `snapshot`, or `lima` for Linux's private
+Lima cache), image preparation, `limactl
 create` and start seconds. `seed-install` also reports best-effort guest
 `phases` for the package install and image builds.
