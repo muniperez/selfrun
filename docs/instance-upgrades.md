@@ -37,12 +37,14 @@ selfrun instance upgrade cloud.example.com \
 The SSH host key must already be trusted. The CLI verifies and transfers the
 source and the matching release-owned upgrade runner. Check inspects the
 installation and compatibility; it does not build images, stop containers,
-or migrate data.
+install packages, or migrate data.
 
 Remove `--check` to prepare and activate. Use `--prepare-only` to build the
-candidate first, without starting downtime. Retain the operation ID printed
-by the CLI. Reusing an operation ID requires identical source and installation
-inputs.
+candidate first, without starting downtime. On supported Ubuntu 24.04 hosts,
+preparation installs the declared `age` backup tools from verified Ubuntu
+repositories if they are missing. A package failure stops preparation before
+downtime. Retain the operation ID printed by the CLI. Reusing an operation ID
+requires identical source and installation inputs.
 
 ## What is preserved
 

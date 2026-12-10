@@ -126,17 +126,15 @@ retains resources for inspection; neither resumes the in-memory state or
 continues the remaining steps. Run the combined scenario from the beginning
 for one continuous sleep/wake and redeploy/rollback validation.
 
-## `backup-restore`
-
-### CLI upgrade and recovery
+## `cli-upgrade-rollback`
 
 `cli-upgrade-rollback` is an experimental, opt-in counterpart to
 `upgrade-rollback`. It seeds `--previous-source`, builds the candidate CLI from
 `--source`, and uses `selfrun instance upgrade` over pinned SSH to upgrade,
 restore the retained checkpoint, and explicitly confirm recovery. It checks
 the control-plane marker records and the deployed application's durable value
-before and after recovery. One Mac local-e2e run passed (`662da2`, 468.0s,
-candidate `dd2248d`, previous `d5deffb`), including explicit recovery
+before and after recovery. All 32 steps passed in Mac local-e2e run `192dd6`
+(458.5s, candidate `1be4f27`, previous `d5deffb`), including explicit recovery
 confirmation and manifest-owned teardown. This is not provider or staging
 qualification.
 
@@ -157,7 +155,7 @@ PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
   --previous-source /path/to/clean/previous
 ```
 
-### Direct maintenance backup and restore
+## `backup-restore`
 
 `vps-sim run backup-restore` runs `seed-deploy`, then backs up, verifies and
 restores the control plane through the real on-host
