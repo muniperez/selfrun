@@ -309,6 +309,25 @@ class LocalSourceTests(unittest.TestCase):
         with self.root_owned(), self.assertRaisesRegex(ValueError, "X.Y.Z-local.N"):
             local._maintenance_source(archive, expected, operation)
 
+    def test_guided_source_version_is_accepted_only_for_its_exact_commit(self):
+        archive, expected = self.reviewed(version="0.0.1-local." + "a" * 40)
+        with self.root_owned():
+            result = local._maintenance_source(archive, expected, self.base / "operation")
+        self.assertEqual("a" * 40, result["sourceRevision"])
+        archive, expected = self.reviewed(version="0.0.1-local." + "b" * 40)
+        with self.root_owned(), self.assertRaisesRegex(ValueError, "must match its source revision"):
+            local._maintenance_source(archive, expected, self.base / "operation")
+
+    def test_validation_refusal_reaches_the_operator_without_a_traceback(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(local.__file__)), "package", "--root", str(self.base),
+             "--output", str(self.base / "unused.tar.gz"), "--version", "1.0.0"],
+            capture_output=True, text=True)
+        self.assertEqual(1, result.returncode)
+        self.assertIn("Use a distinct prerelease version", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.base / "unused.tar.gz").exists())
+
     def test_maintenance_hash_binding_requires_restated_installed_source_for_upgrade(self):
         operation, old, new = self.base / "operation", "a" * 64, "b" * 64
         installed = {"artifactTrust": local.TRUST, "sourceArchiveSha256": old}
