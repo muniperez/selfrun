@@ -79,6 +79,12 @@ outside that suffix retain their existing domain-verification and public HTTPS
 health checks; this propagation step does not require them to resolve directly
 to the server IP (for example, when using a CNAME, CDN or proxy).
 
+After propagation, health checks for managed-suffix names connect directly to
+the application's server IP, preserving the public hostname for routing, TLS SNI
+and normal certificate validation. Stale recursive DNS caches do not block these
+checks, but can still delay browser access. Custom hostnames and redirects
+outside the deployment's checked origins retain normal DNS/proxy routing.
+
 A propagation timeout fails the deployment with `dns_pending`, not
 `health_check_failed`. Its message lists the exact hostnames and A record
 values from the resolved application server. Create those records at your DNS

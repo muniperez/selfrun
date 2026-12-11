@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Diagnostics;
+using System.Net;
 using System.Text.Json;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
@@ -23,10 +24,11 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
     public string Name => "health-finalize";
 
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly HttpClient _httpClient;
+    private readonly HttpClient? _httpClient;
     private readonly DeploymentPipelineOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<HealthCheckFinalizeStep>? _logger;
+    private readonly ManagedDomainOptions _managedDomains;
 
     public HealthCheckFinalizeStep(
         IServiceScopeFactory scopeFactory,
@@ -44,17 +46,28 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
         DeploymentPipelineOptions options,
         TimeProvider timeProvider,
         ILogger<HealthCheckFinalizeStep>? logger = null)
+        : this(scopeFactory, options, timeProvider, logger)
+    {
+        ArgumentNullException.ThrowIfNull(httpClient);
+        _httpClient = httpClient;
+    }
+
+    public HealthCheckFinalizeStep(
+        IServiceScopeFactory scopeFactory,
+        DeploymentPipelineOptions options,
+        TimeProvider timeProvider,
+        ILogger<HealthCheckFinalizeStep>? logger = null,
+        IOptions<ManagedDomainOptions>? managedDomains = null)
     {
         ArgumentNullException.ThrowIfNull(scopeFactory);
-        ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(timeProvider);
 
         _scopeFactory = scopeFactory;
-        _httpClient = httpClient;
         _options = options;
         _timeProvider = timeProvider;
         _logger = logger;
+        _managedDomains = managedDomains?.Value ?? new();
     }
 
     public async Task ExecuteAsync(PipelineStepContext context, CancellationToken cancellationToken)
@@ -71,6 +84,20 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
             return;
         }
 
+        if (_httpClient is null && !IPAddress.TryParse(context.ServerIp, out _))
+        {
+            throw new PipelineStepException(FailureCode, "Health checks require a provisioned server IP.");
+        }
+
+        // A deployment owns its connection pool; no endpoint selection leaks to another deployment.
+        // Only managed-suffix origins passed the direct-to-server DNS propagation gate.
+        var directTargets = targets.Select(t => new Uri(t.Url))
+            .Where(uri => _managedDomains.Contains(uri.IdnHost));
+        using var deploymentClient = _httpClient is null
+            ? new HttpClient(HealthProbeTransport.CreateHandler(context.ServerIp!, directTargets))
+            : null;
+        var httpClient = _httpClient ?? deploymentClient!;
+
         await Parallel.ForEachAsync(
             targets,
             new ParallelOptions
@@ -80,7 +107,7 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
             },
             async (target, ct) =>
             {
-                var outcome = await ProbeHealthAsync(target, ct);
+                var outcome = await ProbeHealthAsync(httpClient, target, ct);
                 if (!outcome.Healthy)
                 {
                     throw new PipelineStepException(FailureCode,
@@ -134,7 +161,7 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
             ?? context.PrimaryHostname;
     }
 
-    private async Task<HealthOutcome> ProbeHealthAsync(HealthTarget target, CancellationToken cancellationToken)
+    private async Task<HealthOutcome> ProbeHealthAsync(HttpClient httpClient, HealthTarget target, CancellationToken cancellationToken)
     {
         var deadline = DateTimeOffset.UtcNow + _options.HealthCheckTimeout;
         string lastStatus = "none";
@@ -152,7 +179,7 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
                     : TimeSpan.FromSeconds(20));
                 using var request = new HttpRequestMessage(HttpMethod.Get, target.Url);
                 request.Headers.TryAddWithoutValidation(RuntimeHttpActivityHeaders.SelfrunHealthProbe, "true");
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestCts.Token);
+                using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestCts.Token);
                 lastStatus = ((int)response.StatusCode).ToString();
                 if ((int)response.StatusCode is >= 200 and < 500)
                 {
