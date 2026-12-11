@@ -37,7 +37,7 @@ public static class ProviderServiceCollectionExtensions
         services.PostConfigure<CloudflareOptions>(CloudflareTokenFile.Configure);
 
         services.TryAddTransient<ResilientHttpRetryHandler>();
-        services.TryAddSingleton<IDnsResolver, SystemDnsResolver>();
+        services.TryAddSingleton<IDnsResolver, AuthoritativeDnsResolver>();
         services.AddHttpClient(ProviderAccountClientFactory.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(30));
         services.AddScoped<ProviderAccountClientFactory>();
 

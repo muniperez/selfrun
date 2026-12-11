@@ -34,7 +34,7 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        _dnsResolver = dnsResolver ?? new SystemDnsResolver();
+        _dnsResolver = dnsResolver ?? new AuthoritativeDnsResolver();
         _logger = logger;
 
         if (_httpClient.BaseAddress == null && !string.IsNullOrWhiteSpace(_options.BaseUrl))
