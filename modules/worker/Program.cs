@@ -198,7 +198,6 @@ if (!builder.Configuration.GetValue<bool>("Providers:AllowLegacyConfiguration"))
     builder.Services.AddScoped<ProviderServiceCollectionExtensions.VpsProviderClientResolver>(sp => provider =>
         throw new ProviderCatalogException("legacy_provider_import_required", "Import legacy resources into organization provider accounts before resuming cloud operations."));
 }
-builder.Services.AddHttpClient("pipeline-health");
 builder.Services.AddSingleton<IServerHostKeyProbe, SshNetServerHostKeyProbe>();
 builder.Services.AddScoped<ResolveProvisionServerStep>();
 builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSection(ManagedDomainOptions.SectionName));
@@ -226,16 +225,15 @@ builder.Services.AddScoped<SshDeployStep>(sp => new SshDeployStep(
 builder.Services.AddScoped<HealthCheckFinalizeStep>(sp =>
 {
     var scopeFactory = sp.GetRequiredService<IServiceScopeFactory>();
-    var httpFactory = sp.GetRequiredService<IHttpClientFactory>();
     var options = sp.GetRequiredService<IOptions<DeploymentPipelineOptions>>();
     var timeProvider = sp.GetRequiredService<TimeProvider>();
     var logger = sp.GetService<ILogger<HealthCheckFinalizeStep>>();
     return new HealthCheckFinalizeStep(
         scopeFactory,
-        httpFactory.CreateClient("pipeline-health"),
-        options,
+        options.Value,
         timeProvider,
-        logger);
+        logger,
+        sp.GetRequiredService<IOptions<ManagedDomainOptions>>());
 });
 builder.Services.AddSingleton<ISshHostKeyPinSource, ServerHostKeyPinSource>();
 builder.Services.AddScoped<ISshDeploymentClient, SshDeploymentClient>();
