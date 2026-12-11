@@ -45,6 +45,13 @@ JWdPtYK5mm5E/V1cG//B0v1UPuOMsBKPIAX6H6AJAiEAogLioO3gPpIPZidsEzAo
 x48jSuVxwbkbQHL1vbBuigg=
 -----END CERTIFICATE-----
 """
+# Synthetic stand-in for the pinned base image; tests never download the real one.
+SYNTHETIC_IMAGE = b"synthetic pinned base image"
+SYNTHETIC_IMAGE_SHA256 = hashlib.sha256(SYNTHETIC_IMAGE).hexdigest()
+SYNTHETIC_GUEST_PLATFORMS = (
+    replace(driver.host_platform.MACOS_VZ_ARM64, image_sha256=SYNTHETIC_IMAGE_SHA256),
+    driver.host_platform.LINUX_KVM_AMD64,
+)
 MALFORMED_CA_PEM = (b"-----BEGIN CERTIFICATE-----\n" + b"\n".join([b"A" * 64] * 4)
                     + b"\n-----END CERTIFICATE-----\n")
 
@@ -225,6 +232,10 @@ class LimaDriverTests(unittest.TestCase):
         context.enter_context(mock.patch.object(driver, "_host_tools_available", return_value=True))
         context.enter_context(mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)))
         context.enter_context(mock.patch.object(driver, "check_socket_paths"))
+        context.enter_context(mock.patch.object(driver.host_platform, "PLATFORMS", SYNTHETIC_GUEST_PLATFORMS))
+        self.fetches = []
+        context.enter_context(mock.patch.object(
+            driver.image_cache, "_https_fetch", side_effect=lambda url: self.fetches.append(url) or io.BytesIO(SYNTHETIC_IMAGE)))
         self.addCleanup(context.close)
 
     def new(self):
@@ -284,6 +295,40 @@ class LimaDriverTests(unittest.TestCase):
         home = run.home
         run.close()
         self.assertFalse(home.exists())
+
+    def test_runs_share_the_verified_image_cache_but_not_instance_state(self):
+        self.runner.leases = {}
+        first = self.new()
+        a = first.create("seed-1")
+        b = first.create("seed-2")
+        self.assertEqual([t["image"] for t in first.timings], ["miss", "run"])
+        config = json.loads((first.home / ".s" / a["id"] / "lima.yaml").read_text())
+        local = first.home / "_images" / ("sha256-" + SYNTHETIC_IMAGE_SHA256 + ".img")
+        self.assertEqual(config["images"], [{"location": str(local), "arch": "aarch64",
+                                             "digest": "sha256:" + SYNTHETIC_IMAGE_SHA256}])
+        self.assertEqual(local.read_bytes(), SYNTHETIC_IMAGE)
+        self.assertIn(["/bin/cp", "-c"], [args[:2] for args, _ in self.runner.calls])
+        second = self.new()
+        second.create("seed-1")
+        self.assertEqual([t["image"] for t in second.timings], ["hit"])
+        self.assertEqual(len(self.fetches), 1)
+        cache = self.root / ".local" / "artifacts" / "vps-sim-cache"
+        for run, ids in ((first, (a["id"], b["id"])), (second, ())):
+            for server in ids:
+                run.delete(server)
+            home = run.home
+            run.close()
+            self.assertFalse(home.exists())
+            self.assertEqual((cache / ("sha256-" + SYNTHETIC_IMAGE_SHA256 + ".img")).read_bytes(), SYNTHETIC_IMAGE)
+
+    def test_unverifiable_cached_image_fails_create_before_lima(self):
+        run = self.new()
+        with mock.patch.object(driver.image_cache, "_https_fetch", return_value=io.BytesIO(b"tampered")):
+            with self.assertRaisesRegex(driver.DriverError, "pinned base image is unavailable"):
+                run.create("seed-1")
+        self.assertFalse(any(args[1:2] == ["create"] for args, _ in self.runner.calls))
+        self.assertEqual(list((self.root / ".local" / "artifacts" / "vps-sim-cache").glob("sha256-*")), [])
+        run.close()
 
     def test_test_resolver_applies_only_to_later_vms_and_stays_in_run_subnet(self):
         run = self.new()
@@ -1540,8 +1585,10 @@ SERVICE_SITECUSTOMIZE = """\
 import json
 from unittest import mock
 
+import io
+
 import lima_driver as driver
-from test_lima_driver import FakeEnrollment, FakeRunner
+from test_lima_driver import FakeEnrollment, FakeRunner, SYNTHETIC_GUEST_PLATFORMS, SYNTHETIC_IMAGE
 
 runner = FakeRunner()
 with open({leases!r}) as source:
@@ -1552,6 +1599,8 @@ for target, name, value in ((driver.platform, "system", "Darwin"), (driver.platf
     mock.patch.object(target, name, return_value=value).start()
 mock.patch.object(driver, "_host_tools_available", return_value=True).start()
 mock.patch.object(driver, "check_socket_paths").start()
+mock.patch.object(driver.host_platform, "PLATFORMS", SYNTHETIC_GUEST_PLATFORMS).start()
+mock.patch.object(driver.image_cache, "_https_fetch", side_effect=lambda url: io.BytesIO(SYNTHETIC_IMAGE)).start()
 mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)).start()
 driver.LimaRun.attach_delegated.__func__.__kwdefaults__["enroller_factory"] = FakeEnrollment
 """
@@ -2002,6 +2051,7 @@ class LinuxKvmDriverTests(unittest.TestCase):
         self.assertEqual(config["images"], [{
             "location": driver.host_platform.LINUX_KVM_AMD64.image_url, "arch": "x86_64",
             "digest": "sha256:04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"}])
+        self.assertEqual(self.fetches, [])
         self.accelerated.assert_called_with(run.home / state.name)
         self.assertTrue(run.path.startswith("/usr/local/bin:"))
 
@@ -2013,8 +2063,9 @@ class LinuxKvmDriverTests(unittest.TestCase):
         self.assertEqual(b"qcow2 root disk", clone.read_bytes())
         self.assertIn(["/usr/bin/qemu-img", "convert", "-U", "-O", "qcow2", str(run.home / state.name / "disk"),
                        str(clone.with_suffix(".partial"))], [args for args, _ in self.runner.calls])
-        image, _ = run._lifecycle_inputs([], image_id, None, 40)
+        image, source, _ = run._lifecycle_inputs([], image_id, None, 40)
         self.assertEqual(image, {"location": str(clone), "arch": "x86_64"})
+        self.assertEqual(source, "snapshot")
 
     def test_arm_server_types_are_unsupported_on_an_x86_host(self):
         adapter = driver.LimaVmDriver(self.new())

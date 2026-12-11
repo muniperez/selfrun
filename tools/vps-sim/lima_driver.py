@@ -27,11 +27,10 @@ from urllib.parse import urlsplit
 
 import driver as vm_contract
 import host_platform
+import image_cache
 import lima_seed
 
 
-IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
-IMAGE_SHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
 SOCKET_LIMIT = 104
 GIB = 1024 ** 3
 FINAL_ENROLLMENT_TIMEOUT = 600
@@ -398,6 +397,8 @@ class LimaRun:
         self.test_ca = None
         # Set once VM lifecycle ownership moved to the supervised emulator process (#540/#547).
         self._delegate_sink = None
+        # Per-create phase durations (seconds) for scenario evidence (#549).
+        self.timings = []
 
     @property
     def delegated(self):
@@ -650,7 +651,8 @@ class LimaRun:
             raise OwnershipError("Run directory identity changed")
         if _read_json(self.home / ".owner.json") != self.owner:
             raise OwnershipError("Run ownership does not match")
-        if any((self.home / name).is_symlink() for name in (".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks")):
+        if any((self.home / name).is_symlink() for name in (".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks",
+                                                       "_images")):
             raise OwnershipError("Run state contains an unsafe symlink")
         _private_directory(self.home / ".s")
 
@@ -864,8 +866,11 @@ class LimaRun:
             if shutil.disk_usage(str(self.home)).free < (disk_gib + 5) * GIB:
                 raise DriverError("Insufficient free disk for the requested VM and reserve")
             check_socket_paths(self.home, self.network, "r" if _runner else self.network + "0000")
-            image, preferred = self._lifecycle_inputs(states, snapshot_id, ipv4, disk_gib)
+            started = time.monotonic()
+            image, source, preferred = self._lifecycle_inputs(states, snapshot_id, ipv4, disk_gib)
+            timing = {"name": name, "image": source, "image_seconds": round(time.monotonic() - started, 1)}
             instance, state = self._allocate_instance(preferred, runner=_runner, server_id=server_id)
+            timing["instance"] = instance
             meta = {"version": 1, "run_id": self.run_id, "instance": instance, "name": name,
                     "server_id": server_id, "phase": "allocating", "disk_gib": disk_gib,
                     "generation": secrets.token_hex(16)}
@@ -900,8 +905,10 @@ class LimaRun:
                 meta["phase"] = "creating"
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 try:
+                    started = time.monotonic()
                     self._mutating_lima(
                         ["create", "--tty=false", "--name", instance, str(state / "lima.yaml")], timeout=300)
+                    timing["create_seconds"] = round(time.monotonic() - started, 1)
                     create_finished = True
                 except ProcessTimeout:
                     raise
@@ -910,7 +917,10 @@ class LimaRun:
                     raise
                 meta["phase"] = "starting"
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
+                started = time.monotonic()
                 self._start(instance, state)
+                timing["start_seconds"] = round(time.monotonic() - started, 1)
+                self.timings.append(timing)
                 info = self._inspect(instance)
                 for other, _, _ in states:
                     other_info = self._instance_inventory(other)
@@ -979,12 +989,14 @@ class LimaRun:
         _write_json(path, {"version": 1, "instance": instance})
 
     def _lifecycle_inputs(self, states, snapshot_id, ipv4, disk_gib):
-        """Resolve the root image and, for a retained IPv4, the instance name that leased it."""
-        if self.guest.vm_type == "vz":
-            image = {"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
+        """Resolve the root image, its source and, for a retained IPv4, the instance name that leased it."""
+        if snapshot_id is None:
+            if self.guest.vm_type == "vz":
+                image, source = self._base_image()
+            else:
+                image, source = self.guest.image, "lima"
         else:
-            image = self.guest.image
-        if snapshot_id is not None:
+            source = "snapshot"
             disk, record = self._snapshot_paths(snapshot_id)
             if not disk.is_file() or disk.is_symlink() or not record.is_file():
                 raise SnapshotUnavailable("Snapshot is not owned by this run")
@@ -993,7 +1005,7 @@ class LimaRun:
                 raise SnapshotUnavailable("Snapshot disk exceeds the requested disk")
             image = {"location": str(disk), "arch": self.guest.lima_arch}
         if ipv4 is None:
-            return image, None
+            return image, source, None
         path = self._address_path(ipv4)
         if not path.is_file():
             raise AddressUnavailable("IPv4 was not handed out by this run")
@@ -1002,7 +1014,40 @@ class LimaRun:
             raise AddressUnavailable("Retained IPv4 has no valid instance")
         if any(name == instance for name, _, _ in states):
             raise AddressUnavailable("Retained IPv4 is still in use")
-        return image, instance
+        return image, source, instance
+
+    def _clone(self, source, destination):
+        try:
+            # APFS clonefile: instant and copy-on-write, so the shared entry is never modified.
+            self.runner.run(["/bin/cp", "-c", str(source), str(destination)], env=self._env(),
+                            cwd=str(self.home), timeout=600)
+        except ProcessTimeout:
+            raise
+        except DriverError:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(str(destination))
+            shutil.copyfile(str(source), str(destination))
+
+    def _base_image(self):
+        """The pinned base image as a verified run-private copy from the owner's shared cache (#549).
+
+        Returns the Lima image and its source: `run` (already copied), or the cache's `hit`, `miss`
+        or `repaired`. Lima verifies the pinned digest again when it copies the file into the instance."""
+        directory = self._private_subdirectory("_images")
+        sha256 = self.guest.image_sha256
+        local = directory / ("sha256-" + sha256 + ".img")
+        source = "run"
+        if not os.path.lexists(str(local)):
+            self.runner.run(["git", "-C", str(self.root), "check-ignore", "-q", "--",
+                             ".local/artifacts/" + image_cache.DIRECTORY + "/x"], env=self._env())
+            cache = image_cache.ImageCache(self.root / ".local" / "artifacts", clone=self._clone)
+            try:
+                source = cache.materialize(self.guest.image_url, sha256, local)
+            except (image_cache.ImageCacheError, OSError) as exc:
+                raise DriverError("The pinned base image is unavailable: {}".format(exc)) from exc
+        elif local.is_symlink() or not local.is_file():
+            raise OwnershipError("Run base image is not a regular file")
+        return {**self.guest.image, "location": str(local)}, source
 
     def power(self, instance, operation):
         """Provider power actions; returns guest info when running, else None."""

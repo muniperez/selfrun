@@ -82,6 +82,19 @@ class CliTests(unittest.TestCase):
             code = cli.main(["--checkout", self.root] + list(argv), host=self.host)
         return code, err.getvalue()
 
+    def test_cache_prune_removes_only_cached_images(self):
+        cache = os.path.join(self.root, ".local", "artifacts", "vps-sim-cache")
+        os.makedirs(cache, mode=0o700)
+        entry = os.path.join(cache, "sha256-" + "a" * 64 + ".img")
+        with open(entry, "wb") as handle:
+            handle.write(b"image")
+        run_home = os.path.join(self.root, ".local", "artifacts", "n")
+        os.mkdir(run_home, 0o700)
+        self.assertEqual(self.run_cli("cache", "status"), (cli.EXIT_OK, ""))
+        self.assertEqual(self.run_cli("cache", "prune"), (cli.EXIT_OK, ""))
+        self.assertEqual(os.listdir(cache), [".lock"])
+        self.assertTrue(os.path.isdir(run_home))
+
     def test_unknown_run_is_rejected_before_any_component(self):
         code, err = self.run_cli("shell", "--run-id", "abcdef")
         self.assertEqual(code, cli.EXIT_FAILED)

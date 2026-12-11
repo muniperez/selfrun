@@ -274,6 +274,9 @@ identifiers, not from untrusted API names or shell interpolation. This
 in-memory API does not provide that persistence; do not attach a real VM
 driver without a separate lifecycle/recovery harness. The experimental Lima
 driver uses the manifest-owned #472 context, as described in [LIMA.md](LIMA.md).
+Mac Lima runs share only a digest-verified base image cache under the owner's
+`.local/artifacts/vps-sim-cache/`; `vps-sim --checkout OWNER cache prune`
+empties it ([LIMA.md](LIMA.md#base-image-cache)).
 Stopping the standalone
 fake process closes its listener and discards its state; closing an embedded
 listener does not delete VMs or clear a retained driver instance. After starting
