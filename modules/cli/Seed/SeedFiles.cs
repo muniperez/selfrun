@@ -109,7 +109,9 @@ internal static class SeedFiles
         stream.Flush(true);
     }
 
-    public static string Credential(string? path, IConsole console)
+    public static string Credential(string? path, IConsole console,
+        string prompt = "Provider API credential (hidden): ",
+        string noninteractiveMessage = "Noninteractive seed requires --credential-file <owner-only path>.")
     {
         string value;
         if (path is not null)
@@ -120,8 +122,8 @@ internal static class SeedFiles
         }
         else
         {
-            SeedGuard.Require(!console.IsInputRedirected, "Noninteractive seed requires --credential-file <owner-only path>.");
-            console.Write("Provider API credential (hidden): ");
+            SeedGuard.Require(!console.IsInputRedirected, noninteractiveMessage);
+            console.Write(prompt);
             var secret = new StringBuilder();
             while (true)
             {

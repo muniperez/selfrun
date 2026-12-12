@@ -336,6 +336,18 @@ public sealed class SelfrunApiClient
     public Task<CliLoginSessionExchangeResponse?> ExchangeCliLoginSessionAsync(string sessionId, CancellationToken cancellationToken) =>
         SendUnauthenticatedMaybeAcceptedAsync<CliLoginSessionExchangeResponse>(HttpMethod.Post, $"/api/cli-login-sessions/{Uri.EscapeDataString(sessionId)}/exchange", null, cancellationToken);
 
+    public Task<ManagedDnsStatusResponse> GetManagedDnsAsync(CancellationToken ct) =>
+        SendAsync<ManagedDnsStatusResponse>(HttpMethod.Get, "/api/instance/managed-dns", null, ct);
+
+    public Task<ManagedDnsStatusResponse> SetManagedDnsAsync(SetManagedDnsRequest request, CancellationToken ct) =>
+        SendAsync<ManagedDnsStatusResponse>(HttpMethod.Put, "/api/instance/managed-dns", request, ct);
+
+    public Task<ManagedDnsStatusResponse> ValidateManagedDnsAsync(CancellationToken ct) =>
+        SendAsync<ManagedDnsStatusResponse>(HttpMethod.Post, "/api/instance/managed-dns/validate", null, ct);
+
+    public Task DeleteManagedDnsAsync(CancellationToken ct) =>
+        SendNoContentAsync(HttpMethod.Delete, "/api/instance/managed-dns", ct);
+
     private async Task<T> SendAsync<T>(HttpMethod method, string pathAndQuery, object? body, CancellationToken cancellationToken, string? tokenOverride = null)
     {
         var token = tokenOverride ?? _tokenStore.GetToken();

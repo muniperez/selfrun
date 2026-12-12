@@ -126,7 +126,8 @@ public sealed partial class CliApplication
             return CliExitCodes.ValidationError;
         }
         catch (ApiException ex) when (ex.StatusCode is 400 or 409 && (ex.Code.StartsWith("plan_", StringComparison.Ordinal)
-            || ex.Code.StartsWith("provider_", StringComparison.Ordinal) || ex.Code == "revision_conflict"))
+            || ex.Code.StartsWith("provider_", StringComparison.Ordinal) || ex.Code == "revision_conflict")
+            || ex.StatusCode is 400 or 404 or 409 && ex.Code.StartsWith("managed_dns_", StringComparison.Ordinal))
         {
             _console.WriteError($"API error ({ex.Code}): {ex.Message}");
             return CliExitCodes.ValidationError;
@@ -245,11 +246,21 @@ public sealed partial class CliApplication
             case "instance add":
             case "instance list":
             case "instance use":
+            case "instance dns":
+            case "instance dns status":
+            case "instance dns set":
+            case "instance dns validate":
+            case "instance dns remove":
                 _console.WriteLine("Manage Selfrun instances (add validates and activates the instance)");
                 _console.WriteLine("  selfrun instance add <name> <url>");
                 _console.WriteLine("  selfrun instance list");
                 _console.WriteLine("  selfrun instance use <name>");
                 _console.WriteLine("  selfrun instance upgrade <url> --ssh <target> --source-dir <checkout> --version <X.Y.Z-local.N> [--check | --prepare-only]");
+                _console.WriteLine("  selfrun instance dns status [--json]");
+                _console.WriteLine("  selfrun instance dns set --zone-id <id> [--token-file <path> | --token-stdin] [--json]");
+                _console.WriteLine("  selfrun instance dns validate [--json]");
+                _console.WriteLine("  selfrun instance dns remove [--yes]");
+                _console.WriteLine("The managed DNS (Cloudflare) token is read from a hidden prompt, an owner-only file (0600/0400) or one line of stdin; never from an argument.");
                 _console.WriteLine("URL is the main service hostname, e.g. cloud.example.com; the API is api.cloud.example.com.");
                 return CliExitCodes.Success;
             case "instance upgrade":

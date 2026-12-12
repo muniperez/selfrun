@@ -73,6 +73,8 @@ public sealed partial class CliApplication
                 return CliExitCodes.Success;
             case "upgrade":
                 return await RunInstanceUpgradeAsync(args[1..], ct);
+            case "dns":
+                return await RunInstanceDnsAsync(args[1..], ct);
             default:
                 PrintCommandHelp("instance");
                 return CliExitCodes.ValidationError;
