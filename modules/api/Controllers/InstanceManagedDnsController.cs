@@ -13,26 +13,26 @@ public sealed class InstanceManagedDnsController(ManagedDnsCredentialService man
 {
     [HttpGet]
     public async Task<IResult> Get(CancellationToken ct) =>
-        await RunAsync(OrganizationAction.ReadProviders, async () => Results.Ok(await managedDns.GetStatusAsync(ct)), ct);
+        await RunAsync(OrganizationAction.ReadProviders, async owner => Results.Ok(await managedDns.GetStatusAsync(ct) with { OwnerOrganizationId = owner }), ct);
 
     [HttpPut]
     public async Task<IResult> Put(SetManagedDnsRequest request, CancellationToken ct) =>
-        await RunAsync(OrganizationAction.ManageProviders, async () =>
-            Results.Ok((await managedDns.SetAsync(request, Actor(), skipIfUnchanged: false, ct)).Status), ct);
+        await RunAsync(OrganizationAction.ManageProviders, async owner =>
+            Results.Ok((await managedDns.SetAsync(request, Actor(), skipIfUnchanged: false, ct)).Status with { OwnerOrganizationId = owner }), ct);
 
     [HttpPost("validate")]
     public async Task<IResult> Validate(CancellationToken ct) =>
-        await RunAsync(OrganizationAction.ManageProviders, async () => Results.Ok(await managedDns.ValidateAsync(Actor(), ct)), ct);
+        await RunAsync(OrganizationAction.ManageProviders, async owner => Results.Ok(await managedDns.ValidateAsync(Actor(), ct) with { OwnerOrganizationId = owner }), ct);
 
     [HttpDelete]
     public async Task<IResult> Delete(CancellationToken ct) =>
-        await RunAsync(OrganizationAction.ManageProviders, async () =>
+        await RunAsync(OrganizationAction.ManageProviders, async _ =>
         {
             await managedDns.RemoveAsync(Actor(), ct);
             return Results.NoContent();
         }, ct);
 
-    private async Task<IResult> RunAsync(OrganizationAction action, Func<Task<IResult>> operation, CancellationToken ct)
+    private async Task<IResult> RunAsync(OrganizationAction action, Func<string, Task<IResult>> operation, CancellationToken ct)
     {
         var owner = await managedDns.GetOwnerOrganizationIdAsync(ct);
         if (owner is null || !await authorization.CanAccessOrganizationAsync(
@@ -40,7 +40,7 @@ public sealed class InstanceManagedDnsController(ManagedDnsCredentialService man
             return EndpointResults.Forbidden();
         try
         {
-            return await operation();
+            return await operation(owner);
         }
         catch (ManagedDnsException error)
         {

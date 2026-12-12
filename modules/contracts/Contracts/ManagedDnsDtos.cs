@@ -8,7 +8,8 @@ public sealed record ManagedDnsStatusResponse(
     string Source,
     string? ValidationStatus,
     DateTimeOffset? LastValidatedAt,
-    long? Revision);
+    long? Revision,
+    string? OwnerOrganizationId = null);
 
 public sealed record SetManagedDnsRequest(string ZoneId, string ApiToken, long? Revision);
 

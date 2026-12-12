@@ -64,6 +64,7 @@ public sealed class ManagedDnsApiTests : IAsyncLifetime
         var none = await client.GetFromJsonAsync<ManagedDnsStatusResponse>("/api/instance/managed-dns");
         Assert.Equal(ManagedDnsSources.None, none!.Source);
         Assert.False(none.Configured);
+        Assert.Equal(OwnerOrganizationId, none.OwnerOrganizationId);
 
         var created = await client.PutAsJsonAsync("/api/instance/managed-dns", new SetManagedDnsRequest(ZoneId.ToUpperInvariant(), FirstToken, null));
         var createdRaw = await created.Content.ReadAsStringAsync();
@@ -72,6 +73,7 @@ public sealed class ManagedDnsApiTests : IAsyncLifetime
         var first = JsonSerializer.Deserialize<ManagedDnsStatusResponse>(createdRaw, JsonSerializerOptions.Web)!;
         Assert.Equal((true, ZoneId, "example.test", ManagedDnsSources.Stored, ManagedDnsValidationStatuses.Valid),
             (first.Configured, first.ZoneId, first.ZoneName, first.Source, first.ValidationStatus));
+        Assert.Equal(OwnerOrganizationId, first.OwnerOrganizationId);
         Assert.Contains(_factory.Cloudflare.Requests, x => x.Authorization == FirstToken && x.Path.EndsWith("user/tokens/verify"));
         Assert.Contains(_factory.Cloudflare.Requests, x => x.Path.EndsWith($"zones/{ZoneId}/dns_records"));
 
