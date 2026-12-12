@@ -915,6 +915,150 @@ def compose_discover(request):
                            for name, item in by_service.items()}}
 
 
+# Deprecated Cloudflare token wiring, keyed like .NET configuration (case-insensitive, "__" == ":").
+LEGACY_DNS_KEYS = {"cloudflare:apitoken": "token", "cloudflare:apitokenfile": "file", "cloudflare:zoneid": "zone",
+                   "cloudflare_api_token": "fallbackToken", "cloudflare_zone_id": "fallbackZone"}
+CLOUDFLARE_TOKEN = re.compile(rb"[A-Za-z0-9_-]{1,256}")
+CLOUDFLARE_ZONE = re.compile(r"[0-9a-fA-F]{32}")
+MANAGED_DNS_MODEL = "managed-dns.json"
+MANAGED_DNS_ERRORS = {
+    "managed_dns_invalid": "Cloudflare rejected the token or zone, or the zone does not cover the managed domain",
+    "managed_dns_validation_unavailable": "Cloudflare validation was unavailable",
+    "managed_dns_credentials_unavailable": "OpenBao credential storage was unavailable",
+    "revision_conflict": "the stored credential changed concurrently",
+    "managed_dns_import_failed": "the API container could not run the import",
+    "managed_dns_unverified": "the import did not report a stored credential for the configured zone",
+    "managed_dns_legacy_token_unreadable": "the legacy token source could not be read",
+}
+
+
+class ManagedDnsFailure(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code if code in MANAGED_DNS_ERRORS or re.fullmatch(r"[a-z_]{1,64}", code or "") \
+            else "managed_dns_import_failed"
+
+
+def legacy_dns_key(key):
+    return LEGACY_DNS_KEYS.get(str(key).replace("__", ":").lower())
+
+
+def secret_target(entry):
+    target = entry.get("target") or entry.get("source")
+    return target if str(target).startswith("/") else "/run/secrets/" + str(target)
+
+
+def legacy_token_file(service, model, target):
+    """Host source of the container token file: an exact bind or Compose file secret, else a parent bind."""
+    exact = [mount["source"] for mount in service.get("volumes", [])
+             if mount.get("type") == "bind" and mount.get("target") == target]
+    for entry in service.get("secrets", []) or []:
+        if isinstance(entry, dict) and secret_target(entry) == target:
+            definition = (model.get("secrets") or {}).get(entry.get("source")) or {}
+            need(isinstance(definition.get("file"), str),
+                 "Legacy Cloudflare token secret is not a host file; reconcile before upgrading.")
+            exact.append(definition["file"])
+    if exact:
+        need(len(set(exact)) == 1, "Legacy Cloudflare token file has conflicting host sources; reconcile before upgrading.")
+        return exact[0], True
+    parents = [(mount["source"], PurePosixPath(target).relative_to(mount["target"]))
+               for mount in service.get("volumes", [])
+               if mount.get("type") == "bind" and isinstance(mount.get("target"), str)
+               and PurePosixPath(target).is_relative_to(mount["target"])]
+    need(len(parents) == 1, "Cannot map the legacy Cloudflare token file to a host source; reconcile before upgrading.")
+    return str(Path(parents[0][0]) / parents[0][1]), False
+
+
+def read_legacy_token(path, policy):
+    try:
+        path = compose_input(Path(path), policy, False, pin=False)
+        need(path.stat().st_size <= 258, "oversized")
+        token = path.read_bytes().rstrip(b"\r\n")
+        need(CLOUDFLARE_TOKEN.fullmatch(token), "invalid")
+        return token
+    except (OSError, Refused):
+        raise Refused("Legacy Cloudflare token file is unreadable or invalid; expected one protected token line. "
+                      "Values are not logged.") from None
+
+
+def legacy_managed_dns(discovery):
+    """Return non-secret facts about legacy API/worker Cloudflare token wiring, and the token itself.
+
+    Mirrors the product's precedence: ApiTokenFile, then ApiToken, then CLOUDFLARE_API_TOKEN; ZoneId, then
+    CLOUDFLARE_ZONE_ID. Every configured service must resolve to the same zone and token.
+    """
+    model, policy = discovery["model"], discovery["externalOwnership"]
+    services, sources, zones, tokens = [], [], set(), set()
+    for name, component in sorted(discovery["roles"].items()):
+        if component not in ("api", "worker"):
+            continue
+        service = model["services"][name]
+        environment = service.get("environment") or {}
+        need(isinstance(environment, dict), "Compose environment must be normalized.")
+        found = {}
+        for key, value in environment.items():
+            kind = legacy_dns_key(key)
+            if kind:
+                need(kind not in found, "Duplicate legacy Cloudflare configuration keys; reconcile before upgrading.")
+                found[kind] = (key, "" if value is None else str(value).strip())
+        if not found:
+            continue
+        services.append(name)
+        token = None
+        if found.get("file", (None, ""))[1]:
+            target = found["file"][1]
+            need(target.startswith("/"), "Legacy Cloudflare token file must be an absolute container path.")
+            host, exact = legacy_token_file(service, model, target)
+            token = read_legacy_token(host, policy)
+            sources.append({"service": name, "kind": "file", "target": target, "hostPath": host,
+                            "mountRemoved": exact})
+        else:
+            for kind in ("token", "fallbackToken"):
+                if found.get(kind, (None, ""))[1]:
+                    token = found[kind][1].encode()
+                    need(CLOUDFLARE_TOKEN.fullmatch(token),
+                         "Legacy Cloudflare token configuration is invalid; reconcile before upgrading.")
+                    sources.append({"service": name, "kind": "environment", "key": found[kind][0]})
+                    break
+        zone = found.get("zone", (None, ""))[1] or found.get("fallbackZone", (None, ""))[1]
+        if token is not None:
+            tokens.add(token)
+            need(CLOUDFLARE_ZONE.fullmatch(zone), "Legacy Cloudflare token configuration lacks a valid zone ID; "
+                                                  "reconcile before upgrading.")
+        if zone:
+            zones.add(zone.lower())
+    if not tokens:
+        return None, None
+    need(len(tokens) == 1 and len(zones) == 1,
+         "API and worker legacy Cloudflare configuration disagree; reconcile before upgrading.")
+    return {"services": services, "zoneId": zones.pop(), "sources": sources}, tokens.pop()
+
+
+def without_legacy_managed_dns(model, legacy):
+    """Copy of a Compose model without the legacy Cloudflare token environment, file bindings and secrets."""
+    model = json.loads(json.dumps(model))
+    targets = {source["target"] for source in legacy["sources"] if source["kind"] == "file"}
+    for name in legacy["services"]:
+        service = model["services"][name]
+        service["environment"] = {key: value for key, value in (service.get("environment") or {}).items()
+                                  if not legacy_dns_key(key)}
+        if "volumes" in service:
+            service["volumes"] = [mount for mount in service["volumes"]
+                                  if not (mount.get("type") == "bind" and mount.get("target") in targets)]
+        if "secrets" in service:
+            service["secrets"] = [entry for entry in service["secrets"]
+                                  if not (isinstance(entry, dict) and secret_target(entry) in targets)]
+            if not service["secrets"]:
+                del service["secrets"]
+    if model.get("secrets"):
+        referenced = {entry.get("source") for service in model["services"].values()
+                      for entry in service.get("secrets", []) or [] if isinstance(entry, dict)}
+        model["secrets"] = {name: value for name, value in model["secrets"].items() if name in referenced}
+        if not model["secrets"]:
+            del model["secrets"]
+    return model
+
+
 def public_json(url):
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=20) as response:
@@ -1058,7 +1202,10 @@ class Engine:
                                    self.metadata["sourceRevision"] if phase == "upgraded" else
                                    record.get("discovery", {}).get("installed", {}).get("sourceRevision",
                                                                                      self.request["expectedRevision"])),
-                "phase": phase, "maintenance": "unknown", **extra}
+                "phase": phase, "maintenance": "unknown",
+                **({"managedDns": {key: record["managedDns"][key] for key in ("result", "code", "legacyWiring")
+                                   if key in record["managedDns"]}} if record.get("managedDns") else {}),
+                **extra}
 
     def discover(self):
         if self.record:
@@ -1313,13 +1460,26 @@ class Engine:
             api_env["Bootstrap__InstallationId"] = d["installationId"]
             atomic_compose(self.directory / "candidate.json", candidate)
             self.hold_images(service["image"] for service in candidate["services"].values())
-        plan = {name: sha(self.directory / name) for name in ("previous.json", "candidate.json")} if d["layout"] == "compose-v1" else {}
+            # The candidate keeps legacy Cloudflare wiring until activation verifies the stored credential.
+            legacy, _ = legacy_managed_dns(d)
+            if legacy:
+                atomic_compose(self.directory / MANAGED_DNS_MODEL, without_legacy_managed_dns(candidate, legacy))
+            self.save(self.record["phase"], managedDnsLegacy=legacy)
+        plan = {name: sha(self.directory / name) for name in self.plan_files()} if d["layout"] == "compose-v1" else {}
         self.save("prepared", images=images, planSha256=plan)
         return self.response()
 
+    def plan_files(self):
+        return ("previous.json", "candidate.json", *((MANAGED_DNS_MODEL,) if self.record.get("managedDnsLegacy") else ()))
+
+    def runtime_model(self):
+        """Compose model of the running candidate: without legacy DNS wiring once its removal started."""
+        wiring = (self.record.get("managedDns") or {}).get("legacyWiring")
+        return MANAGED_DNS_MODEL if wiring in ("removing", "removed") else "candidate.json"
+
     def verify_plan(self):
         if self.record["discovery"]["layout"] == "compose-v1":
-            need(set(self.record.get("planSha256", {})) == {"previous.json", "candidate.json"},
+            need(set(self.record.get("planSha256", {})) == set(self.plan_files()),
                  "Prepared immutable plan inventory is incomplete.")
         for name, digest in self.record.get("planSha256", {}).items():
             need(sha(protected(self.directory / name, False)) == digest,
@@ -1335,7 +1495,7 @@ class Engine:
         else:
             recheck_compose_orphans(d)
             public_revision(d["apiUrl"], self.metadata["sourceRevision"])
-            authority = self.authority("status", "candidate.json").get("authority", {})
+            authority = self.authority("status", self.runtime_model()).get("authority", {})
             need(authority.get("state") == "open", "Completed operation is no longer clear of maintenance fencing.")
 
     @staticmethod
@@ -1593,7 +1753,8 @@ class Engine:
             self.compose("candidate.json", "up", "-d", "--no-deps", *writers)
             self.verify_live(self.metadata["sourceRevision"], "candidate.json")
             self.save("verified")
-            self.authority("release", "candidate.json")
+            model = self.transition_managed_dns(writers)
+            self.authority("release", model)
             self.save("upgraded")
         except BaseException:
             self.save("failed", recoveryRequired=True, migrationMayHaveRun=True)
@@ -1603,6 +1764,82 @@ class Engine:
                 pass
             raise
         return self.response()
+
+    def managed_dns(self, *arguments, token=None):
+        """Run the host managed DNS command in the running candidate API; the token is passed only on stdin."""
+        d = self.record["discovery"]
+        command = ["docker", "compose", "--project-name", d["project"], "--project-directory", d["cwd"],
+                   "-f", str(self.directory / "candidate.json"), "exec", "-T", d["apiService"],
+                   "dotnet", "Selfrun.Api.dll", "managed-dns", *arguments]
+
+        def redact(value):
+            return value.replace(token, b"[redacted]") if token else value
+        try:
+            result = subprocess.run(command, input=token + b"\n" if token else b"", stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=600)
+        except (OSError, subprocess.SubprocessError):
+            raise ManagedDnsFailure("managed_dns_import_failed") from None
+        stdout, stderr = redact(result.stdout), redact(result.stderr)
+        if COMMAND_LOG is not None:
+            with COMMAND_LOG.open("ab") as log:
+                log.write(json.dumps(command).encode() + b"\n" + stdout + stderr)
+            COMMAND_LOG.chmod(0o600)
+        if result.returncode != 0:
+            try:
+                code = json.loads(stderr.decode().strip().splitlines()[-1])["code"]
+            except (ValueError, KeyError, TypeError, IndexError):
+                code = "managed_dns_import_failed"
+            raise ManagedDnsFailure(code if isinstance(code, str) else "managed_dns_import_failed")
+        try:
+            value = json.loads(stdout.decode().strip().splitlines()[-1], object_pairs_hook=unique)
+            need(isinstance(value, dict) and isinstance(value.get("status"), dict), "status")
+            return value
+        except (ValueError, IndexError, Refused):
+            raise ManagedDnsFailure("managed_dns_unverified") from None
+
+    def transition_managed_dns(self, writers):
+        """Store the legacy Cloudflare token once, then recreate API/worker without its wiring.
+
+        Fails closed: unless the stored credential is verified, the candidate keeps its legacy wiring and the
+        operation records a non-secret error code. A credential already stored (possibly rotated) is never
+        overwritten. The operator's host token file is left in place.
+        """
+        legacy = self.record.get("managedDnsLegacy")
+        if not legacy:
+            return "candidate.json"
+        d = self.record["discovery"]
+        files = sorted({source["hostPath"] for source in legacy["sources"] if source["kind"] == "file"})
+        try:
+            status = self.managed_dns("status")["status"]
+            if status.get("source") == "stored":
+                result = "already_stored"
+            else:
+                try:
+                    current, token = legacy_managed_dns(d)
+                except Refused:
+                    raise ManagedDnsFailure("managed_dns_legacy_token_unreadable") from None
+                if current != legacy:
+                    raise ManagedDnsFailure("managed_dns_legacy_token_unreadable")
+                output = self.managed_dns("import", "--zone-id", legacy["zoneId"], "--stdin", token=token)
+                status = output["status"]
+                if not (output.get("outcome") in ("configured", "rotated", "unchanged")
+                        and status.get("configured") is True and status.get("source") == "stored"
+                        and str(status.get("zoneId", "")).lower() == legacy["zoneId"]):
+                    raise ManagedDnsFailure("managed_dns_unverified")
+                result = "imported"
+        except ManagedDnsFailure as error:
+            self.save(self.record["phase"], managedDns={
+                "result": "import_failed", "code": error.code, "legacyWiring": "retained", "hostTokenFiles": files})
+            return "candidate.json"
+        services = [name for name in legacy["services"] if name in writers]
+        self.save(self.record["phase"], managedDns={"result": result, "legacyWiring": "removing",
+                                                     "hostTokenFiles": files})
+        if services:
+            self.compose(MANAGED_DNS_MODEL, "up", "-d", "--no-deps", *services)
+            self.verify_live(self.metadata["sourceRevision"], MANAGED_DNS_MODEL)
+        self.save(self.record["phase"], managedDns={"result": result, "legacyWiring": "removed",
+                                                     "hostTokenFiles": files})
+        return MANAGED_DNS_MODEL
 
     def verify_live(self, revision, model):
         d = self.record["discovery"]
@@ -1699,7 +1936,8 @@ class Engine:
              "Expected restore fence is not held; operator reconciliation is required.")
 
     def acquire_restore_fence(self):
-        authority = self.authority("status", "candidate.json").get("authority", {})
+        model = self.runtime_model()
+        authority = self.authority("status", model).get("authority", {})
         identity = self.restore_authority_identity(authority)
         original = self.request["operationId"]
         # A released upgrade UUID is terminal. Pin a separate candidate fence
@@ -1719,9 +1957,9 @@ class Engine:
                  and authority.get("holderOperationId") == original),
              "Durable restore fence no longer matches authority; operator reconciliation is required.")
         self.save(self.record["phase"], restoreFenceOperationId=operation, restoreAuthorityIdentity=identity)
-        fenced = self.authority("fence", "candidate.json", operation)
+        fenced = self.authority("fence", model, operation)
         self.require_restore_fence(fenced.get("authority", {}), operation)
-        self.drain("candidate.json", operation)
+        self.drain(model, operation)
 
     def restore(self, confirm=False):
         need(self.record is not None, "Unknown operation.")
@@ -1770,7 +2008,7 @@ class Engine:
             self.acquire_restore_fence()
             self.save("restoring")
             running = [name for name, value in d["containers"].items() if value["running"]]
-            self.compose("candidate.json", "stop", *running)
+            self.compose(self.runtime_model(), "stop", *running)
             for index, path in enumerate(expected_paths):
                 target, staged = Path(path), stage / str(index)
                 need(not target.is_symlink(), "Restore root changed to a symbolic link; keep services stopped.")
@@ -1855,7 +2093,7 @@ class Engine:
                 authority = result.get("authority") or {}
             else:
                 model = "previous.json" if self.record["phase"] in ("checked", "prepared", "building", "restored",
-                                                                    "restored_fenced") else "candidate.json"
+                                                                    "restored_fenced") else self.runtime_model()
                 authority = self.authority("status", model).get("authority", {})
             maintenance = {"open": "clear", "fenced": "fenced"}.get(authority.get("state"), "unknown")
         except Exception:

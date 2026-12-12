@@ -10,6 +10,8 @@ namespace Selfrun.Api.Services;
 /// Host command: <c>managed-dns import --zone-id ID (--token-file PATH | --stdin)</c>.
 /// Validates and stores the managed DNS credential exactly like <c>PUT /api/instance/managed-dns</c>,
 /// is idempotent for an identical token, and prints only status JSON.
+/// <c>managed-dns status</c> prints the same status without changing anything, so upgrades can avoid
+/// overwriting a credential rotated through the API.
 /// </summary>
 public static class ManagedDnsCommand
 {
@@ -25,12 +27,18 @@ public static class ManagedDnsCommand
     {
         try
         {
+            if (args is ["status"])
+            {
+                await using var statusProvider = BuildServices();
+                await using var statusScope = statusProvider.CreateAsyncScope();
+                var status = await statusScope.ServiceProvider.GetRequiredService<ManagedDnsCredentialService>()
+                    .GetStatusAsync(CancellationToken.None);
+                await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { status }, Json));
+                return 0;
+            }
             var parsed = Parse(args);
             var token = await ReadTokenAsync(parsed.TokenFile, Console.In, CancellationToken.None);
-            var builder = WebApplication.CreateBuilder(Array.Empty<string>());
-            builder.Logging.ClearProviders();
-            builder.Services.AddSelfrunApi(builder.Configuration, builder.Environment);
-            await using var provider = builder.Services.BuildServiceProvider();
+            await using var provider = BuildServices();
             await using var scope = provider.CreateAsyncScope();
             var result = await ImportAsync(scope.ServiceProvider.GetRequiredService<ManagedDnsCredentialService>(),
                 parsed.ZoneId, token, CancellationToken.None);
@@ -58,6 +66,14 @@ public static class ManagedDnsCommand
             await Console.Error.WriteLineAsync("""{"code":"managed_dns_import_failed","message":"Managed DNS import failed; verify the token input and dependency availability."}""");
             return 1;
         }
+    }
+
+    private static ServiceProvider BuildServices()
+    {
+        var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+        builder.Logging.ClearProviders();
+        builder.Services.AddSelfrunApi(builder.Configuration, builder.Environment);
+        return builder.Services.BuildServiceProvider();
     }
 
     public static async Task<Result> ImportAsync(ManagedDnsCredentialService service, string zoneId, string token, CancellationToken ct)
@@ -129,7 +145,7 @@ public static class ManagedDnsCommand
     }
 
     private static ManagedDnsException Usage() => new("managed_dns_import_usage",
-        "Usage: managed-dns import --zone-id <zone-id> (--token-file <path> | --stdin)", 400);
+        "Usage: managed-dns import --zone-id <zone-id> (--token-file <path> | --stdin) | managed-dns status", 400);
 
     private static ManagedDnsException InvalidInput() => new("managed_dns_invalid",
         "The API token input must contain a single line.", 400);

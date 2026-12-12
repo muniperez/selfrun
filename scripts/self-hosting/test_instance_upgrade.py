@@ -929,7 +929,7 @@ class UpgradeTests(unittest.TestCase):
             with upgrade.locked(path):
                 self.assertEqual(inode, path.stat().st_ino)
 
-    def test_prepare_builds_same_source_and_preserves_nonproduct_model(self):
+    def prepare_candidate(self):
         engine = self.engine("checked")
         engine.recheck = mock.Mock()
         engine.authority = mock.Mock(return_value={"authority": {"state": "open"}})
@@ -955,6 +955,11 @@ class UpgradeTests(unittest.TestCase):
                 mock.patch.object(upgrade.platform, "machine", return_value="x86_64"), \
                 mock.patch.object(upgrade, "inspect_image", side_effect=inspect):
             self.assertEqual("prepared", engine.prepare()["state"])
+        return engine, calls
+
+    def test_prepare_builds_same_source_and_preserves_nonproduct_model(self):
+        engine, calls = self.prepare_candidate()
+        self.assertEqual({"previous.json", "candidate.json"}, set(engine.record["planSha256"]))
         candidate = upgrade.read(engine.directory / "candidate.json")
         previous = upgrade.read(engine.directory / "previous.json")
         self.assertEqual(previous["services"]["storage"], candidate["services"]["storage"])
@@ -967,6 +972,222 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.discovery["installationId"],
                          candidate["services"]["control"]["environment"]["Bootstrap__InstallationId"])
         self.assertFalse(any("stop" in command or "migrate" in command for command in calls))
+
+    TOKEN = "synthetic-legacy-cloudflare-token_0123456789"
+    ZONE = "0123456789abcdef0123456789ABCDEF"
+
+    def legacy_dns(self):
+        """Production-shaped legacy wiring: env plus a Compose file secret (API) and a bind (worker)."""
+        token = self.base / "cloudflare-api-token"
+        token.write_text(self.TOKEN + "\n")
+        token.chmod(0o600)
+        target = "/run/secrets/cloudflare-api-token"
+        services = self.discovery["model"]["services"]
+        for name in ("control", "jobs"):
+            services[name]["environment"].update(Cloudflare__ZoneId=self.ZONE, Cloudflare__ApiTokenFile=target)
+        services["control"]["secrets"] = [{"source": "cloudflare-api-token", "target": target}]
+        services["jobs"]["volumes"].append({"type": "bind", "source": str(token), "target": target,
+                                           "read_only": True, "bind": {}})
+        self.discovery["model"]["secrets"] = {"cloudflare-api-token": {"name": "arbitrary_cloudflare-api-token",
+                                                                       "file": str(token)}}
+        return token
+
+    def legacy_engine(self, phase="prepared"):
+        engine = self.engine(phase)
+        legacy, _ = upgrade.legacy_managed_dns(self.discovery)
+        candidate = upgrade.read(engine.directory / "candidate.json")
+        upgrade.atomic_compose(engine.directory / upgrade.MANAGED_DNS_MODEL,
+                               upgrade.without_legacy_managed_dns(candidate, legacy))
+        engine.record["managedDnsLegacy"] = legacy
+        engine.record["planSha256"][upgrade.MANAGED_DNS_MODEL] = upgrade.sha(
+            engine.directory / upgrade.MANAGED_DNS_MODEL)
+        engine.save(phase)
+        engine.recheck = mock.Mock()
+        engine.authority = mock.Mock(return_value={"result": "drained"})
+        engine.capture = mock.Mock(return_value=str(self.root / "backups/complete"))
+        engine.verify_live = mock.Mock()
+        self.events = []
+        engine.compose = mock.Mock(side_effect=lambda *args, **kwargs: self.events.append(args) or b"")
+        return engine
+
+    def host_dns(self, status_source="legacy_configuration", import_result=None):
+        """Fake `docker compose exec` of the host managed DNS command; records (argv, stdin)."""
+        calls = []
+        stored = {"configured": True, "provider": "cloudflare", "zoneId": self.ZONE.lower(), "source": "stored",
+                  "validationStatus": "valid", "revision": 1}
+
+        def fake(command, **kwargs):
+            calls.append((command, kwargs.get("input")))
+            self.events.append("managed-dns " + command[command.index("managed-dns") + 1])
+            if command[-1] == "status":
+                status = {**stored, "source": status_source}
+                return subprocess.CompletedProcess(command, 0, json.dumps({"status": status}).encode(), b"")
+            if import_result is not None:
+                return import_result(command)
+            return subprocess.CompletedProcess(command, 0, json.dumps(
+                {"outcome": "configured", "status": stored}).encode(), b"")
+        return calls, fake
+
+    def assert_token_absent(self, engine, *values):
+        for path in engine.directory.rglob("*"):
+            if path.is_file() and path.name not in ("previous.json", "candidate.json"):
+                self.assertNotIn(self.TOKEN, path.read_text(errors="replace"), path.name)
+        for value in values:
+            self.assertNotIn(self.TOKEN, json.dumps(value))
+
+    def test_legacy_managed_dns_detection_strips_only_token_wiring(self):
+        token = self.legacy_dns()
+        legacy, value = upgrade.legacy_managed_dns(self.discovery)
+        self.assertEqual(self.TOKEN.encode(), value)
+        self.assertEqual({"services": ["control", "jobs"], "zoneId": self.ZONE.lower(), "sources": [
+            {"service": "control", "kind": "file", "target": "/run/secrets/cloudflare-api-token",
+             "hostPath": str(token), "mountRemoved": True},
+            {"service": "jobs", "kind": "file", "target": "/run/secrets/cloudflare-api-token",
+             "hostPath": str(token), "mountRemoved": True}]}, legacy)
+        self.assertNotIn(self.TOKEN, json.dumps(legacy))
+        original = copy.deepcopy(self.discovery["model"])
+        stripped = upgrade.without_legacy_managed_dns(self.discovery["model"], legacy)
+        self.assertEqual(original, self.discovery["model"])
+        self.assertNotIn("secrets", stripped)
+        for name in ("control", "jobs"):
+            service = stripped["services"][name]
+            self.assertEqual({"KEEP": "all$literal$bytes"}, service["environment"])
+            self.assertEqual([{"type": "bind", "source": str(self.data), "target": "/data"}], service["volumes"])
+            self.assertNotIn("secrets", service)
+        self.assertEqual(original["services"]["web"], stripped["services"]["web"])
+        self.assertEqual(original["volumes"], stripped["volumes"])
+
+        services = self.discovery["model"]["services"]
+        for name in ("control", "jobs"):
+            services[name]["environment"] = {"KEEP": "x", "CLOUDFLARE_API_TOKEN": self.TOKEN,
+                                             "CLOUDFLARE_ZONE_ID": self.ZONE}
+            services[name].pop("secrets", None)
+        legacy, value = upgrade.legacy_managed_dns(self.discovery)
+        self.assertEqual(self.TOKEN.encode(), value)
+        self.assertEqual("environment", legacy["sources"][0]["kind"])
+        self.assertNotIn(self.TOKEN, json.dumps(legacy))
+        stripped = upgrade.without_legacy_managed_dns(self.discovery["model"], legacy)
+        self.assertEqual({"KEEP": "x"}, stripped["services"]["jobs"]["environment"])
+        services["jobs"]["environment"]["CLOUDFLARE_API_TOKEN"] = "different-token"
+        with self.assertRaisesRegex(upgrade.Refused, "disagree"):
+            upgrade.legacy_managed_dns(self.discovery)
+        services["jobs"]["environment"] = {"KEEP": "x"}
+        del services["control"]["environment"]["CLOUDFLARE_ZONE_ID"]
+        with self.assertRaisesRegex(upgrade.Refused, "zone ID"):
+            upgrade.legacy_managed_dns(self.discovery)
+        services["control"]["environment"] = {"KEEP": "x"}
+        self.assertEqual((None, None), upgrade.legacy_managed_dns(self.discovery))
+
+    def test_legacy_token_file_must_be_mapped_and_valid(self):
+        token = self.legacy_dns()
+        token.write_text("two\nlines\n")
+        with self.assertRaisesRegex(upgrade.Refused, "Values are not logged"):
+            upgrade.legacy_managed_dns(self.discovery)
+        token.write_text(self.TOKEN)
+        services = self.discovery["model"]["services"]
+        services["control"]["secrets"] = []
+        services["jobs"]["volumes"] = services["jobs"]["volumes"][:1]
+        with self.assertRaisesRegex(upgrade.Refused, "Cannot map"):
+            upgrade.legacy_managed_dns(self.discovery)
+
+    def test_prepare_pins_a_wiring_free_model_but_keeps_legacy_candidate(self):
+        self.legacy_dns()
+        engine, _ = self.prepare_candidate()
+        self.assertEqual({"previous.json", "candidate.json", upgrade.MANAGED_DNS_MODEL},
+                         set(engine.record["planSha256"]))
+        previous = upgrade.read(engine.directory / "previous.json")
+        candidate = upgrade.read(engine.directory / "candidate.json")
+        final = upgrade.read(engine.directory / upgrade.MANAGED_DNS_MODEL)
+        for model in (previous, candidate):
+            self.assertIn("Cloudflare__ApiTokenFile", model["services"]["control"]["environment"])
+            self.assertIn("cloudflare-api-token", model["secrets"])
+        self.assertNotIn("Cloudflare__ZoneId", final["services"]["jobs"]["environment"])
+        self.assertNotIn("secrets", final)
+        self.assertEqual(candidate["services"]["control"]["image"], final["services"]["control"]["image"])
+        self.assertEqual("false", final["services"]["control"]["environment"]["Database__RunMigrationsOnStartup"])
+        self.assert_token_absent(engine, engine.record)
+
+    def test_apply_imports_legacy_token_on_stdin_then_drops_wiring(self):
+        self.legacy_dns()
+        engine = self.legacy_engine()
+        calls, fake = self.host_dns()
+        with mock.patch.object(upgrade, "run", return_value=b""), \
+                mock.patch.object(upgrade.subprocess, "run", side_effect=fake):
+            result = engine.apply()
+        self.assertEqual("upgraded", result["state"])
+        self.assertEqual({"result": "imported", "legacyWiring": "removed"}, result["managedDns"])
+        (status, status_input), (imported, token_input) = calls
+        self.assertEqual(["dotnet", "Selfrun.Api.dll", "managed-dns", "status"], status[-4:])
+        self.assertEqual(b"", status_input)
+        self.assertEqual(["exec", "-T", "control", "dotnet", "Selfrun.Api.dll", "managed-dns", "import",
+                          "--zone-id", self.ZONE.lower(), "--stdin"], imported[-10:])
+        self.assertIn(str(engine.directory / "candidate.json"), imported)
+        self.assertEqual(self.TOKEN.encode() + b"\n", token_input)
+        self.assertFalse(any(self.TOKEN in str(argument) for command, _ in calls for argument in command))
+        start = ("candidate.json", "up", "-d", "--no-deps", "control", "jobs", "web")
+        drop = (upgrade.MANAGED_DNS_MODEL, "up", "-d", "--no-deps", "control", "jobs")
+        self.assertLess(self.events.index(start), self.events.index("managed-dns import"))
+        self.assertLess(self.events.index("managed-dns import"), self.events.index(drop))
+        engine.verify_live.assert_called_with(self.metadata["sourceRevision"], upgrade.MANAGED_DNS_MODEL)
+        engine.authority.assert_called_with("release", upgrade.MANAGED_DNS_MODEL)
+        self.assertEqual({"result": "imported", "legacyWiring": "removed",
+                          "hostTokenFiles": [str(self.base / "cloudflare-api-token")]}, engine.record["managedDns"])
+        self.assertTrue((self.base / "cloudflare-api-token").exists())
+        self.assertEqual(upgrade.MANAGED_DNS_MODEL, engine.runtime_model())
+        self.assert_token_absent(engine, result, engine.record)
+
+    def test_apply_keeps_an_already_stored_credential_and_drops_wiring(self):
+        self.legacy_dns()
+        engine = self.legacy_engine()
+        calls, fake = self.host_dns(status_source="stored")
+        with mock.patch.object(upgrade, "run", return_value=b""), \
+                mock.patch.object(upgrade.subprocess, "run", side_effect=fake):
+            result = engine.apply()
+        self.assertEqual("upgraded", result["state"])
+        self.assertEqual(["status"], [command[-1] for command, _ in calls])
+        self.assertIn((upgrade.MANAGED_DNS_MODEL, "up", "-d", "--no-deps", "control", "jobs"), self.events)
+        self.assertEqual("already_stored", engine.record["managedDns"]["result"])
+        engine.authority.assert_called_with("release", upgrade.MANAGED_DNS_MODEL)
+        self.assert_token_absent(engine, result, engine.record)
+
+    def test_failed_import_keeps_legacy_wiring_and_redacts_the_token(self):
+        self.legacy_dns()
+        engine = self.legacy_engine()
+        failure = json.dumps({"code": "managed_dns_invalid", "message": "rejected " + self.TOKEN}).encode()
+        calls, fake = self.host_dns(import_result=lambda command: subprocess.CompletedProcess(
+            command, 1, b"", b"noise " + self.TOKEN.encode() + b"\n" + failure + b"\n"))
+        with mock.patch.object(upgrade, "run", return_value=b""), \
+                mock.patch.object(upgrade.subprocess, "run", side_effect=fake):
+            result = engine.apply()
+        self.assertEqual("upgraded", result["state"])
+        self.assertEqual({"result": "import_failed", "code": "managed_dns_invalid", "legacyWiring": "retained"},
+                         result["managedDns"])
+        self.assertFalse(any(event[0] == upgrade.MANAGED_DNS_MODEL for event in self.events if isinstance(event, tuple)))
+        engine.authority.assert_called_with("release", "candidate.json")
+        self.assertEqual("candidate.json", engine.runtime_model())
+        self.assertIn(b"[redacted]", (engine.directory / "commands.log").read_bytes())
+        self.assert_token_absent(engine, result, engine.record)
+
+    def test_unverified_import_or_changed_token_source_keeps_legacy_wiring(self):
+        token = self.legacy_dns()
+        engine = self.legacy_engine()
+        calls, fake = self.host_dns(import_result=lambda command: subprocess.CompletedProcess(
+            command, 0, json.dumps({"outcome": "configured", "status": {
+                "configured": True, "source": "stored", "zoneId": "f" * 32}}).encode(), b""))
+        with mock.patch.object(upgrade, "run", return_value=b""), \
+                mock.patch.object(upgrade.subprocess, "run", side_effect=fake):
+            self.assertEqual("upgraded", engine.apply()["state"])
+        self.assertEqual("managed_dns_unverified", engine.record["managedDns"]["code"])
+
+        engine = self.legacy_engine()
+        token.write_text("")
+        calls, fake = self.host_dns()
+        with mock.patch.object(upgrade, "run", return_value=b""), \
+                mock.patch.object(upgrade.subprocess, "run", side_effect=fake):
+            self.assertEqual("upgraded", engine.apply()["state"])
+        self.assertEqual(["status"], [command[-1] for command, _ in calls])
+        self.assertEqual("managed_dns_legacy_token_unreadable", engine.record["managedDns"]["code"])
+        engine.authority.assert_called_with("release", "candidate.json")
 
     def test_operator_compose_policy_accepts_pinned_owner_without_relaxing_root_guard(self):
         cwd = Path("/opt/deployment/apps/product")

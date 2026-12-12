@@ -566,11 +566,17 @@ docker compose exec -T api dotnet Selfrun.Api.dll managed-dns import \
   --zone-id <zone-id> --stdin < /path/to/protected/cloudflare-api-token
 ```
 
+`managed-dns status` prints only `{status}` and changes nothing; use it to
+check whether a credential is already stored before importing, because an
+import replaces a credential rotated through the API.
+
 After a successful import, remove the legacy token file, its mount and
 configuration. Errors are printed to stderr as `{code,message}` without the
 token; the command exits `1` on any failure. The
 [server installer](server-installer.md#optional-managed-application-dns) runs
 this import itself on install and migrates mounted legacy tokens on upgrade.
+[Instance upgrades](instance-upgrades.md#legacy-managed-dns-configuration) of
+pre-installer Compose stacks do the same.
 
 ### OpenBao lifecycle
 
