@@ -161,6 +161,40 @@ itself using the [matching release or pinned-source installer](cli-distribution.
 then retry with the same operation UUID and archive. Instance upgrade updates
 the host's installed machinery, not your workstation's executable.
 
+### Managed DNS credential
+
+Owners and admins of the installation owner organization can store the
+Cloudflare credential that Selfrun uses for managed DNS on the active instance.
+Members can read its status. API keys need `providers:read` for `status` and
+`providers:write` for the other commands. The commands call the
+[managed DNS API](api.md#managed-dns-credential).
+
+```sh
+selfrun instance dns status [--json]
+selfrun instance dns set --zone-id <id>                      # hidden prompt
+selfrun instance dns set --zone-id <id> --token-file <path>  # owner-only file (0600 or 0400)
+printf '%s\n' "$token" | selfrun instance dns set --zone-id <id> --token-stdin
+selfrun instance dns validate [--json]
+selfrun instance dns remove [--yes]
+```
+
+`set` reads the API token from a hidden prompt, an owner-only file or one line
+of standard input. When standard input is redirected, the token is read from
+standard input. The token is never accepted as an argument and the CLI never
+prints it. Before it saves the new token, `set` reads the current
+revision. If another change saved first, the API returns `revision_conflict`.
+Run the command again to load the new revision. The API validates the token
+with Cloudflare before storing it. `validate` revalidates the stored credential.
+`remove` asks for confirmation. Noninteractive callers must pass `--yes`.
+`--json` prints the status object, which never contains the token.
+
+API errors print their code, for example `API error (managed_dns_invalid)`.
+`managed_dns_invalid`, `managed_dns_not_configured`, `managed_dns_in_use` and
+`revision_conflict` exit with `2`. `managed_dns_validation_unavailable`
+(Cloudflare unreachable) and `managed_dns_credentials_unavailable` (secret store
+unavailable) exit with `4`; retry later. Host operators can also use the
+[import command](self-hosting.md#managed-dns-credential).
+
 ## Authenticate
 
 Create an API key in the Selfrun console with these scopes:
