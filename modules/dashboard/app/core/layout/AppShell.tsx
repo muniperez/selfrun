@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/sheet";
 import { AuthenticatedArea } from "../auth/AuthenticatedArea";
 import { SidebarNavigation } from "./SidebarNavigation";
+import { ResourceSearch } from "./ResourceSearch";
 export function AppShell() {
   const [open, setOpen] = useState(false);
   return (
@@ -20,13 +21,14 @@ export function AppShell() {
           <SidebarNavigation onNavigate={() => {}} />
         </aside>
         <div className="min-w-0 md:pl-64">
-          <header className="flex h-14 items-center border-b border-border px-4 md:hidden">
+          <header className="sticky top-0 z-30 flex h-14 min-w-0 items-center gap-3 border-b border-border bg-background px-4">
             <Sheet open={open} onOpenChange={setOpen}>
               <SheetTrigger asChild>
                 <Button
                   variant="ghost"
                   size="icon"
                   aria-label="Open navigation"
+                  className="shrink-0 md:hidden"
                 >
                   <Menu className="h-5 w-5" />
                 </Button>
@@ -39,7 +41,8 @@ export function AppShell() {
                 <SidebarNavigation onNavigate={() => setOpen(false)} />
               </SheetContent>
             </Sheet>
-            <span>Selfrun</span>
+            <span className="hidden text-sm font-medium sm:inline">Selfrun</span>
+            <ResourceSearch />
           </header>
           <main className="mx-auto min-w-0 max-w-7xl p-4 md:p-6">
             <Outlet />

@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppDetailModule } from "./AppDetailModule";
 import {
@@ -447,6 +447,31 @@ describe("AppDetailModule", () => {
     expect(screen.getByRole("button", { name: "Actions for worker" })).toBeInTheDocument();
     expect(screen.queryByText(/custom domain/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/path prefix/i)).not.toBeInTheDocument();
+  });
+
+  it("expands and focuses the actual service selected by a search deep link", async () => {
+    const namespace = "org_123:app_123:services";
+    sessionStorage.setItem(namespace, JSON.stringify({ search: "hidden", filters: { access: "Private" } }));
+    render(
+      <MemoryRouter initialEntries={["/apps/application_123/environments/app_123/services?service=web"]}>
+        <Routes>
+          <Route path="/apps/:applicationId/environments/:environmentId/:tab" element={<>
+            <Link to="/apps/application_123/environments/app_123/services?service=web">Select web again</Link>
+            <AppDetailModule />
+          </>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const service = await screen.findByRole("button", { name: "web", expanded: true });
+    expect(service).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Services" })).toHaveAttribute("data-state", "active");
+    expect(document.getElementById(service.getAttribute("aria-controls")!)).toBeVisible();
+    fireEvent.click(service);
+    expect(service).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("link", { name: "Select web again" }));
+    await waitFor(() => expect(service).toHaveAttribute("aria-expanded", "true"));
+    sessionStorage.removeItem(namespace);
   });
 
   it("checks availability before saving a subdomain", async () => {

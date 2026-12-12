@@ -34,7 +34,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   createAppServiceSecretService,
   deleteAppServiceSecretService,
@@ -83,6 +83,11 @@ export function AppDetailModule() {
 
 function ScopedAppDetail() {
   const { applicationId, environmentId, tab } = useParams();
+  const [searchParams] = useSearchParams();
+  const requestedService = searchParams.get("service");
+  const selectionKey = `${useLocation().key}:${requestedService}`;
+  const selectedServiceButton = useRef<HTMLButtonElement>(null);
+  const focusedService = useRef<string | null>(null);
   const navigate = useNavigate();
   const { selectedOrganization } = useAuth();
   const detailScope = JSON.stringify([selectedOrganization?.id, applicationId, environmentId ?? null]);
@@ -430,6 +435,26 @@ function ScopedAppDetail() {
     },
     (item) => item.name,
   );
+  useEffect(() => {
+    if (tab !== "services" || !requestedService) {
+      focusedService.current = null;
+      return;
+    }
+    if (focusedService.current === selectionKey ||
+        !services.some((service) => service.name === requestedService)) return;
+    if (!serviceCollection.records.some((service) => service.name === requestedService)) {
+      serviceCollection.toolbar.onChange({
+        ...serviceCollection.toolbar.query, search: "", filters: {},
+      });
+      return;
+    }
+    setExpandedServiceName(requestedService);
+    if (selectedServiceButton.current) {
+      focusedService.current = selectionKey;
+      selectedServiceButton.current.focus();
+      selectedServiceButton.current.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [requestedService, selectionKey, tab, services, serviceCollection]);
   const secretCollection = useRecordCollection(
     `${runtimeAppId}:secret-services`,
     secretServices,
@@ -873,6 +898,7 @@ function ScopedAppDetail() {
                           <TableRow>
                             <TableCell data-label="Service">
                               <Button
+                                ref={service.name === requestedService ? selectedServiceButton : undefined}
                                 aria-controls={serviceDetailsId}
                                 aria-expanded={serviceExpanded}
                                 className="h-auto w-full justify-between px-0 py-1 text-left font-medium hover:bg-transparent"
