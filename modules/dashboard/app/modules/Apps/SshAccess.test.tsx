@@ -87,6 +87,7 @@ describe("Create app SSH access", () => {
     const option = await screen.findByRole("option", { name: "laptop — SHA256:key-1fp (ed25519)" });
     expect(listProviderSshKeys).toHaveBeenCalledWith("org-1", "acct-a", expect.any(AbortSignal));
     fireEvent.change(screen.getByLabelText("SSH key"), { target: { value: (option as HTMLOptionElement).value } });
+    expect(screen.getByText("Selected key: laptop — SHA256:key-1fp (ed25519)")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Create app" }));
     await waitFor(() => expect(createApplication).toHaveBeenCalledWith({
       organizationId: "org-1", name: "Demo", slug: "demo",
@@ -194,9 +195,10 @@ describe("Environment settings SSH access", () => {
       environments: [env], createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
     };
   }
-  function renderSettings() {
+  async function renderSettings() {
     const router = createMemoryRouter([{ path: "/apps/:applicationId/settings", element: <AppSettingsModule /> }], { initialEntries: ["/apps/app-1/settings"] });
     render(<RouterProvider router={router} />);
+    fireEvent.click(await screen.findByRole("button", { name: "SSH details" }));
   }
   beforeEach(() => { vi.mocked(listPlans).mockResolvedValue(plans); });
 
@@ -205,7 +207,7 @@ describe("Environment settings SSH access", () => {
       sshAccess: { mode: "existing", providerAccountId: "acct-a", keyId: "key-1", name: "laptop", fingerprint: "SHA256:abc", keyType: "ed25519", revision: 2, registrationState: "ready", selectionLocked: true },
       sshConnection: { address: "203.0.113.10", username: "ubuntu" },
     })));
-    renderSettings();
+    await renderSettings();
     const panel = await screen.findByLabelText("SSH access for production");
     expect(within(panel).getByText("Existing provider key")).toBeInTheDocument();
     expect(within(panel).getByText("laptop · SHA256:abc · ed25519")).toBeInTheDocument();
@@ -221,7 +223,7 @@ describe("Environment settings SSH access", () => {
       sshAccess: { mode: "none", providerAccountId: null, keyId: null, name: null, fingerprint: null, keyType: null, revision: 0, registrationState: "none", selectionLocked: false },
       sshConnection: null,
     })));
-    renderSettings();
+    await renderSettings();
     const panel = await screen.findByLabelText("SSH access for production");
     expect(within(panel).getByText(/shown after the server is created/)).toBeInTheDocument();
     expect(within(panel).queryByText(/root@/)).not.toBeInTheDocument();
@@ -232,7 +234,7 @@ describe("Environment settings SSH access", () => {
       sshAccess: { mode: "none", providerAccountId: null, keyId: null, name: null, fingerprint: null, keyType: null, revision: 3, registrationState: "none", selectionLocked: false },
     })));
     vi.mocked(updateEnvironment).mockRejectedValueOnce(new ApiError(409, { code: "ssh_selection_revision_conflict", message: "Changed.", details: [] }));
-    renderSettings();
+    await renderSettings();
     fireEvent.click(await screen.findByRole("button", { name: "Change SSH access" }));
     await screen.findByText("Hetzner main · hetzner");
     fireEvent.click(screen.getByRole("radio", { name: "Add new public key" }));
@@ -256,7 +258,7 @@ describe("Environment settings SSH access", () => {
     vi.mocked(updateEnvironment)
       .mockRejectedValueOnce(new ApiError(403, { code: "forbidden", message: "The providers:write permission is required to register an SSH key.", details: [] }))
       .mockRejectedValueOnce(new ApiError(409, { code: "ssh_selection_locked", message: "Locked.", details: [] }));
-    renderSettings();
+    await renderSettings();
     fireEvent.click(await screen.findByRole("button", { name: "Change SSH access" }));
     await screen.findByText("Hetzner main · hetzner");
     fireEvent.click(screen.getByRole("radio", { name: "Add new public key" }));
@@ -267,5 +269,48 @@ describe("Environment settings SSH access", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save SSH access" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("never updates a running VPS"));
     expect(screen.getByLabelText("SSH key name")).toHaveValue("laptop");
+  });
+
+  it("keeps long SSH metadata outside the summary and discloses full-width details independently", async () => {
+    const longName = "operator-key-with-long-metadata-".repeat(8);
+    const longAccount = "provider-account-with-long-identifier-".repeat(8);
+    vi.mocked(getApplication).mockResolvedValue(application(environment({
+      sshAccess: {
+        mode: "existing", providerAccountId: longAccount, keyId: "key-1",
+        name: longName, fingerprint: `SHA256:${"a".repeat(100)}`, keyType: "ed25519",
+        revision: 7, registrationState: "ready", selectionLocked: true,
+      },
+      sshConnection: null,
+    })));
+    const router = createMemoryRouter([{ path: "/apps/:applicationId/settings", element: <AppSettingsModule /> }], { initialEntries: ["/apps/app-1/settings"] });
+    render(<RouterProvider router={router} />);
+    const trigger = await screen.findByRole("button", { name: "SSH details" });
+    const summaryRow = trigger.closest("tr")!;
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(within(summaryRow).getByText("Selection locked")).toBeInTheDocument();
+    expect(within(summaryRow).queryByText(/Selection revision/)).not.toBeInTheDocument();
+    expect(summaryRow).not.toHaveTextContent(longName);
+    expect(screen.queryByRole("region", { name: "SSH details for production" })).not.toBeInTheDocument();
+
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+    fireEvent.click(trigger);
+    const details = screen.getByRole("region", { name: "SSH details for production" });
+    expect(details).toHaveAttribute("id", trigger.getAttribute("aria-controls"));
+    expect(details).toHaveClass("w-full", "min-w-0");
+    expect(details.closest("td")).toHaveAttribute("colspan", "7");
+    expect(details.closest("td")).toHaveClass("col-span-full", "before:hidden");
+    expect(summaryRow.nextElementSibling).toBe(details.closest("tr"));
+    expect(details).toHaveTextContent(longName);
+    expect(details).toHaveTextContent(`Provider account: ${longAccount}`);
+    expect(details).toHaveTextContent("Selection revision 7");
+    expect(details).toHaveTextContent("shown after the server is created");
+    expect(within(details).getByRole("note")).toHaveTextContent("Allocated selections are immutable");
+    expect(within(details).queryByRole("button", { name: "Change SSH access" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sleep settings" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("region", { name: "SSH details for production" })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveFocus();
   });
 });

@@ -25,7 +25,7 @@ import { planDescription, usePlanCatalog } from "../Providers/usePlanCatalog";
 import { EnvironmentSshAccessPanel } from "./components/EnvironmentSshAccessPanel";
 import { EnvironmentSleepSettings } from "./components/EnvironmentSleepSettings";
 import { SshAccessFields } from "./components/SshAccessFields";
-import { buildSshAccessRequest, defaultSshAccessDraft, sshErrorMessage, type SshAccessDraft } from "./sshAccess";
+import { buildSshAccessRequest, defaultSshAccessDraft, sshErrorMessage, sshModeLabel, sshRegistrationLabel, type SshAccessDraft } from "./sshAccess";
 import { formatAge } from "./AppsModule";
 
 // Application settings: app metadata, environment management, app deletion.
@@ -135,10 +135,10 @@ function ScopedAppSettings() {
 
   return (
     <PageScaffold
-      breadcrumbs={[{ label: "Apps", to: "/apps" }, { label: app.name }, { label: "Settings" }]}
+      breadcrumbs={[{ label: "Apps", to: "/apps" }, { label: app.name, to: `/apps/${encodeURIComponent(app.id)}` }, { label: "Settings" }]}
       title={`${app.name} settings`}
     >
-      <div className="grid max-w-3xl gap-4">
+      <div className="grid w-full min-w-0 max-w-6xl gap-4 [overflow-wrap:anywhere] [&>div]:min-w-0">
         <Card>
           <CardHeader><CardTitle>Application</CardTitle></CardHeader>
           <CardContent className="space-y-3 text-sm">
@@ -170,7 +170,7 @@ function ScopedAppSettings() {
                 This application has no environments and cannot deploy until one is created.
               </EmptyState>
             ) : (
-              <Table aria-label="Environments">
+              <Table aria-label="Environments" className="table-fixed [&_td]:align-top">
                 <TableHeader>
                   <TableRow>
                     <TableHead>Environment</TableHead>
@@ -304,12 +304,14 @@ function EnvironmentRow({
   const [editingPlan, setEditingPlan] = useState(false);
   const [plan, setPlan] = useState(env.plan);
   const [sleepSettingsOpen, setSleepSettingsOpen] = useState(false);
+  const [sshDetailsOpen, setSshDetailsOpen] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [confirmation, setConfirmation] = useState("");
   const isDefault = app.defaultEnvironmentId === env.id;
   const canEdit = canManage && !mutationsBlocked && !env.deletionStatus;
   const canDelete = canManage && !mutationsBlocked && (!env.deletionStatus || env.deletionStatus === "failed");
   const sleepSettingsId = `sleep-settings-${env.id}`;
+  const sshDetailsId = `ssh-details-${env.id}`;
   return (
     <Fragment>
     <TableRow id={`environment-${env.id}`}>
@@ -321,7 +323,7 @@ function EnvironmentRow({
           >
             {env.name}
           </Link>
-          {isDefault ? <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs">Dashboard default</span> : null}
+          {isDefault ? <span className="block w-fit max-w-full rounded bg-muted px-1.5 py-0.5 text-xs">Dashboard default</span> : null}
           {env.deletionStatus ? <span className="ml-2"><StatusBadge status={env.deletionStatus === "failed" ? "Deletion failed" : "Deleting"} /></span> : null}
           {env.deletionError ? <p role="alert" className="text-xs text-destructive">{env.deletionError}</p> : null}
           <div className="pt-1">
@@ -412,7 +414,26 @@ function EnvironmentRow({
       </TableCell>
       <TableCell data-label="Database">{env.database}</TableCell>
       <TableCell data-label="SSH access">
-        <EnvironmentSshAccessPanel env={env} plans={catalog.plans} canEdit={canEdit} onSave={onSaveSsh} onReload={onReload} />
+        <div className="grid min-w-0 gap-1 text-xs">
+          {env.sshAccess ? (
+            <>
+              <p className="text-sm">{sshModeLabel(env.sshAccess.mode)}</p>
+              <p className="text-muted-foreground">{sshRegistrationLabel(env.sshAccess.registrationState)}</p>
+              {env.sshAccess.selectionLocked ? <p className="text-muted-foreground">Selection locked</p> : null}
+            </>
+          ) : <p className="text-muted-foreground">SSH access not reported</p>}
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-auto w-fit px-0 py-1"
+            aria-expanded={sshDetailsOpen}
+            aria-controls={sshDetailsId}
+            onClick={() => setSshDetailsOpen((open) => !open)}
+          >
+            SSH details
+          </Button>
+        </div>
       </TableCell>
       <TableCell data-label="Latest deployment">
         {env.latestDeployment ? (
@@ -472,17 +493,28 @@ function EnvironmentRow({
         )}
       </TableCell>
     </TableRow>
+    {sshDetailsOpen ? (
+      <TableRow className="bg-muted/20 hover:bg-muted/20">
+        <TableCell colSpan={7} className="col-span-full before:hidden">
+          <section id={sshDetailsId} aria-label={`SSH details for ${env.name}`} className="grid w-full min-w-0 gap-3">
+            <h3 className="text-sm font-medium">SSH access · {env.name}</h3>
+            <EnvironmentSshAccessPanel env={env} plans={catalog.plans} canEdit={canEdit} onSave={onSaveSsh} onReload={onReload} />
+          </section>
+        </TableCell>
+      </TableRow>
+    ) : null}
     {sleepSettingsOpen ? (
       <TableRow id={sleepSettingsId} className="bg-muted/20 hover:bg-muted/20">
-        <TableCell colSpan={7} data-label={`Sleep settings for ${env.name}`}>
-          <div className="min-w-0 max-w-2xl">
+        <TableCell colSpan={7} className="col-span-full before:hidden">
+          <section aria-label={`Sleep settings for ${env.name}`} className="grid w-full min-w-0 gap-3">
+            <h3 className="text-sm font-medium">Sleep settings · {env.name}</h3>
             <EnvironmentSleepSettings
               applicationId={app.id}
               environment={env}
               canManage={canEdit}
               onSaved={async () => onReload()}
             />
-          </div>
+          </section>
         </TableCell>
       </TableRow>
     ) : null}

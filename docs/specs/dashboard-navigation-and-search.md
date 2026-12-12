@@ -55,6 +55,14 @@ status and an accessible full-width disclosure or equivalent detail surface.
 Sleep controls also need sufficient width (existing issue #444). Preserve action
 confirmations and clearly separate destructive operations.
 
+Environment summaries show SSH mode, registration status and selection locks.
+**SSH details** expands the saved key, account, revision, verified login and
+selection controls below the environment, across the entire table width.
+**Sleep settings** uses its own full-width detail surface. Both disclosures can
+be opened independently with Enter or Space; mobile detail rows must not inherit
+the summary's two-column grid. Selected SSH keys also have a wrapping readout so
+long option labels remain available when a native select truncates them.
+
 ## Acceptance and verification
 
 - All three search result types navigate to the selected resource. Duplicate

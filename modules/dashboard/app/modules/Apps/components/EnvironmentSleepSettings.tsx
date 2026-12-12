@@ -142,7 +142,7 @@ export function EnvironmentSleepSettings({
             <Label htmlFor={`sleep-timeout-${environment.id}`}>Idle timeout</Label>
             <select
               id={`sleep-timeout-${environment.id}`}
-              className="h-10 min-w-0 max-w-full rounded-md border bg-background px-3 text-sm"
+              className="h-10 w-full min-w-0 max-w-full rounded-md border bg-background px-3 text-sm"
               value={timeout}
               disabled={!enabled}
               onChange={(event) => setTimeout(event.target.value)}
@@ -159,7 +159,7 @@ export function EnvironmentSleepSettings({
                 min={30}
                 max={43_200}
                 step={1}
-                className="h-10 min-w-0 max-w-full rounded-md border bg-background px-3 text-sm"
+                className="h-10 w-full min-w-0 max-w-full rounded-md border bg-background px-3 text-sm"
                 value={customTimeout}
                 disabled={!enabled}
                 onChange={(event) => setCustomTimeout(event.target.value)}
