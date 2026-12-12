@@ -46,6 +46,14 @@ not unexpectedly leave the dashboard. Link only existing destinations. Mark
 the current breadcrumb with aria-current and preserve mobile wrapping.
 App settings links its application ancestor to that app's landing route.
 
+`PageScaffold` renders the shared navigation row even when breadcrumbs are
+omitted (the title becomes the current crumb). It keeps its existing interface;
+optional `backTo: { to, label }` overrides the closest linked ancestor and
+`backTo: null` disables back. Root pages show a disabled back control to keep
+the row consistent. Settings is a grouping label, not a `/settings` landing
+link; account, team, GitHub and API key screens therefore have no parent link.
+Custom headers and page actions remain independent of this row.
+
 ## App settings cleanup
 
 Keep application naming, environment creation/rename/delete, placement, SSH

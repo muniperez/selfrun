@@ -124,9 +124,19 @@ describe("EnvironmentScope (UX-01)", () => {
     });
     vi.mocked(listAppServices).mockResolvedValue([]);
     render(<RouterProvider router={scopedRouter(PROD)} />);
-    expect(await screen.findByRole("navigation", { name: "Breadcrumb" })).toHaveTextContent(/Apps\/MuniPages\/production/);
+    await waitFor(() => expect(screen.getByRole("navigation", { name: "Breadcrumb" })).toHaveTextContent(/Apps\/MuniPages\/production/));
+    expect(screen.getByRole("link", { name: "Back to MuniPages" })).toHaveAttribute("href", "/apps/app_munipages");
+    expect(screen.getByRole("navigation", { name: "Breadcrumb" }).querySelector('[aria-current="page"]')).toHaveTextContent("production");
     expect(screen.getByRole("combobox", { name: "Environment for MuniPages" })).toBeInTheDocument();
     expect(screen.getByText("In environment production.")).toBeInTheDocument();
+  });
+
+  it("keeps a canonical back link when an environment deep link cannot load", async () => {
+    vi.mocked(getEnvironmentDetail).mockRejectedValue(new Error("Environment unavailable."));
+    render(<RouterProvider router={scopedRouter(PROD)} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Environment unavailable.");
+    expect(screen.getByRole("link", { name: "Back to Apps" })).toHaveAttribute("href", "/apps");
+    expect(screen.getByRole("navigation", { name: "Breadcrumb" }).querySelector('[aria-current="page"]')).toHaveTextContent("Environment");
   });
 
   it("never renders a late prior-environment response under the new header", async () => {

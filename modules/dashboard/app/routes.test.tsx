@@ -19,6 +19,12 @@ vi.mock("./modules/Deployments/DeploymentDetailModule", async () => {
 vi.mock("./modules/Auth/SignInModule", () => ({
   SignInModule: () => <h1>Sign in</h1>
 }));
+vi.mock("./modules/Auth/AccountFlowForm", () => ({
+  AccountFlowForm: () => <p>Account form</p>
+}));
+vi.mock("./modules/Auth/SessionSettingsCard", () => ({
+  SessionSettingsCard: () => <p>Active sessions</p>
+}));
 vi.mock("./modules/Databases/DatabaseDetailModule", () => {
   throw new Error("Failed to fetch dynamically imported module");
 });
@@ -60,4 +66,21 @@ it("offers to reload the dashboard when a page chunk fails to load", async () =>
     </AuthContext.Provider>
   );
   expect(await screen.findByRole("button", { name: "Reload page" })).toBeVisible();
+});
+
+it("keeps account settings in the shared navigation row without inventing a settings landing", async () => {
+  const router = createMemoryRouter(routes, { initialEntries: ["/settings/account"] });
+  render(
+    <AuthContext.Provider value={authFixture()}>
+      <RouterProvider router={router} />
+    </AuthContext.Provider>
+  );
+  expect(await screen.findByText("Active sessions")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Account settings" })).toBeVisible();
+  const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
+  expect(breadcrumb).toHaveTextContent("Settings/Account");
+  expect(breadcrumb.querySelector('[aria-current="page"]')).toHaveTextContent("Account");
+  expect(breadcrumb.querySelector("a")).toBeNull();
+  expect(screen.getByRole("button", { name: "Back (no parent page)" })).toBeDisabled();
+  expect(screen.getByText("Account form")).toBeVisible();
 });

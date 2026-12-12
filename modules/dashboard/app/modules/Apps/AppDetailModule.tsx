@@ -49,7 +49,7 @@ import { useAuth } from "../../core/auth/AuthProvider";
 import { CopyButton } from "../../core/components/CopyButton";
 import { EmptyState } from "../../core/components/EmptyState";
 import { PageScaffold } from "../../core/components/PageScaffold";
-import { dashboardRoutes } from "../../core/routing/dashboardRoutes";
+import { buildDashboardPath, dashboardRoutes } from "../../core/routing/dashboardRoutes";
 import { StatusBadge } from "../../core/components/StatusBadge";
 import type {
   EnvironmentDetailResponse,
@@ -478,12 +478,14 @@ function ScopedAppDetail() {
   } else if (deploymentDirection === 1) {
     deploymentRecords.reverse();
   }
-  if (error) {
-    return <p className="text-sm text-destructive">{error}</p>;
-  }
-
-  if (!app || app.id !== runtimeAppId || app.organizationId !== selectedOrganization?.id) {
-    return <p className="text-sm text-muted-foreground">Loading app...</p>;
+  if (error || !app || app.id !== runtimeAppId || app.organizationId !== selectedOrganization?.id) {
+    return (
+      <PageScaffold title="Environment" breadcrumbs={[{ label: "Apps", to: dashboardRoutes.apps.path }, { label: "Environment" }]}>
+        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : (
+          <p role="status" className="text-sm text-muted-foreground">Loading app...</p>
+        )}
+      </PageScaffold>
+    );
   }
 
   const scopedHeader = application && selectedEnvironment ? (
@@ -565,7 +567,7 @@ function ScopedAppDetail() {
         application && selectedEnvironment
           ? [
               { label: "Apps", to: dashboardRoutes.apps.path },
-              { label: application.name },
+              { label: application.name, to: buildDashboardPath(dashboardRoutes.appDetail, { applicationId: application.id }) },
               { label: selectedEnvironment.name },
             ]
           : [
