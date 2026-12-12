@@ -123,7 +123,8 @@ Audit events: `managed_dns.configured`, `managed_dns.rotated`,
 
 ### Host import command
 
-`dotnet Selfrun.Api.dll managed-dns import --zone-id <id> (--token-file <path> | --stdin)`,
+`dotnet Selfrun.Api.dll managed-dns import --zone-id <id> (--token-file <path> | --stdin)`
+(and read-only `managed-dns status`),
 following `BootstrapCommand` conventions: runs inside the API container with
 its configuration, validates and stores exactly like the PUT endpoint, prints
 only status, and is idempotent for an identical token. Installers and
@@ -159,6 +160,11 @@ Organization settings for the installation owner organization gain a
   removed; recovery relies on OpenBao recovery.
 - Upgrades of installations that used the mounted file import it once, then
   drop the overlay. Document the manual equivalent for other operators.
+- `selfrun instance upgrade` of a pre-installer Compose stack does the same
+  for legacy token environment, file bindings and Compose secrets on the API
+  and worker: after the candidate is healthy it keeps an already stored
+  credential or imports the token on stdin, then recreates API and worker
+  without the wiring. If the import fails, the wiring stays.
 
 ## Acceptance
 

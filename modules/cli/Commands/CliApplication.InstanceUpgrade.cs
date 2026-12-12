@@ -195,6 +195,8 @@ public sealed partial class CliApplication
                     || action == "apply" && source.GetString() != revision)
                     throw new CliCommandException(CliExitCodes.NetworkOrApiUnavailable, $"Upgrade {action} did not complete successfully. {recovery}");
                 Progress($"Upgrade {action}: {response.GetProperty("state").GetString()}.");
+                if (action == "apply" && ManagedDnsNotice(response) is { } notice)
+                    Progress(notice);
                 return response;
             }
 
@@ -258,6 +260,25 @@ public sealed partial class CliApplication
                 _console.WriteLine(JsonSerializer.Serialize(output));
             }
         }
+    }
+
+    private static readonly Regex UpgradeCode = new(@"\A[a-z_]{1,64}\z");
+
+    // Only fixed, non-secret upgrade facts are rendered; the host never returns token material.
+    private static string? ManagedDnsNotice(JsonElement response)
+    {
+        if (!response.TryGetProperty("managedDns", out var dns) || dns.ValueKind != JsonValueKind.Object
+            || !dns.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.String)
+            return null;
+        string? Text(string name) => dns.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            && UpgradeCode.IsMatch(value.GetString() ?? "") ? value.GetString() : null;
+        return (result.GetString(), Text("legacyWiring")) switch
+        {
+            ("imported", "removed") => "Managed DNS: imported the legacy Cloudflare token into the secret store and removed its container wiring. The host token file can be removed after you verify DNS.",
+            ("already_stored", "removed") => "Managed DNS: a stored credential already existed and was kept; removed legacy Cloudflare token wiring. The host token file can be removed after you verify DNS.",
+            ("import_failed", _) => $"Managed DNS: legacy Cloudflare token import failed ({Text("code") ?? "managed_dns_import_failed"}); legacy wiring was kept. Import it with `selfrun instance dns set`; the next upgrade removes the wiring.",
+            _ => null
+        };
     }
 
     private static JsonElement Parse(string text)
