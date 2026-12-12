@@ -442,6 +442,9 @@ class FakeInstaller:
     def service_readiness(self, *, allow_legacy_dashboard=False):
         self.test.events.append(("service_readiness",))
 
+    def import_managed_dns(self):
+        self.test.events.append(("import_managed_dns",))
+
     def readiness(self):
         return {"state": "ready"}
 
@@ -656,7 +659,7 @@ class CoordinatedMaintenanceTests(CoordinatedFixture):
                          ("unseal",), ("compose", "run", "--rm", "-T", "api-migrate"),
                          ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "api", "worker"),
                          ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "caddy"),
-                         ("service_readiness",)]
+                         ("service_readiness",), ("import_managed_dns",)]
         events = iter(self.events)
         self.assertTrue(all(any(event == item for event in events) for item in expected),
                         "Upgrade must pull, back up, stop, switch, migrate, start and verify in order.")

@@ -141,7 +141,7 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `API_HOSTNAME`, `CONSOLE_HOSTNAME` | The Caddy site hostnames for the API and dashboard. These are also reserved from app routing. |
 | `APP_DOMAIN` | The managed application domain suffix. |
 | `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. Explicit installer opt-in requires the [protected Cloudflare configuration](server-installer.md#optional-managed-application-dns). |
-| `SELFRUN_CLOUDFLARE_ZONE_ID` | Set by the installer only for managed DNS; `compose.cloudflare.yml` shares the zone and mounted token file with API and worker. Deprecated fallback; see [managed DNS credential](#managed-dns-credential). Never put a token in the environment. |
+| `SELFRUN_CLOUDFLARE_ZONE_ID` | Deprecated fallback used only by legacy installations that still mount a token file; see [managed DNS credential](#managed-dns-credential). The installer now imports the token into OpenBao instead. Never put a token in the environment. |
 | `SELFRUN_SOURCE_URL` | Optional. The public source link shown in the dashboard. |
 | `SELFRUN_GOOGLE_OIDC_ENABLED` | Defaults to `false`; the installer derives it only from explicit `googleOidc.enabled`. Shared API/Kratos switch, not a qualification assertion. |
 | `SELFRUN_EMAIL_RECOVERY_ENABLED` | Unset by default; set to `true` only when the verified installer selects `compose.email-recovery.yml` for an explicit first-install `emailRecovery.enabled` opt-in. Basic password installs need no SMTP configuration. |
@@ -172,11 +172,9 @@ independent random values:
 
 - `postgres-admin-password`, `app-db-password`, `kratos-db-password`
 - `secret-encryption-key`
-- `cloudflare-api-token`: only for explicit managed DNS, imported from the
-  protected operator `cloudflare.apiTokenFile` input. The verified Cloudflare
-  overlay mounts this file read-only into API and worker; basic installs need
-  neither the file nor the overlay. Deprecated: import it into the
-  [stored managed DNS credential](#managed-dns-credential).
+- `cloudflare-api-token`: not needed. Earlier installers mounted this file into
+  API and worker for managed DNS. Import it into the
+  [stored managed DNS credential](#managed-dns-credential) instead.
 - `kratos.env`: credentials only. See `secrets.env.example`. The `DSN`
   password must match `kratos-db-password`, URL-encoded. Explicit Google opt-in
   also imports the single fixed Google provider JSON here, and explicit
@@ -560,8 +558,19 @@ dotnet Selfrun.Api.dll managed-dns import --zone-id <zone-id> --token-file /run/
 dotnet Selfrun.Api.dll managed-dns import --zone-id <zone-id> --stdin < "$SELFRUN_SECRETS_DIR/cloudflare-api-token"
 ```
 
-After a successful import, remove the legacy token file and configuration.
-Errors are printed to stderr as `{code,message}` without the token.
+From the host, feed the token on stdin so it never appears in arguments,
+environment values or logs:
+
+```sh
+docker compose exec -T api dotnet Selfrun.Api.dll managed-dns import \
+  --zone-id <zone-id> --stdin < /path/to/protected/cloudflare-api-token
+```
+
+After a successful import, remove the legacy token file, its mount and
+configuration. Errors are printed to stderr as `{code,message}` without the
+token; the command exits `1` on any failure. The
+[server installer](server-installer.md#optional-managed-application-dns) runs
+this import itself on install and migrates mounted legacy tokens on upgrade.
 
 ### OpenBao lifecycle
 
