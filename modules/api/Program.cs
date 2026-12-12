@@ -16,6 +16,12 @@ if (args.Length > 0 && args[0] == "maintenance")
     return;
 }
 
+if (args.Length > 0 && args[0] == "managed-dns")
+{
+    Environment.ExitCode = await ManagedDnsCommand.RunAsync(args[1..]);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOperatorDiagnostics(builder.Configuration, "selfrun-api", tracing =>
     tracing.AddAspNetCoreInstrumentation(options => options.Filter = context =>

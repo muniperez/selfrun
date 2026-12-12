@@ -2951,6 +2951,84 @@ namespace Selfrun.Common.Migrations
                     b.ToTable("managed_database_servers", (string)null);
                 });
 
+            modelBuilder.Entity("Selfrun.Common.Models.ManagedDnsCredential", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CredentialGeneration")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("credential_generation");
+
+                    b.Property<string>("CredentialPath")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("credential_path");
+
+                    b.Property<string>("CredentialStoreProvider")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("credential_store_provider");
+
+                    b.Property<string>("CredentialVersion")
+                        .HasColumnType("text")
+                        .HasColumnName("credential_version");
+
+                    b.Property<DateTimeOffset?>("LastValidatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_validated_at");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("updated_by");
+
+                    b.Property<string>("ValidationStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("validation_status");
+
+                    b.Property<string>("ZoneId")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("zone_id");
+
+                    b.Property<string>("ZoneName")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("zone_name");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider")
+                        .IsUnique();
+
+                    b.ToTable("managed_dns_credentials", (string)null);
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.Organization", b =>
                 {
                     b.Property<string>("Id")

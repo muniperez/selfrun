@@ -45,6 +45,29 @@ it does not imply that CLI and server versions match. Source builds without
 release metadata leave these additional fields null. See the
 [server release contract](../packaging/server/README.md).
 
+## Managed DNS credential
+
+The Cloudflare zone and API token used for managed application DNS are one
+instance-level credential. Only the installation owner organization (the
+organization created by setup) can use these endpoints. Reads require
+`OrganizationAction.ReadProviders` and changes `ManageProviders`; API keys need
+the matching provider scopes. The token is write-only: it is stored in OpenBao
+and never returned, logged or audited.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /api/instance/managed-dns` | `{ configured, provider, zoneId, zoneName, source, validationStatus, lastValidatedAt, revision, ownerOrganizationId }`. `source` is `stored`, `legacy_configuration` or `none`. `ownerOrganizationId` is the installation owner organization, so clients can tell which of the caller's organizations manages the credential. PUT and validate return the same shape. |
+| `PUT /api/instance/managed-dns` | Body `{ zoneId, apiToken, revision? }`. `revision` is required once a credential is stored; a stale value returns `409 revision_conflict`. The token is validated with Cloudflare before storage: the zone ID must be 32 hexadecimal characters, the zone must be readable, its name must equal or be a parent of the managed application domain, and DNS records must be listable. A failure returns `400 managed_dns_invalid` and stores nothing. A new generation replaces the previous one, which is deleted after a short delay. |
+| `POST /api/instance/managed-dns/validate` | Revalidates the stored credential and records `validationStatus` and `lastValidatedAt`. An invalid credential is recorded as `invalid`, kept and reported with `400 managed_dns_invalid`. Without a stored credential: `404 managed_dns_not_configured`. |
+| `DELETE /api/instance/managed-dns` | Returns `204`. Refused with `409 managed_dns_in_use` while a sleep-enabled or not-awake environment uses `dynamic` addressing. Removes the reference and deletes the secret; an unreachable secret store leaves a durable cleanup intent. |
+
+If Cloudflare cannot be reached during validation the endpoints return
+`503 managed_dns_validation_unavailable`. If OpenBao is unavailable they
+return `503 managed_dns_credentials_unavailable`. Audit events:
+`managed_dns.configured`, `managed_dns.rotated`, `managed_dns.validated` and
+`managed_dns.removed`. Host operators can store the same credential with the
+[managed DNS import command](self-hosting.md#managed-dns-credential).
+
 Application creation accepts nested `initialEnvironment` configuration. Unknown
 flat creation fields are rejected. Configuration `appId` is a canonical
 application ID. Deployments require environment selection when multiple active

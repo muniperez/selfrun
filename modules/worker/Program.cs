@@ -131,6 +131,7 @@ builder.Services.PostConfigure<VultrOptions>(options =>
     }
 });
 
+// Deprecated: used only when no managed DNS credential is stored.
 builder.Services.PostConfigure<CloudflareOptions>(options =>
 {
     if (string.IsNullOrWhiteSpace(options.ApiToken))
@@ -209,6 +210,7 @@ builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorke
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeSnapshotRetentionWorker>();
 builder.Services.AddHostedService<DomainDnsWorker>();
+builder.Services.AddHostedService<ManagedDnsLegacyConfigurationWarning>();
 builder.Services.AddHostedService<CustomDomainDnsWorker>();
 builder.Services.Configure<RuntimeAgentOptions>(builder.Configuration.GetSection(RuntimeAgentOptions.SectionName));
 builder.Services.AddScoped<IRuntimeAgentDeployment, RuntimeAgentDeployment>();

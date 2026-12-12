@@ -58,6 +58,15 @@ public static class SqliteDatabaseInitializer
                 await SqliteHistoricalUpgrade.EnsureWorkspacesRetiredAsync(connection, transaction, cancellationToken);
                 actual.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
             }
+            var fullExpected = expected;
+            // Additive tables are created after recognizing the schema they were added to.
+            var addManagedDns = actual.Count > 0 && !actual.Any(IsManagedDnsObject);
+            if (addManagedDns)
+            {
+                expected = expected.Where(entry => !IsManagedDnsObject(entry)).ToList();
+                baseSchema = baseSchema.Where(entry => !IsManagedDnsObject(entry)).ToList();
+                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsManagedDnsObject(entry)).ToList();
+            }
             if (actual.Count == 0)
             {
                 if (hasAppliedMigrations || workspace.Count > 0)
@@ -95,6 +104,17 @@ public static class SqliteDatabaseInitializer
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
                 upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
                 if (!upgraded.SequenceEqual(expected))
+                    throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
+            }
+
+            if (addManagedDns)
+            {
+                foreach (var entry in fullExpected.Where(IsManagedDnsObject).OrderBy(entry => entry.Type != "table"))
+                    await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
+                var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
+                upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
+                upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
+                if (!upgraded.SequenceEqual(fullExpected))
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
 
@@ -184,6 +204,8 @@ public static class SqliteDatabaseInitializer
             schema.Add(new(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
         return schema;
     }
+
+    private static bool IsManagedDnsObject(SchemaObject entry) => entry.TableName == "managed_dns_credentials";
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);
 }
