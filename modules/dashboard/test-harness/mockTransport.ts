@@ -93,6 +93,11 @@ import { appsFixtureApplications } from "../app/api/applicationsFixtures";
 
 export function installMockTransport() {
   const realFetch = window.fetch.bind(window);
+  let managedDns = {
+    ownerOrganizationId: "org_fixture_01", configured: true, provider: "cloudflare",
+    zoneId: "0123456789abcdef0123456789abcdef", zoneName: "example.com",
+    source: "stored", validationStatus: "valid", lastValidatedAt: NOW, revision: 1,
+  };
   const sleepStates = new Map<string, ReturnType<typeof sleepState>>();
   function sleepState(environment: { id: string; name: string }) {
     const asleep = environment.name === "staging";
@@ -123,6 +128,23 @@ export function installMockTransport() {
     const path = url.pathname;
     const method = (input instanceof Request ? input.method : init?.method) ?? "GET";
     if (!path.startsWith("/api/") && path !== "/me") return realFetch(input as never, init);
+    if (path === "/api/instance/managed-dns") {
+      if (method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as { zoneId: string; revision: number | null };
+        managedDns = { ...managedDns, configured: true, source: "stored", zoneId: body.zoneId,
+          validationStatus: "valid", lastValidatedAt: new Date().toISOString(), revision: (managedDns.revision ?? 0) + 1 };
+      }
+      if (method === "DELETE") {
+        managedDns = { ...managedDns, configured: false, source: "none", zoneId: "", zoneName: "",
+          validationStatus: "", lastValidatedAt: "", revision: 0 };
+        return new Response(null, { status: 204 });
+      }
+      return json(managedDns);
+    }
+    if (path === "/api/instance/managed-dns/validate" && method === "POST") {
+      managedDns = { ...managedDns, validationStatus: "valid", lastValidatedAt: new Date().toISOString(), revision: managedDns.revision + 1 };
+      return json(managedDns);
+    }
     if (path === "/api/apps") return json(appsFixtureApplications());
     const application = appsFixtureApplications().find(app => path === `/api/apps/${app.id}`);
     if (application) return json(application);
@@ -195,7 +217,7 @@ export function installMockTransport() {
       { id: "reg_1", appId: APP_ID, hostname: "example.com", status: "verified", verificationToken: "vt-1", lastCheckedAt: NOW, createdAt: NOW, updatedAt: NOW },
       { id: "reg_2", appId: APP_ID, hostname: "unverified.example.org", status: "pending", verificationToken: "vt-2", lastCheckedAt: null, createdAt: NOW, updatedAt: NOW },
     ]);
-    if (path === "/api/plans") return json([]);
+    if (path === "/api/plans" || path === "/api/providers" || path === "/api/provider-types") return json([]);
     if (path === "/me" || path === "/api/me") return json({
       id: "user_shot", email: "shot@example.test", displayName: "Shot",
       organizations: [{ id: "org_fixture_01", name: "Fixture Org", slug: "fixture", role: "owner" }],
