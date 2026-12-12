@@ -1,0 +1,278 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Selfrun.Common.Contracts;
+using Selfrun.Common.Data;
+using Selfrun.Common.Models;
+using Selfrun.Common.Providers.Dns;
+using Selfrun.Common.Services;
+
+namespace Selfrun.Api.Services;
+
+public sealed class ManagedDnsException(string code, string message, int statusCode) : Exception(message)
+{
+    public string Code { get; } = code;
+    public int StatusCode { get; } = statusCode;
+}
+
+public sealed record ManagedDnsChange(ManagedDnsStatusResponse Status, string Outcome);
+
+/// <summary>
+/// Stores the instance-level managed DNS credential in the secret store. The database keeps only
+/// the reference and metadata; superseded generations are deleted through credential cleanup intents.
+/// </summary>
+public sealed class ManagedDnsCredentialService(
+    SelfrunDbContext db,
+    ISecretStore secrets,
+    CloudflareManagedDnsValidator validator,
+    IIdGenerator ids,
+    TimeProvider clock,
+    AuditEventService audit,
+    IOptions<OpenBaoSecretStoreOptions> secretOptions,
+    IOptions<ManagedDomainOptions> managedDomains,
+    IOptions<CloudflareOptions> cloudflare)
+{
+    // Secret path segment used when the credential is imported before setup creates the owner organization.
+    public const string InstallationOrganizationSegment = "installation";
+    public const string Configured = "configured";
+    public const string Rotated = "rotated";
+    public const string Unchanged = "unchanged";
+
+    // In-flight readers may still hold the previous reference; delete it after they finish.
+    public static readonly TimeSpan RotationCleanupDelay = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan PendingWriteCleanupDelay = TimeSpan.FromDays(1);
+
+    public async Task<string?> GetOwnerOrganizationIdAsync(CancellationToken ct) =>
+        await db.BootstrapRecords.AsNoTracking()
+            .Where(x => x.State == "ready" && x.OrganizationId != null)
+            .Select(x => x.OrganizationId)
+            .FirstOrDefaultAsync(ct);
+
+    public async Task<ManagedDnsStatusResponse> GetStatusAsync(CancellationToken ct)
+    {
+        var row = await db.ManagedDnsCredentials.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (row is not null)
+            return ToStatus(row);
+        ManagedDnsCredentialResolution? legacy;
+        try
+        {
+            legacy = ManagedDnsCredentialProvider.LegacyConfiguration(cloudflare.Value);
+        }
+        catch (InvalidOperationException)
+        {
+            legacy = null;
+        }
+        return legacy is null
+            ? new(false, ManagedDnsCredential.CloudflareProvider, null, null, ManagedDnsSources.None, null, null, null)
+            : new(true, ManagedDnsCredential.CloudflareProvider, legacy.ZoneId, null, ManagedDnsSources.LegacyConfiguration,
+                null, null, null);
+    }
+
+    public async Task<ManagedDnsChange> SetAsync(SetManagedDnsRequest request, string actor, bool skipIfUnchanged, CancellationToken ct)
+    {
+        var zoneId = request.ZoneId?.Trim().ToLowerInvariant() ?? string.Empty;
+        var token = request.ApiToken?.Trim() ?? string.Empty;
+        if (!CloudflareManagedDnsValidator.IsZoneId(zoneId))
+            throw Invalid("The zone ID must be 32 hexadecimal characters.");
+        if (!CloudflareManagedDnsValidator.IsTokenShape(token))
+            throw Invalid("The API token must be a single line of letters, digits, '-' or '_'.");
+
+        var existing = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct);
+        if (existing is not null && request.Revision != existing.Revision)
+            throw Stale();
+        if (skipIfUnchanged && existing is not null && existing.ZoneId == zoneId &&
+            FixedTimeEquals(await secrets.GetAsync(Reference(existing), ct), token))
+            return new(ToStatus(existing), Unchanged);
+
+        var zoneName = await ValidateCandidateAsync(zoneId, token, ct);
+        var owner = await GetOwnerOrganizationIdAsync(ct);
+        var pathOrganization = owner ?? InstallationOrganizationSegment;
+        var generation = Guid.NewGuid().ToString("N");
+        var path = OpenBaoSecretStore.IntegrationPathFor(secretOptions.Value.EnvironmentPrefix, pathOrganization,
+            ManagedDnsCredential.IntegrationId, generation);
+        var now = clock.GetUtcNow();
+        // Record cleanup intent before writing so a failed swap never orphans the new generation.
+        db.ProviderCredentialCleanups.Add(CleanupIntent(pathOrganization, path, null, now + PendingWriteCleanupDelay));
+        await db.SaveChangesAsync(ct);
+        var reference = await secrets.PutAsync(new SecretStoreWriteRequest(pathOrganization, "", "", "credential", token)
+        {
+            IntegrationId = ManagedDnsCredential.IntegrationId,
+            CredentialGeneration = generation
+        }, ct);
+
+        var outcome = existing is null ? Configured : Rotated;
+        var row = existing ?? new ManagedDnsCredential { CreatedAt = now };
+        if (existing is not null)
+        {
+            var previous = Reference(existing);
+            var intent = await db.ProviderCredentialCleanups.FirstOrDefaultAsync(x => x.Path == previous.Path, ct);
+            if (intent is null)
+                db.ProviderCredentialCleanups.Add(CleanupIntent(pathOrganization, previous.Path, previous.Version, now + RotationCleanupDelay));
+            else
+                intent.NotBefore = now + RotationCleanupDelay;
+            row.Revision++;
+        }
+        else
+        {
+            db.ManagedDnsCredentials.Add(row);
+        }
+
+        row.ZoneId = zoneId;
+        row.ZoneName = zoneName;
+        row.CredentialStoreProvider = reference.Provider;
+        row.CredentialPath = reference.Path;
+        row.CredentialVersion = reference.Version;
+        row.CredentialGeneration = generation;
+        row.ValidationStatus = ManagedDnsValidationStatuses.Valid;
+        row.LastValidatedAt = now;
+        row.UpdatedAt = now;
+        row.UpdatedBy = actor;
+        await SaveWithAuditAsync(owner, actor, outcome == Configured ? "managed_dns.configured" : "managed_dns.rotated", row, ct);
+        return new(ToStatus(row), outcome);
+    }
+
+    public async Task<ManagedDnsStatusResponse> ValidateAsync(string actor, CancellationToken ct)
+    {
+        var row = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct) ?? throw NotConfigured();
+        var token = await secrets.GetAsync(Reference(row), ct);
+        string? failure = null;
+        try
+        {
+            row.ZoneName = await validator.ValidateAsync(row.ZoneId, token, managedDomains.Value.Suffix, ct);
+            row.ValidationStatus = ManagedDnsValidationStatuses.Valid;
+        }
+        catch (ManagedDnsValidationException error)
+        {
+            failure = error.Message;
+            row.ValidationStatus = ManagedDnsValidationStatuses.Invalid;
+        }
+        catch (ManagedDnsValidationUnavailableException)
+        {
+            throw ValidationUnavailable();
+        }
+
+        var now = clock.GetUtcNow();
+        row.LastValidatedAt = now;
+        row.UpdatedAt = now;
+        row.Revision++;
+        await SaveWithAuditAsync(await GetOwnerOrganizationIdAsync(ct), actor, "managed_dns.validated", row, ct);
+        if (failure is not null)
+            throw Invalid(failure);
+        return ToStatus(row);
+    }
+
+    public async Task RemoveAsync(string actor, CancellationToken ct)
+    {
+        var row = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct) ?? throw NotConfigured();
+        if (await IsInUseAsync(ct))
+            throw new ManagedDnsException("managed_dns_in_use",
+                "Sleep-enabled environments with dynamic addresses depend on managed DNS. Disable sleep on them before removing the credential.",
+                StatusCodes.Status409Conflict);
+
+        var owner = await GetOwnerOrganizationIdAsync(ct);
+        var reference = Reference(row);
+        var now = clock.GetUtcNow();
+        var intent = await db.ProviderCredentialCleanups.FirstOrDefaultAsync(x => x.Path == reference.Path, ct);
+        if (intent is null)
+        {
+            intent = CleanupIntent(owner ?? InstallationOrganizationSegment, reference.Path, reference.Version, now);
+            db.ProviderCredentialCleanups.Add(intent);
+        }
+        else
+        {
+            intent.NotBefore = now;
+        }
+        db.ManagedDnsCredentials.Remove(row);
+        await SaveWithAuditAsync(owner, actor, "managed_dns.removed", row, ct);
+
+        try
+        {
+            await secrets.DeleteAsync(reference, ct);
+            db.ProviderCredentialCleanups.Remove(intent);
+            await db.SaveChangesAsync(ct);
+        }
+        catch (SecretStoreUnavailableException)
+        {
+            // The committed cleanup intent is retried by the credential cleanup worker.
+        }
+    }
+
+    public Task<bool> IsInUseAsync(CancellationToken ct) =>
+        db.EnvironmentSleepSettings.AsNoTracking().AnyAsync(x =>
+            x.AddressMode == EnvironmentAddressModes.Dynamic &&
+            (x.SleepAfterMinutes != null || x.PowerState != EnvironmentPowerStates.Awake), ct);
+
+    public static ManagedDnsStatusResponse ToStatus(ManagedDnsCredential row) =>
+        new(true, row.Provider, row.ZoneId, row.ZoneName, ManagedDnsSources.Stored, row.ValidationStatus,
+            row.LastValidatedAt, row.Revision);
+
+    private async Task<string> ValidateCandidateAsync(string zoneId, string token, CancellationToken ct)
+    {
+        try
+        {
+            return await validator.ValidateAsync(zoneId, token, managedDomains.Value.Suffix, ct);
+        }
+        catch (ManagedDnsValidationException error)
+        {
+            throw Invalid(error.Message);
+        }
+        catch (ManagedDnsValidationUnavailableException)
+        {
+            throw ValidationUnavailable();
+        }
+    }
+
+    private async Task SaveWithAuditAsync(string? owner, string actor, string action, ManagedDnsCredential row, CancellationToken ct)
+    {
+        try
+        {
+            // Audit events belong to an organization; before setup there is none to attribute them to.
+            if (owner is null)
+                await db.SaveChangesAsync(ct);
+            else
+                await audit.AppendAsync(owner, null, actor, action, JsonSerializer.Serialize(new
+                {
+                    provider = row.Provider,
+                    zoneId = row.ZoneId,
+                    zoneName = row.ZoneName,
+                    validationStatus = row.ValidationStatus,
+                    revision = row.Revision
+                }), ct);
+        }
+        catch (DbUpdateException)
+        {
+            throw Stale();
+        }
+    }
+
+    private ProviderCredentialCleanup CleanupIntent(string organizationId, string path, string? version, DateTimeOffset notBefore) => new()
+    {
+        Id = ids.NewId("credential_cleanup"),
+        OrganizationId = organizationId,
+        ProviderAccountId = ManagedDnsCredential.IntegrationId,
+        Path = path,
+        Version = version,
+        NotBefore = notBefore
+    };
+
+    private static StoredSecretReference Reference(ManagedDnsCredential row) =>
+        new(row.CredentialStoreProvider, row.CredentialPath, row.CredentialVersion);
+
+    private static bool FixedTimeEquals(string left, string right) =>
+        CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(left), Encoding.UTF8.GetBytes(right));
+
+    private static ManagedDnsException Invalid(string reason) =>
+        new("managed_dns_invalid", reason, StatusCodes.Status400BadRequest);
+
+    private static ManagedDnsException Stale() =>
+        new("revision_conflict", "The managed DNS credential changed. Reload it before saving.", StatusCodes.Status409Conflict);
+
+    private static ManagedDnsException NotConfigured() =>
+        new("managed_dns_not_configured", "No managed DNS credential is stored.", StatusCodes.Status404NotFound);
+
+    private static ManagedDnsException ValidationUnavailable() =>
+        new("managed_dns_validation_unavailable", "Cloudflare could not be reached to validate the credential. Retry later.",
+            StatusCodes.Status503ServiceUnavailable);
+}

@@ -2392,7 +2392,7 @@ public sealed partial class EnvironmentPowerProcessorTests
             null!,
             null!,
             Options.Create(new ManagedDomainOptions()),
-            Options.Create(new CloudflareOptions()));
+            new NotConfiguredManagedDns());
         var wakeActor = new ActorIdentity("api_key", null, "key", application.OrganizationId, new HashSet<string>());
         var wakeError = await Assert.ThrowsAsync<EnvironmentSleepException>(() =>
             preparations.LockedAsync(app.Id, async () =>
@@ -2425,7 +2425,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         Selfrun.Common.Data.SelfrunDbContext db) =>
         new(db, new IdGenerator(), TimeProvider.System, null!, null!, new ManagedDomainDnsOwnershipService(db),
             CreatePreparations(db), null!, null!,
-            Options.Create(new ManagedDomainOptions()), Options.Create(new CloudflareOptions()));
+            Options.Create(new ManagedDomainOptions()), new NotConfiguredManagedDns());
 
     private sealed class FakeSecretStore : ISecretStore
     {
@@ -3325,4 +3325,12 @@ public sealed partial class EnvironmentPowerProcessorTests
             return Task.FromResult(provider.Guest.ReadObservation());
         }
     }
+}
+
+file sealed class NotConfiguredManagedDns : Selfrun.Common.Providers.Dns.IManagedDnsCredentialProvider
+{
+    public Task<Selfrun.Common.Providers.Dns.ManagedDnsCredentialResolution?> ResolveAsync(CancellationToken ct) =>
+        Task.FromResult<Selfrun.Common.Providers.Dns.ManagedDnsCredentialResolution?>(null);
+
+    public Task<string> GetSourceAsync(CancellationToken ct) => Task.FromResult(Selfrun.Common.Contracts.ManagedDnsSources.None);
 }

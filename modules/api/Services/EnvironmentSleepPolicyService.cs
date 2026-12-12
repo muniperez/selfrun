@@ -32,7 +32,7 @@ public sealed class EnvironmentSleepPolicyService(
     ICustomDomainDnsResolver customDomainDns,
     IVpsProviderRegistry providers,
     IOptions<ManagedDomainOptions> managedDomains,
-    IOptions<CloudflareOptions> cloudflare)
+    IManagedDnsCredentialProvider managedDns)
 {
     private const string AllocationNotDispatched = "allocation_not_dispatched";
 
@@ -42,7 +42,6 @@ public sealed class EnvironmentSleepPolicyService(
     public const int DefaultKeepAwakeMinutes = 240;
 
     private readonly ManagedDomainOptions _managedDomains = managedDomains.Value;
-    private readonly CloudflareOptions _cloudflare = cloudflare.Value;
 
     public async Task<EnvironmentSleepResponse> BuildResponseAsync(string environmentId, CancellationToken ct)
     {
@@ -688,7 +687,7 @@ public sealed class EnvironmentSleepPolicyService(
             var managed = domains.Where(x => _managedDomains.ManageDnsRecords && _managedDomains.Contains(x.Hostname)).ToArray();
             if (managed.Length > 0)
             {
-                if (string.IsNullOrWhiteSpace(_cloudflare.ApiToken) || string.IsNullOrWhiteSpace(_cloudflare.ZoneId))
+                if (!await managedDns.IsConfiguredAsync(ct))
                     throw ReservationFailed("Managed DNS is not configured, so managed hostnames could not be repointed.");
                 try
                 {
@@ -853,8 +852,7 @@ public sealed class EnvironmentSleepPolicyService(
             if (assignedAddress is null || assignedAddress.State != EnvironmentRetainedAddressStates.Assigned)
                 return Eligibility.No("retained_address_unavailable");
         }
-        if (addressMode == EnvironmentAddressModes.Dynamic &&
-            (string.IsNullOrWhiteSpace(_cloudflare.ApiToken) || string.IsNullOrWhiteSpace(_cloudflare.ZoneId)))
+        if (addressMode == EnvironmentAddressModes.Dynamic && !await managedDns.IsConfiguredAsync(ct))
         {
             var hostnames = await db.Domains.AsNoTracking()
                 .Where(x => x.AppId == env.Id && x.Status != DomainBindingService.StatusDisabled)

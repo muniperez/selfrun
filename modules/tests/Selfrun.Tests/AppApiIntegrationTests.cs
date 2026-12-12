@@ -1820,6 +1820,59 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ManualSleepReadinessUsesStoredManagedDnsCredential()
+    {
+        await _factory!.DisposeAsync();
+        _factory = new AppApiFactory(_connection, legacyCloudflare: false);
+        _factory.CreateClient().Dispose();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_stored_dns", "app_sleep_stored_dns", now);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_stored_dns_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "Hetzner", ProviderServerId = "601", IpAddress = "192.0.2.61", Region = "nbg1",
+                Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_stored_dns_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                ServiceName = "web", Hostname = "stored-dns.app.muni.dev", Kind = DomainBindingService.KindSelfrunSubdomain,
+                DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var unconfigured = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(unconfigured.Sleep!.ManualSleepReady);
+        Assert.Contains("Managed DNS is unavailable", unconfigured.Sleep.ManualSleepIneligibleReason);
+
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.ManagedDnsCredentials.Add(new ManagedDnsCredential
+            {
+                ZoneId = "0123456789abcdef0123456789abcdef", CredentialStoreProvider = "fixture",
+                CredentialPath = "fixture/secret", CredentialVersion = "1", CredentialGeneration = "g1",
+                ValidationStatus = ManagedDnsValidationStatuses.Valid, CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var configured = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.True(configured.Sleep!.ManualSleepReady, configured.Sleep.ManualSleepIneligibleReason);
+    }
+
+    [Fact]
     public async Task ManualWakeKeepsAwakeEnvironmentAndSleepRequiresDeploymentPermission()
     {
         var seed = await SeedAsync("org_sleep_actions", "app_sleep_actions", DateTimeOffset.UtcNow);
@@ -3107,7 +3160,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         string appDomain = "app.muni.dev",
         string? releaseMetadataPath = null,
         bool independentConnections = false,
-        bool realCredentialFactory = false) : WebApplicationFactory<Program>
+        bool realCredentialFactory = false,
+        bool legacyCloudflare = true) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -3121,8 +3175,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     ["Providers:AllowLegacyConfiguration"] = "true",
                     ["ManagedDomains:ManageDnsRecords"] = "true",
                     ["ManagedDomains:Suffix"] = appDomain,
-                    ["Cloudflare:ApiToken"] = "synthetic-cloudflare-token",
-                    ["Cloudflare:ZoneId"] = "synthetic-cloudflare-zone",
+                    ["Cloudflare:ApiToken"] = legacyCloudflare ? "synthetic-cloudflare-token" : null,
+                    ["Cloudflare:ZoneId"] = legacyCloudflare ? "synthetic-cloudflare-zone" : null,
                     ["ServerRelease:ManifestPath"] = releaseMetadataPath,
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
