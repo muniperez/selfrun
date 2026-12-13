@@ -92,6 +92,7 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
       if (current === generation.current) {
         setError(accountErrorMessage(loadError));
         setRestartRequired(true);
+        setReauthRequired(kind === "settings" && loadError instanceof ApiError && loadError.code === "session_refresh_required");
       }
     }).finally(() => { if (current === generation.current) setBusy(false); });
     return () => { ++generation.current; };
@@ -135,6 +136,7 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
       }
       setError(accountErrorMessage(providerError));
       setRestartRequired(true);
+      setReauthRequired(kind === "settings" && providerError instanceof ApiError && providerError.code === "session_refresh_required");
       setBusy(false);
     }
   }
@@ -286,6 +288,7 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
         if (current === generation.current) {
           setError(accountErrorMessage(reloadError));
           setRestartRequired(true);
+          setReauthRequired(reloadError instanceof ApiError && reloadError.code === "session_refresh_required");
         }
       }
       return;
@@ -440,6 +443,7 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
             } else {
               setError(accountErrorMessage(readError));
               setRestartRequired(true);
+              setReauthRequired(kind === "settings" && readError instanceof ApiError && readError.code === "session_refresh_required");
             }
           }
         }
@@ -631,7 +635,7 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
             onRemove={removePasskey}
           />
         ) : null}
-        {enabled && (kind !== "login" || restartRequired) ? <Button variant="outline" disabled={busy} onClick={() => restartFlow()}>Restart form</Button> : null}
+        {enabled && !reauthRequired && (kind !== "login" || restartRequired) ? <Button variant="outline" disabled={busy} onClick={() => restartFlow()}>Restart form</Button> : null}
         {kind === "login" && capabilities?.emailRecovery ? <Link className="block underline" to="/recovery" state={{ from: returnTo }}>Forgot password?</Link> : null}
         {kind === "recovery" ? <Link className="block underline" to="/sign-in" state={{ from: returnTo }}>Return to sign in</Link> : null}
       </CardContent>

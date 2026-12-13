@@ -1,4 +1,4 @@
-import { AppWindow, Database, KeyRound, Rocket, Server, Users } from "lucide-react";
+import { AppWindow, Database, Rocket, Server, Users } from "lucide-react";
 import type { ComponentType } from "react";
 
 export type DashboardRouteLayout = "guest" | "main" | "standalone";
@@ -20,7 +20,7 @@ function defineRoute(route: DashboardRouteDefinition) {
 }
 
 export const dashboardRoutes = {
-  github: defineRoute({ key: "github", name: "GitHub", path: "/settings/github", layout: "main", nav: { label: "GitHub", icon: KeyRound, group: "settings" } }),
+  github: defineRoute({ key: "github", name: "GitHub", path: "/settings/github", layout: "main" }),
   setup: defineRoute({ key: "setup", name: "First operator setup", path: "/setup", layout: "standalone" }),
   gettingStarted: defineRoute({ key: "gettingStarted", name: "Provider and plan guide", path: "/getting-started", layout: "main" }),
   signIn: defineRoute({ key: "signIn", name: "Sign in", path: "/sign-in", layout: "guest" }),
@@ -47,8 +47,7 @@ export const dashboardRoutes = {
     key: "apiKeys",
     name: "API Keys",
     path: "/settings/api-keys",
-    layout: "main",
-    nav: { label: "API Keys", icon: KeyRound, group: "settings" }
+    layout: "main"
   }),
   teamSettings: defineRoute({
     key: "teamSettings",

@@ -1,6 +1,6 @@
 import { ChevronsUpDown, Code, LogOut, Settings } from "lucide-react";
 import { runtimeConfig } from "@/core/config/runtimeConfig";
-import { NavLink } from "react-router-dom";
+import { Link, NavLink, useLocation } from "react-router-dom";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -39,6 +39,9 @@ export function SidebarNavigation({ onNavigate }: { onNavigate: () => void }) {
   const { selectedOrganization, profile, logout } = useAuth();
   const email = profile?.email;
   const userName = profile?.displayName || getFallbackName(email);
+  const { pathname } = useLocation();
+  const settingsActive = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys]
+    .some(route => pathname === route.path || pathname.startsWith(`${route.path}/`));
 
   return (
     <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
@@ -109,6 +112,17 @@ export function SidebarNavigation({ onNavigate }: { onNavigate: () => void }) {
         ))}
       </div>
       <div className="mt-auto p-2">
+        <nav aria-label="Settings" className="mb-2">
+          <Link
+            to={dashboardRoutes.settings.path}
+            onClick={onNavigate}
+            aria-current={settingsActive ? "page" : undefined}
+            className={`flex h-8 w-full items-center gap-2 rounded-md p-2 text-sm outline-none transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring ${settingsActive ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-sidebar-foreground"}`}
+          >
+            <Settings className="size-4 shrink-0" aria-hidden="true" />
+            <span>Settings</span>
+          </Link>
+        </nav>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -141,12 +155,6 @@ export function SidebarNavigation({ onNavigate }: { onNavigate: () => void }) {
               </span>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem asChild>
-              <NavLink to={dashboardRoutes.settings.path} onClick={onNavigate}>
-                <Settings aria-hidden="true" />
-                Settings
-              </NavLink>
-            </DropdownMenuItem>
             <DropdownMenuItem asChild>
               <a href={runtimeConfig.sourceUrl}>
                 <Code aria-hidden="true" />
