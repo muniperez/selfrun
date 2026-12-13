@@ -482,6 +482,32 @@ public sealed class ImageRelayFoundationTests
     }
 
     [Fact]
+    public async Task Prefix_cleanup_sets_a_checksum_for_object_deletes()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.Objects =
+        [
+            new Amazon.S3.Model.S3Object
+            {
+                Key = "selfrun-relay/org/app/image/sha256/blob",
+                LastModified = DateTime.UtcNow,
+            },
+        ];
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        await storage.DeleteObjectsByPrefixAsync(
+            "selfrun-relay/org/app/",
+            CancellationToken.None
+        );
+
+        Assert.Equal(Amazon.S3.ChecksumAlgorithm.SHA256, proxy.DeleteObjectsChecksumAlgorithm);
+    }
+
+    [Fact]
     public async Task Prefix_cleanup_treats_missing_upload_and_delete_error_collections_as_empty()
     {
         var client = RecordingS3Client();
@@ -747,6 +773,7 @@ public sealed class ImageRelayFoundationTests
         public bool ReturnNullMultipartUploads { get; set; }
         public bool ReturnNullDeleteErrors { get; set; }
         public string? RequestedPrefix { get; private set; }
+        public Amazon.S3.ChecksumAlgorithm? DeleteObjectsChecksumAlgorithm { get; private set; }
 
         protected override object? Invoke(
             System.Reflection.MethodInfo? targetMethod,
@@ -764,6 +791,9 @@ public sealed class ImageRelayFoundationTests
                         }
                     );
                 case "DeleteObjectsAsync":
+                    DeleteObjectsChecksumAlgorithm = (
+                        (Amazon.S3.Model.DeleteObjectsRequest)args![0]!
+                    ).ChecksumAlgorithm;
                     return Task.FromResult(
                         new Amazon.S3.Model.DeleteObjectsResponse
                         {

@@ -398,7 +398,12 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
     private async Task DeleteBatchAsync(List<KeyVersion> keys, CancellationToken cancellationToken)
     {
         var response = await Client.DeleteObjectsAsync(
-            new DeleteObjectsRequest { BucketName = _options.Relay.Bucket, Objects = keys },
+            new DeleteObjectsRequest
+            {
+                BucketName = _options.Relay.Bucket,
+                Objects = keys,
+                ChecksumAlgorithm = ChecksumAlgorithm.SHA256,
+            },
             cancellationToken
         );
         if (response.DeleteErrors is { Count: > 0 })
