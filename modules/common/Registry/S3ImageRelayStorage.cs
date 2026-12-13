@@ -235,19 +235,25 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
     public async Task DeleteObjectsByPrefixAsync(string prefix, CancellationToken cancellationToken)
     {
         var batch = new List<KeyVersion>(1000);
+        var deletedObjectCount = 0;
         await foreach (var item in ListObjectsByPrefixAsync(prefix, cancellationToken))
         {
             batch.Add(new KeyVersion { Key = item.Key });
             if (batch.Count == 1000)
             {
                 await DeleteBatchAsync(batch, cancellationToken);
+                deletedObjectCount += batch.Count;
                 batch.Clear();
             }
         }
         if (batch.Count != 0)
         {
             await DeleteBatchAsync(batch, cancellationToken);
+            deletedObjectCount += batch.Count;
         }
+        _logger?.LogInformation(
+            "Deleted {ObjectCount} relay objects by configured prefix.",
+            deletedObjectCount);
     }
 
     public async IAsyncEnumerable<ImageRelayMultipartUpload> ListMultipartUploadsByPrefixAsync(

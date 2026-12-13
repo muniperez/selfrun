@@ -97,7 +97,13 @@ public sealed class ImageRelayImportProcessor(
             switch (completed)
             {
                 case ImagePublicationRelayFinishResult.Completed:
+                    logger.LogInformation(
+                        "Relay import completed; cleaning temporary objects for publication {PublicationId}.",
+                        claim.PublicationId);
                     await CleanupRelayObjectsAsync(snapshot, ct);
+                    logger.LogInformation(
+                        "Relay temporary object cleanup completed for publication {PublicationId}.",
+                        claim.PublicationId);
                     break;
                 case ImagePublicationRelayFinishResult.CancellationRequested:
                     await CancelAndCleanupAsync(claim, snapshot, ct);
