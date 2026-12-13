@@ -59,6 +59,8 @@ public sealed class ImagePublicationService(
     {
         RequireEnabled();
         if (!ImagePublicationValidation.Validate(request).IsValid) { throw Error(ImagePublicationErrors.Unsupported, "Invalid image publication request."); }
+        if (request.Transport == ImagePublicationTransports.Relay && !_options.Relay.Enabled)
+        { throw Error(ImagePublicationErrors.Unavailable, "Image relay is not enabled on this registry."); }
         return await LockedAsync(async () =>
         {
             await CheckMaintenanceAsync(ct);
@@ -88,6 +90,7 @@ public sealed class ImagePublicationService(
         {
             await CheckMaintenanceAsync(ct);
             await db.Entry(publication).ReloadAsync(ct);
+            RequireDirectTransport(publication);
             await RequireActiveAppAsync(publication.AppId, ct);
             lifecycle.BeginUpload(publication);
             var now = clock.GetUtcNow();
@@ -130,9 +133,10 @@ public sealed class ImagePublicationService(
         return await LockedAsync(async () =>
         {
             await CheckMaintenanceAsync(ct);
+            await db.Entry(publication).ReloadAsync(ct);
+            RequireDirectTransport(publication);
             await RequireActiveAppAsync(publication.AppId, ct);
             var verified = await registry.VerifyAsync(publication.Repository, digest, publication.Platform, ct);
-            await db.Entry(publication).ReloadAsync(ct);
             if (publication.Status != ImagePublicationStatus.Ready)
             {
                 var app = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == publication.AppId, ct);
@@ -219,6 +223,12 @@ public sealed class ImagePublicationService(
     {
         if (!await db.Apps.AsNoTracking().AnyAsync(x => x.Id == appId && x.DeletionStatus == null, ct))
         { throw Error(ImagePublicationErrors.Incomplete, "Application is unavailable or being deleted."); }
+    }
+
+    private static void RequireDirectTransport(ImagePublication publication)
+    {
+        if (publication.Transport != ImagePublicationTransports.Direct)
+        { throw Error(ImagePublicationErrors.Unsupported, "Relay publications must use the relay upload flow."); }
     }
 
     public async Task FinalizeDeploymentAsync(SelfrunApp app, Deployment deployment, CancellationToken ct, SelfrunDbContext? bindingDb = null)

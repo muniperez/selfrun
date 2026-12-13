@@ -1,10 +1,13 @@
 using System.Globalization;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Contracts;
 
@@ -14,17 +17,30 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
 {
     private readonly RegistryOptions _options;
     private readonly Lazy<IAmazonS3> _client;
+    private readonly ILogger<S3ImageRelayStorage>? _logger;
 
-    public S3ImageRelayStorage(IOptions<RegistryOptions> options)
-        : this(options.Value, new Lazy<IAmazonS3>(() => CreateClient(options.Value))) { }
+    public S3ImageRelayStorage(
+        IOptions<RegistryOptions> options,
+        ILogger<S3ImageRelayStorage>? logger = null
+    )
+        : this(options.Value, new Lazy<IAmazonS3>(() => CreateClient(options.Value)), logger) { }
 
-    public S3ImageRelayStorage(RegistryOptions options, IAmazonS3 client)
-        : this(options, new Lazy<IAmazonS3>(() => client)) { }
+    public S3ImageRelayStorage(
+        RegistryOptions options,
+        IAmazonS3 client,
+        ILogger<S3ImageRelayStorage>? logger = null
+    )
+        : this(options, new Lazy<IAmazonS3>(() => client), logger) { }
 
-    private S3ImageRelayStorage(RegistryOptions options, Lazy<IAmazonS3> client)
+    private S3ImageRelayStorage(
+        RegistryOptions options,
+        Lazy<IAmazonS3> client,
+        ILogger<S3ImageRelayStorage>? logger
+    )
     {
         _options = options;
         _client = client;
+        _logger = logger;
     }
 
     public string CreatePresignedPutUrl(
@@ -322,31 +338,22 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            try
-            {
-                if (written)
-                {
-                    await Client.DeleteObjectAsync(
-                        _options.Relay.Bucket,
-                        key,
-                        CancellationToken.None
-                    );
-                }
-            }
-            catch { }
             throw;
         }
-        catch
+        catch (Exception exception) when (IsExpectedStorageFailure(exception))
         {
-            try
-            {
-                if (written)
-                {
-                    await Client.DeleteObjectAsync(_options.Relay.Bucket, key, cancellationToken);
-                }
-            }
-            catch { }
+            _logger?.LogWarning(
+                "S3 relay canary probe failed ({FailureType}).",
+                exception.GetType().Name
+            );
             return new ImageRelayStorageProbeResult(false, "relay_probe_failed");
+        }
+        finally
+        {
+            if (written)
+            {
+                await CleanupCanaryAsync(key);
+            }
         }
     }
 
@@ -369,6 +376,31 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
             throw new InvalidOperationException("One or more relay objects failed to delete.");
         }
     }
+
+    private async Task CleanupCanaryAsync(string key)
+    {
+        try
+        {
+            await Client.DeleteObjectAsync(_options.Relay.Bucket, key, CancellationToken.None);
+        }
+        catch (Exception exception) when (IsExpectedStorageFailure(exception))
+        {
+            _logger?.LogWarning(
+                "S3 relay canary cleanup failed ({FailureType}).",
+                exception.GetType().Name
+            );
+        }
+    }
+
+    private static bool IsExpectedStorageFailure(Exception exception) =>
+        exception
+            is AmazonClientException
+                or AmazonServiceException
+                or HttpRequestException
+                or SocketException
+                or IOException
+                or TimeoutException
+                or OperationCanceledException;
 
     private static DateTimeOffset? Utc(DateTime? timestamp) =>
         timestamp is null ? null
