@@ -2,6 +2,7 @@
 """`image-relay`: deploy a locally built image through a disposable MinIO relay store."""
 
 import hashlib
+import json
 import os
 import re
 import secrets
