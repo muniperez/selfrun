@@ -27,7 +27,7 @@ selfrun seed
 
 These are unsigned test builds. Each archive includes a `SOURCE.txt` file
 identifying the commit it was built from. Older builds may still prompt for
-SSH inputs; build from current source for automatic enrollment. You can also run the executable
+SSH inputs; build from current source for automatic host key pinning. You can also run the executable
 directly in the extracted directory with `./selfrun seed` on macOS or Linux,
 or `.\selfrun.exe seed` in Windows PowerShell.
 
@@ -101,7 +101,7 @@ server ID was recorded, resume checks inventory and directs you to reconcile the
 original operation in the provider console. In either case, resume may prompt for
 the token for a read-only inventory lookup, and empty inventory is never evidence
 that a create failed: never delete the state or try another create. After the
-target is known and its fingerprint is verified, SSH continuation does not
+target is known and its SSH host key is pinned, SSH continuation does not
 require the token. Keep guided state on a protected local filesystem (with hard
 links on Unix). Abandoned staging files do not block resume or authorize
 creation; a published dispatch marker always prevents another create.
@@ -117,32 +117,19 @@ fingerprint in the report. Use that same token when resuming a paused plan
 or reconciling an uncertain create. A matching project label does not let a
 different token make provider requests for this seed.
 
-### Automatic SSH and older sessions
+### Automatic SSH host key pinning
 
 The wizard generates a dedicated, unencrypted Ed25519 operator identity in the
 owner-only state directory. It registers only the public key. Back up the
 private identity and state securely; the wizard does not use or forward an SSH
 agent for this key.
 
-The authenticated VPS creation request supplies a random one-time enrollment
-secret to that server's cloud-init. After the image generates its permanent
-host key, cloud-init publishes an SSH pre-authentication banner with a proof
-bound to the seed ID and that host's Ed25519 public key. The wizard probes
-without any SSH credentials, verifies the proof, saves the host pin, then
-removes the local enrollment secret. The host's private key stays on the VPS.
-A scan alone never authorizes SSH. Do not share cloud-init user-data or
-protected state. If proof collection keeps failing, inspect first boot in the
-authenticated provider console and preserve the original target.
-
-Sessions already pinned continue with their original identity and pin. For an
-older session already dispatched without automatic enrollment, preserve its
-original private key and state. Confirm the exact original VPS in the
-authenticated provider console and run
-`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` **in that console**, not
-over SSH. Paste the `SHA256:...` fingerprint when the older-session prompt
-appears. Never use a fingerprint obtained only by scanning the public IP.
-The [scripted interface](#explicit-local-source-alternative) still uses
-explicit operator-supplied SSH inputs.
+On the first SSH connection, the wizard pins the server's ed25519 host key in
+protected state (trust on first use). No fingerprint or provider console step
+is needed. Resumes reuse that pin, and a changed key stops the seed before any
+command or secret is sent. A network attacker present during that first scan
+could impersonate the host, so seed from a trusted network and protect the
+provider account. Sessions already pinned keep their original identity and pin.
 
 ## Explicit local source alternative
 
@@ -211,8 +198,66 @@ public HTTPS and browser setup remain separate handoffs. Preserve the same
 source archive/hash, user key and target across retries; build failures never
 authorize replacement VPS creation. Protected build logs are under the uploaded
 source's `.local/artifacts/local-seed/`. Local assets are not compatible with
-the signed-release maintenance entrypoint; migration to a published release
-needs a separately designed and qualified transition, not reinstall/adoption.
+the signed-release maintenance entrypoint, which refuses local-source
+installations, manifests and backups; migration to a published release needs a
+separately designed and qualified transition, not reinstall/adoption.
+
+Coordinated maintenance of a local-source installation uses the explicit,
+on-host `local_source.py maintenance <operation>` path as root. It runs the
+selected source's own installer and maintenance logic with the same lock,
+inventory, identity, fencing/drain, backup-verification and rollback checks.
+Run the runner extracted from the reviewed archive. Before running it, verify
+the archive with `sha256sum --check` against the hash you reviewed. Pass that
+hash as `--sha256`. The archive must be at
+`<operation>/assets/<sha256>/source.tar.gz` beside the protected configuration.
+Assets are rebuilt from the pinned source and image IDs and must be
+byte-identical. Except for `upgrade` and `restore`, the reviewed source must
+equal the installed one. `upgrade` also needs `--previous-source-sha256`,
+restating the installed reviewed hash. It requires a strictly newer
+`X.Y.Z-local.N` from a different archive and verifies the previous source's
+retained images before fencing. If an interrupted upgrade already switched the
+installed source, resume with the same `--previous-source-sha256` recorded for
+that upgrade. `restore` requires the exact source that created the backup.
+Scheduled units, `stop` and `remove` are unavailable.
+Neither path transitions between local-source and signed authority.
+
+Guided seed versions of the form `X.Y.Z-local.<40-character commit>` are also
+valid for maintenance when the suffix equals the recorded source revision.
+They are an unordered baseline: an explicitly reviewed upgrade can select a
+numeric `X.Y.Z-local.N` of the same or a newer base version, with a different
+source archive. A commit-suffixed version is not an ordered upgrade target.
+The installed identities, credentials, data volumes and previous source remain
+unchanged by version selection.
+
+For a disposable simulator installation created with test overlays, restate
+the **original independently reviewed** values on every local-source
+maintenance operation, including backup, verification and restore:
+
+```sh
+--test-acme-directory "$test_acme_directory" \
+--test-acme-directory-ca "$test_acme_directory_ca" \
+--test-acme-directory-ca-sha256 "$test_acme_directory_ca_sha256" \
+--test-hetzner-api "$test_hetzner_api"
+```
+
+Supply only the overlays used at installation; all three ACME options are
+required together. The CA must be a canonical, protected root-owned file and
+its explicit SHA256 must match its bytes. The endpoint must be the original
+canonical private simulator endpoint. Missing, changed or repeated options
+are rejected, as are assets differing from the reconstructed inventory.
+On a replacement host, supply the independently recorded values, not values
+extracted from a backup. Restore still authenticates the backup against the
+exact selected source and bundle before changing the installation. These
+options do not apply to signed-release maintenance. A local-source `upgrade`
+of a test-overlay installation is allowed only when the installed state and
+the candidate restate identical overlays; dropping, adding or changing either
+overlay is refused before any change. An upgrade's readiness check resolves
+the public hostnames, so on a simulator target restate the installed
+`--public-address` as `--vps-simulator-ipv4`. Maintenance accepts it only for
+an installation that records `testHetzner` and only when it equals the sole
+`--public-address`. This interface must exist in the exact
+reviewed source used to install and maintain the fixture; it does not retrofit
+older source archives.
 
 An explicitly reviewed `--refresh-partial-source` on local `plan`/`apply` can
 repair source defects **only while phase is `prepared`, before any OpenBao
@@ -222,6 +267,94 @@ and preserves installation IDs, database volumes and keys. Sources/assets are
 content-addressed; the previous bundle and refresh audit are retained. Interrupted
 refresh markers block further mutation. This is not a ready-host upgrade,
 an automatic retry with changed source, or a signed-release trust transition.
+
+### Simulator-only test ACME authority
+
+For a disposable [local VPS simulator](specs/local-vps-simulator.md) target
+only, a root operator on the host can run `local_source.py install` with all of
+`--test-acme-directory https://HOST[:PORT]/PATH`,
+`--test-acme-directory-ca /root-owned/directory-ca.pem` and
+`--test-acme-directory-ca-sha256 REVIEWED_SHA256`, together with
+`--test-hetzner-api` for worker simulator routing. The CA file must be exactly one
+PEM CA certificate (the ACME directory's transport CA, not the issuing root)
+with protected root-owned ancestors. Before the local bundle inventory is
+hashed, the installer prepends `acme_ca`/`acme_ca_root` to the control-plane
+Caddyfile, adds the CA file and a read-only Caddy mount, and records `testAcme`
+in the manifest and installation state. Caddy then has exactly that one issuer
+and never falls back to a public CA. Resume or refresh with different or absent
+options fails. Signed releases refuse the file, the manifest field and the
+flags, and signed maintenance upgrades refuse a `testAcme` installation.
+A simulator-enabled CLI can pass these options during seeding. See
+[Simulator-only seed options](#simulator-only-seed-options). The installer also
+passes the same directory, CA file and CA SHA256 to the worker, with a read-only
+CA mount. The worker accepts them only together with the Hetzner emulator's
+`SimulatorOnly` routing. It verifies the hash, URL and single CA certificate at
+startup and refuses to provision non-Hetzner servers while they are set. New
+servers receive the CA and a `global.caddy` file with `acme_ca`/`acme_ca_root`
+through cloud-init. Cloud-init checks the CA hash before Caddy starts, and the
+deploy script imports that file ahead of the app configs. Servers created
+before the options were set keep their original issuer. Signed release payloads
+that configure the worker test ACME authority are refused. Use
+[`tools/vps-sim/dns-acme`](../tools/vps-sim/dns-acme/README.md) for the test DNS
+and Pebble fixture.
+
+### Simulator-only Hetzner emulator routing
+
+For the same disposable simulator target only, `local_source.py install
+--test-hetzner-api http://PRIVATE-IPV4:PORT/v1/` routes the packaged API and
+worker to the [fake Hetzner emulator](../tools/vps-sim/README.md). The address
+must be a canonical RFC 1918 IPv4 literal with an explicit port and exactly
+`/v1/`. Loopback, link-local, public and hostname endpoints are refused.
+Loopback inside a container is the container itself. Container-to-host access
+uses the guest's Docker bridge to a guest or Lima host-side address, which the
+harness must prove separately from the CLI's loopback forward. Before the local
+bundle inventory is hashed, the installer adds `Hetzner__BaseUrl` and
+`Hetzner__SimulatorOnly` to the API and worker shared environment, and records
+`testHetzner` in the manifest and installation state. Resume or refresh with a
+different or absent endpoint fails, and tampered bundles fail verification.
+Signed releases refuse the field, the flag and any packaged `Hetzner__`
+environment. Signed maintenance upgrades refuse a `testHetzner` installation.
+
+The emulator is plain HTTP. This trust boundary covers only the synthetic
+`vps-sim-test-only` credential on a private disposable network. With
+`SimulatorOnly`, the Hetzner client refuses any other credential before
+sending a request. It does not relax TLS verification for other endpoints.
+Without this option, ambient `Hetzner__*` variables do not reach the services
+because the installer filters the Compose environment.
+
+### Simulator-only seed options
+
+Only a CLI built with `-p:EnableVpsSimulator=true` accepts these
+`selfrun seed plan|apply` options, and only with `--local-source`. The plan must
+also use the simulator Hetzner endpoint and the synthetic credential:
+
+- `--vps-simulator-ipv4 ADDRESS` must exactly equal the canonical RFC 1918
+  address that the simulator provider reports for the existing provider-created
+  target. It is passed on to `local_source.py install --vps-simulator-ipv4`, so
+  the private-address DNS policy applies only to that pinned target.
+- `--test-acme-directory URL` and `--test-acme-directory-ca FILE` must be
+  supplied together, with `--test-hetzner-api`. The CLI accepts the CA file only
+  if it is protected and contains exactly one PEM CA certificate. It hashes and
+  copies the file into the reviewed release. During installation, it uploads the
+  copy over the pinned SSH session, verifies its SHA256 on the host and passes
+  all three `--test-acme-*` options.
+- `--test-hetzner-api URL` follows the endpoint rules above and is passed on
+  unchanged.
+
+The plan records these values with the simulator authority, so they are part of
+the approval. If any value, the emulator endpoint or the credential changes, a
+re-run plan needs a new approval. Resume refuses an installation whose recorded
+`testAcme` or `testHetzner` differs from the approved values. Default CLI builds
+reject all four options before reading inputs. In simulator-enabled builds,
+guided local-source seed offers an explicit opt-in. It copies the CA into the
+guided state, records its SHA256 and checks it again on every run. When resuming
+with simulator options, guided seed may prompt for the original synthetic
+credential again for read-only emulator inventory. It passes the created
+target's address as `--vps-simulator-ipv4` only after inventory reports that
+target. Use the guided recovery export for a simulator installation with test
+ACME or Hetzner routing. It verifies those settings against the guided plan over
+the pinned SSH session. `selfrun help seed` lists these options only in
+simulator-enabled builds.
 
 ## Protected configuration and user-owned key
 
@@ -350,7 +483,7 @@ Together with `--new-seed`, this is your explicit assertion **for this dispatch*
 that there is exactly one authorized creator and no unresolved prior request.
 Review selection, costs/exclusions, exact signed release, account scope, SSH key,
 classification and resolved resource in the plan/report. Approval binds all of
-these, including initial intent and independent fingerprint, but not credential
+these, including initial intent and the pinned host key, but not credential
 bytes or quote retrieval time. Rotated authorized credentials are allowed.
 
 There is **no distributed exactly-once guarantee**. The supported provider create
@@ -367,19 +500,21 @@ Only after independent reconciliation can a human review a new initial attempt.
 When reusing a pre-existing user key, no new operation-key object exists to help
 detect uncertainty; the same one-creator and explicit reconciliation rules apply.
 
-An accepted create intentionally pauses for an independent trust handoff.
-Copy the returned target/resource ID and IPv4 into protected config, obtain the
-ed25519 fingerprint through the provider's authenticated console, and add:
+After an accepted create, copy the returned target/resource ID and IPv4 into
+protected config:
 
 ```json
 "target": {
   "serverId": "PROVIDER-RESOURCE-ID",
-  "ipv4": "203.0.113.10",
-  "hostFingerprint": "SHA256:INDEPENDENTLY_OBTAINED_43_CHARACTER_BASE64_VALUE"
+  "ipv4": "203.0.113.10"
 }
 ```
 
-The example fingerprint is a placeholder, not a valid pin. Include target
+The next run pins the server's first ed25519 SSH host key automatically (trust
+on first use) and reports it as `verifiedHostFingerprint`. Each scripted run
+starts without local state, so copy that value into optional
+`target.hostFingerprint` to keep the pin; a changed key then fails closed. If
+SSH is not ready yet, the run pauses with `awaiting_ssh`; rerun later. Include target
 `image` from the creation report/console before initial host-only preparation
 without a provider credential; authenticated inventory can otherwise resolve it.
 Optional `primaryIpId` further constrains provider lookup. Never substitute
@@ -500,8 +635,8 @@ Seed does not implement upgrades, domain migrations, rollback or destructive cle
 ## Portable report and private handoff
 
 `--report` writes schemaVersion 1, kind `selfrun-seed-report`: a regenerable
-non-secret snapshot with seed/resource IDs, target IPv4/root SSH user, independently
-verified fingerprint when actually checked, domains/DNS instructions, exact
+non-secret snapshot with seed/resource IDs, target IPv4/root SSH user, pinned
+host key fingerprint when SSH was reached, domains/DNS instructions, exact
 requested/observed release/source, approval/plan/costs, observed progress and
 health, classification/reasons/actions and known retained billable resources.
 Unknown, pending, unavailable and failed remain distinct. A lost create response
@@ -554,8 +689,8 @@ Follow current provider documentation; availability varies by account/image.
 Preparation disables password SSH. A provider root-password reset **may not
 enable password SSH**: use console/rescue to restore `authorized_keys`, rather
 than weakening SSH blindly. Recovering root access does not establish host
-identity: independently reverify fingerprints and resource IDs after a rebuild
-or change. Never auto-replace a trust pin or rebuild because access failed.
+identity: reverify resource IDs after a rebuild or change. Never auto-replace a
+trust pin or rebuild because access failed.
 Root does not recover lost encrypted-backup keys or OpenBao recovery shares.
 Rebooted sealed OpenBao may need the operator's independent shares/unseal flow;
 missing shares are not solved by reset, reinitialization, escrow or key rotation.

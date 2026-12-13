@@ -151,19 +151,35 @@ suffix; offline preflight validates shape and file protection, not Cloudflare
 authorization. This integration does not automate control-plane DNS or verified
 custom domains.
 
-The installer copies the token to `$root/secrets/cloudflare-api-token` (`0600`).
-The verified `compose.cloudflare.yml` overlay mounts it read-only into API
-(sleep admission) and worker (DNS operations), using the same zone and shared
-`Cloudflare:ApiTokenFile` binding. Token bytes are not environment values,
-arguments, public configuration or installation metadata.
+After the API is healthy (OpenBao unsealed, migrations applied), the installer
+imports the token into the [stored managed DNS credential](self-hosting.md#managed-dns-credential)
+by running `managed-dns import --zone-id <zone-id> --stdin` in the API
+container. The token is sent only on standard input: it is never mounted, and
+never appears in Compose files, environment values, arguments, plans, logs or
+installation metadata. The command validates the token with Cloudflare. A
+failure stops the installation with the backend error code (for example
+`managed_dns_invalid` when Cloudflare rejects the zone or token, or
+`managed_dns_validation_unavailable` when Cloudflare cannot be reached); fix the
+input and resume. After a successful import, `installation.json` records only
+`"managedDnsCredential": "stored"`. Later resumes and upgrades do not import
+again, so a token rotated through the API or dashboard is never overwritten.
 
-Keep the original configuration, token file **path and contents** unchanged for
-staged commands, resume, upgrades and recovery. Configuration retains the
-original operator path, not the imported path. Encrypted coordinated backups
-include the imported credential; restore the external input independently at
-its original path before invoking recovery. Missing or changed established
-credentials fail closed, never regenerate. This is not an in-place
-enable/disable/rotation workflow or live DNS qualification.
+Keep the original configuration and token file **path and contents** unchanged
+for staged commands and resume until the import succeeds. The installer never
+deletes the operator token file; remove it yourself once the credential is
+stored. Encrypted coordinated backups include OpenBao, which holds the stored
+credential. This is not an in-place enable/disable workflow or live DNS
+qualification; rotate the stored credential through the
+[managed DNS API](api.md#managed-dns-credential).
+
+Installations from earlier bundles copied the token to
+`$root/secrets/cloudflare-api-token` and mounted it into API and worker with a
+`compose.cloudflare.yml` overlay. The first [upgrade](server-maintenance.md#upgrade)
+to a bundle without that overlay imports this installer-owned copy once over
+stdin after the upgraded services are ready, requires status `source: stored`,
+then deletes the copy and stops mounting it. Encrypted pre-upgrade backups keep
+the copy for rollback. If no copy exists, maintenance reads the configured
+operator file instead; that file is never deleted.
 
 ## Automatic sequence
 

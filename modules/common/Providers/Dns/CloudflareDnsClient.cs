@@ -15,17 +15,21 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
     private readonly CloudflareOptions _options;
     private readonly IDnsResolver _dnsResolver;
     private readonly ILogger<CloudflareDnsClient>? _logger;
+    private readonly IManagedDnsCredentialProvider? _credentials;
 
     [ActivatorUtilitiesConstructor]
     public CloudflareDnsClient(
         HttpClient httpClient,
         IOptions<CloudflareOptions> options,
+        IManagedDnsCredentialProvider credentials,
         IDnsResolver? dnsResolver = null,
         ILogger<CloudflareDnsClient>? logger = null)
         : this(httpClient, options.Value, dnsResolver, logger)
     {
+        _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
     }
 
+    /// <summary>Uses the zone and token from <paramref name="options"/> directly.</summary>
     public CloudflareDnsClient(
         HttpClient httpClient,
         CloudflareOptions options,
@@ -34,7 +38,7 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        _dnsResolver = dnsResolver ?? new SystemDnsResolver();
+        _dnsResolver = dnsResolver ?? new AuthoritativeDnsResolver();
         _logger = logger;
 
         if (_httpClient.BaseAddress == null && !string.IsNullOrWhiteSpace(_options.BaseUrl))
@@ -45,15 +49,12 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
 
     public async Task DeleteDnsRecordsAsync(string hostname, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(_options.ZoneId))
-        {
-            throw new InvalidOperationException("Cloudflare ZoneId must be configured.");
-        }
+        var credential = await ResolveCredentialAsync(cancellationToken);
         foreach (var type in new[] { "A", "AAAA" })
         {
-            using var request = CreateRequest(HttpMethod.Get, $"zones/{_options.ZoneId}/dns_records?type={type}&name={Uri.EscapeDataString(hostname)}&per_page=100");
+            using var request = CreateRequest(credential, HttpMethod.Get, $"zones/{credential.ZoneId}/dns_records?type={type}&name={Uri.EscapeDataString(hostname)}&per_page=100");
             using var response = await SendAsync(request, cancellationToken);
-            await EnsureSuccessAsync(response, cancellationToken);
+            await EnsureSuccessAsync(credential, response, cancellationToken);
             var records = await response.Content.ReadFromJsonAsync<CloudflareDnsRecordListResponse>(cancellationToken: cancellationToken);
             if (records?.Success != true || records.Result is null || records.Result.Count >= 100)
             {
@@ -65,11 +66,11 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
                 {
                     throw new InvalidOperationException("DNS record identity does not match the application.");
                 }
-                using var delete = CreateRequest(HttpMethod.Delete, $"zones/{_options.ZoneId}/dns_records/{record.Id}");
+                using var delete = CreateRequest(credential, HttpMethod.Delete, $"zones/{credential.ZoneId}/dns_records/{record.Id}");
                 using var deleted = await SendAsync(delete, cancellationToken);
                 if (deleted.StatusCode != System.Net.HttpStatusCode.NotFound)
                 {
-                    await EnsureSuccessAsync(deleted, cancellationToken);
+                    await EnsureSuccessAsync(credential, deleted, cancellationToken);
                 }
             }
         }
@@ -80,13 +81,9 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
         ArgumentException.ThrowIfNullOrWhiteSpace(hostname);
         ArgumentException.ThrowIfNullOrWhiteSpace(ipAddress);
 
-        if (string.IsNullOrWhiteSpace(_options.ZoneId))
-        {
-            throw new InvalidOperationException("Cloudflare ZoneId must be configured.");
-        }
-
+        var credential = await ResolveCredentialAsync(cancellationToken);
         var recordType = ipAddress.Contains(':') ? "AAAA" : "A";
-        var existingRecord = await FindExistingRecordAsync(hostname, recordType, cancellationToken);
+        var existingRecord = await FindExistingRecordAsync(credential, hostname, recordType, cancellationToken);
 
         var payload = new CloudflareDnsRecordPayload
         {
@@ -107,20 +104,20 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
         else if (!string.IsNullOrEmpty(existingRecord?.Id))
         {
             _logger?.LogInformation("Updating DNS {RecordType} record for {Hostname} -> {IpAddress}", recordType, hostname, ipAddress);
-            using var putRequest = CreateRequest(HttpMethod.Put, $"zones/{_options.ZoneId}/dns_records/{existingRecord.Id}");
+            using var putRequest = CreateRequest(credential, HttpMethod.Put, $"zones/{credential.ZoneId}/dns_records/{existingRecord.Id}");
             putRequest.Content = JsonContent.Create(payload);
 
             using var putResponse = await SendAsync(putRequest, cancellationToken);
-            await EnsureSuccessAsync(putResponse, cancellationToken);
+            await EnsureSuccessAsync(credential, putResponse, cancellationToken);
         }
         else
         {
             _logger?.LogInformation("Creating DNS {RecordType} record for {Hostname} -> {IpAddress}", recordType, hostname, ipAddress);
-            using var postRequest = CreateRequest(HttpMethod.Post, $"zones/{_options.ZoneId}/dns_records");
+            using var postRequest = CreateRequest(credential, HttpMethod.Post, $"zones/{credential.ZoneId}/dns_records");
             postRequest.Content = JsonContent.Create(payload);
 
             using var postResponse = await SendAsync(postRequest, cancellationToken);
-            await EnsureSuccessAsync(postResponse, cancellationToken);
+            await EnsureSuccessAsync(credential, postResponse, cancellationToken);
         }
     }
 
@@ -176,23 +173,39 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
             $"Hostname '{hostname}' did not resolve to '{expectedIp}' within {timeout.TotalSeconds:F0}s.");
     }
 
-    private async Task<CloudflareDnsRecordDto?> FindExistingRecordAsync(string hostname, string recordType, CancellationToken cancellationToken)
+    private async Task<ResolvedCredential> ResolveCredentialAsync(CancellationToken cancellationToken)
     {
-        var path = $"zones/{_options.ZoneId}/dns_records?type={Uri.EscapeDataString(recordType)}&name={Uri.EscapeDataString(hostname)}";
-        using var request = CreateRequest(HttpMethod.Get, path);
+        if (_credentials is null)
+        {
+            if (string.IsNullOrWhiteSpace(_options.ZoneId))
+            {
+                throw new InvalidOperationException("Cloudflare ZoneId must be configured.");
+            }
+            return new ResolvedCredential(_options.ZoneId, _options.ApiToken);
+        }
+
+        var resolved = await _credentials.ResolveAsync(cancellationToken)
+            ?? throw new InvalidOperationException("Managed DNS is not configured.");
+        return new ResolvedCredential(resolved.ZoneId, resolved.Token);
+    }
+
+    private async Task<CloudflareDnsRecordDto?> FindExistingRecordAsync(ResolvedCredential credential, string hostname, string recordType, CancellationToken cancellationToken)
+    {
+        var path = $"zones/{credential.ZoneId}/dns_records?type={Uri.EscapeDataString(recordType)}&name={Uri.EscapeDataString(hostname)}";
+        using var request = CreateRequest(credential, HttpMethod.Get, path);
         using var response = await SendAsync(request, cancellationToken);
-        await EnsureSuccessAsync(response, cancellationToken);
+        await EnsureSuccessAsync(credential, response, cancellationToken);
 
         var listResponse = await response.Content.ReadFromJsonAsync<CloudflareDnsRecordListResponse>(cancellationToken: cancellationToken);
         return listResponse?.Result?.FirstOrDefault();
     }
 
-    private HttpRequestMessage CreateRequest(HttpMethod method, string path)
+    private static HttpRequestMessage CreateRequest(ResolvedCredential credential, HttpMethod method, string path)
     {
         var request = new HttpRequestMessage(method, path);
-        if (!string.IsNullOrWhiteSpace(_options.ApiToken))
+        if (!string.IsNullOrWhiteSpace(credential.Token))
         {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.ApiToken);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential.Token);
         }
 
         return request;
@@ -203,7 +216,7 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
         return await _httpClient.SendAsync(request, cancellationToken);
     }
 
-    private async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private async Task EnsureSuccessAsync(ResolvedCredential credential, HttpResponseMessage response, CancellationToken cancellationToken)
     {
         if (!response.IsSuccessStatusCode)
         {
@@ -217,12 +230,14 @@ public sealed class CloudflareDnsClient : ICloudflareDnsClient
                 // Ignore read failures
             }
 
-            var redactedBody = TokenRedactor.Redact(body, _options.ApiToken);
+            var redactedBody = TokenRedactor.Redact(body, credential.Token);
             var message = $"Cloudflare API request failed with HTTP {(int)response.StatusCode}: {redactedBody}";
             _logger?.LogError("Cloudflare API call failed: {Message}", message);
             throw new ProviderApiException(message, response.StatusCode, null, redactedBody);
         }
     }
+
+    private sealed record ResolvedCredential(string ZoneId, string? Token);
 
     private sealed class CloudflareDnsRecordPayload
     {

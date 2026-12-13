@@ -55,8 +55,10 @@ public sealed class TelemetryDockerServiceTests : IAsyncLifetime
         return (rawToken, keyPrefix, keyHash);
     }
 
-    [Fact]
-    public async Task CheckpointFreshness_Under60Minutes_AllowsIngestion()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CheckpointFreshness_Under60Minutes_AllowsIngestion(bool legacy)
     {
         var baseTime = DateTimeOffset.UtcNow;
         var timeProvider = new TestTimeProvider(baseTime);
@@ -67,6 +69,13 @@ public sealed class TelemetryDockerServiceTests : IAsyncLifetime
         var authService = new TelemetryCredentialAuthService(db, authority, reporter, timeProvider, NullLogger<TelemetryCredentialAuthService>.Instance);
 
         var (rawToken, keyPrefix, keyHash) = CreateTestCredential();
+        if (!legacy)
+        {
+            var tokens = new TelemetryTokenService();
+            var issued = tokens.Generate();
+            (rawToken, keyPrefix, keyHash) = (issued.Token, issued.Prefix, tokens.Hash(issued.Token));
+            Assert.Equal($"sha256v1${Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(rawToken)))}", keyHash);
+        }
 
         // Sync batch at baseTime
         await authority.ApplySyncBatchAsync(new TelemetrySyncBatchRequest
@@ -107,10 +116,17 @@ public sealed class TelemetryDockerServiceTests : IAsyncLifetime
         // Advance time by 50 minutes (still under 60m allowance)
         timeProvider.SetUtcNow(baseTime.AddMinutes(50));
 
+        Assert.Null(await authService.AuthenticateAsync(rawToken + "x", CancellationToken.None));
+        Assert.Empty(reporter.SnapshotAndClear(timeProvider).CredentialStatuses);
         var snapshot = await authService.AuthenticateAsync(rawToken, CancellationToken.None);
         Assert.NotNull(snapshot);
         Assert.Equal("app_1", snapshot.AppId);
         Assert.Equal("tenant_1", snapshot.TenantId);
+        timeProvider.SetUtcNow(baseTime.AddMinutes(51));
+        Assert.NotNull(await authService.AuthenticateAsync(rawToken, CancellationToken.None));
+        var usage = Assert.Single(reporter.SnapshotAndClear(timeProvider).CredentialStatuses);
+        Assert.Equal("cred_1", usage.CredentialId);
+        Assert.Equal(baseTime.AddMinutes(51), usage.LastUsedAt);
     }
 
     [Fact]

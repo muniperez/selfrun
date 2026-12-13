@@ -53,7 +53,8 @@ export function accountErrorMessage(error: unknown) {
 async function request(path: string, options: RequestOptions): Promise<Response> {
   const url = apiUrl(path);
   const method = options.method ?? "GET";
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET") {
     if (csrfToken) headers["X-Selfrun-CSRF"] = csrfToken;
     else if (!options.browserFlow) {

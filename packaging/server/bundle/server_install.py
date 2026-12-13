@@ -146,11 +146,45 @@ def run(command, *, input=None, allowed=(0,), env=None):
     return result.stdout
 
 
+def unambiguous_web_hostname(value):
+    # Browsers interpret a numeric final label as an IPv4 address, not DNS.
+    if not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", value.removesuffix(".").rsplit(".", 1)[-1]):
+        return True
+    try:
+        return str(ipaddress.IPv4Address(value)) == value
+    except ValueError:
+        return False
+
+
 def hostname(value):
     require(isinstance(value, str) and len(value) <= 253 and "." in value
             and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-                    for label in value.split(".")), "Use lowercase fully-qualified DNS hostnames.")
+                    for label in value.split("."))
+            and unambiguous_web_hostname(value), "Use lowercase fully-qualified DNS hostnames.")
     return value
+
+
+def dashboard_source_url(config):
+    value = config.get("sourceUrl", "https://github.com/muniperez/selfrun")
+    require(isinstance(value, str) and not re.search(r"[\x00-\x20\x7f\\?#]", value), "Invalid HTTPS source URL.")
+    try:
+        source = urllib.parse.urlsplit(value)
+        require(source.scheme == "https" and source.hostname and source.username is None, "Invalid HTTPS source URL.")
+        host = source.hostname
+        if ":" in host:
+            require("%" not in host, "Invalid HTTPS source URL.")
+            host = f"[{ipaddress.IPv6Address(host)}]"
+        else:
+            host = host.encode("idna").decode("ascii").lower()
+            require(unambiguous_web_hostname(host)
+                    and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                            for label in host.removesuffix(".").split(".")), "Invalid HTTPS source URL.")
+        port = source.port
+        path = urllib.parse.quote(source.path or "/", safe="/%:@!$&'()*+,;=")
+    except ValueError as error:
+        raise InstallError("Invalid HTTPS source URL.") from error
+    authority = host if port in (None, 443) else f"{host}:{port}"
+    return f"https://{authority}{path}"
 
 
 def configuration(path):
@@ -192,11 +226,7 @@ def configuration(path):
             require(isinstance(google["credentialsFile"], str) and google["credentialsFile"]
                     and Path(google["credentialsFile"]).is_absolute(),
                     "Google OIDC credentialsFile must be an absolute protected path.")
-    if "sourceUrl" in value:
-        require(isinstance(value["sourceUrl"], str), "sourceUrl must be an HTTPS string.")
-        source = urllib.parse.urlsplit(value["sourceUrl"])
-        require(source.scheme == "https" and source.hostname and not source.username
-                and not source.password and not source.fragment, "Invalid HTTPS source URL.")
+    dashboard_source_url(value)
     if "portalSessions" in value:
         portal_sessions(value)
     if "passkeys" in value:
@@ -275,7 +305,16 @@ def passkeys(config):
     return {"enabled": policy["enabled"], "rpDisplayName": display_name, "rpId": rp_id}
 
 
+# Releases before the stored managed DNS credential mounted the token through this overlay.
+# Only an installed legacy bundle that still ships it, with its installer-owned copy, selects it.
 CLOUDFLARE_FILE = "compose.cloudflare.yml"
+LEGACY_CLOUDFLARE_SECRET = "cloudflare-api-token"
+MANAGED_DNS_IMPORT_ERRORS = {
+    "managed_dns_invalid": "Cloudflare rejected the token or zone, or the zone does not cover appDomain",
+    "managed_dns_validation_unavailable": "Cloudflare validation was unavailable; retry",
+    "managed_dns_credentials_unavailable": "OpenBao credential storage was unavailable; retry",
+    "revision_conflict": "the stored credential changed concurrently; retry",
+}
 
 
 def cloudflare_token(config, root, recovery_dir, assets_dir):
@@ -500,7 +539,7 @@ def https_json(url, *, no_store=False):
                 "Readiness endpoint did not return JSON success.")
         if no_store:
             require("no-store" in response.headers.get("Cache-Control", "").lower(),
-                    "HTTPS setup transport must be no-store.")
+                    "HTTPS readiness endpoint must be no-store.")
         return json.loads(response.read(65537))
 
 
@@ -525,13 +564,20 @@ class Installer:
                 and not args.config.is_relative_to(args.recovery_dir), "Keep operator input outside installation/recovery output.")
         self.google_provider = google_provider(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.smtp_courier = smtp_courier(self.config, self.root, args.recovery_dir, args.assets_dir)
-        self.cloudflare_token = cloudflare_token(self.config, self.root, args.recovery_dir, args.assets_dir)
+        self.managed_dns = self.config.get("manageDnsRecords", False)
+        # Maintenance reads the operator input only if it still has to import it.
+        self.cloudflare_token = (None if args.command == "maintenance"
+                                 else cloudflare_token(self.config, self.root, args.recovery_dir, args.assets_dir))
         self.manifest = read_json(args.assets_dir / "server-manifest.json")
         require(self.manifest["releaseTag"] == args.tag, "Selected release differs from manifest.")
+        require("testAcme" not in self.manifest
+                or self.manifest.get("artifactTrust") == "operator-pinned-local-source",
+                "Test-only ACME configuration is limited to operator-pinned local-source bundles.")
+        require("testHetzner" not in self.manifest
+                or self.manifest.get("artifactTrust") == "operator-pinned-local-source",
+                "Test-only Hetzner emulator routing is limited to operator-pinned local-source bundles.")
         require(not self.smtp_courier or set(EMAIL_RECOVERY_FILES) <= self.manifest["files"].keys(),
                 "Selected signed release does not support packaged email recovery.")
-        require(self.cloudflare_token is None or CLOUDFLARE_FILE in self.manifest["files"],
-                "Selected signed release does not support packaged Cloudflare DNS.")
         self.manifest["bundleBytes"] = (args.assets_dir / self.manifest["bundle"]["name"]).stat().st_size
         # The release whose bundle is installed; differs from the selected release only during upgrade.
         self.installed = self.manifest
@@ -553,6 +599,12 @@ class Installer:
                         "identitySchemaVersion", "applicationMigration"):
                 require(state[key] == manifest[key], "Persisted release metadata mismatch.")
             require(state["bundleSha256"] == manifest["bundle"]["sha256"], "Persisted archive identity mismatch.")
+            require(all(state.get(key) == manifest.get(key) for key in ("artifactTrust", "sourceArchiveSha256")),
+                    "Persisted artifact authority mismatch.")
+            require(state.get("testAcme") == manifest.get("testAcme"),
+                    "Persisted test-only ACME identity differs; never switch certificate authority on resume.")
+            require(state.get("testHetzner") == manifest.get("testHetzner"),
+                    "Persisted test-only Hetzner emulator differs; never switch provider endpoint on resume.")
             self.installed = manifest
             require(type(state["credentialsComplete"]) is bool
                     and state["phase"] in ("initializing", "prepared", "initialized", "awaiting_dns_tls", "awaiting_operator", "ready"),
@@ -575,8 +627,6 @@ class Installer:
                     "kratos.env", "deploy-ssh-public-key", "ssh/deploy-key", "ssh/host-pins",
                     "openbao-ca.crt", "openbao-server.crt", "openbao-server.key", "bootstrap/input/request.json",
                 )
-                if self.cloudflare_token is not None:
-                    required += ("cloudflare-api-token",)
                 require(all((self.root / "secrets" / name).is_file() for name in required)
                         and (recovery / "openbao-ca.key").is_file(),
                         "Established credential missing; restore it, never regenerate.")
@@ -656,6 +706,10 @@ class Installer:
         if self.manifest.get("artifactTrust") == "operator-pinned-local-source":
             self.state.update(artifactTrust=self.manifest["artifactTrust"],
                               sourceArchiveSha256=self.manifest["sourceArchiveSha256"])
+            if "testAcme" in self.manifest:
+                self.state["testAcme"] = self.manifest["testAcme"]
+            if "testHetzner" in self.manifest:
+                self.state["testHetzner"] = self.manifest["testHetzner"]
         atomic_json(self.state_path, self.state)
         sync_directory(self.root.parent)
 
@@ -727,9 +781,7 @@ class Installer:
                if self.google_provider is not None else "")
             + "".join(key + "=" + value + "\n" for key, value in self.smtp_courier.items())).encode())
         self.validate_kratos_credentials()
-        if self.cloudflare_token is not None:
-            self.ensure_secret(directory / "cloudflare-api-token", lambda: self.cloudflare_token)
-            self.validate_cloudflare_credentials()
+        self.validate_cloudflare_credentials()
         key = directory / "ssh/deploy-key"
         if not key.exists():
             require(not self.state["credentialsComplete"], "Established SSH key missing; restore it.")
@@ -803,13 +855,13 @@ class Installer:
             "API_HOSTNAME": self.config["apiHostname"], "CONSOLE_HOSTNAME": self.config["consoleHostname"],
             "APP_DOMAIN": self.config["appDomain"],
             "MANAGE_DNS_RECORDS": str(self.config.get("manageDnsRecords", False)).lower(),
-            "SELFRUN_SOURCE_URL": self.config.get("sourceUrl", "https://github.com/muniperez/selfrun"),
+            "SELFRUN_SOURCE_URL": dashboard_source_url(self.config),
             "SELFRUN_INSTALLATION_ID": self.state["installationId"],
             "SELFRUN_SECRETS_DIR": str(self.root / "secrets"),
             "SELFRUN_HOST_ID": self.host_id(),
             "SELFRUN_GOOGLE_OIDC_ENABLED": str(self.google_provider is not None).lower(),
         })
-        if self.cloudflare_token is not None:
+        if self.legacy_cloudflare_overlay():
             env["SELFRUN_CLOUDFLARE_ZONE_ID"] = self.config["cloudflare"]["zoneId"]
         if self.smtp_courier:
             env["SELFRUN_EMAIL_RECOVERY_ENABLED"] = "true"
@@ -858,14 +910,77 @@ class Installer:
                 and all(kratos[key] == value for key, value in self.smtp_courier.items()),
                 "Incomplete/inconsistent Kratos credentials; preserve and reconcile.")
 
-    def validate_cloudflare_credentials(self):
-        if self.cloudflare_token is None:
-            return
-        path = self.root / "secrets/cloudflare-api-token"
-        require(path.is_file(), "Established Cloudflare credential missing; restore it, never regenerate.")
+    def legacy_cloudflare_secret(self):
+        """Installer-owned token copy of a pre-secret-store installation, or None."""
+        path = self.root / "secrets" / LEGACY_CLOUDFLARE_SECRET
+        if not path.exists() and not path.is_symlink():
+            return None
+        require(self.managed_dns, "Legacy Cloudflare credential exists without managed DNS; preserve and reconcile.")
         protected(path)
-        require(path.read_bytes() == self.cloudflare_token,
-                "Cloudflare credential differs from original input; preserve and reconcile.")
+        require(path.stat().st_size <= 256 and re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", path.read_bytes()),
+                "Legacy Cloudflare credential is incomplete or unrecognized; preserve and reconcile. Values are not logged.")
+        return path
+
+    def legacy_cloudflare_overlay(self):
+        return self.legacy_cloudflare_secret() is not None and CLOUDFLARE_FILE in self.installed["files"]
+
+    def validate_cloudflare_credentials(self):
+        self.legacy_cloudflare_secret()
+
+    def import_managed_dns(self):
+        """Store the managed DNS token in OpenBao once, through the API container's host import command.
+
+        The token is sent only on stdin: never in arguments, environment, Compose files or metadata. A
+        completed import is recorded so later upgrades never overwrite a credential rotated through the API.
+        """
+        if not self.managed_dns:
+            return None
+        legacy = self.legacy_cloudflare_secret()
+        if self.state.get("managedDnsCredential") != "stored":
+            if legacy is not None:
+                token = legacy.read_bytes()
+            else:
+                if self.cloudflare_token is None:
+                    self.cloudflare_token = cloudflare_token(self.config, self.root, self.args.recovery_dir,
+                                                             self.args.assets_dir)
+                token = self.cloudflare_token
+            zone = self.config["cloudflare"]["zoneId"].lower()
+            command, env = self.compose_invocation("exec", "-T", "api", "dotnet", "Selfrun.Api.dll", "managed-dns",
+                                                   "import", "--zone-id", zone, "--stdin")
+            result = subprocess.run(command, input=token + b"\n", capture_output=True, env=env, timeout=600)
+            if result.returncode != 0:
+                raise InstallError(self.managed_dns_failure(result, token))
+            try:
+                output = json.loads(result.stdout)
+                status = output["status"]
+                valid = (output["outcome"] in ("configured", "rotated", "unchanged") and status["configured"] is True
+                         and status["source"] == "stored" and status["zoneId"] == zone)
+            except (ValueError, KeyError, TypeError):
+                valid = False
+            require(valid, "Managed DNS import did not report a stored credential for the configured zone; "
+                           "the token was not mounted. Inspect the API service and resume.")
+            self.save(managedDnsCredential="stored")
+        if legacy is not None and CLOUDFLARE_FILE not in self.installed["files"]:
+            # Encrypted pre-migration backups keep their copy; OpenBao now holds the credential.
+            legacy.unlink()
+            sync_directory(legacy.parent)
+        return "stored"
+
+    @staticmethod
+    def managed_dns_failure(result, token):
+        try:
+            error = json.loads(result.stderr.strip().splitlines()[-1])
+            code = error["code"] if re.fullmatch(r"[a-z_]{1,64}", error["code"]) else "managed_dns_import_failed"
+            detail = error["message"] if isinstance(error["message"], str) else ""
+        except (ValueError, KeyError, TypeError, IndexError):
+            code, detail = None, ""
+        if code is None:
+            return (f"Managed DNS import could not run in the API container (exit {result.returncode}); "
+                    "the token was not mounted. Inspect the API service and resume.")
+        detail = re.sub(r"[^\x20-\x7e]", " ", detail.replace(token.decode("ascii", "replace"), "[redacted]"))[:300]
+        reason = MANAGED_DNS_IMPORT_ERRORS.get(code, "the API refused the import")
+        return (f"Managed DNS import failed ({code}): {reason}. {detail} Fix cloudflare.zoneId or the protected "
+                "token input and resume; values are not logged.").replace("  ", " ")
 
     def compose_invocation(self, *arguments, root_token=None):
         self.verify_installed_bundle()
@@ -885,9 +1000,7 @@ class Installer:
             require(set(EMAIL_RECOVERY_FILES) <= self.installed["files"].keys(),
                     "Installed signed release does not support packaged email recovery.")
             command += ["-f", str(bundle / "compose.email-recovery.yml")]
-        if self.cloudflare_token is not None:
-            require(CLOUDFLARE_FILE in self.installed["files"],
-                    "Installed signed release does not support packaged Cloudflare DNS.")
+        if self.legacy_cloudflare_overlay():
             command += ["-f", str(bundle / CLOUDFLARE_FILE)]
         return [*command, "--profile", "maintenance", *arguments], env
 
@@ -985,18 +1098,30 @@ class Installer:
             self.bootstrap("prepare", "setup-token-initial")
         self.save(phase="initialized")
 
+    def start_application_services(self):
+        self.compose("up", "-d", "--wait", "--wait-timeout", "180", "api", "worker")
+        # Include Caddy in the wait so Compose knows dashboard is a one-shot dependency.
+        self.compose("up", "-d", "--wait", "--wait-timeout", "180", "caddy")
+
     def activate(self):
-        self.compose("up", "-d", "--wait", "--wait-timeout", "180", "api", "dashboard", "worker")
-        self.compose("up", "-d", "caddy")
+        self.start_application_services()
+        self.import_managed_dns()
         self.save(phase="awaiting_dns_tls")
 
-    def service_readiness(self):
+    def service_readiness(self, *, allow_legacy_dashboard=False):
         output = self.compose("ps", "--all", "--format", "json").decode().strip()
         values = json.loads(output) if output.startswith("[") else [json.loads(line) for line in output.splitlines()]
         require(isinstance(values, list), "Unexpected Compose readiness response.")
         services = {value["Service"]: value for value in values}
         for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
             service = services.get(name)
+            if name == "dashboard":
+                completed = (service and service.get("State") == "exited"
+                             and type(service.get("ExitCode")) is int and service["ExitCode"] == 0)
+                legacy = (allow_legacy_dashboard and service and service.get("State") == "running"
+                          and service.get("Health") == "healthy")
+                require(completed or legacy, "Dashboard asset publisher did not exit successfully.")
+                continue
             require(service and service.get("State") == "running",
                     f"Required service {name} is not running; this is not ready.")
             if name not in ("worker", "caddy"):
@@ -1014,16 +1139,15 @@ class Installer:
                         "HTTPS application health check failed.")
             instance = https_json(self.config["apiUrl"] + "/api/instance")
             remote = https_json(self.config["apiUrl"] + "/api/account/setup", no_store=True)
-            dashboard = https_json(self.config["consoleUrl"] + "/runtime-config.json")
+            dashboard = https_json(self.config["consoleUrl"] + "/runtime-config.json", no_store=True)
             if self.smtp_courier:
                 capabilities = https_json(self.config["apiUrl"] + "/api/account/capabilities", no_store=True)
                 require(capabilities.get("emailRecovery") is True and capabilities.get("password") is True,
                         "HTTPS API email recovery capability differs from this opted-in installation.")
-            require(dashboard.get("apiBaseUrl") == self.config["apiUrl"]
-                    and dashboard.get("appDomain") == self.config["appDomain"]
-                    and dashboard.get("auth") == {
-                        "origin": self.config["apiUrl"],
-                        "capabilitiesUrl": self.config["apiUrl"] + "/api/account/capabilities"},
+            api_url = self.config["apiUrl"]
+            require(dashboard == {"apiBaseUrl": api_url, "appDomain": self.config["appDomain"],
+                                  "sourceUrl": dashboard_source_url(self.config),
+                                  "auth": {"origin": api_url, "capabilitiesUrl": api_url + "/api/account/capabilities"}},
                     "HTTPS dashboard runtime configuration differs from this installation.")
             with urllib.request.build_opener(NoRedirect()).open(self.config["consoleUrl"] + "/setup", timeout=15) as response:
                 require(response.status == 200 and response.headers.get_content_type() == "text/html",

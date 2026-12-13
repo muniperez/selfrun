@@ -9,6 +9,10 @@ API routes and identity aliases. Clients and server must be updated together.
 - `/api/apps/{applicationId}/environments` lists/creates its environments.
 - `/api/apps/{applicationId}/environments/{environmentId}` reads/updates/deletes
   one environment, with ownership and lifecycle checks.
+- `GET /api/apps/{applicationId}/environment-power-summary` returns
+  `{ environmentId, state }` entries for the app's visible environments. It
+  requires `apps:read` for API keys and does not check sleep readiness or DNS.
+  An environment with no saved sleep settings has state `awake`.
 - The environment response includes its sleep policy and power state. The same
   route accepts revision-checked `sleep.policy` updates; manual operations use
   `POST /api/apps/{applicationId}/environments/{environmentId}/sleep` and
@@ -41,6 +45,29 @@ it does not imply that CLI and server versions match. Source builds without
 release metadata leave these additional fields null. See the
 [server release contract](../packaging/server/README.md).
 
+## Managed DNS credential
+
+The Cloudflare zone and API token used for managed application DNS are one
+instance-level credential. Only the installation owner organization (the
+organization created by setup) can use these endpoints. Reads require
+`OrganizationAction.ReadProviders` and changes `ManageProviders`; API keys need
+the matching provider scopes. The token is write-only: it is stored in OpenBao
+and never returned, logged or audited.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /api/instance/managed-dns` | `{ configured, provider, zoneId, zoneName, source, validationStatus, lastValidatedAt, revision, ownerOrganizationId }`. `source` is `stored`, `legacy_configuration` or `none`. `ownerOrganizationId` is the installation owner organization, so clients can tell which of the caller's organizations manages the credential. PUT and validate return the same shape. |
+| `PUT /api/instance/managed-dns` | Body `{ zoneId, apiToken, revision? }`. `revision` is required once a credential is stored; a stale value returns `409 revision_conflict`. The token is validated with Cloudflare before storage: the zone ID must be 32 hexadecimal characters, the zone must be readable, its name must equal or be a parent of the managed application domain, and DNS records must be listable. A failure returns `400 managed_dns_invalid` and stores nothing. A new generation replaces the previous one, which is deleted after a short delay. |
+| `POST /api/instance/managed-dns/validate` | Revalidates the stored credential and records `validationStatus` and `lastValidatedAt`. An invalid credential is recorded as `invalid`, kept and reported with `400 managed_dns_invalid`. Without a stored credential: `404 managed_dns_not_configured`. |
+| `DELETE /api/instance/managed-dns` | Returns `204`. Refused with `409 managed_dns_in_use` while a sleep-enabled or not-awake environment uses `dynamic` addressing. Removes the reference and deletes the secret; an unreachable secret store leaves a durable cleanup intent. |
+
+If Cloudflare cannot be reached during validation the endpoints return
+`503 managed_dns_validation_unavailable`. If OpenBao is unavailable they
+return `503 managed_dns_credentials_unavailable`. Audit events:
+`managed_dns.configured`, `managed_dns.rotated`, `managed_dns.validated` and
+`managed_dns.removed`. Host operators can store the same credential with the
+[managed DNS import command](self-hosting.md#managed-dns-credential).
+
 Application creation accepts nested `initialEnvironment` configuration. Unknown
 flat creation fields are rejected. Configuration `appId` is a canonical
 application ID. Deployments require environment selection when multiple active
@@ -59,6 +86,49 @@ Docker Registry, OTLP, OpenBao, Loki and provider version identifiers belong to
 those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
+
+## Deployment detail
+
+`GET /api/deployments/{number}/events` and `/logs` accept an inclusive ISO 8601
+`since` timestamp for deployment events and build logs. Incremental deployment
+streams return at most 1,000 rows, in timestamp and ID order. To continue a
+full page, set `since` and `afterId` to the last row's timestamp and ID; use
+that exclusive position only within the current poll. Deduplicate rows by ID
+across polls, including rows that share the same timestamp.
+
+Logs also include runtime output observed from five minutes before deployment
+creation until two minutes after completion (or two minutes after the current
+time for active deployments). A regular read includes the newest 500 runtime
+rows in that window. `runtimeSince` reads the newest 2,000 at or after the
+given timestamp minus two minutes, still within the deployment window. Replay
+can recover delayed samples within that overlap, subject to the row cap.
+Incremental log rows carry a `runtime` boolean so clients can track the two
+streams separately. A log continuation with `afterId` and no `runtimeSince`
+returns only the deployment stream. `limit` can lower each incremental cap.
+
+Without either timestamp the response is an array with the original fields and
+the full deployment event or build log history. Logs can opt into the `runtime`
+boolean on a full read with `includeRuntimeFlag=true`. The dashboard keeps the
+newest 500 runtime rows separately from deployment history, replaces that tail
+when the incremental runtime cap is hit, and refreshes it with one full read
+after seeing a terminal status.
+
+## Deployment history
+
+`GET /api/deployments` returns an array of the latest 100 deployments. Legacy
+`all=true` is capped at 200. For older history, use `GET /api/deployments/page`
+with the same organization and optional app, application or environment scope.
+It returns `{ deployments, nextCursor }`; `limit` defaults to 100 and is
+clamped to 1–200. Pass `nextCursor` as `before` with the same scope to continue,
+or stop when it is `null`. Deployments are ordered by creation time, then ID,
+both descending.
+
+Pages are not a snapshot. A head refresh discovers newer deployments; records
+inserted late behind a previously traversed boundary may require reloading.
+The dashboard refreshes only the first page and keeps older loaded rows while
+the new page overlaps them. A disjoint head with more results restarts paging
+from the new first page.
+Dashboard search, filters, counts and sorts apply to the loaded rows.
 
 ## Runtime log ingestion
 
@@ -127,6 +197,17 @@ without a restore and any deployment that requested it stays queued.
 Creating or manually dispatching a deployment for an asleep environment queues
 or joins a deployment-triggered wake. The deployment remains queued until the
 restore, service-health check, and required managed-DNS propagation complete.
+Sleep eligibility reasons include `provider_server_identity_mismatch` (the
+registered provider server matches neither its Selfrun nor its Minicloud-era
+identity), `provider_server_adoption_unsupported` (a server without the Selfrun
+identity on a provider that cannot report it) and
+`environment_runtime_layout_unsupported` (a Minicloud-era server, which must be
+reprovisioned on a Selfrun-managed server to sleep). The worker records these at
+the first sleep attempt; saving an enabled or changed policy clears the first two
+for a re-check, and enabling a policy on a Minicloud-era server fails with
+`environment_runtime_layout_unsupported`. Failed sleep operations report the same codes, and
+`environment_server_registration_invalid` when the environment's server
+registration is inconsistent.
 Permanent restore failures fail the linked deployment with
 `environment_wake_failed`; transient provider and DNS failures remain queued for
 idempotent retry.
@@ -152,6 +233,13 @@ The dashboard uses credentialed requests only to its configured API origin.
 Session cookies are Secure, HttpOnly and host-only. Session and CSRF secrets are
 not stored in browser storage. `/api/me` retains its existing organization
 membership response for both browser users and authorized machine credentials.
+
+Browser authentication always checks the local session. The API can reuse a
+successful Kratos check for up to 30 seconds, including during an outage. Local
+sign-out and revocation are immediate; revocation performed directly in Kratos
+may take up to 30 seconds to be reflected. If the local session is valid but
+Kratos is unavailable and has no valid cached result, authentication returns
+`503 auth_unavailable`.
 
 | Route | Behavior |
 | --- | --- |

@@ -15,9 +15,9 @@ internal sealed class SeedLifecycle(ISeedProvider provider, ISeedHost host, Acti
             SeedGuard.Require(resource.PrimaryIpId == primary, "Original primary IPv4 resource identity changed; refusing adoption/cleanup.");
     }
 
-    public async Task ResumeAsync(SeedState state, string directory, string? approval, string? fingerprint, CancellationToken ct)
+    public async Task ResumeAsync(SeedState state, string directory, string? approval, CancellationToken ct)
     {
-        try { await ResumeCoreAsync(state, directory, approval, fingerprint, ct); }
+        try { await ResumeCoreAsync(state, directory, approval, ct); }
         catch
         {
             if (state.Phase is not ("complete" or "cleaned"))
@@ -30,7 +30,7 @@ internal sealed class SeedLifecycle(ISeedProvider provider, ISeedHost host, Acti
         }
     }
 
-    private async Task ResumeCoreAsync(SeedState state, string directory, string? approval, string? fingerprint, CancellationToken ct)
+    private async Task ResumeCoreAsync(SeedState state, string directory, string? approval, CancellationToken ct)
     {
         SeedGuard.Require(state.Phase != "cleaned", "This operation was explicitly cleaned up.");
         SeedOperatorKeys.Validate(state.Plan.OperatorPublicKeys);
@@ -92,12 +92,14 @@ internal sealed class SeedLifecycle(ISeedProvider provider, ISeedHost host, Acti
         if (server.Address is null) { write("VPS is still allocating its public IPv4. Resume later; billing continues."); return; }
         write($"Retained/billable {state.Plan.Selection.Provider} server {server.Id}, IPv4 {server.Address}, SSH key {state.SshKeyId}.");
         state.Phase = "awaiting_ssh_trust"; save(state);
-        if (state.HostFingerprint is null && fingerprint is null)
+        var firstPin = state.HostFingerprint is null;
+        if (!await host.TrustAsync(state, directory, ct))
         {
-            write("Pause: independently obtain the ed25519 host fingerprint in the provider's authenticated console, then resume with --confirm-console-fingerprint SHA256:...");
+            write("SSH on the VPS is not ready yet; no host key was pinned. Resume later; billing continues.");
             return;
         }
-        await host.TrustAsync(state, directory, fingerprint, ct);
+        if (firstPin)
+            write($"Pinned the first ed25519 SSH host key {state.HostFingerprint} (trust on first use). Later key changes are rejected.");
         save(state);
         if (!state.HostPrepared)
         {

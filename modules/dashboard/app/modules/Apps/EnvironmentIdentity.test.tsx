@@ -93,7 +93,7 @@ describe("EnvironmentIdentity (regression)", () => {
       if (!environment) throw new Error("Environment not found.");
       return environment;
     });
-    vi.mocked(listDeployments).mockResolvedValue([]);
+    vi.mocked(listDeployments).mockResolvedValue({ deployments: [], nextCursor: null });
     vi.mocked(listAppServiceSecretServices).mockResolvedValue([]);
     vi.mocked(listAppServices).mockResolvedValue([]);
     vi.mocked(getEnvironmentDetail).mockImplementation(async (id: string) => ({

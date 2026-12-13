@@ -1,5 +1,6 @@
 import { CollectionToolbar } from "@/core/components/CollectionToolbar";
 import { options, useCollectionQuery } from "@/core/components/collectionQuery";
+import { usePolling } from "@/core/hooks/usePolling";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -72,8 +73,6 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
   const [credentialsToken, setCredentialsToken] = useState(0);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const visibleRef = useRef(true);
-  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -84,7 +83,6 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
     const observer = new IntersectionObserver(
       (entries) => {
         const isVisible = entries.some((entry) => entry.isIntersecting);
-        visibleRef.current = isVisible;
         setVisible(isVisible);
       },
       { threshold: 0 }
@@ -93,13 +91,14 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
     return () => observer.disconnect();
   }, []);
 
-  const loadSettings = useCallback(async (signal?: AbortSignal) => {
+  const loadSettings = useCallback(async (signal: AbortSignal) => {
     setSettingsLoading(true);
     setSettingsError(null);
     try {
-      setSettings(await getTelemetrySettings(app.id, signal));
+      const next = await getTelemetrySettings(app.id, signal);
+      if (!signal.aborted) setSettings(next);
     } catch (loadError) {
-      if (loadError instanceof Error && loadError.name === "AbortError") {
+      if (signal.aborted) {
         return null;
       }
 
@@ -111,20 +110,20 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
       setSettingsError(loadError instanceof Error ? loadError.message : "Unable to load telemetry settings.");
       return undefined;
     } finally {
-      setSettingsLoading(false);
+      if (!signal.aborted) setSettingsLoading(false);
     }
 
     return null;
   }, [app.id]);
 
-  const loadLogs = useCallback(async (signal?: AbortSignal) => {
+  const loadLogs = useCallback(async (signal: AbortSignal) => {
     const preset = RANGE_PRESETS.find((item) => item.value === range) ?? RANGE_PRESETS[1];
     const end = new Date();
     const start = new Date(end.getTime() - preset.minutes * 60_000);
     setLogsLoading(true);
     setLogsError(null);
     try {
-      setLogs(await queryApplicationLogs(app.id, {
+      const next = await queryApplicationLogs(app.id, {
         start: start.toISOString(),
         end: end.toISOString(),
         service: service.trim() || undefined,
@@ -132,9 +131,10 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
         q: text || undefined,
         traceId: traceId.trim() || undefined,
         limit
-      }, signal));
+      }, signal);
+      if (!signal.aborted) setLogs(next);
     } catch (loadError) {
-      if (loadError instanceof Error && loadError.name === "AbortError") {
+      if (signal.aborted) {
         return;
       }
 
@@ -143,46 +143,20 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
         code: loadError instanceof ApiError ? loadError.code : undefined
       });
     } finally {
-      setLogsLoading(false);
+      if (!signal.aborted) setLogsLoading(false);
     }
   }, [app.id, limit, range, service, severity, text, traceId]);
 
-  // Cancel in-flight requests whenever the app changes or the panel unmounts.
-  useEffect(() => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLogsError(null);
-    void loadSettings(controller.signal).then(() => {
-      if (!controller.signal.aborted) {
-        void loadLogs(controller.signal);
-      }
-    });
-    return () => controller.abort();
-  }, [app.id, loadLogs, loadSettings]);
-
-  // Bounded polling only: no live-tail socket. Ticks are skipped while the
-  // panel is scrolled out of view, the browser tab is hidden, or a load is
-  // already running.
-  useEffect(() => {
-    if (!autoRefresh || !settings?.enabled || logsLoading) {
-      return;
+  const refresh = usePolling(async (signal, reason) => {
+    if (reason === "initial" || reason === "manual") {
+      setLogsError(null);
+      await loadSettings(signal);
     }
-
-    const timer = window.setInterval(() => {
-      if (!visibleRef.current || document.hidden || abortRef.current?.signal.aborted) {
-        return;
-      }
-
-      void loadLogs(abortRef.current?.signal ?? undefined);
-    }, AUTO_REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, loadLogs, settings?.enabled, logsLoading]);
-
-  const refresh = useCallback(() => {
-    const signal = abortRef.current?.signal ?? undefined;
-    void loadSettings(signal).then(() => void loadLogs(signal));
-  }, [loadLogs, loadSettings]);
+    if (!signal.aborted) await loadLogs(signal);
+  }, {
+    intervalMs: autoRefresh && visible && settings?.enabled ? AUTO_REFRESH_MS : null,
+    key: JSON.stringify([app.organizationId, app.id, limit, range, service, severity, text, traceId]),
+  });
 
   async function openInGrafana() {
     setGrafanaBusy(true);
@@ -250,7 +224,7 @@ export function AppTelemetryPanel({ app, serviceNames = [], initialService }: Pr
             ) : (
               <div className="rounded-md border border-destructive/40 p-3 text-sm">
                 <p className="text-destructive">Application logs are unavailable: {logsError.message}</p>
-                <Button className="mt-2" onClick={refresh} size="sm" variant="outline">Retry</Button>
+                <Button className="mt-2" onClick={() => void refresh()} size="sm" variant="outline">Retry</Button>
               </div>
             )
           ) : null}

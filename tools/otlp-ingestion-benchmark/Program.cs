@@ -4,12 +4,12 @@ using System.IO.Compression;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.EntityFrameworkCore;
 using Selfrun.Common.Diagnostics;
+using Selfrun.Common.Services;
 using Selfrun.Telemetry.Controllers;
 using Selfrun.Telemetry.Data;
 using Selfrun.Telemetry.Otlp;
@@ -463,10 +463,8 @@ sealed class Gateway : IAsyncDisposable
         await using var scope = _app.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TelemetryDbContext>();
         var now = DateTimeOffset.UtcNow;
-        var rawToken = $"mcl_ingest_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16))}";
-        var salt = RandomNumberGenerator.GetBytes(16);
-        // Same PBKDF2 parameters the control plane uses for issued ingestion credentials.
-        var hash = Rfc2898DeriveBytes.Pbkdf2(Encoding.UTF8.GetBytes(rawToken), salt, 210_000, HashAlgorithmName.SHA256, 32);
+        var tokens = new TelemetryTokenService();
+        var token = tokens.Generate();
         var tenantId = "mcl_" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         db.AuthorityCheckpoints.Add(new TelemetryAuthorityCheckpoint { Id = 1, Sequence = 1, CheckpointTimestamp = now, ConfirmedAt = now });
         db.TenantBindings.Add(new TelemetryTenantBinding
@@ -485,15 +483,15 @@ sealed class Gateway : IAsyncDisposable
             AppId = "app_bench",
             ServiceName = "orders",
             TenantId = tenantId,
-            KeyPrefix = rawToken[..19],
-            KeyHash = $"pbkdf2_sha256$210000${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}",
+            KeyPrefix = token.Prefix,
+            KeyHash = tokens.Hash(token.Token),
             CredentialVersion = 0,
             Status = "active",
             ExpiresAt = now.AddDays(90),
             UpdatedAt = now,
         });
         await db.SaveChangesAsync();
-        return new Seed(tenantId, rawToken);
+        return new Seed(tenantId, token.Token);
     }
 
     public void ResetRequestCounters()

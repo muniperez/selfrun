@@ -92,6 +92,16 @@ allocation remains unresolved. Selfrun keeps its original account reservation
 and checks that account for the existing droplet before any retry; project errors
 do not permit another allocation or a plan switch.
 
+Servers created by Minicloud keep their `minicloud-…` name and
+`managed-by=minicloud` labels, and Minicloud's runtime layout (SSH user, app
+directories and Compose projects), which Selfrun cannot stop and restart. On
+Hetzner, the first sleep reads the registered server by its ID and records such a
+server as `minicloud_runtime`; sleep then reports
+`environment_runtime_layout_unsupported` until the environment is reprovisioned on
+a Selfrun-managed server. Other providers report
+`provider_server_adoption_unsupported` for such servers. See
+[Minicloud-era servers](specs/sleeping-environments.md#minicloud-era-servers).
+
 Vultr discovery returns only a matching server label; unrelated instances in a
 provider response do not count as this application's server.
 

@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
@@ -29,20 +30,25 @@ public sealed class WorkerSqliteTestHarness : IAsyncLifetime
         await db.Database.EnsureCreatedAsync();
     }
 
-    public SelfrunDbContext CreateDbContext()
+    public SelfrunDbContext CreateDbContext(IInterceptor? interceptor = null)
     {
         if (_options is null)
         {
             throw new InvalidOperationException("SQLite test harness has not been initialized.");
         }
 
-        return new SelfrunDbContext(_options);
+        var options = interceptor is null
+            ? _options
+            : new DbContextOptionsBuilder<SelfrunDbContext>(_options).AddInterceptors(interceptor).Options;
+        return new SelfrunDbContext(options);
     }
 
-    public IServiceScopeFactory CreateScopeFactory(Action<IServiceCollection>? configure = null)
+    public IServiceScopeFactory CreateScopeFactory(
+        Action<IServiceCollection>? configure = null,
+        IInterceptor? interceptor = null)
     {
         var services = new ServiceCollection();
-        services.AddScoped(_ => CreateDbContext());
+        services.AddScoped(_ => CreateDbContext(interceptor));
         services.AddScoped<IAppServiceSecretResolver, EmptySecretResolver>();
         services.AddScoped<ControlPlaneAuthorization>();
         services.AddSingleton<IIdGenerator, IdGenerator>();

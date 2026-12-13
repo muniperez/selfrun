@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "protocolVersions": [1],
+  "operationSchemaVersion": 1,
+  "backupSchemaVersion": 1,
+  "hostPrerequisites": {
+    "schemaVersion": 1,
+    "ubuntu": {
+      "versions": ["24.04"],
+      "packages": {
+        "age": ["age", "age-keygen"]
+      }
+    }
+  },
+  "transitions": {
+    "seeded-v1": {
+      "configurationSchemaVersions": [1],
+      "identitySchemaVersions": [1],
+      "engine": "local-source-maintenance-v1",
+      "guidedSourceRecovery": "exact-source-revision-v1",
+      "composeParticipantIdentity": "verified-prior-and-target-v1",
+      "composeConfigurationHash": "resolved-env-files-v1"
+    },
+    "compose-v1": {
+      "configurationSchemaVersions": [1],
+      "identitySchemaVersions": [1],
+      "engine": "compose-snapshot-v1",
+      "dependencyChanges": false,
+      "externalInputOwnership": "root-operator-group-or-root-private-v1",
+      "runtimeDataOwnership": "opaque-leaf-pinned-v1",
+      "recoveryDiscovery": "verified-config-and-dependency-bind-parents-v1",
+      "historicalOrphans": "quiescent-readonly-pinned-v1"
+    }
+  }
+}

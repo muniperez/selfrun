@@ -230,6 +230,40 @@ public sealed class EnvironmentIdleSweepTests : IAsyncLifetime
         Assert.Single(await verify.EnvironmentPowerOperations.Where(x => x.EnvironmentId == app.Id).ToListAsync());
     }
 
+    [Theory]
+    [InlineData(ServerProviderIdentityStatuses.Mismatch)]
+    [InlineData(ServerProviderIdentityStatuses.AdoptionUnsupported)]
+    [InlineData(ServerProviderIdentityStatuses.MinicloudRuntime)]
+    public async Task Sweep_SkipsServerThatCannotPassOwnershipChecks(string identityStatus)
+    {
+        var app = await SeedEnvironmentAsync(lastActivity: _clock.GetUtcNow().AddMinutes(-31));
+        await using var db = _harness.CreateDbContext();
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "blocked-server",
+            OrganizationId = app.OrganizationId,
+            AppId = app.Id,
+            Provider = "hetzner",
+            ProviderServerId = "provider-server",
+            IpAddress = "203.0.113.20",
+            Region = "nbg1",
+            Sku = "cx22",
+            Status = "active",
+            BootstrapStatus = "ready",
+            ProviderIdentityStatus = identityStatus
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(0, await CreateProcessor(db).SweepDueAsync(default));
+        Assert.Empty(await db.EnvironmentPowerOperations.ToListAsync());
+
+        var server = await db.ServerInstances.SingleAsync();
+        server.ProviderIdentityStatus = ServerProviderIdentityStatuses.Verified;
+        await db.SaveChangesAsync();
+
+        Assert.Equal(1, await CreateProcessor(db).SweepDueAsync(default));
+    }
+
     [Fact]
     public async Task Sweep_ObservesCancellation()
     {

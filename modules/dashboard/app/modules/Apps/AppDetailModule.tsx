@@ -1,5 +1,7 @@
 import { useAppServiceInventory } from "./useAppServiceInventory";
+import { usePolling } from "@/core/hooks/usePolling";
 import { CollectionToolbar } from "@/core/components/CollectionToolbar";
+import { options, useCollectionQuery } from "@/core/components/collectionQuery";
 import { useRecordCollection } from "@/core/components/useRecordCollection";
 import { NavigableTableRow } from "@/core/components/NavigableTableRow";
 import { Button } from "@/components/ui/button";
@@ -101,8 +103,11 @@ function ScopedAppDetail() {
   const [secretServices, setSecretServices] = useState<
     AppServiceSecretServiceResponse[]
   >([]);
-  const { deployments, error: deploymentError, observed: deploymentsObserved, refresh: refreshDeployments } =
-    useDeploymentFeed(runtimeAppId ? selectedOrganization?.id : undefined, runtimeAppId ?? undefined);
+  const {
+    deployments, error: deploymentError, observed: deploymentsObserved, refresh: refreshDeployments,
+    hasMore: hasMoreDeployments, loadMore: loadMoreDeployments,
+    loadingMore: loadingMoreDeployments, pageError: deploymentPageError,
+  } = useDeploymentFeed(runtimeAppId ? selectedOrganization?.id : undefined, runtimeAppId ?? undefined);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [secretServiceError, setSecretServiceError] = useState<string | null>(
@@ -282,41 +287,29 @@ function ScopedAppDetail() {
     }
   }, [runtimeAppId, applicationId, environmentId, selectedOrganization?.id, detailScope, refreshServices, refreshDeployments]);
 
-  useEffect(() => {
-    if (
-      !app?.deletionStatus ||
-      app.deletionStatus === "failed" ||
-      !selectedOrganization
-    )
-      return;
-    let canceled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const parent = await getApplication(applicationId!);
-        if (canceled) return;
-        if (!parent.environments.some((environment) => environment.id === app.id)) {
-          navigate(dashboardRoutes.apps.path, { replace: true });
-          return;
-        }
-        const next = await getEnvironmentDetail(app.id);
-        if (!canceled) {
-          setApp(next);
-          setActionError(null);
-        }
-      } catch {
-        if (!canceled)
-          setActionError("Deletion status could not be refreshed. Retrying…");
-      } finally {
-        if (!canceled) timer = setTimeout(poll, 3000);
+  usePolling(async (signal) => {
+    if (!app || !applicationId) return;
+    try {
+      const parent = await getApplication(applicationId, signal);
+      if (signal.aborted) return;
+      if (!parent.environments.some((environment) => environment.id === app.id)) {
+        navigate(dashboardRoutes.apps.path, { replace: true });
+        return;
       }
-    };
-    void poll();
-    return () => {
-      canceled = true;
-      clearTimeout(timer);
-    };
-  }, [app?.id, app?.deletionStatus, selectedOrganization, applicationId, navigate]);
+      const next = await getEnvironmentDetail(app.id, signal);
+      if (!signal.aborted) {
+        setApp(next);
+        setActionError(null);
+      }
+    } catch {
+      if (!signal.aborted)
+        setActionError("Deletion status could not be refreshed. Retrying…");
+    }
+  }, {
+    intervalMs: 3_000,
+    enabled: Boolean(app?.id === environmentId && app?.deletionStatus && app.deletionStatus !== "failed" && selectedOrganization && applicationId),
+    key: detailScope,
+  });
 
   // Capture the immutable scope at operation start. Every post-await state
   // update below is checked against this identity: a response that lands
@@ -443,18 +436,23 @@ function ScopedAppDetail() {
     { name: (item) => item.serviceName },
     (item) => item.id,
   );
-  const deploymentCollection = useRecordCollection(
-    `${runtimeAppId}:history`,
-    deployments,
-    {
-      createdAt: (item) => item.createdAt,
-      status: (item) => item.status,
-      number: (item) => item.number,
-    },
-    (item) => item.id,
+  const [deploymentQuery, setDeploymentQuery] = useCollectionQuery(
+    `${selectedOrganization?.id}:${runtimeAppId}:history`,
     "createdAt",
     "desc",
   );
+  const deploymentRecords = deployments.filter(({ number, createdAt, status }) =>
+    [number, createdAt, status].some((value) => value.toLowerCase().includes(deploymentQuery.search.trim().toLowerCase())) &&
+    (!deploymentQuery.filters.status || deploymentQuery.filters.status === status),
+  );
+  const deploymentDirection = deploymentQuery.direction === "asc" ? 1 : -1;
+  if (deploymentQuery.sort === "status") {
+    deploymentRecords.sort((a, b) => deploymentDirection * a.status.localeCompare(b.status));
+  } else if (deploymentQuery.sort === "number") {
+    deploymentRecords.sort((a, b) => deploymentDirection * a.number.localeCompare(b.number, undefined, { numeric: true }));
+  } else if (deploymentDirection === 1) {
+    deploymentRecords.reverse();
+  }
   if (error) {
     return <p className="text-sm text-destructive">{error}</p>;
   }
@@ -1292,7 +1290,15 @@ function ScopedAppDetail() {
               <CardTitle>Deployments</CardTitle>
               <CollectionToolbar
                 label="deployment history"
-                {...deploymentCollection.toolbar}
+                query={deploymentQuery}
+                onChange={setDeploymentQuery}
+                count={deploymentRecords.length}
+                sorts={[
+                  { value: "createdAt", label: "Created time" },
+                  { value: "status", label: "Status" },
+                  { value: "number", label: "Number" },
+                ]}
+                filters={[{ id: "status", label: "Status", options: options([...new Set(deployments.map(({ status }) => status))]) }]}
                 onRefresh={() => refreshDeployments()}
               />
             </CardHeader>
@@ -1316,7 +1322,7 @@ function ScopedAppDetail() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {deploymentCollection.records.map((deployment) => (
+                    {deploymentRecords.map((deployment) => (
                       <NavigableTableRow key={deployment.id} href={deploymentDetailPath(deployment.organizationId, deployment.number)}>
                         <TableCell data-label="Number" className="font-mono text-xs">
                           {deployment.number}
@@ -1348,6 +1354,17 @@ function ScopedAppDetail() {
                 </Table>
               )}
             </CardContent>
+            {deploymentsObserved ? (
+              <div className="flex flex-wrap items-center gap-3 px-4 pb-4">
+                <span className="text-sm text-muted-foreground">{deployments.length}{hasMoreDeployments ? "+" : ""} loaded</span>
+                {hasMoreDeployments ? (
+                  <Button variant="outline" disabled={loadingMoreDeployments} onClick={() => void loadMoreDeployments()}>
+                    {loadingMoreDeployments ? "Loading more…" : "Load more"}
+                  </Button>
+                ) : null}
+                {deploymentPageError ? <p role="status" className="text-sm text-destructive">{deploymentPageError}</p> : null}
+              </div>
+            ) : null}
           </Card>
         </TabsContent>
 

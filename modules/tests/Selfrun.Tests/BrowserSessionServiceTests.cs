@@ -63,7 +63,8 @@ public sealed class BrowserSessionServiceTests
             Assert.NotNull(target);
             var renewed = await sessions.RenewAsync(validated.Id, validated.TokenHash, null, CancellationToken.None);
             Assert.Equal(BrowserSessionWriteOutcome.Applied, renewed.Outcome);
-            Assert.Equal(target, renewed.Session!.IdleExpiresAt);
+            validated = renewed.Session!;
+            Assert.Equal(target, validated.IdleExpiresAt);
             Assert.Null(sessions.GetRenewalTarget(validated));
             clock.Advance(TimeSpan.FromMinutes(60));
         }
@@ -76,6 +77,86 @@ public sealed class BrowserSessionServiceTests
         Assert.Null(expired.Session);
         Assert.Equal("kratos_session_1", expired.EndedKratosSessionId);
         Assert.NotNull((await db.BrowserSessions.AsNoTracking().SingleAsync()).RevokedAt);
+    }
+
+    [Fact]
+    public async Task ValidationCoalescesSqliteLastSeenWrites()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await CheckLastSeenWrites(new DbContextOptionsBuilder<SelfrunDbContext>().UseSqlite(connection).Options);
+    }
+
+    [Fact]
+    [Trait("Category", "Docker")]
+    public Task ValidationCoalescesPostgresLastSeenWrites() => WithPostgres(CheckLastSeenWrites);
+
+    [Fact]
+    public async Task CompetingValidationDoesNotOverwriteANewerObservation()
+    {
+        await using var race = await Race.StartAsync();
+        race.Clock.Advance(TimeSpan.FromMinutes(1));
+        race.BeforeWrite = async () =>
+        {
+            race.Clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.NotNull((await race.Competitor().ValidateAsync(race.Created.Cookie, CancellationToken.None)).Session);
+        };
+
+        Assert.NotNull((await race.Renewing.ValidateAsync(race.Created.Cookie, CancellationToken.None)).Session);
+        Assert.Equal(race.Clock.GetUtcNow(), (await race.StoredAsync()).LastSeenAt);
+    }
+
+    private static async Task CheckLastSeenWrites(DbContextOptions<SelfrunDbContext> databaseOptions)
+    {
+        var updates = new SessionUpdateCounter();
+        var options = new DbContextOptionsBuilder<SelfrunDbContext>(databaseOptions).AddInterceptors(updates).Options;
+        await using var db = new SelfrunDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        db.Users.Add(new User { Id = "usr_1", KratosIdentityId = "identity_1", Email = "user@example.test" });
+        await db.SaveChangesAsync();
+        var start = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
+        var clock = new TestTimeProvider(start);
+        var sessions = new BrowserSessionService(db, new IdGenerator(), clock);
+        var created = await sessions.CreateAsync("usr_1", "identity_1", "session_1", CancellationToken.None);
+        async Task ValidateAndVerify(int count, DateTimeOffset lastSeenAt)
+        {
+            Assert.NotNull((await sessions.ValidateAsync(created.Cookie, CancellationToken.None)).Session);
+            Assert.Equal(count, updates.Updates);
+            Assert.Equal(lastSeenAt, (await db.BrowserSessions.AsNoTracking().SingleAsync()).LastSeenAt);
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(59));
+        await ValidateAndVerify(0, start);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await ValidateAndVerify(1, start.AddMinutes(1));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await ValidateAndVerify(1, start.AddMinutes(1));
+    }
+
+    private sealed class SessionUpdateCounter : DbCommandInterceptor
+    {
+        public int Updates { get; private set; }
+
+        private void Observe(DbCommand command)
+        {
+            if (command.CommandText.StartsWith("UPDATE \"browser_sessions\"", StringComparison.Ordinal) ||
+                command.CommandText.StartsWith("UPDATE browser_sessions ", StringComparison.Ordinal))
+                Updates++;
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Observe(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Observe(command);
+            return ValueTask.FromResult(result);
+        }
     }
 
     [Fact]

@@ -23,7 +23,7 @@ public sealed class SeedLifecycleTests : IDisposable
     public async Task Refusing_exact_plan_never_generates_keys_or_mutates_provider()
     {
         var state = State();
-        await Lifecycle.ResumeAsync(state, directory, "yes", null, default);
+        await Lifecycle.ResumeAsync(state, directory, "yes", default);
         Assert.Equal(0, provider.Creates);
         Assert.Equal(0, provider.KeyCreates);
         Assert.False(host.KeyGenerated);
@@ -35,7 +35,7 @@ public sealed class SeedLifecycleTests : IDisposable
     {
         var state = State(); var approval = state.Plan.Approval;
         provider.Quote = provider.Quote with { Costs = [provider.Quote.Costs[0] with { Monthly = 999 }] };
-        await Lifecycle.ResumeAsync(state, directory, approval, null, default);
+        await Lifecycle.ResumeAsync(state, directory, approval, default);
         Assert.NotEqual(approval, state.Plan.Approval);
         Assert.Equal(0, provider.Creates);
     }
@@ -47,14 +47,12 @@ public sealed class SeedLifecycleTests : IDisposable
         var previousApproval = state.Plan.Approval;
         state.Plan = state.Plan with { OperatorPublicKeys = [SeedOperatorKeysTests.PublicKey()] };
         Assert.NotEqual(previousApproval, state.Plan.Approval);
-        await Lifecycle.ResumeAsync(state, directory, previousApproval, null, default);
+        await Lifecycle.ResumeAsync(state, directory, previousApproval, default);
         Assert.Equal(0, provider.Creates);
-        await Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, null, default);
-        Assert.Equal(0, host.OperatorKeyInstalls);
-        await Lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default);
+        await Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, default);
         Assert.Equal(1, host.OperatorKeyInstalls);
         Assert.Equal(state.Plan.OperatorPublicKeys, host.OperatorKeys);
-        await Lifecycle.ResumeAsync(state, directory, null, null, default);
+        await Lifecycle.ResumeAsync(state, directory, null, default);
         Assert.Equal(2, host.OperatorKeyInstalls);
         Assert.Equal(1, provider.Creates);
     }
@@ -76,11 +74,11 @@ public sealed class SeedLifecycleTests : IDisposable
     {
         var state = State();
         provider.CreateError = new IOException("synthetic response lost");
-        await Assert.ThrowsAsync<IOException>(() => Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, null, default));
+        await Assert.ThrowsAsync<IOException>(() => Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, default));
         Assert.Contains(snapshots, x => JsonDocument.Parse(x).RootElement.GetProperty("serverCreateStarted").GetBoolean());
         Assert.True(state.ServerCreateStarted);
         provider.QuoteError = new CliCommandException(2, "synthetic creation capacity unavailable");
-        await Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, null, default);
+        await Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, default);
         Assert.Equal(1, provider.Creates);
         Assert.Equal(1, provider.Quotes);
         Assert.Equal("reconciliation_required", state.Phase);
@@ -115,7 +113,7 @@ public sealed class SeedLifecycleTests : IDisposable
         host.BeforeInstall = () => installs++;
         var lifecycle = new SeedLifecycle(api, host, value => snapshots.Add(JsonSerializer.Serialize(value, SeedJournal.Json)), output.Add);
 
-        await lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default);
+        await lifecycle.ResumeAsync(state, directory, null, default);
 
         Assert.True(host.Prepared);
         Assert.True(state.InstallStarted);
@@ -136,7 +134,7 @@ public sealed class SeedLifecycleTests : IDisposable
         state.ServerCreateStarted = true;
         provider.Server = provider.NewServer(state.Id);
         provider.Quote = changedAccount ? provider.Quote with { Account = "different-account" } : provider.Quote with { CredentialScope = "different-credential" };
-        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default));
+        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, default));
         Assert.Equal(0, provider.ServerLookups);
         Assert.Equal(0, provider.Creates);
         Assert.False(host.Prepared);
@@ -147,7 +145,7 @@ public sealed class SeedLifecycleTests : IDisposable
     {
         var state = State();
         provider.QuoteError = new CliCommandException(2, "synthetic creation capacity unavailable");
-        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, null, default));
+        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, state.Plan.Approval, default));
         Assert.Equal(1, provider.Quotes);
         Assert.Equal(0, provider.Creates);
         Assert.Equal(0, provider.KeyCreates);
@@ -155,15 +153,31 @@ public sealed class SeedLifecycleTests : IDisposable
     }
 
     [Fact]
-    public async Task Timeout_reconciles_exact_tagged_resource_without_duplicate_or_untrusted_ssh()
+    public async Task Timeout_reconciles_exact_tagged_resource_without_duplicate_and_waits_for_ssh()
     {
         var state = State(); state.ServerCreateStarted = true;
-        provider.Server = provider.NewServer(state.Id);
-        await Lifecycle.ResumeAsync(state, directory, null, null, default);
+        provider.Server = provider.NewServer(state.Id); host.SshReady = false;
+        await Lifecycle.ResumeAsync(state, directory, null, default);
         Assert.Equal(0, provider.Creates);
         Assert.Equal("server", state.Server!.Id);
         Assert.Equal("awaiting_ssh_trust", state.Phase);
+        Assert.Null(state.HostFingerprint);
         Assert.False(host.Prepared);
+        Assert.Contains(output, x => x.Contains("SSH on the VPS is not ready yet"));
+    }
+
+    [Fact]
+    public async Task First_resume_pins_ssh_automatically_and_later_resumes_keep_the_pin()
+    {
+        var state = State(); state.ServerCreateStarted = true;
+        provider.Server = provider.NewServer(state.Id); host.DnsReady = false;
+        await Lifecycle.ResumeAsync(state, directory, null, default);
+        Assert.Equal(FakeHost.ObservedKey, state.HostFingerprint);
+        Assert.Contains(output, x => x.Contains("Pinned the first ed25519 SSH host key"));
+        output.Clear();
+        await Lifecycle.ResumeAsync(state, directory, null, default);
+        Assert.Equal(FakeHost.ObservedKey, state.HostFingerprint);
+        Assert.DoesNotContain(output, x => x.Contains("Pinned the first"));
     }
 
     [Fact]
@@ -171,7 +185,7 @@ public sealed class SeedLifecycleTests : IDisposable
     {
         var state = State(); state.ServerCreateStarted = true;
         provider.Server = provider.NewServer(state.Id) with { Region = "unrelated" };
-        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, null, default));
+        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, default));
         Assert.False(host.Prepared);
         Assert.Equal(0, provider.Creates);
     }
@@ -181,7 +195,7 @@ public sealed class SeedLifecycleTests : IDisposable
     {
         var state = State(); state.ServerCreateStarted = true;
         provider.Server = provider.NewServer(state.Id); host.TrustError = true;
-        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default));
+        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, default));
         Assert.False(host.Prepared);
         Assert.False(state.InstallStarted);
     }
@@ -192,7 +206,7 @@ public sealed class SeedLifecycleTests : IDisposable
         var state = State(); state.ServerCreateStarted = true;
         provider.Server = provider.NewServer(state.Id);
         host.DnsReady = false;
-        await Lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default);
+        await Lifecycle.ResumeAsync(state, directory, null, default);
         Assert.Equal("awaiting_dns", state.Phase);
         Assert.False(state.InstallStarted);
         Assert.Contains(output, x => x.Contains("api.cloud.example.com. A 203.0.113.1"));
@@ -205,10 +219,10 @@ public sealed class SeedLifecycleTests : IDisposable
         var state = State(); state.ServerCreateStarted = true;
         provider.Server = provider.NewServer(state.Id); host.Result = "ready";
         host.BeforeInstall = () => Assert.Contains(snapshots, x => JsonDocument.Parse(x).RootElement.GetProperty("installStarted").GetBoolean());
-        await Lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default);
+        await Lifecycle.ResumeAsync(state, directory, null, default);
         Assert.NotEqual("complete", state.Phase);
         state.RecoveryExported = true; state.RecoveryAcknowledged = true;
-        await Lifecycle.ResumeAsync(state, directory, null, null, default);
+        await Lifecycle.ResumeAsync(state, directory, null, default);
         Assert.Equal("complete", state.Phase);
         Assert.Equal(0, provider.Creates);
     }
@@ -218,7 +232,7 @@ public sealed class SeedLifecycleTests : IDisposable
     {
         var state = State(); state.ServerCreateStarted = true; state.RecoveryExported = true; state.RecoveryAcknowledged = true;
         provider.Server = provider.NewServer(state.Id); host.Result = "ready"; host.HttpsError = true;
-        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, "SHA256:independent", default));
+        await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.ResumeAsync(state, directory, null, default));
         Assert.NotEqual("complete", state.Phase);
         await Assert.ThrowsAsync<CliCommandException>(() => Lifecycle.CleanupAsync(state, directory, "anything", default));
         Assert.Equal(0, provider.Deletes);
@@ -323,7 +337,7 @@ public sealed class SeedLifecycleTests : IDisposable
         public Task<string?> FindKeyAsync(string operation, string key, CancellationToken ct) => Task.FromResult<string?>(null);
         public Task<string> CreateKeyAsync(string operation, string key, CancellationToken ct) { KeyCreates++; return Task.FromResult("key"); }
         public Task<SeedResource?> FindServerAsync(string operation, CancellationToken ct) { ServerLookups++; return Task.FromResult(Server); }
-        public Task<SeedResource> CreateServerAsync(SeedState state, CancellationToken ct, string? userData = null)
+        public Task<SeedResource> CreateServerAsync(SeedState state, CancellationToken ct)
         {
             Creates++;
             if (CreateError is not null) throw CreateError;
@@ -337,7 +351,8 @@ public sealed class SeedLifecycleTests : IDisposable
 
     private sealed class FakeHost : ISeedHost
     {
-        internal bool KeyGenerated, Prepared, TrustError, HttpsError, DnsReady = true;
+        internal const string ObservedKey = "SHA256:synthetic-observed-host-key";
+        internal bool KeyGenerated, Prepared, TrustError, HttpsError, DnsReady = true, SshReady = true;
         internal int OperatorKeyInstalls;
         internal string[] OperatorKeys = [];
         internal string Result = "awaiting_operator";
@@ -347,10 +362,11 @@ public sealed class SeedLifecycleTests : IDisposable
         {
             KeyGenerated = true; Directory.CreateDirectory(directory); File.WriteAllText(Path.Combine(directory, "id_ed25519.pub"), "synthetic-public-key"); return Task.CompletedTask;
         }
-        public Task TrustAsync(SeedState state, string directory, string? fingerprint, CancellationToken ct)
+        public Task<bool> TrustAsync(SeedState state, string directory, CancellationToken ct)
         {
             if (TrustError) throw new CliCommandException(2, "synthetic SSH mismatch");
-            state.HostFingerprint = fingerprint ?? state.HostFingerprint; return Task.CompletedTask;
+            if (!SshReady) return Task.FromResult(false);
+            state.HostFingerprint ??= ObservedKey; return Task.FromResult(true);
         }
         public Task PrepareAsync(SeedState state, string directory, CancellationToken ct) { Prepared = true; return Task.CompletedTask; }
         public Task AddOperatorKeysAsync(SeedState state, string directory, CancellationToken ct)

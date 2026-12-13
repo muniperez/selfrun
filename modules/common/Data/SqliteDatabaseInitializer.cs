@@ -18,8 +18,11 @@ public static class SqliteDatabaseInitializer
         await using var reference = new SqliteConnection("Data Source=:memory:");
         await reference.OpenAsync(cancellationToken);
         await ExecuteAsync(reference, null, script, cancellationToken);
+        var baseSchema = await ReadSchemaAsync(reference, null, cancellationToken);
+        await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(reference, null, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
+        var beforeServerIdentity = await ReadBeforeServerIdentitySchemaAsync(script, cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
         var historySchema = (await ReadSchemaAsync(reference, null, cancellationToken))
             .Single(entry => entry.Name == "__EFMigrationsHistory");
@@ -56,39 +59,70 @@ public static class SqliteDatabaseInitializer
                 await SqliteHistoricalUpgrade.EnsureWorkspacesRetiredAsync(connection, transaction, cancellationToken);
                 actual.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
             }
+            var fullExpected = expected;
+            // Additive tables are created after recognizing the schema they were added to.
+            var addManagedDns = actual.Count > 0 && !actual.Any(IsManagedDnsObject);
+            if (addManagedDns)
+            {
+                expected = expected.Where(entry => !IsManagedDnsObject(entry)).ToList();
+                baseSchema = baseSchema.Where(entry => !IsManagedDnsObject(entry)).ToList();
+                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsManagedDnsObject(entry)).ToList();
+            }
             if (actual.Count == 0)
             {
                 if (hasAppliedMigrations || workspace.Count > 0)
                     throw new InvalidOperationException("SQLite migration history or workspace tables have no matching schema; refusing to change existing data.");
                 await ExecuteAsync(connection, transaction, script, cancellationToken);
             }
-            else if (!actual.SequenceEqual(expected))
+            else if (!actual.SequenceEqual(expected) && !actual.SequenceEqual(baseSchema))
             {
                 if (releasedRuntime)
                     await SqliteHistoricalUpgrade.UpgradeReleasedAsync(
-                        connection, transaction, reference, expected, cancellationToken);
-                else if (actual.SequenceEqual(expected.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                        connection, transaction, reference, baseSchema, cancellationToken);
+                else if (actual.SequenceEqual(baseSchema.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
                     actual.SequenceEqual(beforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
-                        connection, transaction, reference, expected, cancellationToken);
+                        connection, transaction, reference, baseSchema, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
                          SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
-                        connection, transaction, reference, expected, cancellationToken);
+                        connection, transaction, reference, baseSchema, cancellationToken);
+                else if (actual.SequenceEqual(beforeServerIdentity))
+                {
+                    // Indexes are recreated after the rebuild together with the other upgrade paths.
+                    await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
+                    await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
+                        connection, transaction, reference, baseSchema, cancellationToken);
+                }
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
-                    await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, expected, cancellationToken);
+                    await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, baseSchema, cancellationToken);
                 else
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
                         "immediately before environment power persistence; exact runtime schemas from coordinator bases " +
                         "85f1932, 14bee235, and f78e4bc and the tagged workspace-bearing release; and the Selfrun SQLite " +
-                        "schema based on source feb8073.");
+                        "schema based on source feb8073; and the schema immediately before legacy server adoption.");
+            }
 
+            if (!actual.SequenceEqual(expected))
+            {
+                await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(connection, transaction, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
                 upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
                 if (!upgraded.SequenceEqual(expected))
+                    throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
+            }
+
+            if (addManagedDns)
+            {
+                foreach (var entry in fullExpected.Where(IsManagedDnsObject).OrderBy(entry => entry.Type != "table"))
+                    await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
+                var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
+                upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
+                upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
+                if (!upgraded.SequenceEqual(fullExpected))
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
 
@@ -144,7 +178,31 @@ public static class SqliteDatabaseInitializer
             """, cancellationToken);
         if (await HasColumnAsync(previous, "apps", "deletion_next_attempt_at", cancellationToken))
             await ExecuteAsync(previous, null, """ALTER TABLE "apps" DROP COLUMN "deletion_next_attempt_at";""", cancellationToken);
+        await DropServerIdentityColumnsAsync(previous, cancellationToken);
         return await ReadSchemaAsync(previous, null, cancellationToken);
+    }
+
+    // The schema immediately before legacy server adoption and power-operation backoff.
+    private static async Task<List<SchemaObject>> ReadBeforeServerIdentitySchemaAsync(
+        string currentSchemaScript, CancellationToken cancellationToken)
+    {
+        await using var previous = new SqliteConnection("Data Source=:memory:");
+        await previous.OpenAsync(cancellationToken);
+        await ExecuteAsync(previous, null, currentSchemaScript, cancellationToken);
+        await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(previous, null, cancellationToken);
+        await DropServerIdentityColumnsAsync(previous, cancellationToken);
+        if (await HasColumnAsync(previous, "environment_power_operations", "next_attempt_at", cancellationToken))
+            await ExecuteAsync(previous, null,
+                """ALTER TABLE "environment_power_operations" DROP COLUMN "next_attempt_at";""", cancellationToken);
+        return await ReadSchemaAsync(previous, null, cancellationToken);
+    }
+
+    private static async Task DropServerIdentityColumnsAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        foreach (var column in new[] { "provider_identity_status", "provider_identity_checked_at" })
+            if (await HasColumnAsync(connection, "server_instances", column, cancellationToken))
+                await ExecuteAsync(connection, null,
+                    $"""ALTER TABLE "server_instances" DROP COLUMN "{column}";""", cancellationToken);
     }
 
     private static async Task<bool> HasColumnAsync(
@@ -178,6 +236,8 @@ public static class SqliteDatabaseInitializer
             schema.Add(new(reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
         return schema;
     }
+
+    private static bool IsManagedDnsObject(SchemaObject entry) => entry.TableName == "managed_dns_credentials";
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);
 }

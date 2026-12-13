@@ -40,6 +40,64 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TokenUsageIsCoalescedWhileHeartbeatLivenessKeepsAdvancing()
+    {
+        var clock = _factory!.Clock;
+        var now = clock.GetUtcNow();
+        var seed = await SeedAsync("org_usage", "app_usage", now);
+        using var api = _factory.CreateClient();
+        using var runtime = _factory.CreateClient();
+        api.DefaultRequestHeaders.Authorization = new("Bearer", seed.ApiKeyToken);
+        runtime.DefaultRequestHeaders.Authorization = new("Bearer", seed.RuntimeToken);
+
+        async Task ContactAt(int elapsedSeconds)
+        {
+            clock.UtcNow = now.AddSeconds(elapsedSeconds);
+            using var apiResponse = await api.GetAsync($"/api/runtime/logs?appId={seed.AppId}");
+            using var heartbeat = await runtime.PostAsJsonAsync("/api/runtime/heartbeat", new RuntimeHeartbeatRequest("test", null));
+            Assert.Equal(HttpStatusCode.OK, apiResponse.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, heartbeat.StatusCode);
+        }
+
+        async Task AssertTimestamps(int apiSeconds, int runtimeSeconds, int heartbeatSeconds)
+        {
+            await using var scope = _factory.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var key = await db.ApiKeys.SingleAsync();
+            var token = await db.RuntimeTokens.Include(t => t.RuntimeServer).SingleAsync();
+            Assert.Equal(now.AddSeconds(apiSeconds), key.LastUsedAt);
+            Assert.Equal(key.LastUsedAt, key.UpdatedAt);
+            Assert.Equal(now.AddSeconds(runtimeSeconds), token.LastUsedAt);
+            Assert.Equal(token.LastUsedAt, token.UpdatedAt);
+            Assert.Equal(now.AddSeconds(heartbeatSeconds), token.RuntimeServer.LastSeenAt);
+        }
+
+        await ContactAt(0);
+        await AssertTimestamps(0, 0, 0);
+        await ContactAt(9);
+        await AssertTimestamps(0, 0, 9);
+        await ContactAt(10);
+        await AssertTimestamps(0, 10, 10);
+        await ContactAt(59);
+        await AssertTimestamps(0, 59, 59);
+        await ContactAt(60);
+        await AssertTimestamps(60, 59, 60);
+
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            (await db.ApiKeys.SingleAsync()).RevokedAt = clock.GetUtcNow();
+            (await db.RuntimeTokens.SingleAsync()).RevokedAt = clock.GetUtcNow();
+            await db.SaveChangesAsync();
+        }
+
+        using var apiDenied = await api.GetAsync($"/api/runtime/logs?appId={seed.AppId}");
+        using var runtimeDenied = await runtime.PostAsJsonAsync("/api/runtime/heartbeat", new RuntimeHeartbeatRequest("test", null));
+        Assert.Equal(HttpStatusCode.Unauthorized, apiDenied.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, runtimeDenied.StatusCode);
+    }
+
+    [Fact]
     public async Task RuntimeToken_CanIngestAndAppApiCanReadRedactedLogs()
     {
         var now = new DateTimeOffset(2026, 5, 4, 10, 0, 0, TimeSpan.Zero);
@@ -902,6 +960,7 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
     private sealed class RuntimeApiFactory(SqliteConnection connection) : WebApplicationFactory<Program>
     {
         public TestCustomDns Dns { get; } = new();
+        public TestClock Clock { get; } = new();
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -925,11 +984,19 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
                 services.AddSingleton<ICustomDomainDnsResolver>(Dns);
                 services.RemoveAll<ICloudflareDnsClient>();
                 services.AddSingleton<ICloudflareDnsClient>(ManagedDns);
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(Clock);
                 services.UseSharedSqliteConnection(connection);
             });
         }
 
         public TestManagedDns ManagedDns { get; } = new();
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset? UtcNow { get; set; }
+        public override DateTimeOffset GetUtcNow() => UtcNow ?? DateTimeOffset.UtcNow;
     }
 
     public sealed class TestManagedDns : ICloudflareDnsClient

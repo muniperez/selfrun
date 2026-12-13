@@ -140,13 +140,16 @@ public sealed class CliInstanceTests : IDisposable
         var console = new TestConsole();
         var tokens = new TokenStore(env);
         var handler = new Handler();
-        return (new CliApplication(console, env, tokens, new SelfrunApiClient(env, tokens, new HttpClient(handler))), console, env, handler);
+        var client = new SelfrunApiClient(env, tokens, new HttpClient(handler));
+        var app = new CliApplication(console, env, tokens, client);
+        return (app, console, env, handler);
     }
 
     private sealed class Handler : HttpMessageHandler
     {
         public List<(string Url, string? Token)> Requests { get; } = [];
         public string? DiscoveryBody { get; set; }
+        public string? SourceRevision { get; set; }
         public HttpStatusCode Status { get; set; } = HttpStatusCode.OK;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -154,7 +157,7 @@ public sealed class CliInstanceTests : IDisposable
             return Task.FromResult(new HttpResponseMessage(Status)
             {
                 Content = request.RequestUri.AbsolutePath.EndsWith("/instance")
-                    ? DiscoveryBody is null ? JsonContent.Create(new InstanceInfoResponse("selfrun", 1, "apps.example.com")) : new StringContent(DiscoveryBody)
+                    ? DiscoveryBody is null ? JsonContent.Create(new InstanceInfoResponse("selfrun", 1, "apps.example.com", SourceRevision: SourceRevision)) : new StringContent(DiscoveryBody)
                     : new StringContent("""{"id":"user","email":"operator@example.com","organizations":[]}""")
             });
         }

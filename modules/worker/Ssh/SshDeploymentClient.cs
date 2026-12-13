@@ -19,23 +19,27 @@ public sealed class SshDeploymentClient : ISshDeploymentClient
     private readonly SshDeploymentOptions _options;
     private readonly ILogger<SshDeploymentClient>? _logger;
     private readonly ISshHostKeyPinSource? _pinSource;
+    private readonly IServerHostKeyProbe _hostKeyProbe;
 
     public SshDeploymentClient(
         IOptions<SshDeploymentOptions> options,
         ILogger<SshDeploymentClient>? logger = null,
-        ISshHostKeyPinSource? pinSource = null)
-        : this(options.Value, logger, pinSource)
+        ISshHostKeyPinSource? pinSource = null,
+        IServerHostKeyProbe? hostKeyProbe = null)
+        : this(options.Value, logger, pinSource, hostKeyProbe)
     {
     }
 
     public SshDeploymentClient(
         SshDeploymentOptions options,
         ILogger<SshDeploymentClient>? logger = null,
-        ISshHostKeyPinSource? pinSource = null)
+        ISshHostKeyPinSource? pinSource = null,
+        IServerHostKeyProbe? hostKeyProbe = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger;
         _pinSource = pinSource;
+        _hostKeyProbe = hostKeyProbe ?? new SshNetServerHostKeyProbe();
     }
 
     public async Task<SshDeploymentResult> ExecuteDeploymentAsync(
@@ -405,40 +409,68 @@ public sealed class SshDeploymentClient : ISshDeploymentClient
     private async Task<HostKeyTrust> ResolveTrustAsync(SshTarget target, CancellationToken cancellationToken)
     {
         var host = target.Host;
-        if (_pinSource is null && !string.IsNullOrWhiteSpace(target.ServerInstanceId))
+        var registered = !string.IsNullOrWhiteSpace(target.ServerInstanceId);
+        if (_pinSource is null && registered)
         {
             throw new SshHostKeyTrustException(SshHostKeyTrustException.UntrustedFailureCode,
                 $"Selected server {target.ServerInstanceId}'s registration cannot be verified without a pin source; refusing SSH.");
         }
-        var enrolled = _pinSource is null
+        var pinned = _pinSource is null
             ? null
             : await _pinSource.GetPinnedFingerprintAsync(target, cancellationToken);
-        if (target.ExpectedFingerprint is not null && enrolled != target.ExpectedFingerprint)
+        if (target.ExpectedFingerprint is not null && pinned != target.ExpectedFingerprint)
         {
             throw new SshHostKeyTrustException(SshHostKeyTrustException.UntrustedFailureCode,
-                $"Selected server {target.ServerInstanceId}'s enrolled SSH host key changed during the operation; refusing SSH.");
+                $"Selected server {target.ServerInstanceId}'s pinned SSH host key changed during the operation; refusing SSH.");
         }
         var operatorPins = SshHostPins.Read(_options.HostKeyPinsFile, host);
-        IReadOnlySet<string> pins = operatorPins;
-        if (enrolled is not null)
+        if (pinned is not null)
         {
-            if (operatorPins.Any(pin => pin != enrolled))
+            if (operatorPins.Count > 0 && !operatorPins.Contains(pinned))
             {
-                _logger?.LogWarning("Ignoring conflicting host-pins entries for enrolled server {ServerInstanceId} at {Host}.",
-                    target.ServerInstanceId, host);
+                // Re-trust after a rebuild: an operator pin replaces the stored one only if the server presents it.
+                var observed = await ObserveFingerprintAsync(host, cancellationToken);
+                if (observed is not null && operatorPins.Contains(observed))
+                {
+                    pinned = await _pinSource!.PinAsync(target, observed, pinned, cancellationToken);
+                    _logger?.LogWarning("Replaced the SSH host-key pin for server {ServerInstanceId} at {Host} with host-pins entry {Fingerprint}.",
+                        target.ServerInstanceId, host, observed);
+                }
+                else
+                {
+                    _logger?.LogWarning("Ignoring host-pins entries for server {ServerInstanceId} at {Host}; the server does not present them.",
+                        target.ServerInstanceId, host);
+                }
             }
-            pins = new HashSet<string>(StringComparer.Ordinal) { enrolled };
+            return new HostKeyTrust(host, new HashSet<string>(StringComparer.Ordinal) { pinned }, pinned);
         }
 
-        if (pins.Count == 0)
+        if (operatorPins.Count > 0)
+        {
+            return new HostKeyTrust(host, operatorPins, null);
+        }
+
+        if (!registered)
         {
             throw new SshHostKeyTrustException(SshHostKeyTrustException.UntrustedFailureCode,
-                $"No trusted SSH host key is configured for {host}. Servers provisioned by this worker are enrolled " +
-                "automatically during first boot; a manually added, discovered or pre-upgrade server needs its verified " +
-                $"Ed25519 key in the worker host-pins file as '{host} SHA256:<fingerprint>' before retrying.");
+                $"No trusted SSH host key is configured for unregistered host {host}; add it to the worker host-pins file as " +
+                $"'{host} SHA256:<fingerprint>' before retrying.");
         }
 
-        return new HostKeyTrust(host, pins, enrolled);
+        // Trust on first use: pin the first Ed25519 key the registered server presents.
+        var first = await ObserveFingerprintAsync(host, cancellationToken)
+            ?? throw new SshHostKeyTrustException(SshHostKeyTrustException.UntrustedFailureCode,
+                $"Server {host} did not present an Ed25519 SSH host key to trust; refusing SSH.");
+        pinned = await _pinSource!.PinAsync(target, first, null, cancellationToken);
+        _logger?.LogInformation("Trusted first SSH host key {Fingerprint} for server {ServerInstanceId} at {Host}.",
+            pinned, target.ServerInstanceId, host);
+        return new HostKeyTrust(host, new HashSet<string>(StringComparer.Ordinal) { pinned }, pinned);
+    }
+
+    private async Task<string?> ObserveFingerprintAsync(string host, CancellationToken cancellationToken)
+    {
+        var observation = await _hostKeyProbe.ObserveAsync(host, _options.Port, _options.ConnectionTimeout, cancellationToken);
+        return observation is null ? null : ServerHostKeyEnrollment.Fingerprint(observation.KeyBlob);
     }
 
     private static T CreateClient<T>(HostKeyTrust trust, Func<T> factory) where T : BaseClient
@@ -468,7 +500,7 @@ public sealed class SshDeploymentClient : ISshDeploymentClient
 
         public SshHostKeyTrustException MismatchException() => new(SshHostKeyTrustException.MismatchFailureCode,
             $"SSH host key {RejectedFingerprint} presented by {host} does not match its trusted pin; refusing to connect. " +
-            "Verify the server out of band. If it was legitimately rebuilt, update its pin before retrying.");
+            $"If the server was rebuilt, add '{host} {RejectedFingerprint}' to the worker host-pins file to trust its new key, then retry.");
     }
 
     private void TryDeleteRemoteFile(SshDeploymentRequest request, HostKeyTrust trust, string remotePath)

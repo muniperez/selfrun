@@ -51,6 +51,54 @@ internal static class SqliteHistoricalUpgrade
     internal static bool IsEnvironmentPowerTable(string table) => table is
         "environment_sleep_settings" or "environment_power_operations" or "environment_snapshots" or "environment_retained_addresses";
 
+    // EF cannot model SQLite expression indexes. Install them on both the
+    // reference and the database after recognizing/upgrading its base schema.
+    internal static Task AddPerformanceIndexesAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken) =>
+        ExecuteAsync(connection, transaction, $$"""
+            CREATE INDEX ix_runtime_status_snapshots_server_observed
+                ON runtime_status_snapshots (runtime_server_id, {{RuntimeSnapshotOrdering.SqliteObserved}});
+            CREATE INDEX ix_runtime_status_snapshots_server_received
+                ON runtime_status_snapshots (runtime_server_id, {{RuntimeSnapshotOrdering.SqliteReceived}});
+            CREATE INDEX ix_environment_power_operations_display_history
+                ON environment_power_operations (organization_id, environment_id,
+                    unixepoch(substr(updated_at, 1, 19) || substr(updated_at, -6)) DESC,
+                    CASE WHEN substr(updated_at, 20, 1) = '.' THEN CAST('0.' || substr(updated_at, 21, 7) AS REAL) ELSE 0 END DESC,
+                    unixepoch(substr(created_at, 1, 19) || substr(created_at, -6)) DESC,
+                    CASE WHEN substr(created_at, 20, 1) = '.' THEN CAST('0.' || substr(created_at, 21, 7) AS REAL) ELSE 0 END DESC,
+                    id COLLATE BINARY DESC);
+            CREATE INDEX ix_deployments_organization_paging
+                ON deployments (organization_id, {{UtcTicks("created_at")}} DESC, id COLLATE BINARY DESC);
+            CREATE INDEX ix_deployments_app_paging
+                ON deployments (organization_id, app_id, {{UtcTicks("created_at")}} DESC, id COLLATE BINARY DESC);
+            CREATE INDEX ix_runtime_log_records_app_observed_ticks
+                ON runtime_log_records (app_id, {{UtcTicks("observed_at")}}, id COLLATE BINARY);
+            CREATE INDEX ix_deployment_logs_created_ticks
+                ON deployment_logs (deployment_id, {{UtcTicks("created_at")}}, id COLLATE BINARY);
+            CREATE INDEX ix_deployment_events_created_ticks
+                ON deployment_events (deployment_id, {{UtcTicks("created_at")}}, id COLLATE BINARY);
+            """, cancellationToken);
+
+    internal static Task DropPerformanceIndexesAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken) =>
+        ExecuteAsync(connection, transaction, """
+            DROP INDEX ix_runtime_status_snapshots_server_observed;
+            DROP INDEX ix_runtime_status_snapshots_server_received;
+            DROP INDEX ix_environment_power_operations_display_history;
+            DROP INDEX ix_deployments_organization_paging;
+            DROP INDEX ix_deployments_app_paging;
+            DROP INDEX ix_runtime_log_records_app_observed_ticks;
+            DROP INDEX ix_deployment_logs_created_ticks;
+            DROP INDEX ix_deployment_events_created_ticks;
+            """, cancellationToken);
+
+    private static string UtcTicks(string column) => $"""
+        (unixepoch(substr({column}, 1, 19) || substr({column}, -6)) * 10000000 +
+            CASE WHEN substr({column}, 20, 1) = '.' THEN
+                CAST(substr(substr({column}, 21, length({column}) - 26) || '0000000', 1, 7) AS INTEGER)
+            ELSE 0 END)
+        """;
+
     internal static async Task EnsureWorkspacesRetiredAsync(
         SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
     {
@@ -78,13 +126,17 @@ internal static class SqliteHistoricalUpgrade
         IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
     {
         await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
-        await AddEnvironmentPowerAsync(connection, transaction, reference, target, cancellationToken);
+        // The server_instances rebuild below adds the provider identity columns with the host-key columns.
+        await AddEnvironmentPowerAsync(connection, transaction, reference, target, cancellationToken,
+            addServerIdentity: false);
         await RebuildAsync(connection, transaction, reference, target, "server_instances",
             new Dictionary<string, string>
             {
                 ["host_key_fingerprint"] = "NULL",
                 ["host_key_verified_at"] = "NULL",
-                ["host_key_enrollment_secret"] = "NULL"
+                ["host_key_enrollment_secret"] = "NULL",
+                ["provider_identity_status"] = "NULL",
+                ["provider_identity_checked_at"] = "NULL"
             }, [], cancellationToken);
         await RecreateIndexesAsync(connection, transaction, target, "server_instances", cancellationToken);
         foreach (var table in new[] { "grafana_launch_codes", "grafana_proxy_sessions", "grafana_user_bindings" })
@@ -97,11 +149,14 @@ internal static class SqliteHistoricalUpgrade
     }
 
     internal static async Task AddEnvironmentPowerAsync(SqliteConnection connection, SqliteTransaction transaction,
-        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken,
+        bool addServerIdentity = true)
     {
         foreach (var entry in target.Where(entry => IsEnvironmentPowerTable(entry.TableName)).OrderBy(entry => entry.Type != "table"))
             await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
+        if (addServerIdentity)
+            await AddServerIdentityAsync(connection, transaction, reference, target, cancellationToken);
         if (!(await ColumnsAsync(connection, transaction, "apps", cancellationToken))
             .Contains("deletion_next_attempt_at", StringComparer.Ordinal))
         {
@@ -149,6 +204,7 @@ internal static class SqliteHistoricalUpgrade
             await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
         }
 
+        await AddServerIdentityAsync(connection, transaction, reference, target, cancellationToken);
         var sourceOperationColumns = await ColumnsAsync(connection, transaction, "environment_power_operations", cancellationToken);
         var targetOperationColumns = await ColumnsAsync(reference, null, "environment_power_operations", cancellationToken);
         var operationAdditions = new Dictionary<string, string>();
@@ -157,7 +213,8 @@ internal static class SqliteHistoricalUpgrade
                      "restore_dispatch_state",
                      "restore_dispatched_at",
                      "restore_provider_server_id",
-                     "restore_reconcile_after"
+                     "restore_reconcile_after",
+                     "next_attempt_at"
                  })
         {
             var sourceHasColumn = sourceOperationColumns.Contains(column, StringComparer.Ordinal);
@@ -174,6 +231,30 @@ internal static class SqliteHistoricalUpgrade
                 operationAdditions, [], cancellationToken);
             await RecreateIndexesAsync(connection, transaction, target, "environment_power_operations", cancellationToken);
         }
+    }
+
+    // Adds the provider identity columns introduced for legacy Minicloud server adoption.
+    private static async Task AddServerIdentityAsync(
+        SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        var sourceColumns = await ColumnsAsync(connection, transaction, "server_instances", cancellationToken);
+        var targetColumns = await ColumnsAsync(reference, null, "server_instances", cancellationToken);
+        var additions = new Dictionary<string, string>();
+        foreach (var column in new[] { "provider_identity_status", "provider_identity_checked_at" })
+        {
+            var sourceHasColumn = sourceColumns.Contains(column, StringComparer.Ordinal);
+            var targetHasColumn = targetColumns.Contains(column, StringComparer.Ordinal);
+            if (sourceHasColumn && !targetHasColumn)
+                throw new InvalidOperationException(
+                    $"SQLite schema includes server column {column} newer than this API; refusing to downgrade existing data.");
+            if (targetHasColumn && !sourceHasColumn)
+                additions[column] = "NULL";
+        }
+        if (additions.Count == 0)
+            return;
+        await RebuildAsync(connection, transaction, reference, target, "server_instances", additions, [], cancellationToken);
+        await RecreateIndexesAsync(connection, transaction, target, "server_instances", cancellationToken);
     }
 
     private static async Task RecreateIndexesAsync(SqliteConnection connection, SqliteTransaction transaction,
@@ -286,7 +367,9 @@ internal static class SqliteHistoricalUpgrade
             {
                 ["host_key_fingerprint"] = "NULL",
                 ["host_key_verified_at"] = "NULL",
-                ["host_key_enrollment_secret"] = "NULL"
+                ["host_key_enrollment_secret"] = "NULL",
+                ["provider_identity_status"] = "NULL",
+                ["provider_identity_checked_at"] = "NULL"
             }, [], cancellationToken);
         await ExecuteAsync(connection, transaction, """DROP TABLE "__sqlite_upgrade_numbers";""", cancellationToken);
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);

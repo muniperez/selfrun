@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Services;
@@ -132,62 +130,5 @@ public sealed class TelemetryCredentialAuthService(
         return underscoreIndex > 0 ? token[..underscoreIndex] : token[..Math.Min(token.Length, 19)];
     }
 
-    private static bool VerifyHash(string rawToken, string storedHash)
-    {
-        if (storedHash.StartsWith("pbkdf2_sha256$", StringComparison.Ordinal))
-        {
-            var p = storedHash.Split('$');
-            if (p.Length == 4 && int.TryParse(p[1], out var iter))
-            {
-                try
-                {
-                    var s = Convert.FromBase64String(p[2]);
-                    var exp = Convert.FromBase64String(p[3]);
-                    var act = Rfc2898DeriveBytes.Pbkdf2(
-                        Encoding.UTF8.GetBytes(rawToken),
-                        s,
-                        iter,
-                        HashAlgorithmName.SHA256,
-                        exp.Length);
-                    return CryptographicOperations.FixedTimeEquals(exp, act);
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-        }
-
-        var parts = storedHash.Split(':');
-        if (parts.Length != 3)
-        {
-            return false;
-        }
-
-        if (!int.TryParse(parts[0], out var iterations))
-        {
-            return false;
-        }
-
-        byte[] salt;
-        byte[] expectedHash;
-        try
-        {
-            salt = Convert.FromHexString(parts[1]);
-            expectedHash = Convert.FromHexString(parts[2]);
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-
-        var actualHash = Rfc2898DeriveBytes.Pbkdf2(
-            Encoding.UTF8.GetBytes(rawToken),
-            salt,
-            iterations,
-            HashAlgorithmName.SHA256,
-            expectedHash.Length);
-
-        return CryptographicOperations.FixedTimeEquals(expectedHash, actualHash);
-    }
+    private static bool VerifyHash(string rawToken, string storedHash) => RandomTokenHash.Verify(rawToken, storedHash);
 }

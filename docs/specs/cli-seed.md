@@ -112,11 +112,11 @@ selection, invented release, source-build fallback or implicit publication.
    approved plan and are installed over pinned SSH after host preparation.
    Keep the automated seed identity separate; never upload operator private
    keys/passphrases or require an operator passphrase for automated resume.
-4. **Establish host trust.** Obtain/verify the SSH host key through a documented
-   provider-authenticated mechanism or explicit independent provider-console
-   fingerprint confirmation, then pin it before transmitting secrets. Blind
-   TOFU, `StrictHostKeyChecking=no` and `ssh-keyscan` alone are not verification.
-   Missing verifiable host identity pauses the operation; mismatch fails closed.
+4. **Establish host trust.** Pin the first observed ed25519 SSH host key
+   (trust on first use) before transmitting secrets; require no user-supplied
+   or console-obtained fingerprint. Check an optional supplied pin. Reuse the
+   pin on resume; a changed key fails closed. SSH not yet reachable pauses the
+   operation. Never use `StrictHostKeyChecking=no` or replace a pin to continue.
    Establish least-required SSH access and document ingress prerequisites.
 5. **Prepare the host.** Install pinned/documented installer prerequisites from
    authenticated official sources, using the supported host bootstrap path.

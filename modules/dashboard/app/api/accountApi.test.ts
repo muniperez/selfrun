@@ -18,7 +18,7 @@ describe("browser account transport", () => {
     await apiRequest("/api/me");
     expect(fetcher).toHaveBeenCalledWith(apiUrl("/api/me"), expect.objectContaining({
       credentials: "include", cache: "no-store", redirect: "error",
-      headers: { "Content-Type": "application/json" }
+      headers: {}
     }));
     for (const path of ["https://evil.test/api/me", "//evil.test/api/me", "/api/../../outside", "/api\\evil", "/outside"]) {
       await expect(apiRequest(path)).rejects.toThrow("Invalid API destination");
@@ -32,7 +32,10 @@ describe("browser account transport", () => {
     setCsrfToken("synthetic-csrf");
     await expect(apiRequest("/api/apps", { method: "POST", body: { name: "Example" } })).rejects.toMatchObject({ status: 403 });
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher.mock.calls[0][1].headers).toHaveProperty("X-Selfrun-CSRF", "synthetic-csrf");
+    expect(fetcher.mock.calls[0][1].headers).toEqual({
+      "Content-Type": "application/json",
+      "X-Selfrun-CSRF": "synthetic-csrf"
+    });
     setCsrfToken(null);
     await expect(apiRequest("/api/apps", { method: "POST" })).rejects.toMatchObject({ status: 401 });
     expect(fetcher).toHaveBeenCalledTimes(1);

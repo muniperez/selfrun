@@ -7,8 +7,9 @@ namespace Selfrun.Cli.Commands;
 public sealed partial class CliApplication
 {
     private sealed record GuidedSeedInputs(SeedPortableConfig Config, string KeyFingerprint, string? Credential, bool Local,
-        string? HetznerCredentialScope, SeedVerifiedRelease? ExpectedRelease = null, Func<SeedPortableReport, string>? BeforeCreate = null,
-        Action<SeedResource>? AfterCreate = null);
+        string? HetznerCredentialScope, SeedVerifiedRelease? ExpectedRelease = null, Action<SeedPortableReport>? BeforeCreate = null,
+        Action<SeedResource>? AfterCreate = null, Action<string>? AfterFirstHostPin = null,
+        SeedSimulatorBinding? VerifiedSimulator = null, bool RequiresSimulatorProvider = false);
 
     private async Task<int> RunPortableSeedAsync(string[] args, CancellationToken ct, GuidedSeedInputs? guided = null)
     {
@@ -29,7 +30,8 @@ public sealed partial class CliApplication
             HashSet<string> flags = ["--new-seed", "--use-ssh-agent", "--setup-token", "--ssh-key-passphrase", "--no-ssh-key-passphrase",
                 "--refresh-partial-source"];
             HashSet<string> values = ["--config", "--report", "--ssh-key", "--credential-file", "--approve", "--recovery-dir", "--generate-ssh-key",
-                "--local-source", "--source-sha256"];
+                "--local-source", "--source-sha256", "--vps-simulator-ipv4", "--test-acme-directory", "--test-acme-directory-ca",
+                "--test-hetzner-api"];
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 1; i < args.Length; i++)
             {
@@ -51,6 +53,9 @@ public sealed partial class CliApplication
                 "Local source artifacts are only needed for plan/apply; check and export remain observational.");
             SeedGuard.Require(!options.ContainsKey("--refresh-partial-source") || localSource is not null,
                 "--refresh-partial-source requires explicit local-source plan/apply.");
+            var simulatorRequest = new SeedSimulatorRequest(Option("--vps-simulator-ipv4"), Option("--test-acme-directory"),
+                Option("--test-acme-directory-ca"), Option("--test-hetzner-api"));
+            SeedSimulator.RequireAvailable(simulatorRequest, localSource is not null);
             SeedGuard.Require(Option("--config") is not null && Option("--report") is not null, "--config and --report are required.");
             var configPath = Path.GetFullPath(Option("--config")!);
             SeedFiles.Check(configPath);
@@ -62,7 +67,8 @@ public sealed partial class CliApplication
             reportPath = Path.GetFullPath(Option("--report")!);
             SeedGuard.Require(reportPath != configPath && reportPath != Path.GetFullPath(Option("--ssh-key") ?? configPath)
                 && reportPath != Path.GetFullPath(Option("--credential-file") ?? configPath)
-                && reportPath != Path.GetFullPath(localSource ?? configPath), "Report must be separate from protected inputs.");
+                && reportPath != Path.GetFullPath(localSource ?? configPath)
+                && reportPath != Path.GetFullPath(simulatorRequest.TestAcmeDirectoryCa ?? configPath), "Report must be separate from protected inputs.");
             if (Option("--generate-ssh-key") is { } generatedPath)
             {
                 var fullKeyPath = Path.GetFullPath(generatedPath);
@@ -108,10 +114,14 @@ public sealed partial class CliApplication
                 "The user-owned SSH key differs from the original selection. Restore the original key.");
             scratch = Path.Combine(Path.GetDirectoryName(reportPath)!, ".seed-session-" + Guid.NewGuid().ToString("N"));
             SeedFiles.Directory(scratch);
-            var host = new SeedHost(keyPath, useAgent, localSource: localSource is not null);
+            // Scripted runs report a booting server once and exit; guided runs wait for SSH to start.
+            var host = new SeedHost(keyPath, useAgent, localSource: localSource is not null, sshReadyAttempts: guided is null ? 1 : 24);
             credential = guided?.Credential ?? (Option("--credential-file") is { } credentialPath
                 ? SeedFiles.Credential(credentialPath, _console) : config.ProviderCredential);
             using var provider = string.IsNullOrEmpty(credential) ? null : new SeedProvider(config.Selection.Provider, credential);
+            if (simulatorRequest.Any || guided?.RequiresSimulatorProvider == true)
+                SeedSimulator.RequireProvider(provider?.IsSimulator == true);
+            SeedResource? providerTarget = null;
             if (provider is not null)
             {
                 if (guided is not null) RequireGuidedCredentialScope(config, provider, guided.HetznerCredentialScope);
@@ -134,22 +144,22 @@ public sealed partial class CliApplication
                     }
                     SeedLifecycle.Match(state, found);
                     state.Server = found;
+                    providerTarget = found;
                 }
                 else SeedGuard.Require(state.Server is null, "Explicit resource is absent from authorized provider inventory. Reconcile; never replace it.");
             }
             var observation = state.Server is null ? new SeedObservation("absent", "unknown")
                 : keyPath is null ? await SeedHost.InspectPublicTargetAsync(state, ct)
-                : await ObservePortableHostAsync(host, state, scratch, ct);
+                : await ObservePortableHostAsync(host, state, scratch, guided?.AfterFirstHostPin, ct);
             SeedPortable.Observe(report, state, observation);
             if (keyPath is null)
             {
                 report.VerifiedHostFingerprint = null;
                 report.Reasons = ["Public HTTPS observation only. Protected host identity, preparation and OpenBao state remain unknown; no repair attempted."];
             }
-            if (observation.State == "awaiting_trust")
+            if (observation.State == "awaiting_ssh")
             {
-                report.VerifiedHostFingerprint = null;
-                report.NextActions = ["Retain the explicit server ID/IPv4, obtain its host fingerprint independently through provider console, and add target.hostFingerprint before replanning. Never repeat initial creation."];
+                report.NextActions = ["Wait for the server's public IPv4 and SSH to start, then rerun with the same target. Seed pins its first SSH host key automatically; never repeat initial creation."];
                 return 10;
             }
             if (state.Server is null && (!options.ContainsKey("--new-seed") || provider is null
@@ -157,7 +167,7 @@ public sealed partial class CliApplication
             {
                 report.Classification = "reconciliation_required";
                 report.Result = "unknown";
-                report.NextActions = ["Supply the explicit existing target and independently verified host fingerprint. Missing reports/inventory never authorize creation."];
+                report.NextActions = ["Supply the explicit existing target. Missing reports/inventory never authorize creation."];
                 return SeedPortable.ExitCode(report);
             }
             if (report.Classification == "reconciliation_required") return SeedPortable.ExitCode(report);
@@ -168,7 +178,7 @@ public sealed partial class CliApplication
                     "Export requires this exact installed target; inspect installed identity/release first.");
                 if (guided?.ExpectedRelease is { } original)
                     RequireGuidedInstallation(observation, config, original, guided.Local);
-                state.Plan = state.Plan with { ReleaseSource = observation.Source! };
+                state.Plan = state.Plan with { ReleaseSource = observation.Source!, Simulator = guided?.VerifiedSimulator };
                 var destination = Option("--recovery-dir");
                 var reportDirectory = Path.GetDirectoryName(reportPath)! + Path.DirectorySeparatorChar;
                 var recoveryDirectory = destination is null ? "" : Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -212,12 +222,15 @@ public sealed partial class CliApplication
             }
             var boundScope = provider is not null && config.Provider == "hetzner" ? guided?.HetznerCredentialScope : null;
             quote = quote with { Account = config.ProviderAccount, CredentialScope = boundScope ?? "authorized-account-access" };
+            var simulator = SeedSimulator.Bind(simulatorRequest, localSource is not null,
+                provider is { IsSimulator: true } ? provider.CredentialScope(state.Id) : null, providerTarget, Path.Combine(scratch, "release"));
             state.Plan = new(config.Selection, quote, release.Digest, release.Source)
             {
                 OperatorPublicKeys = config.OperatorPublicKeys,
                 ArtifactTrust = localSource is null ? "github-sigstore" : SeedLocalSource.Trust,
                 PreviousLocalSourceDigest = refresh ? observation.SourceArchiveSha256 : null,
-                PreviousLocalSourceRevision = refresh ? observation.Source : null
+                PreviousLocalSourceRevision = refresh ? observation.Source : null,
+                Simulator = simulator
             };
             if (observation.State == "installed" && observation.Release == config.Selection.ServerVersion)
                 SeedGuard.Require(observation.Source == release.Source || refresh,
@@ -244,13 +257,13 @@ public sealed partial class CliApplication
                 await SeedPortable.CreateAsync(config, state, provider!, publicKey, newSeed, Option("--approve"), report.Classification, ct,
                     guided?.BeforeCreate is { } beforeCreate ? () => beforeCreate(report) : null);
                 guided?.AfterCreate?.Invoke(state.Server!);
-                SeedPortable.Observe(report, state, new("awaiting_trust", "awaiting_independent_ssh_trust"));
+                SeedPortable.Observe(report, state, new("awaiting_ssh", "awaiting_ssh_host_key"));
                 report.NextActions = guided is null
-                    ? ["Retain this resource ID in explicit target configuration. Obtain its host fingerprint independently through provider console, replan and continue; never repeat initial creation."]
-                    : ["Rerun the same guided seed to verify the original server through first-boot SSH enrollment; never repeat initial creation."];
+                    ? ["Retain this resource ID in explicit target configuration, then replan and continue. Seed pins its first SSH host key automatically; never repeat initial creation."]
+                    : ["Rerun the same guided seed to continue with the original server; never repeat initial creation."];
                 return 10;
             }
-            // Host-only continuation needs no provider token or creation permissions.
+            // Continuation never needs creation permissions. Simulator inventory is read-only.
             var continued = await SeedPortable.ContinueAsync(state, scratch, host, host, observation, ct);
             if (guided is not null) RequireGuidedInstallation(continued, config, release, guided.Local);
             SeedPortable.Observe(report, state, continued);
@@ -258,9 +271,13 @@ public sealed partial class CliApplication
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
         {
-            if (guided is not null && ex is CliCommandException
-                && (string.IsNullOrEmpty(credential ?? guided.Credential)
-                    || !ex.Message.Contains((credential ?? guided.Credential)!, StringComparison.Ordinal)))
+            var suppliedCredential = credential ?? guided?.Credential;
+            if (ex is CliCommandException && (guided is not null || SeedProvider.IsSimulatorConfigurationError(ex)
+                    || SeedSimulator.IsConfigurationError(ex))
+                && (string.IsNullOrEmpty(suppliedCredential)
+                    || !ex.Message.Contains(suppliedCredential, StringComparison.Ordinal))
+                && (string.IsNullOrEmpty(embeddedCredential)
+                    || !ex.Message.Contains(embeddedCredential, StringComparison.Ordinal)))
                 _console.WriteError(ex.Message);
             if (report is not null)
             {
@@ -317,10 +334,14 @@ public sealed partial class CliApplication
                 "Installed release source or artifact trust differs from the original reviewed plan. Do not reinstall.");
     }
 
-    private static async Task<SeedObservation> ObservePortableHostAsync(SeedHost host, SeedState state, string scratch, CancellationToken ct)
+    private static async Task<SeedObservation> ObservePortableHostAsync(
+        SeedHost host, SeedState state, string scratch, Action<string>? afterFirstPin, CancellationToken ct)
     {
-        if (state.Server?.Address is null || state.HostFingerprint is null) return new("awaiting_trust", "awaiting_independent_ssh_trust");
-        await host.TrustAsync(state, scratch, state.HostFingerprint, ct);
+        if (state.Server?.Address is null) return new("awaiting_ssh", "awaiting_ipv4");
+        var firstUse = state.HostFingerprint is null;
+        if (!await host.TrustAsync(state, scratch, ct)) return new("awaiting_ssh", "awaiting_ssh_host_key");
+        // Persist the first observed key before inspection or planning can fail, so a resume enforces it.
+        if (firstUse) afterFirstPin?.Invoke(state.HostFingerprint!);
         return await host.InspectAsync(state, scratch, ct);
     }
 

@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SH = ROOT / "install.sh"
 INSTALL_PS1 = ROOT / "install.ps1"
-CUSTOMER_DEPLOY = ROOT / ".github/workflows/customer-deploy.yml"
+DEPLOYMENT = ROOT / ".github/workflows/deployment.yml"
 SEED = ROOT / ".github/workflows/seed.yml"
 ARTIFACTS = ROOT / ".local/artifacts"
 
@@ -74,40 +74,45 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(f"installer_blob={blob}", text)
         self.assertIn(f"installer_sha256={digest}", text)
 
-    def test_customer_deploy_sets_the_domain_for_each_supported_target(self):
-        script = CUSTOMER_DEPLOY.read_text().split("      - name: Deploy with Selfrun CLI\n", 1)[1]
+    def test_deployment_targets_the_configured_instance_and_build_mode(self):
+        script = DEPLOYMENT.read_text().split("      - name: Deploy with Selfrun CLI\n", 1)[1]
         script = textwrap.dedent(script.split("        run: |\n", 1)[1])
         stub = """selfrun() {
-          printf 'dispatch=%s|%s\\n' "$SELFRUN_API_URL" "${SELFRUN_APP_DOMAIN-<discovery>}"
+          printf 'dispatch=%s|%s\\n' "$SELFRUN_API_URL" "$SELFRUN_APP_DOMAIN"
           printf 'arg=%s\\n' "$@"
         }
         """
         ARTIFACTS.mkdir(parents=True, exist_ok=True)
-        for target, api in (
-            ("prod", "https://api.cloud.muni.dev"),
-            ("staging", "https://api.cloud-dev.muni.dev"),
-            ("self-hosted", "https://api.instance.test"),
+        for api, domain, mode, error in (
+            ("https://api.instance.test", "apps.selfrun.test", "source", None),
+            ("https://api.instance.test", "apps.selfrun.test", "local", None),
+            ("", "apps.selfrun.test", "source", "selfrun_api_url must be"),
+            ("http://api.instance.test", "apps.selfrun.test", "source", "selfrun_api_url must be"),
+            ("https://api.instance.test", "", "source", "selfrun_app_domain must be"),
+            ("https://api.instance.test", "apps.selfrun.test", "remote", "build_mode must be"),
         ):
-            for domain in ("apps.selfrun.test", ""):
-                with self.subTest(target=target, domain=domain), tempfile.TemporaryDirectory(dir=ARTIFACTS) as temporary:
-                    env = {
-                        "PATH": os.defpath, "SELFRUN_API_KEY_SECRET": "synthetic-token",
-                        "POSTGRES_PASSWORD": "", "SELFRUN_ENV_INPUT": target if target != "self-hosted" else "prod",
-                        "SELFRUN_API_URL_INPUT": api if target == "self-hosted" else "",
-                        "SELFRUN_APP_DOMAIN_INPUT": domain, "DATABASE": "none", "APP_ID": "app_synthetic",
-                        "GITHUB_STEP_SUMMARY": str(Path(temporary) / "summary"),
-                        "GITHUB_RUN_ID": "1", "GITHUB_SERVER_URL": "https://github.example.test",
-                        "GITHUB_REPOSITORY": "synthetic/example",
-                    }
-                    result = subprocess.run(["bash", "-c", stub + script], env=env, capture_output=True, text=True)
-                    if target == "self-hosted" and not domain:
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("is required for a self-hosted instance", result.stderr)
-                        self.assertNotIn("dispatch=", result.stdout)
-                    else:
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertIn(f"dispatch={api}|{domain or '<discovery>'}", result.stdout)
-                        self.assertIn("arg=deploy\narg=--all\narg=--config\narg=selfrun.yml", result.stdout)
+            with self.subTest(api=api, domain=domain, mode=mode), tempfile.TemporaryDirectory(dir=ARTIFACTS) as temporary:
+                env = {
+                    "PATH": os.defpath, "SELFRUN_API_KEY_SECRET": "synthetic-token",
+                    "POSTGRES_PASSWORD": "", "SELFRUN_API_URL_INPUT": api,
+                    "SELFRUN_APP_DOMAIN_INPUT": domain, "BUILD_MODE": mode,
+                    "DATABASE": "none", "APP_ID": "app_synthetic",
+                    "GITHUB_STEP_SUMMARY": str(Path(temporary) / "summary"),
+                    "GITHUB_RUN_ID": "1", "GITHUB_SERVER_URL": "https://github.example.test",
+                    "GITHUB_REPOSITORY": "synthetic/example",
+                }
+                result = subprocess.run(["bash", "-c", stub + script], env=env, capture_output=True, text=True)
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertNotIn("dispatch=", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"dispatch={api}|{domain}", result.stdout)
+                    self.assertIn(
+                        f"arg=deploy\narg=--all\narg=--config\narg=selfrun.yml\narg=--build-mode\narg={mode}",
+                        result.stdout,
+                    )
 
 
 if __name__ == "__main__":

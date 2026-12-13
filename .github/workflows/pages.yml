@@ -2,6 +2,8 @@ name: Publish landing page
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
 
 permissions: {}
 
@@ -20,12 +22,27 @@ jobs:
     needs: cli
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
+    environment:
+      name: github-pages
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Test catalog collection and publication contract
+        run: |
+          git check-ignore .local/artifacts/provider-catalog/probe .local/artifacts/catalog-tests/probe
+          python3 -B -m unittest discover -s scripts/provider-catalog -p 'test_*.py'
+          node --test site/tests/*.test.mjs
+      - name: Refresh public metadata, retaining the last published per-provider snapshot
+        env:
+          SELFRUN_CATALOG_HETZNER_TOKEN: ${{ secrets.SELFRUN_CATALOG_HETZNER_TOKEN }}
+          SELFRUN_CATALOG_DIGITALOCEAN_TOKEN: ${{ secrets.SELFRUN_CATALOG_DIGITALOCEAN_TOKEN }}
+        run: |
+          python3 -B scripts/provider-catalog/refresh.py --published --output site/public/provider-catalog.json
+          echo 'Catalog collection status is in the step log; unchanged updatedAt means last-good retention, not a successful refresh.' >> "$GITHUB_STEP_SUMMARY"
       - name: Stage the landing page and approved documentation assets
         run: site/build.sh "$RUNNER_TEMP/selfrun-pages"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -52,6 +69,7 @@ jobs:
 
   deploy:
     needs: package
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       id-token: write

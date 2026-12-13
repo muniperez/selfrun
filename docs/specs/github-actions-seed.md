@@ -17,8 +17,9 @@ acceptance. Related work: #80, #365, #459, and release preparation #460.
 The website provides a client-only form for supported provider, account scope,
 region, size, architecture, dashboard/app domains, and server version. It
 generates a stable seed ID once, preserves it while editing, and permits
-resuming an existing target. Required account scope and independent host trust
-must remain explicit; the generator cannot discover them without credentials.
+resuming an existing target. Required account scope must remain explicit; the
+generator cannot discover it without credentials. The SSH host key is pinned on
+first use; an optional pin from a prior report keeps it across runs.
 Ubuntu 24.04 is the supported image, not an arbitrary-image selector.
 
 Output consists of a connection string, readable settings summary, and a

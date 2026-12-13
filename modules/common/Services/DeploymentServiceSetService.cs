@@ -34,7 +34,8 @@ public sealed class DeploymentServiceSetService
         string appId,
         IReadOnlyList<DeploymentService> requestedServices,
         CancellationToken cancellationToken) =>
-        BuildMergedServicesAsync(db, appId, requestedServices.Select(ToRequest).ToArray(), cancellationToken);
+        BuildMergedServicesAsync(db, appId,
+            requestedServices.Select(x => ToRequest(x, x.Artifact?.Sha256)).ToArray(), cancellationToken);
 
     public async Task<IReadOnlyList<DeploymentServiceRequest>> BuildActiveServicesAsync(
         SelfrunDbContext db,
@@ -58,41 +59,63 @@ public sealed class DeploymentServiceSetService
             .Where(x => x.Id == appId)
             .Select(x => x.Slug)
             .SingleAsync(cancellationToken);
-        var successfulDeployments = await db.Deployments
+        var winners = await SelectWinningServices(db, appId)
             .AsNoTracking()
-            .Include(x => x.Services)
-            .ThenInclude(x => x.Artifact)
-            .Where(x => x.AppId == appId && x.Status == DeploymentStatus.Succeeded && x.AssetReleaseId == null)
-            .ToDateTimeOffsetOrderedListAsync(db, x => x.CreatedAt, x => x.CreatedAt, descending: false, take: null, cancellationToken);
+            .Select(service => new { Service = service, ArtifactSha = service.Artifact!.Sha256 })
+            .ToListAsync(cancellationToken);
 
-        var active = new Dictionary<string, DeploymentServiceRequest>(StringComparer.Ordinal);
-        foreach (var deployment in successfulDeployments)
+        var active = new Dictionary<string, DeploymentServiceRequest>(winners.Count, StringComparer.Ordinal);
+        foreach (var winner in winners)
         {
-            foreach (var service in deployment.Services.OrderBy(x => x.Name, StringComparer.Ordinal))
+            var service = winner.Service;
+            var request = ToRequest(service, winner.ArtifactSha);
+            if (!string.IsNullOrWhiteSpace(service.ArtifactId) &&
+                service.Image?.StartsWith($"selfrun/{appSlug}-{service.Name}:", StringComparison.Ordinal) != true)
             {
-                active[service.Name] = ToRequest(service, appSlug, deployment.Id);
+                request = request with { Image = $"selfrun/{appSlug}-{service.Name}:{service.DeploymentId}".ToLowerInvariant() };
             }
+            active.Add(service.Name, request);
         }
 
         return active;
     }
 
-    private static DeploymentServiceRequest ToRequest(
-        DeploymentService service,
-        string appSlug,
-        string deploymentId)
+    private static IQueryable<DeploymentService> SelectWinningServices(SelfrunDbContext db, string appId)
     {
-        var request = ToRequest(service);
-        return string.IsNullOrWhiteSpace(service.ArtifactId)
-            ? request
-            : request with
-            {
-                Image = service.Image?.StartsWith($"selfrun/{appSlug}-{service.Name}:", StringComparison.Ordinal) == true
-                    ? service.Image : $"selfrun/{appSlug}-{service.Name}:{deploymentId}".ToLowerInvariant()
-            };
+        var succeeded = nameof(DeploymentStatus.Succeeded);
+        // Rank keys only, with case-sensitive names and descending deployment ID as the tie-breaker.
+        if (db.Database.IsSqlite())
+        {
+            // Normalize text timestamps to UTC whole seconds before sorting on their fraction.
+            // Passing the fraction to datetime() can round up into the next second.
+            return db.DeploymentServices.FromSqlInterpolated($"""
+                SELECT winner.* FROM (
+                    SELECT s.id, ROW_NUMBER() OVER (
+                        PARTITION BY s.name COLLATE BINARY
+                        ORDER BY datetime(substr(d.created_at, 1, 19) ||
+                            CASE WHEN substr(d.created_at, -6, 1) IN ('+', '-')
+                                THEN substr(d.created_at, -6) ELSE 'Z' END) DESC,
+                            CASE WHEN substr(d.created_at, 20, 1) = '.'
+                                THEN CAST('0' || substr(d.created_at, 20) AS REAL) ELSE 0 END DESC,
+                            d.id COLLATE BINARY DESC) AS service_rank
+                    FROM deployments d JOIN deployment_services s ON s.deployment_id = d.id
+                    WHERE d.app_id = {appId} AND d.status = {succeeded} AND d.asset_release_id IS NULL
+                ) AS ranked JOIN deployment_services winner ON winner.id = ranked.id
+                WHERE ranked.service_rank = 1
+                """);
+        }
+
+        return db.DeploymentServices.FromSqlInterpolated($"""
+            SELECT winner.* FROM (
+                SELECT DISTINCT ON (s.name COLLATE "C") s.id
+                FROM deployments d JOIN deployment_services s ON s.deployment_id = d.id
+                WHERE d.app_id = {appId} AND d.status = {succeeded} AND d.asset_release_id IS NULL
+                ORDER BY s.name COLLATE "C", d.created_at DESC, d.id COLLATE "C" DESC
+            ) AS latest JOIN deployment_services winner ON winner.id = latest.id
+            """);
     }
 
-    private static DeploymentServiceRequest ToRequest(DeploymentService service) =>
+    private static DeploymentServiceRequest ToRequest(DeploymentService service, string? artifactSha) =>
         new(
             service.Name,
             service.Image,
@@ -103,7 +126,7 @@ public sealed class DeploymentServiceSetService
             DeserializeEnv(service.EnvJson),
             DeserializeEnv(service.SecretEnvJson),
             service.ArtifactId,
-            service.Sha256 ?? service.Artifact?.Sha256,
+            service.Sha256 ?? artifactSha,
             service.AssetMountsJson is null ? null : JsonSerializer.Deserialize<Dictionary<string, AssetMountRequest>>(service.AssetMountsJson, JsonOptions),
             service.ImagePublicationId, StorageMounts.Read(service.StorageJson));
 

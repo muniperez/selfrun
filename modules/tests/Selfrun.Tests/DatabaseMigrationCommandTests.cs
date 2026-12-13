@@ -144,6 +144,22 @@ public sealed class DatabaseMigrationCommandTests
     }
 
     [Fact]
+    public async Task Sqlite_api_migrate_upgrades_the_schema_before_legacy_server_adoption()
+    {
+        using var files = new SqliteFiles();
+        await files.CreatePreServerIdentitySchemaAsync();
+
+        await files.RunApiMigrateCommandAsync();
+        await files.RunApiMigrateCommandAsync();
+
+        await using var db = files.Context();
+        Assert.Equal("Preserved organization",
+            (await db.Organizations.AsNoTracking().SingleAsync(x => x.Id == "existing-organization")).Name);
+        Assert.Equal(0, await db.ServerInstances.CountAsync(x => x.ProviderIdentityStatus != null));
+        Assert.Equal(0, await db.EnvironmentPowerOperations.CountAsync(x => x.NextAttemptAt != null));
+    }
+
+    [Fact]
     public async Task Sqlite_api_migrate_upgrades_the_supported_pre_environment_power_schema()
     {
         using var files = new SqliteFiles();
@@ -589,6 +605,29 @@ public sealed class DatabaseMigrationCommandTests
                 DROP TABLE environment_retained_addresses;
                 DROP TABLE environment_sleep_settings;
                 DROP TABLE environment_snapshots;
+                ALTER TABLE server_instances DROP COLUMN provider_identity_status;
+                ALTER TABLE server_instances DROP COLUMN provider_identity_checked_at;
+                """);
+        }
+
+        public async Task CreatePreServerIdentitySchemaAsync()
+        {
+            await InitializeAsync(startup: false);
+            await using var db = Context();
+            var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+            db.Organizations.Add(new Organization
+            {
+                Id = "existing-organization",
+                Name = "Preserved organization",
+                Slug = "existing",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE server_instances DROP COLUMN provider_identity_status;
+                ALTER TABLE server_instances DROP COLUMN provider_identity_checked_at;
+                ALTER TABLE environment_power_operations DROP COLUMN next_attempt_at;
                 """);
         }
 

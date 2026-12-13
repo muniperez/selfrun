@@ -30,6 +30,10 @@ COMPONENTS = (tuple(f"postgres-{name}.dump" for name in DATABASES)
               + tuple(f"volume-{name}.tar" for name in VOLUMES) + ("installation.tar", "recovery.tar"))
 RELEASE_FIELDS = ("releaseTag", "serverVersion", "sourceRevision", "images", "dependencies", "bundleSha256",
                   "configurationSchemaVersion", "identitySchemaVersion", "applicationMigration")
+# Present only on operator-pinned local-source artifacts; signed releases never carry them.
+AUTHORITY_FIELDS = ("artifactTrust", "sourceArchiveSha256")
+LOCAL_SOURCE_TRUST = "operator-pinned-local-source"
+LOCAL_SOURCE_VERSION = r"(\d+)\.(\d+)\.(\d+)-local\.(\d+|[0-9a-f]{40})"
 MAINTENANCE_MIGRATION = "20261111134441_MaintenanceAuthority"
 POLL_SECONDS = 10
 UNCERTAIN_GRACE_SECONDS = 60
@@ -59,6 +63,37 @@ class Maintenance:
 
     def need(self, value, message):
         self.p["require"](value, message)
+
+    # ------------------------------------------------------------------ artifact authority
+
+    @staticmethod
+    def authority_of(value):
+        return {key: value[key] for key in AUTHORITY_FIELDS if key in value}
+
+    @property
+    def artifact_trust(self):
+        # Only the explicit local-source maintenance installer declares this; the signed
+        # install-server.sh path uses the stock Installer, which never does.
+        return getattr(self.i, "artifact_trust", None)
+
+    def require_authority(self, value, subject):
+        """Signed and local-source maintenance never accept each other's artifacts or installations."""
+        if self.artifact_trust is None:
+            self.need(isinstance(value, dict) and not any(key in value for key in AUTHORITY_FIELDS),
+                      f"{subject} uses operator-pinned local-source authority; the signed-release maintenance "
+                      "entrypoint refuses it. Use the explicit local-source maintenance path.")
+            return
+        value = value if isinstance(value, dict) else {}
+        digest = value.get("sourceArchiveSha256")
+        self.need(self.artifact_trust == LOCAL_SOURCE_TRUST and value.get("artifactTrust") == LOCAL_SOURCE_TRUST
+                  and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+                  and isinstance(value.get("serverVersion"), str)
+                  and re.fullmatch(LOCAL_SOURCE_VERSION, value["serverVersion"]) is not None,
+                  f"{subject} is not an operator-pinned local-source artifact; local-source maintenance "
+                  "never adopts or produces a signed release.")
+        suffix = value["serverVersion"].split("-local.", 1)[1]
+        self.need(len(suffix) != 40 or suffix == value.get("sourceRevision"),
+                  f"{subject} guided version differs from its source revision.")
 
     # ----------------------------------------------------------------- shared path/crypto guards
 
@@ -368,6 +403,8 @@ class Maintenance:
                 "installationDataRemoved": False}
 
     def schedule(self, operation):
+        self.need(self.artifact_trust is None,
+                  "Scheduled units invoke the signed install-server.sh; local-source maintenance cannot author them.")
         destination = self.separate(self.args.output_dir, directory=True)
         self.separate(self.args.backup_dir, directory=True)
         self.separate(self.args.recipients_file)
@@ -661,6 +698,7 @@ class Maintenance:
                   and all(state.get(key) == record[key] for key in RELEASE_FIELDS)
                   and state.get("credentialsComplete") is True,
                   "Backup installation metadata differs from its manifest.")
+        self.require_authority(state, "Backup installation")
         self.need("secrets/openbao-ca.crt" in installation, "Backup lacks the OpenBao CA certificate.")
         _, recovery = self.unpack(small["recovery.tar"], state, installation["secrets/openbao-ca.crt"])
         return record, state, installation, recovery
@@ -735,10 +773,26 @@ class Maintenance:
         return tuple(int(part) for part in match.groups()) if match else None
 
     def compatible(self, previous, target):
+        self.require_authority(previous, "The installed release")
+        self.need(self.authority_of(previous) == self.authority_of(self.state),
+                  "Previous release assets differ from the installed artifact authority.")
+        self.need(previous.get("artifactTrust") == target.get("artifactTrust"),
+                  "Cross-authority upgrade refused: signed and local-source releases never replace each other.")
         self.need(previous["applicationMigration"] >= MAINTENANCE_MIGRATION,
                   "The installed release predates the durable maintenance authority; coordinated upgrade is unavailable.")
         self.need(target["releaseTag"] != previous["releaseTag"], "The selected release is already installed.")
         before, after = self.version(previous["serverVersion"]), self.version(target["serverVersion"])
+        if target.get("artifactTrust") is not None:
+            self.require_authority(target, "The selected release")
+            old_suffix, new_suffix = (value["serverVersion"].split("-local.", 1)[1]
+                                      for value in (previous, target))
+            self.need(new_suffix.isdecimal() and len(new_suffix) != 40,
+                      "An upgrade target needs an ordered X.Y.Z-local.N version, not a guided commit suffix.")
+            # A guided seed is an unordered baseline, below numeric upgrades of the same base version.
+            before = (*before, -1 if len(old_suffix) == 40 else int(old_suffix))
+            after = (*after, int(new_suffix))
+            self.need(after > before and target["sourceArchiveSha256"] != previous["sourceArchiveSha256"],
+                      "Downgrade refused: a local-source upgrade needs a newer X.Y.Z-local.N reviewed source.")
         self.need(before is not None and after is not None and after >= before
                   and target["applicationMigration"] >= previous["applicationMigration"]
                   and target["configurationSchemaVersion"] >= previous["configurationSchemaVersion"]
@@ -754,7 +808,7 @@ class Maintenance:
         self.i.installed = target
         self.i.extract()
         self.i.save(**{key: (target["bundle"]["sha256"] if key == "bundleSha256" else target[key])
-                       for key in RELEASE_FIELDS})
+                       for key in RELEASE_FIELDS}, **self.authority_of(target))
 
     def revert_bundle(self, operation_id, previous, pending):
         aside = self.root / f"bundle-previous-{operation_id}"
@@ -769,14 +823,22 @@ class Maintenance:
 
     def start_services(self):
         self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "kratos")
-        self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "api", "dashboard", "worker")
-        self.i.compose("up", "-d", "caddy")
+        self.i.start_application_services()
 
     def upgrade(self):
         self.need(self.root.exists() and self.i.state_path.exists(), "No installation to upgrade.")
         self.p["protected"](self.i.state_path)
         raw = self.p["read_json"](self.i.state_path)
         self.need(isinstance(raw, dict) and isinstance(raw.get("releaseTag"), str), "Unknown installation metadata.")
+        # A disposable simulator installation stays one: only local-source maintenance may upgrade it,
+        # and only to a reviewed source carrying the identical, restated test overlays.
+        local = (self.artifact_trust == LOCAL_SOURCE_TRUST and raw.get("artifactTrust") == LOCAL_SOURCE_TRUST
+                 and self.i.manifest.get("artifactTrust") == LOCAL_SOURCE_TRUST)
+        for key, name in (("testAcme", "test-only ACME"), ("testHetzner", "test-only Hetzner emulator")):
+            if key in raw or key in self.i.manifest:
+                self.need(local and raw.get(key) == self.i.manifest.get(key),
+                          f"A {name} installation is disposable; only local-source maintenance with the identical "
+                          "restated test overlay can upgrade it. Otherwise reseed the simulator target.")
         self.need("pendingRestore" not in self.record and "restoreInProgress" not in self.record,
                   "A restore is pending confirmation; finish it before upgrading.")
         pending = self.record.get("pendingUpgrade")
@@ -801,7 +863,8 @@ class Maintenance:
             self.i.pull_verified_images()
             pending = {"operationId": str(uuid.uuid4()), "fromTag": previous["releaseTag"],
                        "toTag": target["releaseTag"], "phase": "started", "backupId": None,
-                       "previousRelease": {key: self.state[key] for key in RELEASE_FIELDS}, "at": self.now()}
+                       "previousRelease": {key: self.state[key] for key in RELEASE_FIELDS}
+                                          | self.authority_of(self.state), "at": self.now()}
             self.record["pendingUpgrade"] = pending
             self.persist()
         operation_id = pending["operationId"]
@@ -851,6 +914,8 @@ class Maintenance:
                 advance("started_services")
             if not reached("verified"):
                 self.i.service_readiness()
+                # Move a mounted legacy token into OpenBao once; the new bundle no longer mounts it.
+                self.i.import_managed_dns()
                 readiness = self.i.readiness()
                 self.need(readiness["state"] in ("ready", "awaiting_operator"),
                           f"Upgraded release is not ready ({readiness['state']}).")
@@ -894,7 +959,7 @@ class Maintenance:
                 self.i.unseal()
                 self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "--no-deps", "openbao-agent")
                 self.start_services()
-                self.i.service_readiness()
+                self.i.service_readiness(allow_legacy_dashboard=True)
             self.release(operation_id)
             failure["fenceReleased"] = True
             failure["rollback"] = "Failed before migration; the previous release is running and writes reopened."
@@ -998,6 +1063,8 @@ class Maintenance:
                   and all(record[key] == target[key] for key in RELEASE_FIELDS if key not in ("releaseTag", "bundleSha256")),
                   f"Restore with the exact release that created this backup ({record['releaseTag']}); "
                   "upgrade afterwards if needed.")
+        self.need(self.authority_of(backup_state) == self.authority_of(target),
+                  "Restore with the exact reviewed source archive that created this backup.")
         self.need(backup_state.get("root") == str(self.root),
                   "Restore into the original installation root path.")
         self.need(backup_state.get("configuration") == self.i.config,
@@ -1197,6 +1264,15 @@ class Maintenance:
 
     def execute(self):
         operation = self.args.maintenance_operation
+        # Refuse a cross-authority installation or selected artifact before recording anything.
+        manifest = getattr(self.i, "manifest", None)
+        if manifest is not None:
+            self.require_authority(manifest, "The selected release")
+        if self.state is not None:
+            self.require_authority(self.state, "The installation")
+        elif self.i.state_path.exists():
+            self.p["protected"](self.i.state_path)
+            self.require_authority(self.p["read_json"](self.i.state_path), "The installation")
         self.load_record()
         if operation == "status":
             return self.status()

@@ -14,6 +14,8 @@ using Selfrun.Common.Providers.DigitalOcean;
 using Selfrun.Worker.Tests.Providers;
 using Selfrun.Worker.Tests.Services;
 using Selfrun.Worker.Ssh;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Selfrun.Worker.Tests.Pipeline;
@@ -52,6 +54,63 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
         var registered = await verify.ServerInstances.SingleAsync(x => x.AppId == app.Id);
         Assert.Equal("srv-cancel-provision", registered.ProviderServerId);
         Assert.Equal("pending", registered.BootstrapStatus);
+    }
+
+    [Fact]
+    public async Task SimulatorTestAcmeIssuerReachesOnlyNewHetznerServers()
+    {
+        var testAcme = new TestAcmeAuthority("https://acme.vps-sim.example.com/dir",
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", new string('a', 64));
+        var (org, app) = await _harness.SeedOrgAndAppAsync("test-acme-other-provider");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(new Deployment { Id = "dep-test-acme-other", OrganizationId = org.Id, AppId = app.Id,
+                Status = DeploymentStatus.Provisioning });
+            await db.SaveChangesAsync();
+        }
+        var refused = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => new MockVpsProviderClient(
+                createServer: _ => throw new InvalidOperationException("Must not create.")),
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
+        var error = await Assert.ThrowsAsync<PipelineStepException>(() => refused.ExecuteAsync(new PipelineStepContext
+        {
+            DeploymentId = "dep-test-acme-other", OrganizationId = org.Id, AppId = app.Id
+        }, default));
+        Assert.Contains("limited to the Hetzner VPS simulator", error.Message);
+
+        var context = await SeedCatalogAsync("test-acme-hetzner");
+        string? userData = null;
+        using var cancellation = new CancellationTokenSource();
+        var factory = new AccountFactory(new MockVpsProviderClient(createServer: request =>
+        {
+            userData = request.UserDataCloudInit;
+            cancellation.Cancel();
+            return Task.FromResult(new ProviderServerInfo("srv-test-acme", request.Name, "", "starting"));
+        }));
+        var step = new ResolveProvisionServerStep(
+            _harness.CreateScopeFactory(services => services.AddSingleton<ProviderAccountClientFactory>(factory)),
+            _ => throw new InvalidOperationException("Catalog plan cannot use global provider credentials."),
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", TestAcme = testAcme }, TimeProvider.System);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, cancellation.Token));
+        Assert.Contains($"import {TestAcmeAuthority.HostGlobalPath}\\n", userData);
+        Assert.Contains($"content: {Convert.ToBase64String(Encoding.UTF8.GetBytes(testAcme.GlobalOptions))}", userData);
+    }
+
+    [Fact]
+    public void BuildCloudInitPreservesPinnedCaBytesAndChecksBeforeBootstrap()
+    {
+        const string pem = "-----BEGIN CERTIFICATE-----\r\nAA==\r\n-----END CERTIFICATE-----";
+        var bytes = Encoding.UTF8.GetBytes(pem);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var testAcme = new TestAcmeAuthority("https://acme.vps-sim.example.com/dir", pem, digest);
+
+        var cloudInit = ResolveProvisionServerStep.BuildCloudInit("org", "app", testAcme: testAcme);
+        var caFile = cloudInit[cloudInit.IndexOf($"path: {TestAcmeAuthority.HostCaPath}", StringComparison.Ordinal)..];
+        var content = Regex.Match(caFile, @"encoding: b64\n    content: ([A-Za-z0-9+/=]+)");
+        Assert.True(content.Success);
+        Assert.Equal(bytes, Convert.FromBase64String(content.Groups[1].Value));
+
+        var check = $"  - printf '%s  %s\\n' {digest} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict || exit 1";
+        Assert.StartsWith($"\n{check}\n", cloudInit.Split("runcmd:", StringSplitOptions.None)[1]);
     }
 
     [Fact]
@@ -194,7 +253,7 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
             TimeProvider.System,
             NullLogger<ResolveProvisionServerStep>.Instance,
             sshProbe: (_, _, _) => Task.FromResult(true),
-            hostKeyProbe: new EnrollingHostKeyProbe(() => capturedRequest?.UserDataCloudInit));
+            hostKeyProbe: new FakeHostKeyProbe());
 
         var context = new PipelineStepContext
         {
@@ -220,97 +279,103 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
     }
 
     [Fact]
-    public async Task FreshServerEnrollsHostKeyPinThatTheSshClientTrusts()
+    public async Task FreshServerPinsItsFirstHostKeyThatTheSshClientTrusts()
     {
-        var (org, app) = await _harness.SeedOrgAndAppAsync("enroll");
+        var (org, app) = await _harness.SeedOrgAndAppAsync("first-use");
         await using (var db = _harness.CreateDbContext())
         {
-            db.Deployments.Add(new Deployment { Id = "dep-enroll", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
+            db.Deployments.Add(new Deployment { Id = "dep-first-use", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
             await db.SaveChangesAsync();
         }
         CreateServerRequest? created = null;
         var provider = new MockVpsProviderClient(createServer: request =>
         {
             created = request;
-            return Task.FromResult(new ProviderServerInfo("srv-enroll", request.Name, "198.51.100.77", "running", null, request.Labels));
+            return Task.FromResult(new ProviderServerInfo("srv-first-use", request.Name, "198.51.100.77", "running", null, request.Labels));
         });
-        // The first observation predates cloud-init's banner; enrollment retries within the SSH-ready window.
-        var probe = new EnrollingHostKeyProbe(() => created?.UserDataCloudInit, unprovenObservations: 1);
+        // sshd may accept TCP before key exchange works; the first key is pinned once it is observed.
+        var probe = new FakeHostKeyProbe(unavailableObservations: 1);
+        var step = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => provider,
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", SshReadyTimeout = TimeSpan.FromSeconds(30) },
+            TimeProvider.System, sshProbe: (_, _, _) => Task.FromResult(true), hostKeyProbe: probe);
+        var context = new PipelineStepContext { DeploymentId = "dep-first-use", OrganizationId = org.Id, AppId = app.Id };
+
+        await step.ExecuteAsync(context, CancellationToken.None);
+
+        Assert.Equal(2, probe.Calls);
+        Assert.DoesNotContain("host-enrollment", created!.UserDataCloudInit);
+        await using (var db = _harness.CreateDbContext())
+        {
+            var saved = await db.ServerInstances.SingleAsync(s => s.AppId == app.Id);
+            Assert.Equal(probe.Fingerprint, saved.HostKeyFingerprint);
+            Assert.NotNull(saved.HostKeyVerifiedAt);
+            Assert.Null(saved.HostKeyEnrollmentSecret);
+            var events = await db.DeploymentEvents.Where(e => e.DeploymentId == "dep-first-use").Select(e => e.Message).ToListAsync();
+            Assert.Contains(events, message => message.Contains(probe.Fingerprint));
+        }
+
+        var pinSource = new ServerHostKeyPinSource(_harness.CreateScopeFactory());
+        Assert.Equal(probe.Fingerprint, await pinSource.GetPinnedFingerprintAsync(
+            new SshTarget(context.ServerInstanceId!, "198.51.100.77"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LegacyPendingEnrollmentIsPinnedWithoutAProofAndAStoredPinIsReused()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("legacy-enrollment");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "legacy-enrollment", OrganizationId = org.Id, AppId = app.Id, Provider = "hetzner",
+                ProviderServerId = "srv-legacy", IpAddress = "198.51.100.78", Region = "synthetic",
+                Status = "provisioning", BootstrapStatus = "pending", HostKeyEnrollmentSecret = "legacy-protected-secret"
+            });
+            db.Deployments.Add(new Deployment { Id = "dep-legacy-1", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
+            db.Deployments.Add(new Deployment { Id = "dep-legacy-2", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
+            await db.SaveChangesAsync();
+        }
+        var provider = new MockVpsProviderClient(
+            createServer: _ => throw new InvalidOperationException("Resume must never provision."),
+            getServerStatus: id => Task.FromResult(new ProviderServerStatus(id, "running", "198.51.100.78", null, true)));
+        var probe = new FakeHostKeyProbe();
         var step = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => provider,
             new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", SshReadyTimeout = TimeSpan.FromSeconds(30) },
             TimeProvider.System, sshProbe: (_, _, _) => Task.FromResult(true), hostKeyProbe: probe);
 
-        await step.ExecuteAsync(new PipelineStepContext { DeploymentId = "dep-enroll", OrganizationId = org.Id, AppId = app.Id }, CancellationToken.None);
+        await step.ExecuteAsync(new PipelineStepContext { DeploymentId = "dep-legacy-1", OrganizationId = org.Id, AppId = app.Id }, CancellationToken.None);
+        await step.ExecuteAsync(new PipelineStepContext { DeploymentId = "dep-legacy-2", OrganizationId = org.Id, AppId = app.Id }, CancellationToken.None);
 
-        Assert.Equal(2, probe.Calls);
-        var (serverId, secret) = EnrollingHostKeyProbe.Material(created!.UserDataCloudInit!);
-        await using (var db = _harness.CreateDbContext())
-        {
-            var saved = await db.ServerInstances.SingleAsync(s => s.AppId == app.Id);
-            Assert.Equal(serverId, saved.Id);
-            Assert.Equal(probe.Fingerprint, saved.HostKeyFingerprint);
-            Assert.NotNull(saved.HostKeyVerifiedAt);
-            Assert.Null(saved.HostKeyEnrollmentSecret);
-            var events = await db.DeploymentEvents.Where(e => e.DeploymentId == "dep-enroll").Select(e => e.Message).ToListAsync();
-            Assert.Contains(events, message => message.Contains(probe.Fingerprint));
-            Assert.DoesNotContain(events, message => message.Contains(secret, StringComparison.OrdinalIgnoreCase));
-        }
-
-        var pinSource = new ServerHostKeyPinSource(_harness.CreateScopeFactory());
-        Assert.Equal(probe.Fingerprint, await pinSource.GetPinnedFingerprintAsync(new SshTarget(serverId, "198.51.100.77"), CancellationToken.None));
+        Assert.Equal(1, probe.Calls);
+        await using var verify = _harness.CreateDbContext();
+        var pinned = await verify.ServerInstances.SingleAsync(s => s.AppId == app.Id);
+        Assert.Equal(probe.Fingerprint, pinned.HostKeyFingerprint);
+        Assert.Null(pinned.HostKeyEnrollmentSecret);
+        Assert.Equal("active", pinned.Status);
     }
 
     [Fact]
-    public async Task UnprovenHostKeyFailsWithSpecificCodeAndResumesOnRetry()
+    public async Task HostWithoutAnEd25519KeyFailsProvisioningWithoutAPin()
     {
-        var (org, app) = await _harness.SeedOrgAndAppAsync("enroll-resume");
+        var (org, app) = await _harness.SeedOrgAndAppAsync("no-host-key");
         await using (var db = _harness.CreateDbContext())
         {
-            db.Deployments.Add(new Deployment { Id = "dep-enroll-resume-1", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
-            db.Deployments.Add(new Deployment { Id = "dep-enroll-resume-2", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
+            db.Deployments.Add(new Deployment { Id = "dep-no-host-key", OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning });
             await db.SaveChangesAsync();
         }
-        CreateServerRequest? created = null;
         var provider = new MockVpsProviderClient(createServer: request =>
-        {
-            created = request;
-            return Task.FromResult(new ProviderServerInfo("srv-enroll-resume", request.Name, "198.51.100.78", "running", null, request.Labels));
-        }, getServerStatus: id => Task.FromResult(new ProviderServerStatus(id, "running", "198.51.100.78", null, true)));
-        var options = new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", SshReadyTimeout = TimeSpan.FromMilliseconds(300) };
-        // A key without a valid proof (for example an interposed host) is never pinned.
-        var forged = new EnrollingHostKeyProbe(() => created?.UserDataCloudInit, unprovenObservations: int.MaxValue);
-        var first = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => provider, options, TimeProvider.System,
-            sshProbe: (_, _, _) => Task.FromResult(true), hostKeyProbe: forged);
+            Task.FromResult(new ProviderServerInfo("srv-no-host-key", request.Name, "198.51.100.79", "running", null, request.Labels)));
+        var step = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => provider,
+            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", SshReadyTimeout = TimeSpan.FromMilliseconds(300) },
+            TimeProvider.System, sshProbe: (_, _, _) => Task.FromResult(true),
+            hostKeyProbe: new FakeHostKeyProbe(unavailableObservations: int.MaxValue));
 
-        var failure = await Assert.ThrowsAsync<PipelineStepException>(() => first.ExecuteAsync(
-            new PipelineStepContext { DeploymentId = "dep-enroll-resume-1", OrganizationId = org.Id, AppId = app.Id }, CancellationToken.None));
+        var failure = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(
+            new PipelineStepContext { DeploymentId = "dep-no-host-key", OrganizationId = org.Id, AppId = app.Id }, CancellationToken.None));
 
-        Assert.Equal("ssh_host_key_unverified", failure.FailureCode);
-        Assert.Contains("cloud-init", failure.Message);
-        await using (var db = _harness.CreateDbContext())
-        {
-            var pending = await db.ServerInstances.SingleAsync(s => s.AppId == app.Id);
-            Assert.Null(pending.HostKeyFingerprint);
-            Assert.NotNull(pending.HostKeyEnrollmentSecret);
-            Assert.DoesNotContain(EnrollingHostKeyProbe.Material(created!.UserDataCloudInit!).Secret, pending.HostKeyEnrollmentSecret,
-                StringComparison.OrdinalIgnoreCase);
-            var untrusted = await Assert.ThrowsAsync<SshHostKeyTrustException>(() =>
-                new ServerHostKeyPinSource(_harness.CreateScopeFactory()).GetPinnedFingerprintAsync(
-                    new SshTarget(pending.Id, "198.51.100.78"), CancellationToken.None));
-            Assert.Equal("ssh_host_key_untrusted", untrusted.FailureCode);
-        }
-
-        var proven = new EnrollingHostKeyProbe(() => created?.UserDataCloudInit);
-        var retry = new ResolveProvisionServerStep(_harness.CreateScopeFactory(), _ => provider,
-            new DeploymentPipelineOptions { SshPublicKey = "ssh-ed25519 TEST", SshReadyTimeout = TimeSpan.FromSeconds(30) }, TimeProvider.System,
-            sshProbe: (_, _, _) => Task.FromResult(true), hostKeyProbe: proven);
-        await retry.ExecuteAsync(new PipelineStepContext { DeploymentId = "dep-enroll-resume-2", OrganizationId = org.Id, AppId = app.Id }, CancellationToken.None);
-
+        Assert.Equal("provider_provision_failed", failure.FailureCode);
         await using var verify = _harness.CreateDbContext();
-        var enrolled = await verify.ServerInstances.SingleAsync(s => s.AppId == app.Id);
-        Assert.Equal(proven.Fingerprint, enrolled.HostKeyFingerprint);
-        Assert.Null(enrolled.HostKeyEnrollmentSecret);
-        Assert.Equal("active", enrolled.Status);
+        Assert.Null((await verify.ServerInstances.SingleAsync(s => s.AppId == app.Id)).HostKeyFingerprint);
     }
 
     [Fact]
@@ -354,119 +419,6 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
 
         var ex = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, CancellationToken.None));
         Assert.Equal("provider_provision_failed", ex.FailureCode);
-    }
-
-    [SshdFact]
-    public async Task PendingEnrollmentRecoversThroughVerifiedOperatorHostPin()
-    {
-        // The pin source rejects duplicate active IPs, including loopback used by other tests.
-        await using var harness = new WorkerSqliteTestHarness();
-        await harness.InitializeAsync();
-        await using var sshd = await ServerHostKeyEnrollmentTests.LocalSshd.StartAsync();
-        await sshd.WriteAsync("banner", "");
-        await sshd.ListenAsync();
-        var (org, app) = await harness.SeedOrgAndAppAsync("operator-pin-recovery");
-        const string serverId = "abcdef0123456789abcdef0123456789";
-        var secret = ServerHostKeyEnrollment.CreateSecret();
-        var encryption = new SecretEncryptionService(Options.Create(new SecretEncryptionOptions
-        {
-            EncryptionKey = "synthetic-worker-test-key"
-        }));
-        var protectedSecret = encryption.Encrypt(Convert.ToHexString(secret));
-        await using (var db = harness.CreateDbContext())
-        {
-            db.ServerInstances.Add(new ServerInstance
-            {
-                Id = serverId, OrganizationId = org.Id, AppId = app.Id, Provider = "hetzner",
-                ProviderServerId = "provider-pending", IpAddress = "192.0.2.97", Region = "synthetic",
-                Status = "provisioning", BootstrapStatus = "pending", HostKeyEnrollmentSecret = protectedSecret
-            });
-            foreach (var id in new[] { "pin-unproven", "pin-wrong", "pin-recovered", "pin-enrolled" })
-            {
-                db.Deployments.Add(new Deployment
-                {
-                    Id = id, OrganizationId = org.Id, AppId = app.Id, Status = DeploymentStatus.Provisioning
-                });
-            }
-            await db.SaveChangesAsync();
-        }
-        var provider = new MockVpsProviderClient(
-            createServer: _ => throw new InvalidOperationException("Recovery must never provision."),
-            getServerStatus: id => Task.FromResult(new ProviderServerStatus(id, "running", "127.0.0.1", IsRunning: true)));
-        // Neither the old stored IP nor an entry for a different host can bypass enrollment.
-        var file = await sshd.WriteAsync("host-pins", $"192.0.2.97 {sshd.Fingerprint}\n");
-        var sshOptions = new SshDeploymentOptions { Port = sshd.Port, HostKeyPinsFile = file };
-        var probe = new LocalHostKeyProbe(sshd.Port);
-        var step = new ResolveProvisionServerStep(harness.CreateScopeFactory(), _ => provider,
-            new DeploymentPipelineOptions { SshReadyTimeout = TimeSpan.FromMilliseconds(300) },
-            TimeProvider.System, sshProbe: (_, _, _) => Task.FromResult(true), hostKeyProbe: probe, sshOptions: sshOptions);
-
-        var failure = await Assert.ThrowsAsync<PipelineStepException>(() =>
-            step.ExecuteAsync(Context("pin-unproven"), default));
-        Assert.Equal("ssh_host_key_unverified", failure.FailureCode);
-        Assert.True(probe.Calls > 0);
-        var calls = probe.Calls;
-
-        var wrongFingerprint = "SHA256:" + Convert.ToBase64String(
-            System.Security.Cryptography.SHA256.HashData(ServerHostKeyEnrollmentTests.Ed25519Blob())).TrimEnd('=');
-        await sshd.WriteAsync("host-pins", $"127.0.0.1 {wrongFingerprint}\n");
-        var wrongContext = Context("pin-wrong");
-        await step.ExecuteAsync(wrongContext, default);
-        Assert.Equal(calls, probe.Calls);
-        var client = new SshDeploymentClient(sshOptions, pinSource: new ServerHostKeyPinSource(harness.CreateScopeFactory()));
-        var mismatch = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => client.ExecuteCommandAsync(
-            new SshTarget(wrongContext.ServerInstanceId, wrongContext.ServerIp), Environment.UserName, sshd.ClientPrivateKey,
-            "true", (_, _) => Task.CompletedTask, default));
-        Assert.Equal("ssh_host_key_mismatch", mismatch.FailureCode);
-
-        await sshd.WriteAsync("host-pins", $"127.0.0.1 {sshd.Fingerprint}\n");
-        var recovered = Context("pin-recovered");
-        await step.ExecuteAsync(recovered, default);
-        Assert.Equal(calls, probe.Calls);
-        Assert.Equal(serverId, recovered.ServerInstanceId);
-        Assert.Equal("127.0.0.1", recovered.ServerIp);
-        Assert.Equal(0, await client.ExecuteCommandAsync(new SshTarget(serverId, recovered.ServerIp),
-            Environment.UserName, sshd.ClientPrivateKey, "true", (_, _) => Task.CompletedTask, default));
-        await using (var db = harness.CreateDbContext())
-        {
-            var pending = await db.ServerInstances.SingleAsync(s => s.Id == serverId);
-            Assert.Null(pending.HostKeyFingerprint);
-            Assert.Null(pending.HostKeyVerifiedAt);
-            Assert.Equal(protectedSecret, pending.HostKeyEnrollmentSecret);
-            Assert.Equal("active", pending.Status);
-            Assert.Contains(await db.DeploymentEvents.Where(e => e.DeploymentId == "pin-recovered").ToListAsync(),
-                e => e.Level == EventLevel.Warning && e.Message.Contains("host-pins"));
-        }
-
-        await sshd.WriteAsync("host-pins", "");
-        var untrusted = await Assert.ThrowsAsync<SshHostKeyTrustException>(() => client.ExecuteCommandAsync(
-            new SshTarget(serverId, "127.0.0.1"), Environment.UserName, sshd.ClientPrivateKey,
-            "true", (_, _) => Task.CompletedTask, default));
-        Assert.Equal("ssh_host_key_untrusted", untrusted.FailureCode);
-        var publicKey = (await File.ReadAllTextAsync(sshd.HostPublicKeyPath)).Split(' ')[1];
-        await sshd.WriteAsync("banner", ServerHostKeyEnrollmentTests.Banner(serverId, secret, Convert.FromBase64String(publicKey)));
-        await step.ExecuteAsync(Context("pin-enrolled"), default);
-        Assert.True(probe.Calls > calls);
-        await using var verify = harness.CreateDbContext();
-        var enrolled = await verify.ServerInstances.SingleAsync(s => s.Id == serverId);
-        Assert.Equal(sshd.Fingerprint, enrolled.HostKeyFingerprint);
-        Assert.Null(enrolled.HostKeyEnrollmentSecret);
-
-        PipelineStepContext Context(string deploymentId) => new()
-        {
-            DeploymentId = deploymentId, OrganizationId = org.Id, AppId = app.Id
-        };
-    }
-
-    private sealed class LocalHostKeyProbe(int port) : IServerHostKeyProbe
-    {
-        public int Calls { get; private set; }
-        public Task<SshHostKeyObservation?> ObserveAsync(string host, int ignoredPort, TimeSpan timeout, CancellationToken cancellationToken)
-        {
-            Assert.Equal("127.0.0.1", host);
-            Calls++;
-            return new SshNetServerHostKeyProbe().ObserveAsync(host, port, timeout, cancellationToken);
-        }
     }
 
     [Theory]
@@ -658,6 +610,62 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
         await using var db = _harness.CreateDbContext();
         Assert.True((await db.Deployments.SingleAsync(x => x.Id == context.DeploymentId)).ProviderCreationAttempted);
         Assert.All(factory.RequestedAccounts, x => Assert.Equal(context.ProviderAccountId, x));
+    }
+
+    [Fact]
+    public async Task ProviderHttpClientTimeoutIsAnUnresolvedProvisioningFailureNotCancellation()
+    {
+        // The provider-accounts HttpClient.Timeout surfaces as TaskCanceledException while the deployment token is live.
+        var context = await SeedCatalogAsync("catalog-http-timeout");
+        var handler = new HangingCreateHandler();
+        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(200) };
+        var factory = new AccountFactory(new Selfrun.Common.Providers.Hetzner.HetznerClient(http,
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic-token" }));
+        var step = CatalogStep(factory);
+        using var deployment = new CancellationTokenSource();
+
+        var failure = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Equal(ResolveProvisionServerStep.FailureCode, failure.FailureCode);
+        Assert.Equal(1, handler.Creates);
+        var retry = await Assert.ThrowsAsync<PipelineStepException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Contains("unresolved", retry.Message);
+        Assert.Equal(1, handler.Creates);
+        await using var db = _harness.CreateDbContext();
+        Assert.True((await db.Deployments.SingleAsync(x => x.Id == context.DeploymentId)).ProviderCreationAttempted);
+    }
+
+    [Fact]
+    public async Task DeploymentCancellationDuringProviderRequestStillPropagatesAsCancellation()
+    {
+        var context = await SeedCatalogAsync("catalog-caller-cancel");
+        var handler = new HangingCreateHandler();
+        using var http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        var step = CatalogStep(new AccountFactory(new Selfrun.Common.Providers.Hetzner.HetznerClient(http,
+            new Selfrun.Common.Providers.Hetzner.HetznerOptions { ApiToken = "synthetic-token" })));
+        using var deployment = new CancellationTokenSource();
+        handler.OnCreate = deployment.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.ExecuteAsync(context, deployment.Token));
+        Assert.Equal(1, handler.Creates);
+    }
+
+    private sealed class HangingCreateHandler : HttpMessageHandler
+    {
+        public int Creates;
+        public Action? OnCreate;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("""{"servers":[],"meta":{"pagination":{"next_page":null}}}""", System.Text.Encoding.UTF8, "application/json") };
+            }
+            Interlocked.Increment(ref Creates);
+            OnCreate?.Invoke();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            throw new InvalidOperationException("unreachable");
+        }
     }
 
     [Fact]
@@ -899,28 +907,18 @@ public sealed class ResolveProvisionServerStepTests : IClassFixture<WorkerSqlite
             PlanId = plan.Id, ProviderAccountId = account.Id };
     }
 
-    /// <summary>Simulates a server whose cloud-init proves its Ed25519 host key with the delivered enrollment secret.</summary>
-    private sealed class EnrollingHostKeyProbe(Func<string?> userData, int unprovenObservations = 0) : IServerHostKeyProbe
+    /// <summary>Simulates a server that presents one Ed25519 host key once its sshd completes key exchange.</summary>
+    private sealed class FakeHostKeyProbe(int unavailableObservations = 0) : IServerHostKeyProbe
     {
         private readonly byte[] _key = ServerHostKeyEnrollmentTests.Ed25519Blob();
 
         public int Calls { get; private set; }
         public string Fingerprint => "SHA256:" + Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(_key)).TrimEnd('=');
 
-        public static (string ServerId, string Secret) Material(string cloudInit) => (
-            Regex.Match(cloudInit, "SERVER_ID = \"([0-9a-f]{32})\"").Groups[1].Value,
-            Regex.Match(cloudInit, "SECRET = bytes.fromhex\\(\"([0-9a-f]{64})\"\\)").Groups[1].Value);
-
         public Task<SshHostKeyObservation?> ObserveAsync(string host, int port, TimeSpan timeout, CancellationToken cancellationToken)
         {
             Calls++;
-            if (Calls <= unprovenObservations)
-            {
-                return Task.FromResult<SshHostKeyObservation?>(new("ssh-ed25519", _key, null));
-            }
-            var (serverId, secret) = Material(userData()!);
-            return Task.FromResult<SshHostKeyObservation?>(new("ssh-ed25519", _key,
-                ServerHostKeyEnrollmentTests.Banner(serverId, Convert.FromHexString(secret), _key)));
+            return Task.FromResult<SshHostKeyObservation?>(Calls <= unavailableObservations ? null : new("ssh-ed25519", _key, null));
         }
     }
 

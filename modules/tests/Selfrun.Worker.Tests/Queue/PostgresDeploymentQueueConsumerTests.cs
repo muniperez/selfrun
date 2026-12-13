@@ -1,5 +1,8 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Models;
@@ -132,6 +135,33 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
     }
 
     [Fact]
+    public async Task PollingWhileDeploymentRuns_DoesNotLogErrors()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("poll_while_active");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(CreateDeployment("dep-poll-active", org.Id, app.Id, DeploymentStatus.Queued, DateTimeOffset.UtcNow));
+            await db.SaveChangesAsync();
+        }
+        var executor = new RecordingPipelineExecutor(delay: TimeSpan.FromMilliseconds(500));
+        var logger = new ErrorCountingLogger();
+        var consumer = CreateConsumer("worker-poll-active", executor: executor, logger: logger);
+
+        await consumer.StartAsync(CancellationToken.None);
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var db = _harness.CreateDbContext();
+            if ((await db.Deployments.SingleAsync(d => d.Id == "dep-poll-active")).Status == DeploymentStatus.Succeeded) { break; }
+            await Task.Delay(50);
+        }
+        await consumer.StopAsync(CancellationToken.None);
+
+        Assert.Single(executor.ExecutedDeployments);
+        Assert.Equal(0, logger.Errors);
+    }
+
+    [Fact]
     public async Task QueueWaitStartsAtAdmissionAfterLocalBuild()
     {
         var (org, app) = await _harness.SeedOrgAndAppAsync("build_queue_timing");
@@ -180,6 +210,135 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
         }
         Assert.Equal("dep-local-queued", (await consumer.TryClaimNextDeploymentAsync(default))!.Id);
         Assert.Equal(0, await consumer.FailStaleDeploymentsAsync(default));
+    }
+
+    [Fact]
+    public async Task RecoveryScan_DoesNotMaterializeTerminalDeploymentHistory()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("terminal_recovery_scan");
+        var createdAt = DateTimeOffset.UtcNow.AddDays(-1);
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.AddRange(Enumerable.Range(0, 10_000).Select(index =>
+                CreateDeployment($"dep-terminal-{index:D5}", org.Id, app.Id, DeploymentStatus.Succeeded, createdAt.AddSeconds(index))));
+            await db.SaveChangesAsync();
+        }
+
+        var materializations = new DeploymentMaterializationCounter();
+        Assert.Equal(0, await CreateConsumer(materializationInterceptor: materializations).FailStaleDeploymentsAsync(default));
+        Assert.Equal(0, materializations.DeploymentCount);
+        var staleScan = Assert.Single(materializations.Commands, command => command.Contains("ownership_token", StringComparison.Ordinal));
+        Assert.Contains("status", staleScan, StringComparison.Ordinal);
+        Assert.Contains("failure_code", staleScan, StringComparison.Ordinal);
+        Assert.DoesNotContain("SELECT \"d\".*", staleScan, StringComparison.OrdinalIgnoreCase);
+        var buildScan = Assert.Single(materializations.Commands, command =>
+            command.Contains("FROM \"deployments\"", StringComparison.Ordinal) &&
+            !command.Contains("ownership_token", StringComparison.Ordinal));
+        Assert.Contains("status", buildScan, StringComparison.Ordinal);
+        Assert.Contains("updated_at", buildScan, StringComparison.Ordinal);
+        Assert.DoesNotContain("SELECT \"d\".*", buildScan, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task RecoveryScan_ReleasesOldestStaleOwnersBeforeContinuingBacklog()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("stale_owner_backlog");
+        var oldest = DateTimeOffset.UtcNow.AddHours(-2);
+        var additionalApps = Enumerable.Range(1, 100).Select(index => new SelfrunApp
+        {
+            Id = $"app-stale-owner-backlog-{index:D3}",
+            OrganizationId = org.Id,
+            Name = $"Stale owner backlog {index}",
+            Slug = $"stale-owner-backlog-{index:D3}",
+            Plan = AppPlan.P0V0,
+            Database = DatabaseMode.None,
+            CreatedAt = oldest,
+            UpdatedAt = oldest
+        }).ToArray();
+        var appIds = new[] { app.Id }.Concat(additionalApps.Select(item => item.Id)).ToArray();
+        var deployments = appIds.Select((appId, index) =>
+        {
+            var deployment = CreateDeployment(
+                $"dep-stale-backlog-{index:D3}", org.Id, appId, DeploymentStatus.Deploying, oldest.AddSeconds(index));
+            Own(deployment, "dead-worker");
+            deployment.UpdatedAt = oldest.AddSeconds(index);
+            return deployment;
+        }).ToArray();
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Apps.AddRange(additionalApps);
+            db.Deployments.AddRange(deployments);
+            await db.SaveChangesAsync();
+        }
+
+        var consumer = CreateConsumer(options: new WorkerOptions
+        {
+            WorkerId = "reconciler",
+            PollingInterval = TimeSpan.FromMilliseconds(10),
+            HeartbeatInterval = TimeSpan.FromMilliseconds(10),
+            DeploymentTimeout = TimeSpan.FromSeconds(1),
+            MaxConcurrentDeployments = 1
+        });
+        for (var batch = 0; batch < 5; batch++)
+        {
+            Assert.Equal(20, await consumer.FailStaleDeploymentsAsync(default));
+        }
+        await using (var verify = _harness.CreateDbContext())
+        {
+            foreach (var deployment in deployments.Take(100))
+            {
+                var released = await verify.Deployments.FindAsync(deployment.Id);
+                Assert.Equal(DeploymentStatus.Failed, released!.Status);
+                Assert.Null(released.OwnershipToken);
+            }
+            Assert.Equal(DeploymentStatus.Deploying,
+                (await verify.Deployments.FindAsync(deployments[100].Id))!.Status);
+        }
+
+        Assert.Equal(1, await consumer.FailStaleDeploymentsAsync(default));
+    }
+
+    [Fact]
+    public async Task RecoveryScan_ContinuesAbandonedLocalBuildBacklogAfterBoundedBatch()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("local_build_backlog");
+        var oldest = DateTimeOffset.UtcNow.AddMinutes(-10);
+        var additionalApps = Enumerable.Range(1, 100).Select(index => new SelfrunApp
+        {
+            Id = $"app-local-build-backlog-{index:D3}",
+            OrganizationId = org.Id,
+            Name = $"Local build backlog {index}",
+            Slug = $"local-build-backlog-{index:D3}",
+            Plan = AppPlan.P0V0,
+            Database = DatabaseMode.None,
+            CreatedAt = oldest,
+            UpdatedAt = oldest
+        }).ToArray();
+        var appIds = new[] { app.Id }.Concat(additionalApps.Select(item => item.Id)).ToArray();
+        var deployments = appIds.Select((appId, index) =>
+            CreateDeployment($"dep-local-backlog-{index:D3}", org.Id, appId,
+                DeploymentStatus.WaitingForBuild, oldest.AddSeconds(index))).ToArray();
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Apps.AddRange(additionalApps);
+            db.Deployments.AddRange(deployments);
+            await db.SaveChangesAsync();
+        }
+
+        var consumer = CreateConsumer();
+        Assert.Equal(100, await consumer.FailStaleDeploymentsAsync(default));
+        await using (var verify = _harness.CreateDbContext())
+        {
+            foreach (var deployment in deployments.Take(100))
+            {
+                var failed = await verify.Deployments.FindAsync(deployment.Id);
+                Assert.Equal(DeploymentStatus.Failed, failed!.Status);
+                Assert.Equal("local_build_abandoned", failed.FailureCode);
+            }
+            Assert.Equal(DeploymentStatus.WaitingForBuild,
+                (await verify.Deployments.FindAsync(deployments[100].Id))!.Status);
+        }
+        Assert.Equal(1, await consumer.FailStaleDeploymentsAsync(default));
     }
 
     [Fact]
@@ -413,6 +572,75 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
     }
 
     [Fact]
+    public async Task ProcessDeployment_OnInternalCancellationWithoutDeploymentRequest_MarksFailedAndReleasesOwnership()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("internal_cancel");
+        var deployment = CreateDeployment("dep-internal-cancel", org.Id, app.Id, DeploymentStatus.Provisioning, DateTimeOffset.UtcNow);
+        Own(deployment, "worker-internal-cancel");
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(deployment);
+            await db.SaveChangesAsync();
+        }
+
+        // E.g. an HttpClient.Timeout or other internal deadline that is not the deployment's own token.
+        var executor = new RecordingPipelineExecutor(throwException: new TaskCanceledException(
+            "The request was canceled due to the configured HttpClient.Timeout of 30 seconds elapsing.", new TimeoutException()));
+        var consumer = CreateConsumer("worker-internal-cancel", executor: executor);
+        using var telemetry = new WorkerTelemetryCapture();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            consumer.ProcessDeploymentAsync(deployment, CancellationToken.None));
+        Assert.Equal("failed", Assert.Single(telemetry.Spans, span => span.OperationName == "worker.deployment").GetTagItem("outcome"));
+
+        await using var verify = _harness.CreateDbContext();
+        var updated = await verify.Deployments.Include(d => d.Events).SingleAsync(d => d.Id == deployment.Id);
+        Assert.Equal(DeploymentStatus.Failed, updated.Status);
+        Assert.Equal("worker_pipeline_error", updated.FailureCode);
+        Assert.NotNull(updated.CompletedAt);
+        Assert.Null(updated.OwnershipToken);
+        Assert.Null(updated.WorkerId);
+    }
+
+    [Theory]
+    // Maintenance revocation and lost heartbeats set ownership loss before canceling the pipeline token.
+    [InlineData(false, true, false, "None")]
+    [InlineData(false, true, true, "None")]
+    [InlineData(true, false, false, "None")]
+    [InlineData(true, false, true, "None")]
+    [InlineData(false, false, true, "DeploymentTimeout")]
+    [InlineData(false, false, false, "InternalFailure")]
+    public void UnrequestedCancellationNeverCommitsAfterHostStopOrOwnershipLoss(
+        bool hostStopping, bool ownershipLost, bool pipelineCanceled, string expected) =>
+        Assert.Equal(expected, PostgresDeploymentQueueConsumer.ClassifyUnrequestedCancellation(hostStopping, ownershipLost, pipelineCanceled).ToString());
+
+    [Fact]
+    public async Task ProcessDeployment_OnHostShutdown_LeavesDeploymentForStaleRecovery()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("host_shutdown");
+        var deployment = CreateDeployment("dep-host-shutdown", org.Id, app.Id, DeploymentStatus.Provisioning, DateTimeOffset.UtcNow);
+        Own(deployment, "worker-host-shutdown");
+        var token = deployment.OwnershipToken;
+        await using (var db = _harness.CreateDbContext())
+        {
+            db.Deployments.Add(deployment);
+            await db.SaveChangesAsync();
+        }
+
+        using var stopping = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        var consumer = CreateConsumer("worker-host-shutdown", executor: new RecordingPipelineExecutor(delay: TimeSpan.FromSeconds(5)));
+        using var telemetry = new WorkerTelemetryCapture();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => consumer.ProcessDeploymentAsync(deployment, stopping.Token));
+        Assert.Equal("canceled", Assert.Single(telemetry.Spans, span => span.OperationName == "worker.deployment").GetTagItem("outcome"));
+
+        await using var verify = _harness.CreateDbContext();
+        var updated = await verify.Deployments.SingleAsync(d => d.Id == deployment.Id);
+        Assert.Equal(DeploymentStatus.Provisioning, updated.Status);
+        Assert.Equal(token, updated.OwnershipToken);
+    }
+
+    [Fact]
     public async Task ProcessDeployment_WhenRemoteQuiescenceIsUnknown_RetainsOwnership()
     {
         var (org, app) = await _harness.SeedOrgAndAppAsync("remote_quiescence");
@@ -571,13 +799,15 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
     private PostgresDeploymentQueueConsumer CreateConsumer(
         string workerId = "test-worker",
         WorkerOptions? options = null,
-        IDeploymentPipelineExecutor? executor = null)
+        IDeploymentPipelineExecutor? executor = null,
+        IMaterializationInterceptor? materializationInterceptor = null,
+        ILogger<PostgresDeploymentQueueConsumer>? logger = null)
     {
         var pipelineExecutor = executor ?? new RecordingPipelineExecutor();
         var scopeFactory = _harness.CreateScopeFactory(services =>
         {
             services.AddScoped<IDeploymentPipelineExecutor>(_ => pipelineExecutor);
-        });
+        }, materializationInterceptor);
         var workerOptions = Options.Create(options ?? new WorkerOptions
         {
             WorkerId = workerId,
@@ -589,7 +819,47 @@ public sealed class PostgresDeploymentQueueConsumerTests : IClassFixture<WorkerS
             scopeFactory,
             workerOptions,
             TimeProvider.System,
-            NullLogger<PostgresDeploymentQueueConsumer>.Instance);
+            logger ?? NullLogger<PostgresDeploymentQueueConsumer>.Instance);
+    }
+
+    private sealed class ErrorCountingLogger : ILogger<PostgresDeploymentQueueConsumer>
+    {
+        private int _errors;
+        public int Errors => Volatile.Read(ref _errors);
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Error) { Interlocked.Increment(ref _errors); }
+        }
+    }
+
+    private sealed class DeploymentMaterializationCounter : DbCommandInterceptor, IMaterializationInterceptor
+    {
+        private int _deploymentCount;
+
+        public int DeploymentCount => Volatile.Read(ref _deploymentCount);
+        public List<string> Commands { get; } = [];
+
+        public object InitializedInstance(MaterializationInterceptionData materializationData, object entity)
+        {
+            if (entity is Deployment)
+            {
+                Interlocked.Increment(ref _deploymentCount);
+            }
+            return entity;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Commands.Add(command.CommandText);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 
     private static Deployment CreateDeployment(string id, string orgId, string appId, DeploymentStatus status, DateTimeOffset createdAt) =>

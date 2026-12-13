@@ -9,8 +9,9 @@ namespace Selfrun.Cli.Seed;
 
 internal sealed partial class SeedHost(string? userKey = null, bool useAgent = false,
     Func<string, IEnumerable<string>, byte[]?, CancellationToken, bool, Task<SeedProcessResult>>? process = null,
-    bool localSource = false) : ISeedHost
+    bool localSource = false, int sshReadyAttempts = 24, TimeSpan? sshRetryDelay = null) : ISeedHost
 {
+    private const string FingerprintPattern = @"^SHA256:[A-Za-z0-9+/]{43}$";
     private static string Remote(SeedState state) => "/var/lib/selfrun-seed/" + state.Id;
     private static string Quote(string value) => "'" + value.Replace("'", "'\\''") + "'";
     private static string NullFile => OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
@@ -26,11 +27,6 @@ internal sealed partial class SeedHost(string? userKey = null, bool useAgent = f
         "-o", "UpdateHostKeys=no",
         "-o", "GlobalKnownHostsFile=" + NullFile, "-o", "UserKnownHostsFile=\"" + Path.Combine(directory, "known_hosts").Replace('\\', '/').Replace("\"", "\\\"") + "\"",
     ];
-
-    internal static IEnumerable<string> EnrollmentProbeOptions(string directory, string address) => StrictOptions(directory)
-        .Concat(["-N", "-o", "IdentityAgent=none", "-o", "IdentityFile=none", "-o", "PubkeyAuthentication=no",
-            "-o", "HostbasedAuthentication=no", "-o", "GSSAPIAuthentication=no", "-o", "PreferredAuthentications=none",
-            "root@" + address]);
 
     private Task<SeedProcessResult> SshAsync(SeedState state, string directory, string command, byte[]? input, CancellationToken ct) =>
         (process ?? SeedProcess.RunAsync)("ssh", SshOptions(state, directory).Append("env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin " + command), input, ct, useAgent);
@@ -112,30 +108,44 @@ if observation["state"] == "installed":
         }
     }
 
-    public async Task TrustAsync(SeedState state, string directory, string? independentFingerprint, CancellationToken ct)
+    // Trust on first use: pin the first observed ed25519 key, then reject any later change.
+    public async Task<bool> TrustAsync(SeedState state, string directory, CancellationToken ct)
     {
         SeedFiles.Check(userKey ?? Path.Combine(directory, "id_ed25519"));
         if (userKey is null) SeedFiles.NoLinks(Path.Combine(directory, "id_ed25519.pub"));
-        var expected = state.HostFingerprint ?? independentFingerprint!;
-        SeedGuard.Require(Regex.IsMatch(expected, @"^SHA256:[A-Za-z0-9+/]{43}$"), "Confirm an exact independently obtained ed25519 SHA256 console fingerprint.");
-        SeedGuard.Require(independentFingerprint is null || state.HostFingerprint is null || independentFingerprint == state.HostFingerprint,
-            "An established SSH identity cannot be replaced by resume.");
+        var address = state.Server!.Address!;
+        var pinned = state.HostFingerprint;
+        SeedGuard.Require(pinned is null || Regex.IsMatch(pinned, FingerprintPattern),
+            "The pinned SSH host fingerprint must be an ed25519 SHA256:... value.");
         var path = Path.Combine(directory, "known_hosts");
         if (File.Exists(path))
         {
             SeedFiles.Check(path);
-            SeedGuard.Require(Fingerprint(File.ReadAllText(path), state.Server!.Address!) == expected, "Pinned SSH host identity mismatch.");
-            state.HostFingerprint = expected;
-            return;
+            var existing = Fingerprint(File.ReadAllText(path), address);
+            SeedGuard.Require(pinned is null || existing == pinned, ChangedKey(pinned!, existing));
+            state.HostFingerprint = existing;
+            return true;
         }
-        var candidate = await SeedProcess.RequireAsync("ssh-keyscan", ["-T", "10", "-t", "ed25519", state.Server!.Address!], null, ct);
-        var lines = candidate.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(x => !x.StartsWith('#')).Distinct().ToArray();
-        SeedGuard.Require(lines.Length == 1 && Fingerprint(lines[0], state.Server.Address!) == expected,
-            "SSH candidate differs from the independent console fingerprint; no key pinned and no host secrets transmitted.");
-        // The supplied independent fingerprint, not ssh-keyscan, establishes trust.
-        state.HostFingerprint = expected;
-        SeedFiles.WriteNew(path, Encoding.UTF8.GetBytes(lines[0] + "\n"));
+        for (var attempt = 0; attempt < sshReadyAttempts; attempt++)
+        {
+            if (attempt > 0) await Task.Delay(sshRetryDelay ?? TimeSpan.FromSeconds(5), ct);
+            var scan = await (process ?? SeedProcess.RunAsync)("ssh-keyscan", ["-T", "5", "-t", "ed25519", address], null, ct, false);
+            var lines = scan.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Where(x => !x.StartsWith('#')).Distinct(StringComparer.Ordinal).ToArray();
+            if (scan.ExitCode != 0 || lines.Length == 0) continue;
+            SeedGuard.Require(lines.Length == 1, "SSH offered more than one ed25519 host key. Nothing was pinned and no secret was sent.");
+            var observed = Fingerprint(lines[0], address);
+            SeedGuard.Require(pinned is null || observed == pinned, ChangedKey(pinned!, observed));
+            SeedFiles.WriteNew(path, Encoding.UTF8.GetBytes(lines[0] + "\n"));
+            state.HostFingerprint = observed;
+            return true;
+        }
+        return false;
     }
+
+    private static string ChangedKey(string pinned, string observed) =>
+        $"The SSH host key changed from the pinned {pinned} to {observed}. No command or secret was sent. "
+        + "Reconcile the server identity; do not replace the pin to continue.";
 
     internal static string Fingerprint(string line, string address)
     {
@@ -284,6 +294,8 @@ else:
 
     public async Task<string> InstallAsync(SeedState state, string directory, bool statusOnly, CancellationToken ct)
     {
+        SeedGuard.Require(state.Plan.Simulator is null || localSource && SeedSimulator.Enabled,
+            "VPS simulator bindings are only valid for local-source installs from a simulator-only CLI build.");
         var existingMetadata = await MetadataAsync(state, directory, ct);
         var basePath = Remote(state);
         var s = state.Plan.Selection;
@@ -303,7 +315,10 @@ else:
                 + "if not p.exists() and not p.is_symlink(): p.mkdir(mode=0o700)\n"
                 + "s=p.lstat()\nassert stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and stat.S_IMODE(s.st_mode) == 0o700\n"), null, ct);
             SeedGuard.Require(mkdir.ExitCode == 0, "Protected source asset directory conflicts.");
-            foreach (var name in new[] { "source.tar.gz", "local-source.py" })
+            var (simulatorVerify, simulatorArguments) = SeedSimulator.InstallArguments(state, directory, localAssets, Quote);
+            var uploads = new List<string> { "source.tar.gz", "local-source.py" };
+            if (state.Plan.Simulator?.TestAcmeDirectory is not null) uploads.Add(SeedSimulator.CaFile);
+            foreach (var name in uploads)
             {
                 var path = Path.Combine(directory, "release", name);
                 SeedFiles.Check(path);
@@ -313,12 +328,13 @@ else:
             var runnerDigest = Convert.ToHexStringLower(SHA256.HashData(
                 await File.ReadAllBytesAsync(Path.Combine(directory, "release", "local-source.py"), ct)));
             var verify = $"cd {Quote(localAssets)} && printf '%s  %s\\n' {Quote(state.Plan.ReleaseDigest)} source.tar.gz "
-                + $"{Quote(runnerDigest)} local-source.py | sha256sum --check --strict --status && "
+                + $"{Quote(runnerDigest)} local-source.py{simulatorVerify} | sha256sum --check --strict --status && "
                 + $"python3 -B local-source.py install --archive {Quote(localAssets + "/source.tar.gz")} "
                 + $"--sha256 {Quote(state.Plan.ReleaseDigest)} --tag {Quote(s.ServerVersion)} "
                 + $"--config {Quote(basePath + "/configuration.json")} --recovery-dir {Quote(basePath + "/recovery")} "
                 + $"--public-address {Quote(state.Server!.Address!)}"
-                + (state.Plan.PreviousLocalSourceDigest is { } previous ? " --previous-source-sha256 " + Quote(previous) : "");
+                + (state.Plan.PreviousLocalSourceDigest is { } previous ? " --previous-source-sha256 " + Quote(previous) : "")
+                + simulatorArguments;
             var installed = await SshAsync(state, directory, "bash -c " + Quote(verify), null, ct);
             await MetadataAsync(state, directory, ct);
             SeedGuard.Require(installed.ExitCode is 0 or 2,
@@ -394,10 +410,34 @@ else:
             && value.GetProperty("publicAddresses").EnumerateArray().Select(x => x.GetString()).SequenceEqual([state.Server!.Address])
             && value.GetProperty("configuration").GetProperty("consoleUrl").GetString() == "https://" + state.Plan.Selection.Domain
             && value.GetProperty("configuration").GetProperty("apiUrl").GetString() == "https://api." + state.Plan.Selection.Domain
-            && value.GetProperty("configuration").GetProperty("appDomain").GetString() == state.Plan.Selection.AppDomain,
+            && value.GetProperty("configuration").GetProperty("appDomain").GetString() == state.Plan.Selection.AppDomain
+            && SameTestAcme(value, state.Plan.Simulator)
+            && SameTestHetzner(value, state.Plan.Simulator),
             "Remote installation identity/configuration differs; never adopt it.");
         state.InstallationId = id; state.InstallerOperationId = operation;
         return value.Clone();
+    }
+
+    // An installed test ACME authority must equal the approved one; never switch or drop it on resume.
+    private static bool SameTestAcme(JsonElement installation, SeedSimulatorBinding? binding)
+    {
+        if (!installation.TryGetProperty("testAcme", out var acme) || acme.ValueKind == JsonValueKind.Null)
+            return binding?.TestAcmeDirectory is null;
+        return binding?.TestAcmeDirectory is { } directory && acme.ValueKind == JsonValueKind.Object
+            && acme.EnumerateObject().Count() == 2
+            && acme.TryGetProperty("directory", out var url) && url.ValueKind == JsonValueKind.String && url.GetString() == directory
+            && acme.TryGetProperty("directoryCaSha256", out var hash) && hash.ValueKind == JsonValueKind.String
+            && hash.GetString() == binding.TestAcmeDirectoryCaSha256;
+    }
+
+    // An installed Hetzner emulator route must equal the approved one; never switch or drop it on resume.
+    private static bool SameTestHetzner(JsonElement installation, SeedSimulatorBinding? binding)
+    {
+        if (!installation.TryGetProperty("testHetzner", out var hetzner) || hetzner.ValueKind == JsonValueKind.Null)
+            return binding?.TestHetznerApi is null;
+        return binding?.TestHetznerApi is { } api && hetzner.ValueKind == JsonValueKind.Object
+            && hetzner.EnumerateObject().Count() == 1
+            && hetzner.TryGetProperty("baseUrl", out var url) && url.ValueKind == JsonValueKind.String && url.GetString() == api;
     }
 
     public async Task ExportAsync(SeedState state, string directory, string destination, bool setupToken, CancellationToken ct)

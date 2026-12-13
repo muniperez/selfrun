@@ -1639,6 +1639,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("lease_expires_at");
 
+                    b.Property<DateTimeOffset?>("NextAttemptAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("next_attempt_at");
+
                     b.Property<string>("OrganizationId")
                         .IsRequired()
                         .HasColumnType("text")
@@ -1692,9 +1696,13 @@ namespace Selfrun.Common.Migrations
                         .HasDatabaseName("ux_environment_power_operations_active_kind")
                         .HasFilter("status NOT IN ('completed', 'failed', 'cancelled')");
 
-                    b.HasIndex("OrganizationId", "EnvironmentId");
-
                     b.HasIndex("Status", "LeaseExpiresAt", "UpdatedAt");
+
+                    b.HasIndex("OrganizationId", "EnvironmentId", "UpdatedAt", "CreatedAt", "Id")
+                        .IsDescending(false, false, true, true, true)
+                        .HasDatabaseName("ix_environment_power_operations_display_history");
+
+                    NpgsqlIndexBuilderExtensions.UseCollation(b.HasIndex("OrganizationId", "EnvironmentId", "UpdatedAt", "CreatedAt", "Id"), new[] { null, null, null, null, "C" });
 
                     b.ToTable("environment_power_operations", null, t =>
                         {
@@ -2947,6 +2955,84 @@ namespace Selfrun.Common.Migrations
                     b.ToTable("managed_database_servers", (string)null);
                 });
 
+            modelBuilder.Entity("Selfrun.Common.Models.ManagedDnsCredential", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CredentialGeneration")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("credential_generation");
+
+                    b.Property<string>("CredentialPath")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("credential_path");
+
+                    b.Property<string>("CredentialStoreProvider")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("credential_store_provider");
+
+                    b.Property<string>("CredentialVersion")
+                        .HasColumnType("text")
+                        .HasColumnName("credential_version");
+
+                    b.Property<DateTimeOffset?>("LastValidatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_validated_at");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("updated_by");
+
+                    b.Property<string>("ValidationStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("validation_status");
+
+                    b.Property<string>("ZoneId")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("zone_id");
+
+                    b.Property<string>("ZoneName")
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("zone_name");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider")
+                        .IsUnique();
+
+                    b.ToTable("managed_dns_credentials", (string)null);
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.Organization", b =>
                 {
                     b.Property<string>("Id")
@@ -3651,6 +3737,14 @@ namespace Selfrun.Common.Migrations
 
                     b.HasIndex("AppId", "ReceivedAt");
 
+                    b.HasIndex("RuntimeServerId", "ObservedAt", "Id")
+                        .IsDescending(false, true, true)
+                        .HasDatabaseName("ix_runtime_status_snapshots_server_observed");
+
+                    b.HasIndex("RuntimeServerId", "ReceivedAt", "Id")
+                        .IsDescending(false, true, true)
+                        .HasDatabaseName("ix_runtime_status_snapshots_server_received");
+
                     b.ToTable("runtime_status_snapshots", (string)null);
                 });
 
@@ -4012,6 +4106,15 @@ namespace Selfrun.Common.Migrations
                     b.Property<string>("ProviderAccountId")
                         .HasColumnType("text")
                         .HasColumnName("provider_account_id");
+
+                    b.Property<DateTimeOffset?>("ProviderIdentityCheckedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("provider_identity_checked_at");
+
+                    b.Property<string>("ProviderIdentityStatus")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider_identity_status");
 
                     b.Property<string>("ProviderServerId")
                         .HasColumnType("text")

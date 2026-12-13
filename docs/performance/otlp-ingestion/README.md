@@ -69,16 +69,16 @@ Environment: Release builds, .NET 10.0.15, Server GC, Ubuntu 26.04 arm64 with
 the primary metrics. All traffic is loopback, so these numbers are not
 production guarantees.
 
-### Findings not changed here
+### Findings at the time of this benchmark
 
-- **Credential verification.** Every request runs PBKDF2-SHA256 at 210,000
-  iterations. This takes about 21–24 ms of CPU, which is more than half the
-  server CPU even for 500-record batches. The telemetry gateway has no
-  verified-credential cache. Adding one would change revocation latency, so it
-  needs a separate decision.
-- **Auth before admission.** Authentication runs before the ingestion
-  concurrency limiter, so requests rejected with 503 under overload still pay
-  the PBKDF2 cost.
+- **Credential verification.** In these historical results, PBKDF2-SHA256 at
+  210,000 iterations took about 21–24 ms of CPU per request. New ingestion
+  credentials use versioned SHA-256 over tokens generated with 32 random
+  secret bytes (#506). Existing PBKDF2 credentials remain valid and are not
+  rehashed on use. Credential and tenant state is checked on every request.
+- **Auth before admission.** Authentication still runs before the ingestion
+  concurrency limiter. Requests using legacy credentials pay the PBKDF2 cost
+  even if rejected with 503 under overload.
 - **Logging volume.** Per request, the gateway logs one Loki forward message.
   Framework and EF command logs account for about 18 more events at the default
   `Information` level. Successful-ingest logs do not dominate, so no log

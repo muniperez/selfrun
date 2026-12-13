@@ -96,8 +96,8 @@ class Postgres:
         return tables, columns
 
     def without_additions(self, database, catalog, added_migrations):
-        # Target migrations newer than the installed release may only add tables or columns.
-        # Remove exactly those additions on a clone so everything pre-existing must still match.
+        # Remove new tables and columns, and only the explicitly expected
+        # indexes on existing tables. The rest of the original dump must match.
         tables, columns = catalog
         clone = f"{database}_preexisting"
         self.sql("postgres", f"DROP DATABASE IF EXISTS {clone}")
@@ -107,6 +107,14 @@ class Postgres:
             self.sql(clone, f'DROP TABLE public."{table}" CASCADE')
         for table, column in sorted(c for c in now_columns - columns if c[0] in tables):
             self.sql(clone, f'ALTER TABLE public."{table}" DROP COLUMN "{column}"')
+        for name, definition in MANIFEST["target"]["addedIndexesOnExistingTables"].items():
+            index = f'public."{name}"'
+            actual = self.sql(clone, f"""
+                SELECT pg_get_indexdef(indexrelid) FROM pg_index
+                WHERE indexrelid = to_regclass('{index}') AND indisvalid
+                """)
+            assert actual == definition, f"Unexpected or invalid index {index}: {actual!r}"
+            self.sql(clone, f"DROP INDEX {index}")
         ids = ", ".join(f"'{migration}'" for migration in added_migrations)
         self.sql(clone, f'DELETE FROM "__EFMigrationsHistory" WHERE "MigrationId" IN ({ids})')
         return clone

@@ -75,6 +75,10 @@ builder.Services.PostConfigure<DeploymentPipelineOptions>(options =>
     }
 });
 
+builder.Services.PostConfigure<DeploymentPipelineOptions>(options =>
+    options.TestAcme = TestAcmeAuthority.Load(options.TestAcmeDirectory, options.TestAcmeDirectoryCaFile,
+        options.TestAcmeDirectoryCaSha256, builder.Configuration.GetValue<bool>("Hetzner:SimulatorOnly")));
+
 builder.Services.Configure<SshDeploymentOptions>(builder.Configuration.GetSection(SshDeploymentOptions.SectionName));
 builder.Services.AddOptions<SshDeploymentOptions>()
     .Validate(options => options.Port is >= 1 and <= 65535,
@@ -127,6 +131,7 @@ builder.Services.PostConfigure<VultrOptions>(options =>
     }
 });
 
+// Deprecated: used only when no managed DNS credential is stored.
 builder.Services.PostConfigure<CloudflareOptions>(options =>
 {
     if (string.IsNullOrWhiteSpace(options.ApiToken))
@@ -194,7 +199,6 @@ if (!builder.Configuration.GetValue<bool>("Providers:AllowLegacyConfiguration"))
     builder.Services.AddScoped<ProviderServiceCollectionExtensions.VpsProviderClientResolver>(sp => provider =>
         throw new ProviderCatalogException("legacy_provider_import_required", "Import legacy resources into organization provider accounts before resuming cloud operations."));
 }
-builder.Services.AddHttpClient("pipeline-health");
 builder.Services.AddSingleton<IServerHostKeyProbe, SshNetServerHostKeyProbe>();
 builder.Services.AddScoped<ResolveProvisionServerStep>();
 builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSection(ManagedDomainOptions.SectionName));
@@ -204,7 +208,9 @@ builder.Services.AddScoped<DomainDnsReconciler>();
 builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();
+builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeSnapshotRetentionWorker>();
 builder.Services.AddHostedService<DomainDnsWorker>();
+builder.Services.AddHostedService<ManagedDnsLegacyConfigurationWarning>();
 builder.Services.AddHostedService<CustomDomainDnsWorker>();
 builder.Services.Configure<RuntimeAgentOptions>(builder.Configuration.GetSection(RuntimeAgentOptions.SectionName));
 builder.Services.AddScoped<IRuntimeAgentDeployment, RuntimeAgentDeployment>();
@@ -221,16 +227,15 @@ builder.Services.AddScoped<SshDeployStep>(sp => new SshDeployStep(
 builder.Services.AddScoped<HealthCheckFinalizeStep>(sp =>
 {
     var scopeFactory = sp.GetRequiredService<IServiceScopeFactory>();
-    var httpFactory = sp.GetRequiredService<IHttpClientFactory>();
     var options = sp.GetRequiredService<IOptions<DeploymentPipelineOptions>>();
     var timeProvider = sp.GetRequiredService<TimeProvider>();
     var logger = sp.GetService<ILogger<HealthCheckFinalizeStep>>();
     return new HealthCheckFinalizeStep(
         scopeFactory,
-        httpFactory.CreateClient("pipeline-health"),
-        options,
+        options.Value,
         timeProvider,
-        logger);
+        logger,
+        sp.GetRequiredService<IOptions<ManagedDomainOptions>>());
 });
 builder.Services.AddSingleton<ISshHostKeyPinSource, ServerHostKeyPinSource>();
 builder.Services.AddScoped<ISshDeploymentClient, SshDeploymentClient>();

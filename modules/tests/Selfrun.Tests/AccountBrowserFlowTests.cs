@@ -296,7 +296,14 @@ public sealed class AccountBrowserFlowTests : IAsyncLifetime
         Assert.Contains(response.Headers.GetValues("Set-Cookie"), value => value.StartsWith("__Host-selfrun-session=;"));
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-        Assert.NotNull((await db.BrowserSessions.AsNoTracking().SingleAsync()).RevokedAt);
+        var stored = await db.BrowserSessions.AsNoTracking().SingleAsync();
+        Assert.NotNull(stored.RevokedAt);
+        Assert.False(scope.ServiceProvider.GetRequiredService<BrowserSessionValidationCache>().TryGet(stored, out _));
+
+        _factory.Kratos.Unavailable = true;
+        using var replay = new HttpRequestMessage(HttpMethod.Get, "/api/account/session");
+        replay.Headers.Add("Cookie", cookie);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(replay)).StatusCode);
     }
 
     [Fact]

@@ -31,6 +31,9 @@ The present server
 candidate is unpublished/unqualified: missing/unverified assets fail before
 creation. IP-only access is explicitly deferred.
 
+On the packaged host, `docker compose ps -a` should show `dashboard` exited
+with status 0. It publishes the static build once; Caddy serves the console.
+
 ## Instances
 
 The CLI has no default hosted instance. The first command needing a connection
@@ -54,6 +57,143 @@ selection live under `~/.config/selfrun/` (or `$XDG_CONFIG_HOME/selfrun/`). Help
 without configuring an instance. HTTP is supported only for local development,
 e.g. `http://localhost:3210` with the API reachable at
 `http://api.localhost:3210`.
+
+### Upgrade an instance from reviewed source
+
+Upgrade directly from a reviewed, clean local Git checkout, without external
+packaging tools or workstation Python:
+
+```sh
+selfrun instance upgrade cloud.example.com --ssh root@cloud.example.com \
+  --source-dir ./selfrun --version 1.2.3-local.1 --check
+```
+
+`--source-dir` explicitly approves that checkout's exact committed HEAD. The CLI
+requires Git, refuses tracked/untracked changes and unsafe archive members, and
+packages the reviewed commit using .NET into the checkout's ignored
+`.local/artifacts/instance-upgrade/<operation>/` directory. Add
+`--revision <full-lowercase-commit-sha>` to guard against selecting another HEAD.
+The commit must not change during packaging. Archives are deterministic and
+retained for resume; a conflicting existing archive is never overwritten.
+Use the same checkout commit, version and `--operation` UUID to resume.
+
+Alternatively, select an explicitly trusted local-source archive produced by
+this CLI or the [local-source packager](stateless-seed.md). It must include its descriptor,
+`scripts/self-hosting/instance_upgrade.py`, and `packaging/server/upgrade.json`.
+No operator-installed wrapper, source checkout, Python or .NET SDK is required
+on your workstation in archive mode (OpenSSH is required in both modes).
+`--source-dir`/`--version` and `--source`/`--sha256` are mutually exclusive.
+The target host needs Python and systemd. Both modes are explicit source trust,
+**not** signature verification.
+
+For example, the normal source-packaging path from a clean, committed checkout
+is below (Python is needed only on the packaging machine, not the CLI machine):
+
+```sh
+umask 077
+python3 -B scripts/self-hosting/local_source.py package \
+  --version 1.2.3-local.1 \
+  --output "$PWD/.local/artifacts/instance-upgrade/source.tar.gz"
+```
+
+Transfer that archive and its independently approved SHA256 to the CLI machine,
+then run:
+
+```sh
+selfrun instance upgrade cloud.example.com --ssh root@cloud.example.com \
+  --source ./source.tar.gz --sha256 "$approved_sha256" --check
+```
+
+In archive mode, review the archive and approve its lowercase SHA256 separately. Keep the
+archive protected (`chmod 600 source.tar.gz` on Unix), under non-writable,
+non-symlink ancestors. The CLI verifies the entire bounded archive before
+uploading anything. Version and target revision come from its descriptor.
+Use a root SSH target (or root SSH alias) whose host key is already in your
+trusted `known_hosts`; unknown/changed keys fail closed. Add `--ssh-key <path>`
+if needed. No host-key bypass is provided.
+
+`--check` stages the verified bytes and checks compatibility, without building
+or changing live services. Use `--prepare-only` to build the candidate without
+activation. Omit both flags to prepare, back up and apply. The selected
+release's runner validates the installation and preserves persistent data;
+unsupported or ambiguous layouts fail closed. For an ambiguous Compose host,
+explicitly select `--project <name>` rather than adapting the host.
+The CLI never changes the saved instance, active profile or tokens.
+
+Every invocation records a protected local receipt under the CLI configuration
+directory's `upgrades/receipts/` and prints its UUID and a recovery command
+(unless `--json` is selected). Preparation,
+activation and restore run in systemd units independent of SSH; losing the
+connection or cancelling is **not** success and does not imply host work stopped.
+Protected archives, runners, operation records and logs remain under
+`/var/lib/selfrun-upgrade/`. Never remove them while recovery might be needed.
+
+```sh
+selfrun instance upgrade status cloud.example.com --ssh root@cloud.example.com \
+  --operation "$operation"
+selfrun instance upgrade cloud.example.com --ssh root@cloud.example.com \
+  --source ./source.tar.gz --sha256 "$approved_sha256" --operation "$operation"
+selfrun instance upgrade restore cloud.example.com --ssh root@cloud.example.com \
+  --operation "$operation" --confirm-operation "$operation"
+```
+
+Status and restore use the retained request and original runner, without a
+local archive, rebuild, API availability or downloading secrets. Resume uses
+the same archive and UUID; a UUID cannot be rebound to a different source or
+project. Resume resolves the retained request over SSH without requiring the
+public API until final apply verification. Add `--json` to upgrade, status or restore for a single final JSON
+object with `protocolVersion`, `state`, `operationId`, and `sourceRevision`;
+status also preserves an optional `maintenance` value (`clear`, `fenced`, or
+`unknown`) reported by the host;
+progress prose is suppressed. Inspect both JSON and the exit code: pending,
+running and failed status return nonzero. After application, the CLI verifies
+the public API reports the target revision and
+`/api/account/capabilities` reports `bootstrapState: "ready"`. A
+mismatch fails, even if the host reports `upgraded`.
+Restores may remain `restored_fenced`: verify the recovered installation before
+explicitly releasing the recovery fence by repeating the restore command with
+`--confirm-restored`. Never confirm recovery merely to silence an error.
+
+A protocol-compatible CLI can load a reviewed target runner from another source
+revision; the local-source descriptor's seed-only CLI source pin does not block
+this upgrade path. An unsupported protocol fails before staging. Update the CLI
+itself using the [matching release or pinned-source installer](cli-distribution.md),
+then retry with the same operation UUID and archive. Instance upgrade updates
+the host's installed machinery, not your workstation's executable.
+
+### Managed DNS credential
+
+Owners and admins of the installation owner organization can store the
+Cloudflare credential that Selfrun uses for managed DNS on the active instance.
+Members can read its status. API keys need `providers:read` for `status` and
+`providers:write` for the other commands. The commands call the
+[managed DNS API](api.md#managed-dns-credential).
+
+```sh
+selfrun instance dns status [--json]
+selfrun instance dns set --zone-id <id>                      # hidden prompt
+selfrun instance dns set --zone-id <id> --token-file <path>  # owner-only file (0600 or 0400)
+printf '%s\n' "$token" | selfrun instance dns set --zone-id <id> --token-stdin
+selfrun instance dns validate [--json]
+selfrun instance dns remove [--yes]
+```
+
+`set` reads the API token from a hidden prompt, an owner-only file or one line
+of standard input. When standard input is redirected, the token is read from
+standard input. The token is never accepted as an argument and the CLI never
+prints it. Before it saves the new token, `set` reads the current
+revision. If another change saved first, the API returns `revision_conflict`.
+Run the command again to load the new revision. The API validates the token
+with Cloudflare before storing it. `validate` revalidates the stored credential.
+`remove` asks for confirmation. Noninteractive callers must pass `--yes`.
+`--json` prints the status object, which never contains the token.
+
+API errors print their code, for example `API error (managed_dns_invalid)`.
+`managed_dns_invalid`, `managed_dns_not_configured`, `managed_dns_in_use` and
+`revision_conflict` exit with `2`. `managed_dns_validation_unavailable`
+(Cloudflare unreachable) and `managed_dns_credentials_unavailable` (secret store
+unavailable) exit with `4`; retry later. Host operators can also use the
+[import command](self-hosting.md#managed-dns-credential).
 
 ## Authenticate
 
@@ -814,6 +954,16 @@ prints its API error code and exits non-zero. Deploying to a sleeping environmen
 requests a wake automatically; the CLI says when it is asleep or already waking.
 Wake retries may resume the original acknowledged operation. Polling follows the
 requested operation, ignoring stale terminal state from an earlier attempt.
+If an acknowledged restore server stays missing or its status cannot be
+retrieved for 30 consecutive seconds by default, wake reports a reconciliation
+error and exits while background discovery continues. Brief provider errors or
+missing observations remain retryable and do not end the wait. The grace period
+resets when the exact server is observed again or a worker claim restarts.
+Repeated failures in other restore steps also report a reconciliation warning;
+the warning does not mean the acknowledged server is missing.
+Check provider account access, inspect the reported server ID and retain the snapshot; Selfrun will
+not submit a second restore create while its outcome is uncertain. Operators can
+adjust the grace period with `Worker:EnvironmentPower:RestoreMissingServerTimeout`.
 
 Sleep-enabled environments derive their address mode from their hostnames:
 `dynamic` means Selfrun-managed hostnames follow the server's address after

@@ -86,7 +86,7 @@ describe("EnvironmentScope (UX-01)", () => {
       if (!environment) throw new Error("Environment not found.");
       return environment;
     });
-    vi.mocked(listDeployments).mockResolvedValue([]);
+    vi.mocked(listDeployments).mockResolvedValue({ deployments: [], nextCursor: null });
     vi.mocked(listAppServiceSecretServices).mockResolvedValue([]);
     vi.mocked(listAppServiceSecrets).mockResolvedValue([]);
     vi.mocked(getTelemetrySettings).mockResolvedValue({

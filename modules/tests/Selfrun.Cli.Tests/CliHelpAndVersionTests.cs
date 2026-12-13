@@ -140,6 +140,22 @@ public sealed class CliHelpAndVersionTests
     }
 
     [Fact]
+    public async Task Seed_help_lists_simulator_options_only_in_simulator_builds()
+    {
+        var (app, console) = CreateApp();
+
+        Assert.Equal(CliExitCodes.Success, await app.RunAsync(["help", "seed"], CancellationToken.None));
+#if SELFRUN_VPS_SIMULATOR
+        Assert.Contains("VPS SIMULATOR build only", console.Output);
+        Assert.Contains("--test-hetzner-api", console.Output);
+#else
+        Assert.DoesNotContain("SIMULATOR", console.Output);
+        Assert.DoesNotContain("--test-", console.Output);
+        Assert.DoesNotContain("--vps-simulator-ipv4", console.Output);
+#endif
+    }
+
+    [Fact]
     public void GetVersion_returns_valid_version_string()
     {
         var version = CliApplication.GetVersion();

@@ -32,6 +32,7 @@ namespace Selfrun.Tests;
 
 public sealed class AppApiIntegrationTests : IAsyncLifetime
 {
+    private const string DashboardCorsOrigin = "https://dashboard.example.test";
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
     private AppApiFactory? _factory;
 
@@ -44,6 +45,20 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         await using var scope = _factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         await db.Database.EnsureCreatedAsync();
+    }
+
+    [Fact]
+    public async Task DashboardCorsPreflightReturnsTenMinuteMaxAge()
+    {
+        using var client = _factory!.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Options, "/api/me");
+        request.Headers.Add("Origin", DashboardCorsOrigin);
+        request.Headers.Add("Access-Control-Request-Method", "GET");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal("600", Assert.Single(response.Headers.GetValues("Access-Control-Max-Age")));
     }
 
     [Fact]
@@ -150,6 +165,108 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         var disabledEnvironment = (await disabled.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
         Assert.Null(disabledEnvironment.Sleep!.Policy.SleepAfterMinutes);
         Assert.Equal(3, disabledEnvironment.Sleep.Policy.Revision);
+    }
+
+    [Theory]
+    [InlineData("mismatch", "does not match")]
+    [InlineData("adoption_unsupported", "cannot rename and relabel")]
+    public async Task SleepEligibilityReportsServerThatCannotPassOwnershipChecks(string status, string reason)
+    {
+        var seed = await SeedAsync($"org_sleep_identity_{status}", $"app_sleep_identity_{status}", DateTimeOffset.UtcNow);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = $"sleep_identity_server_{status}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-identity",
+                IpAddress = "192.0.2.11",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                ProviderIdentityStatus = status,
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var blocked = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(blocked.Sleep!.PolicyEligible);
+        Assert.Contains(reason, blocked.Sleep.PolicyIneligibleReason ?? string.Empty);
+        Assert.False(blocked.Sleep.ManualSleepReady);
+        Assert.Contains(reason, blocked.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        // Changing the policy clears the recorded result so the worker checks the server again.
+        var enable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.True(enable.StatusCode == HttpStatusCode.OK, await enable.Content.ReadAsStringAsync());
+        var enabled = (await enable.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
+        Assert.True(enabled.Sleep!.PolicyEligible);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        Assert.Null((await verify.ServiceProvider.GetRequiredService<SelfrunDbContext>().ServerInstances
+            .SingleAsync(x => x.AppId == seed.AppId)).ProviderIdentityStatus);
+    }
+
+    [Fact]
+    public async Task SleepEligibilityRefusesMinicloudRuntimeServerUntilReprovisioned()
+    {
+        var seed = await SeedAsync("org_sleep_minicloud", "app_sleep_minicloud", DateTimeOffset.UtcNow);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_minicloud_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-minicloud",
+                IpAddress = "192.0.2.12",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                ProviderIdentityStatus = ServerProviderIdentityStatuses.MinicloudRuntime,
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var blocked = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(blocked.Sleep!.PolicyEligible);
+        Assert.Contains("Reprovision", blocked.Sleep.PolicyIneligibleReason ?? string.Empty);
+        Assert.False(blocked.Sleep.ManualSleepReady);
+        Assert.Contains("Reprovision", blocked.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        // Unlike an ownership mismatch, a policy change cannot make the Minicloud layout sleepable.
+        var enable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.False(enable.IsSuccessStatusCode);
+        Assert.Contains("Reprovision", await enable.Content.ReadAsStringAsync());
+        await using var verify = _factory.Services.CreateAsyncScope();
+        Assert.Equal(ServerProviderIdentityStatuses.MinicloudRuntime,
+            (await verify.ServiceProvider.GetRequiredService<SelfrunDbContext>().ServerInstances
+                .SingleAsync(x => x.AppId == seed.AppId)).ProviderIdentityStatus);
     }
 
     [Fact]
@@ -1805,6 +1922,59 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ManualSleepReadinessUsesStoredManagedDnsCredential()
+    {
+        await _factory!.DisposeAsync();
+        _factory = new AppApiFactory(_connection, legacyCloudflare: false);
+        _factory.CreateClient().Dispose();
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_sleep_stored_dns", "app_sleep_stored_dns", now);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>().BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_stored_dns_server", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                Provider = "Hetzner", ProviderServerId = "601", IpAddress = "192.0.2.61", Region = "nbg1",
+                Status = "active", BootstrapStatus = "ready", CreatedAt = now, UpdatedAt = now
+            });
+            db.Domains.Add(new Domain
+            {
+                Id = "sleep_stored_dns_domain", OrganizationId = seed.OrganizationId, AppId = seed.AppId,
+                ServiceName = "web", Hostname = "stored-dns.app.muni.dev", Kind = DomainBindingService.KindSelfrunSubdomain,
+                DnsStatus = DomainBindingService.DnsVerified, ApplyStatus = DomainBindingService.ApplyApplied,
+                SslStatus = DomainBindingService.SslReady, Status = DomainBindingService.StatusActive,
+                CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var unconfigured = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(unconfigured.Sleep!.ManualSleepReady);
+        Assert.Contains("Managed DNS is unavailable", unconfigured.Sleep.ManualSleepIneligibleReason);
+
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.ManagedDnsCredentials.Add(new ManagedDnsCredential
+            {
+                ZoneId = "0123456789abcdef0123456789abcdef", CredentialStoreProvider = "fixture",
+                CredentialPath = "fixture/secret", CredentialVersion = "1", CredentialGeneration = "g1",
+                ValidationStatus = ManagedDnsValidationStatuses.Valid, CreatedAt = now, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var configured = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.True(configured.Sleep!.ManualSleepReady, configured.Sleep.ManualSleepIneligibleReason);
+    }
+
+    [Fact]
     public async Task ManualWakeKeepsAwakeEnvironmentAndSleepRequiresDeploymentPermission()
     {
         var seed = await SeedAsync("org_sleep_actions", "app_sleep_actions", DateTimeOffset.UtcNow);
@@ -2347,12 +2517,13 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal([today + ".1", today + ".2"], listed!.Select(x => x.Number).Order(StringComparer.Ordinal));
         var detail = (await client.GetFromJsonAsync<DeploymentResponse>(pending.StatusUrl))!;
         Assert.Equal((pending.Id, pending.Number), (detail.Id, detail.Number));
-        // The logs route is not exercised here: its runtime-log DateTimeOffset filter is PostgreSQL-only.
-        foreach (var action in new[] { "/events", "/activities" })
+        foreach (var action in new[] { "/events", "/activities", "/logs" })
         {
             using var routed = await client.GetAsync(DeploymentPath(first.OrganizationId, pending.Number, action));
-            Assert.True(routed.IsSuccessStatusCode, action + ": " + await routed.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, routed.StatusCode);
         }
+        Assert.Empty((await client.GetFromJsonAsync<DeploymentActivityResponse[]>(
+            DeploymentPath(first.OrganizationId, pending.Number, "/activities")))!);
 
         Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/deployments/{pending.Number}")).StatusCode);
         foreach (var malformed in new[] { pending.Id, today + ".01", today + ".0", "+" + today + ".1", today + ".1 ", "99999999.1" })
@@ -3091,7 +3262,8 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         string appDomain = "app.muni.dev",
         string? releaseMetadataPath = null,
         bool independentConnections = false,
-        bool realCredentialFactory = false) : WebApplicationFactory<Program>
+        bool realCredentialFactory = false,
+        bool legacyCloudflare = true) : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -3105,12 +3277,13 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
                     ["Providers:AllowLegacyConfiguration"] = "true",
                     ["ManagedDomains:ManageDnsRecords"] = "true",
                     ["ManagedDomains:Suffix"] = appDomain,
-                    ["Cloudflare:ApiToken"] = "synthetic-cloudflare-token",
-                    ["Cloudflare:ZoneId"] = "synthetic-cloudflare-zone",
+                    ["Cloudflare:ApiToken"] = legacyCloudflare ? "synthetic-cloudflare-token" : null,
+                    ["Cloudflare:ZoneId"] = legacyCloudflare ? "synthetic-cloudflare-zone" : null,
                     ["ServerRelease:ManifestPath"] = releaseMetadataPath,
                     ["Firebase:ProjectId"] = "selfrun-test",
                     ["Database:RunMigrationsOnStartup"] = "false",
-                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:"
+                    ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
+                    ["Cors:AllowedOrigins:0"] = DashboardCorsOrigin
                 });
             });
 

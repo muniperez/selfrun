@@ -49,7 +49,8 @@ public sealed class ControlPlanePrincipalResolver(
     IApiKeyTokenService apiKeyTokenService,
     TimeProvider timeProvider,
     BrowserSessionService browserSessions,
-    IKratosSessionValidator kratosSessions)
+    IKratosSessionValidator kratosSessions,
+    BrowserSessionValidationCache browserSessionCache)
 {
     public async Task<ControlPlanePrincipal?> ResolveAsync(string bearerToken, CancellationToken cancellationToken)
     {
@@ -83,10 +84,7 @@ public sealed class ControlPlanePrincipalResolver(
             return null;
         }
 
-        if (await kratosSessions.GetActiveSessionAsync(
-                session.KratosSessionId,
-                session.KratosIdentityId,
-                cancellationToken) is null)
+        if (!await IsKratosSessionActiveAsync(session, cancellationToken))
         {
             await browserSessions.RevokeAsync(cookie, cancellationToken);
             return null;
@@ -101,6 +99,29 @@ public sealed class ControlPlanePrincipalResolver(
             session.Id);
     }
 
+    private async Task<bool> IsKratosSessionActiveAsync(BrowserSession session, CancellationToken cancellationToken)
+    {
+        if (browserSessionCache.TryGet(session, out var revision))
+            return true;
+
+        var checkedAt = timeProvider.GetTimestamp();
+        try
+        {
+            var upstream = await kratosSessions.GetActiveSessionAsync(
+                session.KratosSessionId, session.KratosIdentityId, cancellationToken);
+            if (upstream is null)
+                return false;
+
+            browserSessionCache.Store(session, revision, checkedAt, upstream.ExpiresAt);
+            return true;
+        }
+        catch (KratosUnavailableException) when (browserSessionCache.TryGet(session, out _))
+        {
+            // A concurrent request may have validated the session while this request was waiting on Kratos.
+            return true;
+        }
+    }
+
     private async Task<ControlPlanePrincipal?> ResolveApiKeyAsync(string token, CancellationToken cancellationToken)
     {
         var prefix = ExtractApiKeyPrefix(token);
@@ -110,6 +131,7 @@ public sealed class ControlPlanePrincipalResolver(
         }
 
         var candidates = await db.ApiKeys
+            .AsNoTracking()
             .Where(x => x.KeyPrefix == prefix && x.RevokedAt == null)
             .ToListAsync(cancellationToken);
 
@@ -126,9 +148,14 @@ public sealed class ControlPlanePrincipalResolver(
                 continue;
             }
 
-            candidate.LastUsedAt = now;
-            candidate.UpdatedAt = now;
-            await db.SaveChangesAsync(cancellationToken);
+            if (candidate.LastUsedAt is null || candidate.LastUsedAt <= now.AddSeconds(-60))
+            {
+                await db.ApiKeys
+                    .Where(x => x.Id == candidate.Id && x.RevokedAt == null && x.LastUsedAt == candidate.LastUsedAt)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.LastUsedAt, now)
+                        .SetProperty(x => x.UpdatedAt, now), cancellationToken);
+            }
 
             var scopes = JsonSerializer.Deserialize<string[]>(candidate.ScopesJson) ?? [];
             return new ControlPlanePrincipal("api_key", null, candidate.Id, candidate.OrganizationId, scopes.ToHashSet(StringComparer.Ordinal));

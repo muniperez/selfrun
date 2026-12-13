@@ -10,7 +10,7 @@ public sealed partial class SelfrunDbContext
     public DbSet<EnvironmentSnapshot> EnvironmentSnapshots => Set<EnvironmentSnapshot>();
     public DbSet<EnvironmentRetainedAddress> EnvironmentRetainedAddresses => Set<EnvironmentRetainedAddress>();
 
-    private static void ConfigureEnvironmentPower(ModelBuilder modelBuilder)
+    private static void ConfigureEnvironmentPower(ModelBuilder modelBuilder, bool postgres)
     {
         modelBuilder.Entity<EnvironmentSleepSettings>(entity =>
         {
@@ -50,6 +50,11 @@ public sealed partial class SelfrunDbContext
                 .HasDatabaseName("ux_environment_power_operations_active_kind");
             entity.HasIndex(x => new { x.Status, x.LeaseExpiresAt, x.UpdatedAt });
             entity.HasIndex(x => x.DeploymentId);
+            if (postgres)
+                entity.HasIndex(x => new { x.OrganizationId, x.EnvironmentId, x.UpdatedAt, x.CreatedAt, x.Id })
+                    .HasDatabaseName("ix_environment_power_operations_display_history")
+                    .IsDescending(false, false, true, true, true)
+                    .UseCollation(null!, null!, null!, null!, "C");
         });
 
         // Provider resources must remain discoverable for cleanup even after the environment is gone.

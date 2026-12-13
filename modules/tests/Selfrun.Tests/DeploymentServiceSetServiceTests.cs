@@ -1,6 +1,7 @@
+using Microsoft.EntityFrameworkCore;
+using Selfrun.Common.Data;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
-using Selfrun.Api.Services;
 using Selfrun.Common.Services;
 
 namespace Selfrun.Tests;
@@ -204,6 +205,129 @@ public sealed class DeploymentServiceSetServiceTests : IClassFixture<SqliteTestH
         Assert.Equal("art_api_2", api.ArtifactId);
         Assert.Equal(8081, api.Port);
         Assert.False(api.Public);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task BuildActiveServicesAsync_SelectsOneEligibleWinnerPerName(bool postgres) =>
+        WithProviderAsync(postgres, async db =>
+        {
+            var app = App("app_active", "org_active", "active");
+            var now = new DateTimeOffset(2026, 5, 1, 23, 0, 0, TimeSpan.Zero);
+            DateTimeOffset Stored(DateTimeOffset utc, int offsetHours) =>
+                postgres ? utc : utc.ToOffset(TimeSpan.FromHours(offsetHours));
+
+            var artifact = new DeploymentArtifact
+            {
+                Id = "art_active",
+                OrganizationId = app.OrganizationId,
+                AppId = app.Id,
+                ServiceName = "worker",
+                FileName = "worker.zip",
+                ContentType = "application/zip",
+                Sha256 = "artifact-sha",
+                ManifestJson = "{}",
+                StoragePath = "worker.zip",
+                Status = DeploymentArtifactStatus.Ready,
+                CreatedAt = now,
+                UpdatedAt = now,
+                ExpiresAt = now.AddDays(1)
+            };
+            var release = new AssetRelease
+            {
+                Id = "asset_active",
+                OrganizationId = app.OrganizationId,
+                AppId = app.Id,
+                Name = "static",
+                Artifact = artifact,
+                InputSha256 = "release-sha",
+                OutputPath = "public",
+                CreatedAt = now
+            };
+            var retained = Service("worker", "legacy:tag", 9000, false, "/", "/ready", artifactId: artifact.Id);
+            retained.AssetMountsJson = """{"static":{"releaseId":"asset_active","mountPath":"/srv/static","protocolVersion":2}}""";
+            retained.SecretEnvJson = """{"TOKEN":"worker-token"}""";
+            retained.StorageJson = """{"uploads":{"sizeGb":20,"mountPath":"/srv/uploads","uid":1000,"gid":1001}}""";
+            var winner = Service("web", "selfrun/active-web:already-local", 3001, true, "/web", "/alive",
+                """{"MODE":"production"}""", sha256: "service-sha", artifactId: artifact.Id);
+            var superseded = Service("web", "old:tag", 3000, true, "/", "/", "{");
+            var assetDeployment = SucceededDeployment("dep_asset", app, now.AddMinutes(2),
+                Service("web", "asset:tag", 3002, true, "/", "/", "{"));
+            assetDeployment.AssetRelease = release;
+
+            db.Apps.Add(app);
+            db.DeploymentArtifacts.Add(artifact);
+            db.Deployments.AddRange(
+                SucceededDeployment("dep_original", app, Stored(now.AddTicks(-1), 2), retained, superseded),
+                SucceededDeployment("dep_a", app, Stored(now, 2), Service("web", "tie:loser", 3000, true, "/", "/", "{")),
+                SucceededDeployment("dep_z", app, Stored(now, -5), winner),
+                Deployment("dep_failed", app, DeploymentStatus.Failed, now.AddMinutes(1),
+                    Service("web", "failed:tag", 3002, true, "/", "/", "{")),
+                assetDeployment);
+            await db.SaveChangesAsync();
+            db.ChangeTracker.Clear();
+
+            var active = await new DeploymentServiceSetService().BuildActiveServicesAsync(db, app.Id, default);
+            Assert.Collection(active, web =>
+            {
+                Assert.Equal("web", web.Name);
+                Assert.Equal("selfrun/active-web:already-local", web.Image);
+                Assert.Equal(3001, web.Port);
+                Assert.True(web.Public);
+                Assert.Equal("/web", web.Path);
+                Assert.Equal("/alive", web.HealthPath);
+                Assert.Equal("production", web.Env?["MODE"]);
+                Assert.Equal("service-sha", web.Sha256);
+            }, worker =>
+            {
+                Assert.Equal("worker", worker.Name);
+                Assert.Equal("selfrun/active-worker:dep_original", worker.Image);
+                Assert.Equal(artifact.Id, worker.ArtifactId);
+                Assert.Equal("artifact-sha", worker.Sha256);
+                Assert.Equal("worker-token", worker.SecretEnv?["TOKEN"]);
+                Assert.Equal(new AssetMountRequest(release.Id, "/srv/static", 2), worker.AssetMounts?["static"]);
+                var mount = Assert.Single(worker.Storage!).Value;
+                Assert.Equal("/srv/uploads", mount.MountPath);
+                Assert.Equal(20, mount.SizeGb);
+                Assert.Equal(1000, mount.Uid);
+                Assert.Equal(1001, mount.Gid);
+            });
+        });
+
+    [Fact]
+    public async Task BuildActiveServicesAsync_PreservesSqliteSubMicrosecondTimestampOrder()
+    {
+        await using var db = _harness.CreateDbContext();
+        var app = App("app_precise", "org_precise", "precise");
+        var now = new DateTimeOffset(2026, 5, 1, 23, 0, 0, TimeSpan.Zero);
+        db.Apps.Add(app);
+        db.Deployments.AddRange(
+            SucceededDeployment("dep_precise_z", app, now.AddTicks(1).ToOffset(TimeSpan.FromHours(2)),
+                Service("web", "old:tag", 3000, true, "/", "/")),
+            SucceededDeployment("dep_precise_a", app, now.AddTicks(2).ToOffset(TimeSpan.FromHours(-5)),
+                Service("web", "new:tag", 3000, true, "/", "/")));
+        await db.SaveChangesAsync();
+
+        var active = await new DeploymentServiceSetService().BuildActiveServicesAsync(db, app.Id, default);
+        Assert.Equal("new:tag", Assert.Single(active).Image);
+    }
+
+    private async Task WithProviderAsync(bool postgres, Func<SelfrunDbContext, Task> test)
+    {
+        if (postgres)
+        {
+            await ApplicationEnvironmentMigrationPostgresTests.WithPostgres(async options =>
+            {
+                await using var db = new SelfrunDbContext(options);
+                await db.Database.MigrateAsync();
+                await test(db);
+            });
+            return;
+        }
+
+        await using var sqlite = _harness.CreateDbContext();
+        await test(sqlite);
     }
 
     private static DeploymentService Service(

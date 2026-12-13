@@ -481,10 +481,7 @@ public sealed class DomainsController : ControllerBase
 
     private static async Task<(Dictionary<string, RuntimeServiceStatusDto> Services, DateTimeOffset? ObservedAt)> LatestStatusByServiceAsync(SelfrunDbContext db, string appId, CancellationToken cancellationToken)
     {
-        var snapshot = await db.RuntimeStatusSnapshots.AsNoTracking()
-            .Where(x => x.AppId == appId)
-            .OrderByDescending(x => x.ReceivedAt)
-            .FirstOrDefaultAsync(cancellationToken);
+        var snapshot = await new RuntimeSnapshotReader(db).LatestReceivedAsync(appId, cancellationToken);
         if (snapshot is null)
         {
             return (new Dictionary<string, RuntimeServiceStatusDto>(StringComparer.Ordinal), null);

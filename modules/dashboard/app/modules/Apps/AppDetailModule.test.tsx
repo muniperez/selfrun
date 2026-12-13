@@ -208,7 +208,7 @@ describe("AppDetailModule", () => {
       branches: [],
       latestDeployment: null
     });
-    vi.mocked(listDeployments).mockResolvedValue([]);
+    vi.mocked(listDeployments).mockResolvedValue({ deployments: [], nextCursor: null });
     vi.mocked(checkAppDomainAvailability).mockResolvedValue({
       label: "demo-api",
       hostname: "demo-api.app.muni.dev",
@@ -341,7 +341,7 @@ describe("AppDetailModule", () => {
       status: "failed" as const, services: [], consoleUrl: "https://console.example.test",
       createdAt: "2026-10-27T12:00:00Z",
     };
-    vi.mocked(listDeployments).mockResolvedValue([deployment]);
+    vi.mocked(listDeployments).mockResolvedValue({ deployments: [deployment], nextCursor: null });
     await act(async () => {
       render(<MemoryRouter initialEntries={["/apps/application_123/environments/app_123/overview"]}><Routes>
         <Route path="/apps/:applicationId/environments/:environmentId/:tab" element={<AppDetailModule />} />
@@ -352,7 +352,10 @@ describe("AppDetailModule", () => {
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Deployments" }), { button: 0 });
     fireEvent.click(screen.getByRole("tab", { name: "Deployments" }));
     for (const status of ["waiting_for_build", "queued", "succeeded"] as const) {
-      vi.mocked(listDeployments).mockResolvedValue([{ ...deployment, id: "new-build", number: "20261027.2", status }]);
+      vi.mocked(listDeployments).mockResolvedValue({
+        deployments: [{ ...deployment, id: "new-build", number: "20261027.2", status }, deployment],
+        nextCursor: null,
+      });
       await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
       expect(screen.getAllByText(status === "waiting_for_build" ? "Waiting for build" : status).length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText("20261027.2")).toBeInTheDocument();
@@ -361,6 +364,25 @@ describe("AppDetailModule", () => {
     }
     expect(listAppServiceSecretServices).toHaveBeenCalledTimes(secretReads);
     expect(getEnvironmentDetail).toHaveBeenCalledTimes(appReads);
+  });
+
+  it("loads older deployment history in the selected environment", async () => {
+    const deployment = {
+      id: "latest", number: "20261027.10", appId: "app_123", organizationId: "org_123", database: "sqlite" as const,
+      status: "failed" as const, services: [], consoleUrl: "https://console.example.test",
+      createdAt: "2026-10-27T12:00:00Z",
+    };
+    vi.mocked(listDeployments).mockResolvedValueOnce({ deployments: [deployment], nextCursor: "app-history" })
+      .mockResolvedValueOnce({ deployments: [{ ...deployment, id: "previous", number: "20261027.2" }], nextCursor: null });
+    render(<MemoryRouter initialEntries={["/apps/application_123/environments/app_123/deployments"]}><Routes>
+      <Route path="/apps/:applicationId/environments/:environmentId/:tab" element={<AppDetailModule />} />
+    </Routes></MemoryRouter>);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("link", { name: "Open deployment 20261027.2" })).toBeInTheDocument();
+    expect(screen.getByText("2 loaded")).toBeInTheDocument();
+    expect(listDeployments).toHaveBeenLastCalledWith({
+      organizationId: "org_123", appId: "app_123", before: "app-history",
+    }, expect.any(AbortSignal));
   });
 
   it("shows service URLs in the overview and keeps deletion behind More", async () => {

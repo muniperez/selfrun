@@ -1,4 +1,3 @@
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -39,15 +38,6 @@ public sealed class RuntimeLogRetentionWorker(
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
         var cutoff = clock.GetUtcNow() - RuntimeIngestionLimits.LogRetention;
-        if (db.Database.IsSqlite())
-        {
-            var records = await db.RuntimeLogRecords.ToListAsync(cancellationToken);
-            db.RuntimeLogRecords.RemoveRange(records.Where(record => record.ObservedAt < cutoff));
-            await db.SaveChangesAsync(cancellationToken);
-        }
-        else
-        {
-            await db.RuntimeLogRecords.Where(record => record.ObservedAt < cutoff).ExecuteDeleteAsync(cancellationToken);
-        }
+        await RuntimeLogRetention.DeleteExpiredAsync(db, cutoff, appId: null, cancellationToken);
     }
 }

@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
@@ -22,9 +21,6 @@ public sealed record RuntimeTokenAuthenticationResult(RuntimeServer Server, Runt
 public sealed class RuntimeTokenService(SelfrunDbContext db, TimeProvider timeProvider) : IRuntimeTokenService
 {
     private const string PrefixRoot = "mrt";
-    private const int SaltBytes = 16;
-    private const int HashBytes = 32;
-    private const int Iterations = 210_000;
 
     public RuntimeTokenValue Generate()
     {
@@ -34,38 +30,9 @@ public sealed class RuntimeTokenService(SelfrunDbContext db, TimeProvider timePr
         return new RuntimeTokenValue(prefix, $"{prefix}_{secret}");
     }
 
-    public string Hash(string token)
-    {
-        var salt = RandomNumberGenerator.GetBytes(SaltBytes);
-        var hash = Rfc2898DeriveBytes.Pbkdf2(
-            Encoding.UTF8.GetBytes(token),
-            salt,
-            Iterations,
-            HashAlgorithmName.SHA256,
-            HashBytes);
+    public string Hash(string token) => RandomTokenHash.Hash(token);
 
-        return $"pbkdf2_sha256${Iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
-    }
-
-    public bool Verify(string token, string storedHash)
-    {
-        var parts = storedHash.Split('$');
-        if (parts.Length != 4 || parts[0] != "pbkdf2_sha256" || !int.TryParse(parts[1], out var iterations))
-        {
-            return false;
-        }
-
-        var salt = Convert.FromBase64String(parts[2]);
-        var expected = Convert.FromBase64String(parts[3]);
-        var actual = Rfc2898DeriveBytes.Pbkdf2(
-            Encoding.UTF8.GetBytes(token),
-            salt,
-            iterations,
-            HashAlgorithmName.SHA256,
-            expected.Length);
-
-        return CryptographicOperations.FixedTimeEquals(actual, expected);
-    }
+    public bool Verify(string token, string storedHash) => RandomTokenHash.Verify(token, storedHash);
 
     public string? ExtractPrefix(string token)
     {
@@ -93,10 +60,12 @@ public sealed class RuntimeTokenService(SelfrunDbContext db, TimeProvider timePr
             .Include(x => x.RuntimeServer)
             .ThenInclude(x => x.App)
             .Where(x => x.TokenPrefix == prefix && x.RevokedAt == null)
+            .Select(x => new { Token = x, x.LastUsedAt })
             .ToListAsync(cancellationToken);
 
-        foreach (var candidate in candidates)
+        foreach (var match in candidates)
         {
+            var candidate = match.Token;
             if (candidate.ExpiresAt is not null && candidate.ExpiresAt <= now)
             {
                 continue;
@@ -107,8 +76,16 @@ public sealed class RuntimeTokenService(SelfrunDbContext db, TimeProvider timePr
                 continue;
             }
 
-            candidate.LastUsedAt = now;
-            candidate.UpdatedAt = now;
+            if (match.LastUsedAt is null || match.LastUsedAt <= now.AddSeconds(-10))
+            {
+                // Claim the window once across requests without a SQLite DateTimeOffset range comparison.
+                await db.RuntimeTokens
+                    .Where(x => x.Id == candidate.Id && x.RevokedAt == null && x.LastUsedAt == match.LastUsedAt)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.LastUsedAt, now)
+                        .SetProperty(x => x.UpdatedAt, now), cancellationToken);
+            }
+
             candidate.RuntimeServer.LastSeenAt = now;
             candidate.RuntimeServer.UpdatedAt = now;
             return new RuntimeTokenAuthenticationResult(candidate.RuntimeServer, candidate);

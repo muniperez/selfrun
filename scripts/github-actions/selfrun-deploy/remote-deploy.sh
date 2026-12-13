@@ -675,6 +675,12 @@ WantedBy=timers.target
 MAINTENANCE_TIMER
   sudo systemctl daemon-reload
   sudo systemctl restart systemd-journald
+  # Hosts migrated from Minicloud keep its maintenance timer. That job ignores the
+  # Selfrun deploy lock and removes Selfrun images it does not know about.
+  if [ -e /etc/systemd/system/minicloud-maintenance.timer ]; then
+    sudo systemctl disable --now minicloud-maintenance.timer
+    sudo systemctl stop minicloud-maintenance.service
+  fi
   sudo systemctl enable --now selfrun-maintenance.timer
   if ! python3 "$helper" --lock-held --files-only --preserve "${APP_DIR}/builds/${DEPLOYMENT_ID}" --preserve "$(dirname "${PAYLOAD_FILE}")"; then
     echo "WARNING: Pre-build directory cleanup failed; periodic maintenance will retry."
@@ -696,9 +702,17 @@ prepare_paths() {
   if [ "${SELFRUN_OPENBAO_ENABLED}" = "true" ]; then
     sudo chown -R 100:1000 "${OPENBAO_DIR}/data"
   fi
-  printf 'import /opt/selfrun/caddy/apps/*.caddy\n' | sudo tee /etc/caddy/Caddyfile >/dev/null
+  caddy_root_config /opt/selfrun/caddy/apps | sudo tee /etc/caddy/Caddyfile >/dev/null
   touch "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
+}
+
+# Simulator servers get a first-boot test ACME issuer (global options) that must stay the first Caddyfile block.
+caddy_root_config() {
+  if [ -f /etc/selfrun/test-acme/global.caddy ]; then
+    printf 'import /etc/selfrun/test-acme/global.caddy\n'
+  fi
+  printf 'import %s/*.caddy\n' "$1"
 }
 
 normalize_services() {
@@ -971,7 +985,7 @@ validate_next_configs() {
   caddy_validate_dir="$(mktemp -d "${APP_DIR}/shared/caddy-validate.XXXXXX")"
   find /opt/selfrun/caddy/apps -maxdepth 1 -type f -name '*.caddy' ! -name "${APP_NAME}.caddy" -exec cp {} "${caddy_validate_dir}/" \; || true
   cp "${CADDY_NEXT}" "${caddy_validate_dir}/${APP_NAME}.caddy"
-  printf 'import %s/*.caddy\n' "${caddy_validate_dir}" > "${caddy_validate_dir}/Caddyfile"
+  caddy_root_config "${caddy_validate_dir}" > "${caddy_validate_dir}/Caddyfile"
   sudo caddy validate --config "${caddy_validate_dir}/Caddyfile"
   rm -rf "${caddy_validate_dir}"
 }
@@ -2386,11 +2400,23 @@ try:
     credential = expected.get('credentialHash')
     if not credential:
         sys.exit(11)
-    kind, rounds, salt, wanted = credential.split('$')
-    if kind != 'pbkdf2_sha256' or not 1 <= int(rounds) <= 1000000:
+    secret = token.read_text().strip().encode()
+    parts = credential.split('$')
+    try:
+        if len(parts) == 2 and parts[0] == 'sha256v1' and len(parts[1]) == 64:
+            actual = hashlib.sha256(secret).digest()
+            wanted = bytes.fromhex(parts[1])
+        elif len(parts) == 4 and parts[0] == 'pbkdf2_sha256' and 1 <= int(parts[1]) <= 1000000:
+            salt = base64.b64decode(parts[2], validate=True)
+            wanted = base64.b64decode(parts[3], validate=True)
+            if len(salt) != 16:
+                sys.exit(11)
+            actual = hashlib.pbkdf2_hmac('sha256', secret, salt, int(parts[1]))
+        else:
+            sys.exit(11)
+    except ValueError:
         sys.exit(11)
-    actual = hashlib.pbkdf2_hmac('sha256', token.read_text().strip().encode(), base64.b64decode(salt), int(rounds))
-    if not hmac.compare_digest(actual, base64.b64decode(wanted)):
+    if len(wanted) != 32 or not hmac.compare_digest(actual, wanted):
         sys.exit(11)
     if json.loads(configuration.read_text()) != expected['config']:
         sys.exit(10)

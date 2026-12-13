@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
+import { matchRoutes, MemoryRouter } from "react-router-dom";
 import { AuthContext } from "../../core/auth/AuthProvider";
 import {
   accountCapabilities, accountSession, authFixture, browserFlow, googleFlow, googleUrl, jsonResponse,
@@ -117,7 +117,7 @@ describe("account browser forms", () => {
     await screen.findByLabelText("Email");
     expect(screen.queryByText(/Google/)).not.toBeInTheDocument();
     expect(screen.queryByText("Forgot password?")).not.toBeInTheDocument();
-    expect(routes.flatMap(route => route.children ?? []).some(route => route.path === "/sign-up")).toBe(false);
+    expect(matchRoutes(routes, "/sign-up")?.at(-1)?.route.path).toBe("*");
   });
 
   it("does not start a disabled recovery flow", () => {
