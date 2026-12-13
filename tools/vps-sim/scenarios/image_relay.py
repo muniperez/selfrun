@@ -53,6 +53,21 @@ def _reported_container_id(output):
     return ids[-1] if ids else None
 
 
+def _cli_build_diagnostics(state):
+    result = state.runner.sh("tail -n 20 {}".format(shlex.quote(seed_deploy.APP_DEPLOY_LOG)), timeout=30)
+    if result.returncode:
+        return []
+    lines = []
+    for line in result.output.splitlines():
+        if not re.search(r"(?i)error|failed|denied|exception|unsupported", line):
+            continue
+        line = re.sub(r"(?i)(authorization|bearer|token|secret|password|credential|access.?key)\S*",
+                      "[REDACTED]", line)
+        line = re.sub(r"https?://\S+", "[URL]", line)
+        lines.append(line[:300])
+    return lines[-5:]
+
+
 def _openssl(state, args, *, cwd):
     result = state.host.run(["openssl", *args], env=state.context.env, cwd=cwd, timeout=60)
     if not result.ok:
@@ -321,7 +336,12 @@ def step_relay_deploy(state):
     docker = _install_runner_docker(state)
     state.facts["app_build_mode"] = "local"
     state.facts["app_image_transport"] = "relay"
-    relay_result = seed_deploy.step_deploy_app(state)
+    try:
+        relay_result = seed_deploy.step_deploy_app(state)
+    except StepFailed as exc:
+        diagnostics = _cli_build_diagnostics(state)
+        raise StepFailed("{}; sanitized CLI diagnostics: {}".format(
+            exc, " | ".join(diagnostics) if diagnostics else "none"))
     relay_log = state.runner.sh("cat {}".format(shlex.quote(seed_deploy.APP_DEPLOY_LOG)), timeout=60)
     relay_text = relay_log.output
     relay_match = re.search(r"Image ready: (sha256:[0-9a-f]{64}) \(", relay_text)
