@@ -188,6 +188,7 @@ def _enable_relay(state, ca_path, access_key, secret_key):
         "SELFRUN_REGISTRY_RELAY_PART_SIZE_BYTES": str(5 * 1024 * 1024),
         "SELFRUN_REGISTRY_RELAY_URL_LIFETIME": RELAY_URL_LIFETIME,
         "SELFRUN_REGISTRY_RELAY_OBJECT_MAX_AGE": RELAY_OBJECT_MAX_AGE,
+        "Registry__PublicUrl": runtime["apiUrl"],
     }
     lines = "\n".join("{}={}".format(key, value) for key, value in env_values.items()) + "\n"
     _target(state, "cat >> /opt/selfrun/bundle/images.env", input_bytes=lines.encode())
@@ -197,7 +198,8 @@ def _enable_relay(state, ca_path, access_key, secret_key):
                            for key, value in env_values.items()
                            if key in {"API_URL", "CONSOLE_URL", "API_HOSTNAME", "CONSOLE_HOSTNAME", "APP_DOMAIN",
                                       "MANAGE_DNS_RECORDS", "SELFRUN_SOURCE_URL", "SELFRUN_INSTALLATION_ID",
-                                      "SELFRUN_SECRETS_DIR", "SELFRUN_HOST_ID", "SELFRUN_GOOGLE_OIDC_ENABLED"})
+                                      "SELFRUN_SECRETS_DIR", "SELFRUN_HOST_ID", "SELFRUN_GOOGLE_OIDC_ENABLED",
+                                      "Registry__PublicUrl"})
     compose = (
         "env {runtime_env} docker compose --project-name selfrun --project-directory /opt/selfrun/bundle "
         "--env-file /opt/selfrun/bundle/images.env "
