@@ -96,7 +96,8 @@ def _worker_relay_diagnostics(state):
     try:
         worker_ids = _target(
             state,
-            "docker ps -a --filter name=worker --no-trunc --format '{{.ID}}'",
+            "docker ps --filter label=com.docker.compose.project=selfrun "
+            "--filter label=com.docker.compose.service=worker --no-trunc --format '{{.ID}}'",
         ).splitlines()
         worker_ids = [value for value in worker_ids if re.fullmatch(r"[0-9a-f]{64}", value)]
         if len(worker_ids) != 1:
