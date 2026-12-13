@@ -181,7 +181,7 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
     state.facts["minio_container_id"] = container_id[:12]
 
 
-def _enable_relay(state, ca_path, access_key, secret_key):
+def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registry_key):
     secret_dir = "/opt/selfrun/secrets"
     runtime = json.loads(_target(
         state,
@@ -266,9 +266,17 @@ def _enable_relay(state, ca_path, access_key, secret_key):
     acme_ca_target = MINIO_ROOT + "/acme-ca.crt"
     _write_target(state, minio_ca_target, _read(ca_path), "0644")
     _write_target(state, acme_ca_target, test_ca_data, "0644")
+    registry_cert_target = MINIO_ROOT + "/registry-signing.crt"
+    registry_key_target = MINIO_ROOT + "/registry-signing.key"
+    _write_target(state, registry_cert_target, _read(registry_cert), "0644")
+    _write_target(state, registry_key_target, _read(registry_key), "0600")
     trust = r"""set -eu
 minio_ca=$1
 acme_ca=$2
+registry_cert=$3
+registry_key=$4
+registry_uid=
+registry_gid=
 for service in api worker; do
   ids=$(docker ps --filter label=com.docker.compose.project=selfrun \
     --filter label=com.docker.compose.service="$service" --no-trunc --format '{{.ID}}')
@@ -278,6 +286,22 @@ for service in api worker; do
   id=$(printf '%s\n' "$ids" | sed -n '1p')
   case "$id" in *[!0-9a-f]*) echo "invalid container id" >&2; exit 32;; esac
   [ "${#id}" = 64 ] || { echo "invalid container id length" >&2; exit 33; }
+  uid=$(docker exec "$id" id -u)
+  gid=$(docker exec "$id" id -g)
+  if [ "$service" = api ]; then
+    registry_uid=$uid
+    registry_gid=$gid
+    docker exec -u 0 "$id" mkdir -p /var/lib/selfrun/artifacts/registry-auth
+    docker cp "$registry_cert" "$id:/var/lib/selfrun/artifacts/registry-auth/cert.pem" >/dev/null
+    docker cp "$registry_key" "$id:/var/lib/selfrun/artifacts/registry-auth/key.pem" >/dev/null
+    docker exec -u 0 "$id" chown "$uid:$gid" \
+      /var/lib/selfrun/artifacts/registry-auth/cert.pem \
+      /var/lib/selfrun/artifacts/registry-auth/key.pem
+    docker exec -u 0 "$id" chmod 0644 /var/lib/selfrun/artifacts/registry-auth/cert.pem
+    docker exec -u 0 "$id" chmod 0600 /var/lib/selfrun/artifacts/registry-auth/key.pem
+  elif [ "$uid:$gid" != "$registry_uid:$registry_gid" ]; then
+    echo "API and worker runtime identities differ for shared registry signing keys" >&2; exit 34
+  fi
   docker cp "$minio_ca" "$id:/etc/ssl/certs/vps-sim-minio.crt" >/dev/null
   docker cp "$acme_ca" "$id:/etc/ssl/certs/vps-sim-acme.crt" >/dev/null
   docker exec -u 0 "$id" sh -c \
@@ -285,8 +309,9 @@ for service in api worker; do
   docker restart -t 30 "$id" >/dev/null
 done
 """
-    _target(state, "sh -c {} sh {} {}".format(
-        shlex.quote(trust), shlex.quote(minio_ca_target), shlex.quote(acme_ca_target)), timeout=300)
+    _target(state, "sh -c {} sh {} {} {} {}".format(
+        shlex.quote(trust), shlex.quote(minio_ca_target), shlex.quote(acme_ca_target),
+        shlex.quote(registry_cert_target), shlex.quote(registry_key_target)), timeout=300)
 
     # Startup runs the canary probe; this checks readiness without exposing any relay credentials.
     for _ in range(60):
@@ -318,6 +343,8 @@ def step_minio(state):
     server_key = os.path.join(root, "private.key")
     server_csr = os.path.join(root, "server.csr")
     server_cert = os.path.join(root, "public.crt")
+    registry_key = os.path.join(root, "registry-signing.key")
+    registry_cert = os.path.join(root, "registry-signing.crt")
     extensions = os.path.join(root, "server.ext")
     ip = state.target["ipv4"]
     image = MINIO_IMAGES.get(state.guest.container_platform)
@@ -336,13 +363,17 @@ def step_minio(state):
     _openssl(state, ["x509", "-req", "-in", server_csr, "-CA", ca_path, "-CAkey", ca_key,
                      "-CAcreateserial", "-out", server_cert, "-days", "2", "-sha256",
                      "-extfile", extensions], cwd=root)
+    _openssl(state, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", registry_key,
+                     "-out", registry_cert, "-days", "2", "-subj", "/CN=Selfrun VPS simulator registry signing",
+                     "-addext", "keyUsage=critical,digitalSignature"], cwd=root)
     os.chmod(ca_key, stat.S_IRUSR | stat.S_IWUSR)
     os.chmod(server_key, stat.S_IRUSR | stat.S_IWUSR)
+    os.chmod(registry_key, stat.S_IRUSR | stat.S_IWUSR)
 
     access_key = "vpssim" + secrets.token_hex(8)
     secret_key = secrets.token_urlsafe(32)
     _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key, image)
-    _enable_relay(state, ca_path, access_key, secret_key)
+    _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registry_key)
     state.facts["relay_store"] = {
         "access_key": access_key,
         "secret_key": secret_key,
