@@ -1639,6 +1639,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("lease_expires_at");
 
+                    b.Property<DateTimeOffset?>("NextAttemptAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("next_attempt_at");
+
                     b.Property<string>("OrganizationId")
                         .IsRequired()
                         .HasColumnType("text")
@@ -4024,6 +4028,15 @@ namespace Selfrun.Common.Migrations
                     b.Property<string>("ProviderAccountId")
                         .HasColumnType("text")
                         .HasColumnName("provider_account_id");
+
+                    b.Property<DateTimeOffset?>("ProviderIdentityCheckedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("provider_identity_checked_at");
+
+                    b.Property<string>("ProviderIdentityStatus")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider_identity_status");
 
                     b.Property<string>("ProviderServerId")
                         .HasColumnType("text")

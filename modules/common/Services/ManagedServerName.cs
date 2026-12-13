@@ -8,6 +8,13 @@ public static class ManagedServerName
     public static string ForApp(string organizationSlug, string appSlug) =>
         Bound($"selfrun-{organizationSlug}-production-{appSlug}".ToLowerInvariant());
 
+    // Minicloud-era servers used this unbounded name and refused names over 63 characters.
+    public static string? LegacyMinicloudForApp(string organizationSlug, string appSlug)
+    {
+        var name = $"minicloud-{organizationSlug}-production-{appSlug}".ToLowerInvariant();
+        return name.Length <= 63 ? name : null;
+    }
+
     public static string ForHostname(string organizationSlug, string appSlug) =>
         Bound($"selfrun-{organizationSlug}-{appSlug}");
 

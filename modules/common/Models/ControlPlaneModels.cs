@@ -406,8 +406,20 @@ public sealed class ServerInstance
     public DateTimeOffset? HostKeyVerifiedAt { get; set; }
     // Encrypted one-time enrollment secret; kept only until the host key is verified.
     public string? HostKeyEnrollmentSecret { get; set; }
+    // Result of the sleep worker's provider identity check; null until the first sleep checks it.
+    public string? ProviderIdentityStatus { get; set; }
+    public DateTimeOffset? ProviderIdentityCheckedAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public static class ServerProviderIdentityStatuses
+{
+    public const string Verified = "verified";
+    public const string Mismatch = "mismatch";
+    public const string AdoptionUnsupported = "adoption_unsupported";
+
+    public static bool BlocksSleep(string? status) => status is Mismatch or AdoptionUnsupported;
 }
 
 public sealed class Domain

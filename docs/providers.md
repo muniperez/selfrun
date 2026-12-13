@@ -92,6 +92,13 @@ allocation remains unresolved. Selfrun keeps its original account reservation
 and checks that account for the existing droplet before any retry; project errors
 do not permit another allocation or a plan switch.
 
+Servers created by Minicloud keep their `minicloud-…` name and
+`managed-by=minicloud` labels until the first sleep. On Hetzner, that sleep
+renames and relabels the registered server to the Selfrun identity after an exact
+match on its registered ID, account, name and labels, and audits the change. Other
+providers report `provider_server_adoption_unsupported` for such servers. See
+[Legacy server adoption](specs/sleeping-environments.md#legacy-server-adoption).
+
 Vultr discovery returns only a matching server label; unrelated instances in a
 provider response do not count as this application's server.
 
