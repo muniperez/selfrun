@@ -193,6 +193,26 @@ public sealed class DatabaseMigrationCommandTests
     }
 
     [Fact]
+    public async Task Sqlite_api_migrate_adds_image_relay_settings_to_the_previous_schema()
+    {
+        using var files = new SqliteFiles();
+        await files.CreateBeforeImageRelaySettingsSchemaAsync();
+
+        await files.RunApiMigrateCommandAsync();
+        await files.RunApiMigrateCommandAsync();
+
+        await using var db = files.Context();
+        Assert.Equal("legacy-image", (await db.ImagePublications.SingleAsync()).Id);
+        Assert.Equal(0, await db.ImageRelaySettings.CountAsync());
+        db.ImageRelaySettings.Add(new ImageRelaySetting
+        {
+            AccountId = new string('a', 32), Bucket = "selfrun-relay-test", Prefix = "selfrun-relay/",
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
     public async Task Sqlite_historical_upgrade_adds_direct_transport_to_existing_publications()
     {
         using var files = new SqliteFiles();
@@ -689,7 +709,7 @@ public sealed class DatabaseMigrationCommandTests
                 await DropImageRelayAsync(db);
         }
 
-        public async Task CreateBeforeImageRelaySchemaAsync()
+        public async Task CreateBeforeImageRelaySchemaAsync(bool dropRelay = true)
         {
             await InitializeAsync(startup: false);
             await using var db = Context();
@@ -715,7 +735,15 @@ public sealed class DatabaseMigrationCommandTests
             });
             await db.SaveChangesAsync();
             await SeedPublicationAsync(db);
-            await DropImageRelayAsync(db);
+            if (dropRelay)
+                await DropImageRelayAsync(db);
+        }
+
+        public async Task CreateBeforeImageRelaySettingsSchemaAsync()
+        {
+            await CreateBeforeImageRelaySchemaAsync(dropRelay: false);
+            await using var db = Context();
+            await db.Database.ExecuteSqlRawAsync("DROP TABLE image_relay_settings;");
         }
 
         private static Task DropImageRelayAsync(SelfrunDbContext db) =>

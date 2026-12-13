@@ -58,6 +58,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     public DbSet<ProviderPlanName> ProviderPlanNames => Set<ProviderPlanName>();
     public DbSet<ProviderCredentialCleanup> ProviderCredentialCleanups => Set<ProviderCredentialCleanup>();
     public DbSet<ManagedDnsCredential> ManagedDnsCredentials => Set<ManagedDnsCredential>();
+    public DbSet<ImageRelaySetting> ImageRelaySettings => Set<ImageRelaySetting>();
 
     public DbSet<ManagedDatabaseServer> ManagedDatabaseServers => Set<ManagedDatabaseServer>();
     public DbSet<ManagedDatabase> ManagedDatabases => Set<ManagedDatabase>();
@@ -224,6 +225,22 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             entity.Property(x => x.ValidationStatus).HasMaxLength(32);
             entity.Property(x => x.Revision).IsConcurrencyToken();
             // One live credential per installation and provider.
+            entity.HasIndex(x => x.Provider).IsUnique();
+        });
+        modelBuilder.Entity<ImageRelaySetting>(entity =>
+        {
+            entity.ToTable("image_relay_settings");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Id).HasMaxLength(64);
+            entity.Property(x => x.Provider).HasMaxLength(32);
+            entity.Property(x => x.AccountId).HasMaxLength(32);
+            entity.Property(x => x.Bucket).HasMaxLength(63);
+            entity.Property(x => x.Prefix).HasMaxLength(256);
+            entity.Property(x => x.CredentialGeneration).HasMaxLength(64);
+            entity.Property(x => x.TokenId).HasMaxLength(64);
+            entity.Property(x => x.ValidationStatus).HasMaxLength(32);
+            entity.Property(x => x.ValidationError).HasMaxLength(64);
+            entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasIndex(x => x.Provider).IsUnique();
         });
         modelBuilder.Entity<ProviderSshKey>(entity =>

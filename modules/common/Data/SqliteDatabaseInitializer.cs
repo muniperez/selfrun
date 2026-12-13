@@ -68,6 +68,14 @@ public static class SqliteDatabaseInitializer
                 baseSchema = baseSchema.Where(entry => !IsManagedDnsObject(entry)).ToList();
                 beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsManagedDnsObject(entry)).ToList();
             }
+            var addImageRelaySettings = actual.Count > 0 && !actual.Any(IsImageRelaySettingsObject);
+            if (addImageRelaySettings)
+            {
+                expected = expected.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
+                baseSchema = baseSchema.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
+                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
+                beforeServerIdentity = beforeServerIdentity.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
+            }
             // Schemas predating the image upload relay lack its tables and the publication transport column.
             // They are recognized without them; the shared finalization below adds both.
             var recognizedExpected = expected;
@@ -140,9 +148,11 @@ public static class SqliteDatabaseInitializer
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
 
-            if (addManagedDns)
+            if (addManagedDns || addImageRelaySettings)
             {
-                foreach (var entry in fullExpected.Where(IsManagedDnsObject).OrderBy(entry => entry.Type != "table"))
+                var additions = fullExpected.Where(entry =>
+                    addManagedDns && IsManagedDnsObject(entry) || addImageRelaySettings && IsImageRelaySettingsObject(entry));
+                foreach (var entry in additions.OrderBy(entry => entry.Type != "table"))
                     await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -265,6 +275,8 @@ public static class SqliteDatabaseInitializer
     }
 
     private static bool IsManagedDnsObject(SchemaObject entry) => entry.TableName == "managed_dns_credentials";
+
+    private static bool IsImageRelaySettingsObject(SchemaObject entry) => entry.TableName == "image_relay_settings";
 
     private const string ImagePublicationsTable = "image_publications";
 
