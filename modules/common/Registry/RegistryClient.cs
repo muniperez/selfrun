@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Contracts;
@@ -45,6 +46,100 @@ public sealed class RegistryClient(HttpClient http, IOptions<RegistryOptions> op
         throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry blob lookup failed.");
     }
 
+    public async Task PushBlobAsync(
+        string repository,
+        string digest,
+        long expectedSize,
+        Stream content,
+        CancellationToken ct)
+    {
+        if (!ValidRepository(repository) || !ImagePublicationValidation.IsDigest(digest) || expectedSize < 0)
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.Unsupported, "Registry blob identity is invalid.");
+        }
+
+        Uri upload;
+        using (var start = Request(HttpMethod.Post, $"/v2/{repository}/blobs/uploads/", repository, write: true))
+        using (var started = await http.SendAsync(start, HttpCompletionOption.ResponseHeadersRead, ct))
+        {
+            if (started.StatusCode != HttpStatusCode.Accepted || started.Headers.Location is null)
+            {
+                throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry blob upload could not be started.");
+            }
+
+            upload = ValidateUploadLocation(started.Headers.Location, repository);
+        }
+
+        var uploadPath = upload.PathAndQuery + (upload.Query.Length == 0 ? "?" : "&") + "digest=" + Uri.EscapeDataString(digest);
+        var completed = false;
+        try
+        {
+            using var request = Request(HttpMethod.Put, uploadPath, repository, write: true);
+            using var body = new DigestVerifyingContent(content, expectedSize, digest);
+            body.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            request.Content = body;
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!body.Verified)
+            {
+                throw new RegistryImageValidationException(
+                    ImagePublicationErrors.RegistryUnavailable,
+                    "Registry did not consume the complete relay blob.");
+            }
+            if (response.StatusCode != HttpStatusCode.Created && response.StatusCode != HttpStatusCode.Accepted)
+            {
+                throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry blob import failed.");
+            }
+            if (response.Headers.TryGetValues("Docker-Content-Digest", out var digests)
+                && !string.Equals(digests.FirstOrDefault(), digest, StringComparison.Ordinal))
+            {
+                throw new RegistryImageValidationException("image_relay_digest_mismatch", "Registry returned a different blob digest.");
+            }
+            completed = true;
+        }
+        finally
+        {
+            if (!completed)
+            {
+                await TryAbortUploadAsync(upload, repository);
+            }
+        }
+    }
+
+    public async Task PushManifestAsync(
+        string repository,
+        string digest,
+        string mediaType,
+        ReadOnlyMemory<byte> manifest,
+        CancellationToken ct)
+    {
+        if (!ValidRepository(repository) || !ImagePublicationValidation.IsDigest(digest))
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.Unsupported, "Registry manifest identity is invalid.");
+        }
+        if (mediaType is not (RegistryImageValidator.OciManifest or RegistryImageValidator.DockerManifest))
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.Unsupported, "Registry manifest media type is unsupported.");
+        }
+        if (manifest.Length == 0 || RegistryImageValidator.Digest(manifest.Span) != digest)
+        {
+            throw new RegistryImageValidationException("image_relay_digest_mismatch", "Relay manifest digest or size does not match its descriptor.");
+        }
+
+        using var request = Request(HttpMethod.Put, $"/v2/{repository}/manifests/{digest}", repository, write: true);
+        request.Content = new ByteArrayContent(manifest.ToArray());
+        request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(mediaType);
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry manifest import failed.");
+        }
+        if (response.Headers.TryGetValues("Docker-Content-Digest", out var digests)
+            && !string.Equals(digests.FirstOrDefault(), digest, StringComparison.Ordinal))
+        {
+            throw new RegistryImageValidationException("image_relay_digest_mismatch", "Registry returned a different manifest digest.");
+        }
+    }
+
     public async Task DeleteAsync(string repository, string kind, string identity, CancellationToken ct)
     {
         using var request = Request(HttpMethod.Delete, $"/v2/{repository}/{kind}/{identity}", repository, true);
@@ -57,7 +152,14 @@ public sealed class RegistryClient(HttpClient http, IOptions<RegistryOptions> op
     {
         using var request = Request(HttpMethod.Get, $"/v2/{repository}/{kind}/{identity}", repository);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (!response.IsSuccessStatusCode) { throw new RegistryImageValidationException(ImagePublicationErrors.Incomplete, "Registry image content is unavailable."); }
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.Incomplete, "Registry image content is unavailable.");
+        }
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry image content could not be read.");
+        }
         if (response.Content.Headers.ContentLength > limit) { throw new RegistryImageValidationException(ImagePublicationErrors.Unsupported, "Registry document exceeds its limit."); }
         await using var input = await response.Content.ReadAsStreamAsync(ct);
         using var output = new MemoryStream();
@@ -106,6 +208,78 @@ public sealed class RegistryClient(HttpClient http, IOptions<RegistryOptions> op
         catch (ArgumentException)
         {
             return false;
+        }
+    }
+
+    private Uri ValidateUploadLocation(Uri location, string repository)
+    {
+        var backend = new Uri(_options.BackendUrl.TrimEnd('/') + "/");
+        var upload = location.IsAbsoluteUri ? location : new Uri(backend, location);
+        var expectedPrefix = $"/v2/{repository}/blobs/uploads/";
+        if (upload.Scheme != backend.Scheme || upload.Authority != backend.Authority
+            || !upload.AbsolutePath.StartsWith(expectedPrefix, StringComparison.Ordinal)
+            || upload.AbsolutePath.Contains("..", StringComparison.Ordinal))
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry returned an invalid blob upload location.");
+        }
+        return upload;
+    }
+
+    private async Task TryAbortUploadAsync(Uri upload, string repository)
+    {
+        try
+        {
+            using var request = Request(HttpMethod.Delete, upload.PathAndQuery, repository, write: true);
+            using var response = await http.SendAsync(request, CancellationToken.None);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private sealed class DigestVerifyingContent(Stream source, long expectedSize, string expectedDigest) : HttpContent
+    {
+        public bool Verified { get; private set; }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = expectedSize;
+            return true;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(
+            Stream stream,
+            System.Net.TransportContext? context,
+            CancellationToken cancellationToken)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[64 * 1024];
+            long total = 0;
+            int count;
+            while ((count = await source.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                if (total > expectedSize - count)
+                {
+                    throw new RegistryImageValidationException("image_relay_size_mismatch", "Relay blob exceeds its declared size.");
+                }
+                total += count;
+                hash.AppendData(buffer, 0, count);
+                await stream.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+            }
+
+            var actualDigest = "sha256:" + Convert.ToHexStringLower(hash.GetHashAndReset());
+            if (total != expectedSize)
+            {
+                throw new RegistryImageValidationException("image_relay_size_mismatch", "Relay blob size does not match its descriptor.");
+            }
+            if (!string.Equals(actualDigest, expectedDigest, StringComparison.Ordinal))
+            {
+                throw new RegistryImageValidationException("image_relay_digest_mismatch", "Relay blob digest does not match its descriptor.");
+            }
+            Verified = true;
         }
     }
 }

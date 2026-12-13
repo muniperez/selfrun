@@ -163,6 +163,7 @@ builder.Services.AddSelfrunDbContext(new SelfrunDatabaseOptions
 builder.Services.AddSelfrunCommon();
 builder.Services.AddSelfrunRegistry(x => builder.Configuration.GetSection("Registry").Bind(x), x => builder.Configuration.GetSection("Worker:Pipeline").Bind(x));
 builder.Services.AddScoped<AuditEventService>();
+builder.Services.AddScoped<Selfrun.Worker.Registry.ImageRelayImportProcessor>();
 builder.Services.AddScoped<ControlPlaneAuthorization>();
 builder.Services.AddSelfrunSecrets(
     configureEncryption: options => builder.Configuration.GetSection(SecretEncryptionOptions.SectionName).Bind(options),
@@ -209,6 +210,8 @@ builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>()
 builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeSnapshotRetentionWorker>();
+builder.Services.AddHostedService<Selfrun.Worker.Registry.ImageRelayImportWorker>();
+builder.Services.AddHostedService<Selfrun.Worker.Registry.ImageRelayObjectSweepWorker>();
 builder.Services.AddHostedService<DomainDnsWorker>();
 builder.Services.AddHostedService<ManagedDnsLegacyConfigurationWarning>();
 builder.Services.AddHostedService<CustomDomainDnsWorker>();
