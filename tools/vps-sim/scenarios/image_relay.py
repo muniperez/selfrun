@@ -137,7 +137,7 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
 
     image_id = _target(state, "docker image inspect --format '{{.Id}}' {}".format(shlex.quote(image)))
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
-        raise StepFailed("MinIO image did not report a verified local image ID")
+        raise StepFailed("MinIO image did not report a verified local image ID: {!r}".format(image_id[-160:]))
     state.facts["minio_image_id"] = image_id.splitlines()[-1]
     state.facts["minio_container_id"] = container_id[:12]
 
