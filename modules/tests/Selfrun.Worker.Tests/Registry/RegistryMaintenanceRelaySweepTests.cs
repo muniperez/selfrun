@@ -13,8 +13,10 @@ namespace Selfrun.Worker.Tests.Registry;
 
 public sealed class RegistryMaintenanceRelaySweepTests
 {
-    [Fact]
-    public async Task Sweep_retires_expired_planned_publication_and_cleans_objects_and_multipart()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Sweep_retires_expired_planned_publication_and_cleans_objects_and_multipart(bool dashboardRelayDisabled)
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -128,13 +130,18 @@ public sealed class RegistryMaintenanceRelaySweepTests
             clock,
             audit,
             storage);
-        var maintenance = new RegistryMaintenanceService(
-            db,
-            publications,
-            registry,
-            clock,
-            option,
-            storage);
+        // A disabled dashboard relay resolves no settings for new work, only the last known ones for cleanup.
+        var maintenance = dashboardRelayDisabled
+            ? new RegistryMaintenanceService(db, publications, registry, clock,
+                Options.Create(new RegistryOptions { Enabled = true, StoragePath = AppContext.BaseDirectory, MinFreeBytes = 0 }),
+                relayResolver: new LastKnownOnlyResolver(options, storage))
+            : new RegistryMaintenanceService(
+                db,
+                publications,
+                registry,
+                clock,
+                option,
+                storage);
 
         var owner = await maintenance.BeginAsync(default);
         await maintenance.SweepAsync(owner, default);
@@ -274,6 +281,17 @@ public sealed class RegistryMaintenanceRelaySweepTests
         Assert.Single(storage.MultipartUploads);
         Assert.Empty(storage.DeletedPrefixes);
         Assert.Equal(0, storage.AbortCount);
+    }
+
+    private sealed class LastKnownOnlyResolver(RegistryOptions options, IImageRelayStorage storage) : IImageRelayResolver
+    {
+        public Task<ResolvedImageRelay?> ResolveAsync(CancellationToken ct) => Task.FromResult<ResolvedImageRelay?>(null);
+
+        public Task<ResolvedImageRelay?> ResolveLastKnownAsync(CancellationToken ct) =>
+            Task.FromResult<ResolvedImageRelay?>(new(ImageRelayStorageSettingsProvider.InstallerSettings(options)! with
+            {
+                Source = ImageRelaySources.Cloudflare
+            }, storage));
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider

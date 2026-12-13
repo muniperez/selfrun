@@ -170,7 +170,7 @@ public sealed class ImageRelayImportProcessorTests
                 Repository);
             Processor = new ImageRelayImportProcessor(
                 Repository,
-                Storage,
+                new FixedImageRelayResolver(option.Value, Storage),
                 registryClient,
                 publications,
                 Microsoft.Extensions.Options.Options.Create(new WorkerOptions { WorkerId = "relay-test-worker" }),

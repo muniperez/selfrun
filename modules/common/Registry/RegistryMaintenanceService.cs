@@ -11,9 +11,14 @@ public sealed class RegistryMaintenanceService(
     RegistryClient registry,
     TimeProvider clock,
     IOptions<RegistryOptions>? options = null,
-    IImageRelayStorage? relayStorage = null)
+    IImageRelayStorage? relayStorage = null,
+    IImageRelayResolver? relayResolver = null)
 {
     private readonly RegistryOptions _options = options?.Value ?? new RegistryOptions();
+    private readonly IImageRelayResolver? _relayResolver =
+        relayResolver ?? (relayStorage is null ? null : new FixedImageRelayResolver(options?.Value ?? new RegistryOptions(), relayStorage));
+    private IImageRelayStorage? _sweepStorage;
+    private TimeSpan _urlLifetime;
 
     public Task<string> BeginAsync(CancellationToken ct) => publications.LockedAsync(async () =>
     {
@@ -93,14 +98,23 @@ public sealed class RegistryMaintenanceService(
 
     public async Task<int> SweepRelayAsync(CancellationToken ct)
     {
-        if (!_options.Enabled || !_options.Relay.Enabled || relayStorage is null)
+        if (!_options.Enabled || _relayResolver is null)
         {
             return 0;
         }
 
+        // Last known settings let leftover objects be cleaned after the dashboard relay is disabled.
+        var relay = await _relayResolver.ResolveLastKnownAsync(ct);
+        if (relay is null)
+        {
+            return 0;
+        }
+
+        var relayStorage = _sweepStorage = relay.Storage;
+        _urlLifetime = relay.Settings.UrlLifetime;
         var now = clock.GetUtcNow();
-        var cutoff = now - _options.Relay.ObjectMaxAge;
-        var rootPrefix = _options.Relay.Prefix.TrimEnd('/');
+        var cutoff = now - relay.Settings.ObjectMaxAge;
+        var rootPrefix = relay.Settings.Prefix.TrimEnd('/');
         if (rootPrefix.Length != 0)
         {
             rootPrefix += "/";
@@ -331,7 +345,7 @@ public sealed class RegistryMaintenanceService(
             or ImagePublicationRelayPlanState.Failed
             or ImagePublicationRelayPlanState.Canceled)
         {
-            return plan.UpdatedAt.Add(_options.Relay.UrlLifetime) > now;
+            return plan.UpdatedAt.Add(_urlLifetime) > now;
         }
 
         if (plan.State != ImagePublicationRelayPlanState.Planned)
@@ -347,7 +361,7 @@ public sealed class RegistryMaintenanceService(
             : plan.UpdatedAt;
         return (expiredOrRetired
                 || plan.Publication.Status is ImagePublicationStatus.Canceled or ImagePublicationStatus.Failed)
-            && graceAnchor.Add(_options.Relay.UrlLifetime) > now;
+            && graceAnchor.Add(_urlLifetime) > now;
     }
 
     private static string? PublicationPrefixForKey(string key, string rootPrefix)
@@ -386,7 +400,7 @@ public sealed class RegistryMaintenanceService(
     {
         try
         {
-            await relayStorage!.AbortMultipartUploadAsync(key, uploadId, ct);
+            await _sweepStorage!.AbortMultipartUploadAsync(key, uploadId, ct);
         }
         catch (Amazon.S3.AmazonS3Exception error) when (
             error.StatusCode == System.Net.HttpStatusCode.NotFound

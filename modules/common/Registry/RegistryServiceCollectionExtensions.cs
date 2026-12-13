@@ -12,7 +12,9 @@ public static class RegistryServiceCollectionExtensions
         services.AddOptions<RegistryOptions>().Configure(configure).ValidateOnStart();
         services.Configure(configurePlans);
         services.AddSingleton<RegistryTokens>();
-        services.AddSingleton<IImageRelayStorage, S3ImageRelayStorage>();
+        services.AddSingleton<IImageRelayStorageFactory, S3ImageRelayStorageFactory>();
+        services.AddSingleton<IImageRelayStorageSettingsProvider, ImageRelayStorageSettingsProvider>();
+        services.AddSingleton<IImageRelayResolver, ImageRelayResolver>();
         services.AddScoped<ImageBuildTargetService>();
         services.AddScoped<ImagePublicationLifecycleService>();
         services.AddScoped<IImagePublicationRelayRepository, ImagePublicationRelayRepository>();

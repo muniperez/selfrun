@@ -537,7 +537,25 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
         );
     }
 
-    private static string ReadSecret(string path)
+    /// <summary>Registry options equivalent to resolved relay settings, for a storage bound to them.</summary>
+    public static RegistryOptions OptionsFor(ImageRelayStorageSettings settings) => new()
+    {
+        Enabled = true,
+        Relay = new RegistryRelayOptions
+        {
+            Enabled = true,
+            AllowInsecureLoopback = settings.AllowInsecureLoopback,
+            Endpoint = settings.Endpoint,
+            Region = settings.Region,
+            Bucket = settings.Bucket,
+            Prefix = settings.Prefix,
+            PartSizeBytes = settings.PartSizeBytes,
+            UrlLifetime = settings.UrlLifetime,
+            ObjectMaxAge = settings.ObjectMaxAge,
+        },
+    };
+
+    internal static string ReadSecret(string path)
     {
         var value = File.ReadAllText(path).Trim();
         if (value.Length == 0)

@@ -11,7 +11,7 @@ namespace Selfrun.Worker.Registry;
 
 public sealed class ImageRelayImportProcessor(
     IImagePublicationRelayRepository relayRepository,
-    IImageRelayStorage relayStorage,
+    IImageRelayResolver relayResolver,
     RegistryClient registry,
     ImagePublicationService publications,
     IOptions<WorkerOptions> workerOptions,
@@ -311,6 +311,11 @@ public sealed class ImageRelayImportProcessor(
                 "Relay blob has no stored object key.");
         }
 
+        // In-flight imports finish with the last known relay even if it was disabled after sealing.
+        var relayStorage = (await relayResolver.ResolveLastKnownAsync(ct))?.Storage
+            ?? throw new RelayImportFailureException(
+                "image_relay_unavailable",
+                "Image relay storage is no longer configured.");
         await using var relayObject = await relayStorage.GetObjectAsync(blob.ObjectKey, ct);
         if (relayObject.ContentLength != blob.SizeBytes)
         {
@@ -548,6 +553,12 @@ public sealed class ImageRelayImportProcessor(
         ImagePublicationRelayPlanSnapshot snapshot,
         CancellationToken ct)
     {
+        if ((await relayResolver.ResolveLastKnownAsync(ct))?.Storage is not { } relayStorage)
+        {
+            logger.LogWarning("Relay storage is no longer configured; leftover relay objects remain for bucket lifecycle expiry.");
+            return;
+        }
+
         var knownUploads = new HashSet<(string Key, string UploadId)>();
         foreach (var blob in snapshot.Blobs)
         {
@@ -560,7 +571,7 @@ public sealed class ImageRelayImportProcessor(
 
         foreach (var upload in knownUploads)
         {
-            await AbortMultipartAsync(upload.Key, upload.UploadId, ct);
+            await AbortMultipartAsync(relayStorage, upload.Key, upload.UploadId, ct);
         }
         await foreach (var upload in relayStorage.ListMultipartUploadsByPrefixAsync(
             snapshot.ObjectPrefix,
@@ -568,13 +579,13 @@ public sealed class ImageRelayImportProcessor(
         {
             if (!knownUploads.Contains((upload.Key, upload.UploadId)))
             {
-                await AbortMultipartAsync(upload.Key, upload.UploadId, ct);
+                await AbortMultipartAsync(relayStorage, upload.Key, upload.UploadId, ct);
             }
         }
         await relayStorage.DeleteObjectsByPrefixAsync(snapshot.ObjectPrefix, ct);
     }
 
-    private async Task AbortMultipartAsync(string key, string uploadId, CancellationToken ct)
+    private static async Task AbortMultipartAsync(IImageRelayStorage relayStorage, string key, string uploadId, CancellationToken ct)
     {
         try
         {
