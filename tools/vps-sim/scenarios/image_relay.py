@@ -144,17 +144,9 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
 
 def _enable_relay(state, ca_path, access_key, secret_key):
     secret_dir = "/opt/selfrun/secrets"
-    api_ids = _target(
-        state,
-        "docker ps --filter label=com.docker.compose.project=selfrun "
-        "--filter label=com.docker.compose.service=api --format '{{.ID}}'",
-    ).splitlines()
-    if len(api_ids) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", api_ids[0]):
-        raise StepFailed("could not identify the running API container for its installation identity")
     installation_id = _target(
         state,
-        "docker inspect --format '{{index .Config.Labels \"com.selfrun.installation-id\"}}' "
-        + shlex.quote(api_ids[0]),
+        "python3 -c 'import json; print(json.load(open(\"/opt/selfrun/installation.json\"))[\"installationId\"])'",
     )
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", installation_id):
         raise StepFailed("running API container has no valid persistent installation identity")
