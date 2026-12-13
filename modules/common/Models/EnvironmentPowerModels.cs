@@ -46,6 +46,7 @@ public sealed class EnvironmentPowerOperation
     public string? OwnershipToken { get; set; }
     public DateTimeOffset? LeaseExpiresAt { get; set; }
     public int AttemptCount { get; set; }
+    public DateTimeOffset? NextAttemptAt { get; set; }
     public string? ErrorCode { get; set; }
     public string? ErrorMessage { get; set; }
     public string? RestoreDispatchState { get; set; }

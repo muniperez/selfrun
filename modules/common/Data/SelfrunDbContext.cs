@@ -576,6 +576,8 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             entity.Property(x => x.HostKeyFingerprint).HasColumnName("host_key_fingerprint");
             entity.Property(x => x.HostKeyVerifiedAt).HasColumnName("host_key_verified_at");
             entity.Property(x => x.HostKeyEnrollmentSecret).HasColumnName("host_key_enrollment_secret");
+            entity.Property(x => x.ProviderIdentityStatus).HasColumnName("provider_identity_status").HasMaxLength(32);
+            entity.Property(x => x.ProviderIdentityCheckedAt).HasColumnName("provider_identity_checked_at");
             entity.Property(x => x.CreatedAt).HasColumnName("created_at");
             entity.Property(x => x.UpdatedAt).HasColumnName("updated_at");
         });

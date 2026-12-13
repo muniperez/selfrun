@@ -79,6 +79,19 @@ internal static class SqliteHistoricalUpgrade
                 ON deployment_events (deployment_id, {{UtcTicks("created_at")}}, id COLLATE BINARY);
             """, cancellationToken);
 
+    internal static Task DropPerformanceIndexesAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken) =>
+        ExecuteAsync(connection, transaction, """
+            DROP INDEX ix_runtime_status_snapshots_server_observed;
+            DROP INDEX ix_runtime_status_snapshots_server_received;
+            DROP INDEX ix_environment_power_operations_display_history;
+            DROP INDEX ix_deployments_organization_paging;
+            DROP INDEX ix_deployments_app_paging;
+            DROP INDEX ix_runtime_log_records_app_observed_ticks;
+            DROP INDEX ix_deployment_logs_created_ticks;
+            DROP INDEX ix_deployment_events_created_ticks;
+            """, cancellationToken);
+
     private static string UtcTicks(string column) => $"""
         (unixepoch(substr({column}, 1, 19) || substr({column}, -6)) * 10000000 +
             CASE WHEN substr({column}, 20, 1) = '.' THEN
@@ -119,7 +132,9 @@ internal static class SqliteHistoricalUpgrade
             {
                 ["host_key_fingerprint"] = "NULL",
                 ["host_key_verified_at"] = "NULL",
-                ["host_key_enrollment_secret"] = "NULL"
+                ["host_key_enrollment_secret"] = "NULL",
+                ["provider_identity_status"] = "NULL",
+                ["provider_identity_checked_at"] = "NULL"
             }, [], cancellationToken);
         await RecreateIndexesAsync(connection, transaction, target, "server_instances", cancellationToken);
         foreach (var table in new[] { "grafana_launch_codes", "grafana_proxy_sessions", "grafana_user_bindings" })
@@ -137,6 +152,7 @@ internal static class SqliteHistoricalUpgrade
         foreach (var entry in target.Where(entry => IsEnvironmentPowerTable(entry.TableName)).OrderBy(entry => entry.Type != "table"))
             await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
+        await AddServerIdentityAsync(connection, transaction, reference, target, cancellationToken);
         if (!(await ColumnsAsync(connection, transaction, "apps", cancellationToken))
             .Contains("deletion_next_attempt_at", StringComparer.Ordinal))
         {
@@ -184,6 +200,7 @@ internal static class SqliteHistoricalUpgrade
             await RecreateIndexesAsync(connection, transaction, target, "apps", cancellationToken);
         }
 
+        await AddServerIdentityAsync(connection, transaction, reference, target, cancellationToken);
         var sourceOperationColumns = await ColumnsAsync(connection, transaction, "environment_power_operations", cancellationToken);
         var targetOperationColumns = await ColumnsAsync(reference, null, "environment_power_operations", cancellationToken);
         var operationAdditions = new Dictionary<string, string>();
@@ -192,7 +209,8 @@ internal static class SqliteHistoricalUpgrade
                      "restore_dispatch_state",
                      "restore_dispatched_at",
                      "restore_provider_server_id",
-                     "restore_reconcile_after"
+                     "restore_reconcile_after",
+                     "next_attempt_at"
                  })
         {
             var sourceHasColumn = sourceOperationColumns.Contains(column, StringComparer.Ordinal);
@@ -209,6 +227,30 @@ internal static class SqliteHistoricalUpgrade
                 operationAdditions, [], cancellationToken);
             await RecreateIndexesAsync(connection, transaction, target, "environment_power_operations", cancellationToken);
         }
+    }
+
+    // Adds the provider identity columns introduced for legacy Minicloud server adoption.
+    private static async Task AddServerIdentityAsync(
+        SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        var sourceColumns = await ColumnsAsync(connection, transaction, "server_instances", cancellationToken);
+        var targetColumns = await ColumnsAsync(reference, null, "server_instances", cancellationToken);
+        var additions = new Dictionary<string, string>();
+        foreach (var column in new[] { "provider_identity_status", "provider_identity_checked_at" })
+        {
+            var sourceHasColumn = sourceColumns.Contains(column, StringComparer.Ordinal);
+            var targetHasColumn = targetColumns.Contains(column, StringComparer.Ordinal);
+            if (sourceHasColumn && !targetHasColumn)
+                throw new InvalidOperationException(
+                    $"SQLite schema includes server column {column} newer than this API; refusing to downgrade existing data.");
+            if (targetHasColumn && !sourceHasColumn)
+                additions[column] = "NULL";
+        }
+        if (additions.Count == 0)
+            return;
+        await RebuildAsync(connection, transaction, reference, target, "server_instances", additions, [], cancellationToken);
+        await RecreateIndexesAsync(connection, transaction, target, "server_instances", cancellationToken);
     }
 
     private static async Task RecreateIndexesAsync(SqliteConnection connection, SqliteTransaction transaction,
@@ -321,7 +363,9 @@ internal static class SqliteHistoricalUpgrade
             {
                 ["host_key_fingerprint"] = "NULL",
                 ["host_key_verified_at"] = "NULL",
-                ["host_key_enrollment_secret"] = "NULL"
+                ["host_key_enrollment_secret"] = "NULL",
+                ["provider_identity_status"] = "NULL",
+                ["provider_identity_checked_at"] = "NULL"
             }, [], cancellationToken);
         await ExecuteAsync(connection, transaction, """DROP TABLE "__sqlite_upgrade_numbers";""", cancellationToken);
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);

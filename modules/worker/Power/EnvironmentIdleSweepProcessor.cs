@@ -29,7 +29,11 @@ public sealed class EnvironmentIdleSweepProcessor(
             where settings.SleepAfterMinutes != null &&
                 settings.PowerState == EnvironmentPowerStates.Awake &&
                 app.DeletionStatus == null &&
-                (app.EnvironmentKind == EnvironmentKinds.Persistent || app.EnvironmentKind == EnvironmentKinds.Preview)
+                (app.EnvironmentKind == EnvironmentKinds.Persistent || app.EnvironmentKind == EnvironmentKinds.Preview) &&
+                !db.ServerInstances.Any(server => server.AppId == settings.EnvironmentId &&
+                    server.Status != ServerInstance.RetiredStatus &&
+                    (server.ProviderIdentityStatus == ServerProviderIdentityStatuses.Mismatch ||
+                     server.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported))
             select new IdleCandidate(settings.EnvironmentId, settings.SleepAfterMinutes,
                 settings.HttpTrafficIsActivity, settings.LastActivityAt, settings.LastHttpRequestAt, settings.KeepAwakeUntil)
         ).ToListAsync(ct);
@@ -86,7 +90,8 @@ public sealed class EnvironmentIdleSweepProcessor(
                 return;
             }
 
-            if (await HasConflictingWorkAsync(environmentId, ct))
+            if (await HasConflictingWorkAsync(environmentId, ct) ||
+                await HasBlockedServerIdentityAsync(environmentId, ct))
             {
                 await transaction.RollbackAsync(ct);
                 return;
@@ -114,6 +119,13 @@ public sealed class EnvironmentIdleSweepProcessor(
 
         return queued;
     }
+
+    // The sleep worker recorded that the server cannot pass or be adopted into ownership verification.
+    private Task<bool> HasBlockedServerIdentityAsync(string environmentId, CancellationToken ct) =>
+        db.ServerInstances.AnyAsync(server => server.AppId == environmentId &&
+            server.Status != ServerInstance.RetiredStatus &&
+            (server.ProviderIdentityStatus == ServerProviderIdentityStatuses.Mismatch ||
+             server.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported), ct);
 
     private async Task<bool> HasConflictingWorkAsync(string environmentId, CancellationToken ct)
     {

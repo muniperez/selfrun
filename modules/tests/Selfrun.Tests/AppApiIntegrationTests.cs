@@ -167,6 +167,58 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
         Assert.Equal(3, disabledEnvironment.Sleep.Policy.Revision);
     }
 
+    [Theory]
+    [InlineData("mismatch", "does not match")]
+    [InlineData("adoption_unsupported", "cannot rename and relabel")]
+    public async Task SleepEligibilityReportsServerThatCannotPassOwnershipChecks(string status, string reason)
+    {
+        var seed = await SeedAsync($"org_sleep_identity_{status}", $"app_sleep_identity_{status}", DateTimeOffset.UtcNow);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = $"sleep_identity_server_{status}",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-identity",
+                IpAddress = "192.0.2.11",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                ProviderIdentityStatus = status,
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var blocked = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(blocked.Sleep!.PolicyEligible);
+        Assert.Contains(reason, blocked.Sleep.PolicyIneligibleReason ?? string.Empty);
+        Assert.False(blocked.Sleep.ManualSleepReady);
+        Assert.Contains(reason, blocked.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        // Changing the policy clears the recorded result so the worker checks the server again.
+        var enable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.True(enable.StatusCode == HttpStatusCode.OK, await enable.Content.ReadAsStringAsync());
+        var enabled = (await enable.Content.ReadFromJsonAsync<ApplicationEnvironmentResponse>())!;
+        Assert.True(enabled.Sleep!.PolicyEligible);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        Assert.Null((await verify.ServiceProvider.GetRequiredService<SelfrunDbContext>().ServerInstances
+            .SingleAsync(x => x.AppId == seed.AppId)).ProviderIdentityStatus);
+    }
+
     [Fact]
     public async Task SleepAddressModeIsRetainedForCustomDomainsAndDynamicEnableDoesNotReserve()
     {
