@@ -64,10 +64,10 @@ export function EnvironmentSshAccessPanel({
     }
   }
 
-  if (!access) return <span className="text-xs text-muted-foreground">SSH access not reported</span>;
+  if (!access) return <p className="text-xs text-muted-foreground">SSH access not reported</p>;
 
   return (
-    <div className="grid min-w-0 gap-1 text-xs" aria-label={`SSH access for ${env.name}`}>
+    <div className="grid w-full min-w-0 gap-2 rounded-md border p-3 text-sm [overflow-wrap:anywhere]" aria-label={`SSH access for ${env.name}`}>
       <p className="text-sm">{sshModeLabel(access.mode)}</p>
       {access.mode !== "none" ? (
         <p className="break-all text-muted-foreground">
@@ -93,7 +93,7 @@ export function EnvironmentSshAccessPanel({
         </Button>
       ) : null}
       {canEdit && !access.selectionLocked && editing ? (
-        <div className="grid gap-2 pt-1">
+        <div className="grid min-w-0 gap-3 pt-1">
           <SshAccessFields idPrefix={`env-${env.id}`} organizationId={env.organizationId} account={destination} draft={draft} onChange={setDraft} disabled={saving} />
           <p className="text-muted-foreground">Changes apply to the next server allocation only.</p>
           {error ? (
@@ -102,7 +102,7 @@ export function EnvironmentSshAccessPanel({
               {error.conflict ? <Button type="button" size="sm" variant="outline" className="w-fit" onClick={onReload}>Reload environment</Button> : null}
             </div>
           ) : null}
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button size="sm" disabled={saving} onClick={() => void save()}>Save SSH access</Button>
             <Button size="sm" variant="outline" disabled={saving} onClick={() => { setEditing(false); setError(null); }}>Cancel</Button>
           </div>

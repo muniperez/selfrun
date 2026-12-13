@@ -1,42 +1,26 @@
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { PageNavigation, type BackDestination, type BreadcrumbItem } from "./PageNavigation";
 
-export type BreadcrumbItem = {
-  label: string;
-  to?: string;
-};
+export type { BreadcrumbItem } from "./PageNavigation";
 
 export function PageScaffold({
   title,
   actions,
   header,
   breadcrumbs,
+  backTo,
   children
 }: {
   title: string;
   actions?: ReactNode;
   header?: ReactNode;
   breadcrumbs?: BreadcrumbItem[];
+  backTo?: BackDestination | null;
   children: ReactNode;
 }) {
   return (
     <div className="space-y-4">
-      {breadcrumbs?.length ? (
-        <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
-          {breadcrumbs.map((item, index) => (
-            <span className="flex items-center gap-1" key={`${item.label}-${index}`}>
-              {index > 0 ? <span aria-hidden="true">/</span> : null}
-              {item.to && index < breadcrumbs.length - 1 ? (
-                <Link className="hover:text-foreground hover:underline" to={item.to}>
-                  {item.label}
-                </Link>
-              ) : (
-                <span className={index === breadcrumbs.length - 1 ? "text-foreground" : undefined}>{item.label}</span>
-              )}
-            </span>
-          ))}
-        </nav>
-      ) : null}
+      <PageNavigation breadcrumbs={breadcrumbs?.length ? breadcrumbs : [{ label: title }]} backTo={backTo} />
       {header ?? (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-2xl font-medium tracking-tight">{title}</h1>

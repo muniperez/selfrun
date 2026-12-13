@@ -87,6 +87,68 @@ those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
 
+## Resource search
+
+Authenticated `GET /api/search?organizationId={id}&q={name}&limit=20` searches
+visible names in one organization. It uses the same `ReadApps` authorization as
+the application list: organization membership for browser sessions and
+`apps:read` plus a matching organization for API keys. Anonymous requests return
+401; insufficient access returns 403. `q` is trimmed and must contain 1–100
+characters; `limit` defaults to 20 and must be 1–50. Invalid bounds return 400
+(`search_query_invalid`), not silently truncated results.
+
+The response is an array of:
+
+```json
+{
+  "type": "service",
+  "id": "env_123/web",
+  "name": "web",
+  "applicationId": "app_123",
+  "applicationName": "Shop",
+  "environmentId": "env_123",
+  "environmentName": "production",
+  "serviceName": "web"
+}
+```
+
+`type` is `app`, `environment` or `service`. App IDs and environment IDs are
+their persisted resource IDs; a service ID is `{environmentId}/{serviceName}`,
+not a deployment-service row ID. Consumers use the separate identity fields
+rather than splitting the composite ID. Apps have null environment/service
+fields; environments have null `serviceName`. Parent names and identities
+distinguish duplicate names. Matching is case-insensitive, with exact matches,
+then prefixes, then substrings. Each resource query is bounded before a final
+deterministic rank/name/type/parent/identity sort and a combined `limit` cap.
+There is no pagination or guaranteed minimum per group.
+
+Applications come from `Applications`; environments come from `Apps` joined
+to their application, excluding internal environments. Service identity is the
+distinct, case-sensitive `DeploymentServices.Name` per environment across
+succeeded, non-asset deployments. This matches the active-name union used by
+`DeploymentServiceSetService` and `/api/domains/services`: partial deployments
+retain untouched service names. Failed-only, pending-only and asset-only service
+names and secrets-management-only definitions are not inventory services.
+Search projects only IDs and visible names; it never loads service configuration,
+secret JSON, runtime observations, provider responses or deployment-history
+graphs.
+
+Dashboard destinations are `/apps/{applicationId}` for apps,
+`/apps/{applicationId}/environments/{environmentId}/overview` for environments,
+and the same environment's `/services?service={encodedName}` for services.
+The latter expands and focuses the matching service disclosure, clearing local
+collection filters if they hide it. It does not pick a service in another
+environment or invent a deployment destination.
+
+No migration or external search infrastructure is added. Existing organization,
+application/environment and deployment-service relationship indexes constrain
+joins; lowercase substring matching and distinct service-name selection can
+still scan an organization's persisted history. The endpoint makes three bounded
+metadata reads and materializes at most `3 * limit` candidates, not a full
+history graph. A persisted inventory-name index or PostgreSQL trigram index
+should be considered only after measured query plans justify the write/storage
+cost; search is not a runtime-status source.
+
 ## Deployment detail
 
 `GET /api/deployments/{number}/events` and `/logs` accept an inclusive ISO 8601

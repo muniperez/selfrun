@@ -211,6 +211,7 @@ function ExistingKeyPicker({
     );
   }
   const selected = draft.keyAccountId === accountId ? draft.keyId : "";
+  const selectedKey = state.keys.find(key => key.id === selected);
   return (
     <div className="grid gap-2">
       <Label htmlFor={`${idPrefix}-ssh-key`}>SSH key</Label>
@@ -226,6 +227,11 @@ function ExistingKeyPicker({
           <option key={key.id} value={key.id}>{key.name} — {key.fingerprint} ({key.keyType})</option>
         ))}
       </select>
+      {selectedKey ? (
+        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          Selected key: {selectedKey.name} — {selectedKey.fingerprint} ({selectedKey.keyType})
+        </p>
+      ) : null}
     </div>
   );
 }

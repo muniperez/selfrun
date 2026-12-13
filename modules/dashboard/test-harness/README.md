@@ -84,3 +84,24 @@ CHROME_EXE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
 Set `CHROME_EXE` for the installed browser on other platforms and optionally
 `HARNESS_URL` for another local port. Screenshots and measurements are written
 only to the git-ignored `.local/artifacts/sleep-layout/` directory.
+
+## Shared page navigation regression
+
+`navigation-layout.mjs` checks the real authenticated routes' breadcrumb row at
+1440, 390 and 320px, canonical parent links, root disabled back controls,
+`aria-current`, row fit and keyboard parent navigation. The harness uses
+synthetic data; database/deployment detail checks can exercise unavailable-data
+states and do not qualify a live backend.
+
+With the fixture-enabled Vite server above running, from the repository root:
+
+```sh
+git check-ignore .local/artifacts/browser-tools
+# Only if Playwright is missing; reuse an installed Chrome (no browser download).
+npm --prefix .local/artifacts/browser-tools install --no-save --no-package-lock playwright
+cp modules/dashboard/test-harness/navigation-layout.mjs .local/artifacts/browser-tools/
+node .local/artifacts/browser-tools/navigation-layout.mjs
+```
+
+Set `CHROME_EXE` or `HARNESS_URL` as needed. Evidence stays under ignored
+`.local/artifacts/navigation-layout/`.

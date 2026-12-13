@@ -320,6 +320,7 @@ describe("DeploymentDetailModule", () => {
   ])("shows not found without any request for %s", async (path) => {
     renderDetail(path);
     expect(await screen.findByRole("alert")).toHaveTextContent("Deployment not found.");
+    expect(screen.getByRole("link", { name: "Back to Deployments" })).toHaveAttribute("href", "/deployments");
     expect(getDeployment).not.toHaveBeenCalled();
     expect(listDeploymentEvents).not.toHaveBeenCalled();
   });

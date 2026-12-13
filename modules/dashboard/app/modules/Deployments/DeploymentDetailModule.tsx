@@ -75,17 +75,21 @@ export function DeploymentDetailModule() {
   const filteredLogs = logCollection.records;
   const activeDeployment = isActiveDeployment(deployment?.status);
 
-  if (scope.status === "not_found") {
-    return <p role="alert" className="text-sm text-destructive">Deployment not found.</p>;
-  }
-
-  if (error && !deployment) {
-    return <p className="text-sm text-destructive">{error}</p>;
-  }
-
-  if (!deployment) {
+  if (scope.status === "not_found" || !deployment) {
+    const title = scope.number ? `Deployment ${scope.number}` : "Deployment";
     return (
-      <p className="text-sm text-muted-foreground">Loading deployment...</p>
+      <PageScaffold title={title} breadcrumbs={[
+        { label: "Deployments", to: dashboardRoutes.deployments.path },
+        { label: title },
+      ]}>
+        {scope.status === "not_found" ? (
+          <p role="alert" className="text-sm text-destructive">Deployment not found.</p>
+        ) : error ? (
+          <p role="alert" className="text-sm text-destructive">{error}</p>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">Loading deployment...</p>
+        )}
+      </PageScaffold>
     );
   }
 
@@ -98,7 +102,6 @@ export function DeploymentDetailModule() {
       header={
         <RecordToolbar
           title={`Deployment ${deployment.number}`}
-          back={{ to: dashboardRoutes.deployments.path, label: "Back to deployments" }}
           status={<StatusBadge status={activeDeployment && deployment.cancellationRequestedAt ? "canceling" : deployment.status} />}
           metadata={
             <>

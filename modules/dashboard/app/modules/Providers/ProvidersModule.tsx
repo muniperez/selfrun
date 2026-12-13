@@ -1190,11 +1190,6 @@ export function ProvidersModule({ view }: { view?: "plans" | "accounts" } = {}) 
               { value: "status", label: "Enabled state" },
               { value: "planCount", label: "Plan count" },
             ]}
-            secondary={{
-              id: "back-to-plans",
-              label: "Back to plans",
-              onClick: () => navigate("/plans"),
-            }}
             primary={{
               id: "add-account",
               ref: addAccountButtonRef,

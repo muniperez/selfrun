@@ -5,6 +5,7 @@ import { AppShell } from "./core/layout/AppShell";
 import { AuthLayout } from "./core/layout/AuthLayout";
 import { SignInModule } from "./modules/Auth/SignInModule";
 import { AccountFlowForm } from "./modules/Auth/AccountFlowForm";
+import { PageScaffold } from "./core/components/PageScaffold";
 
 const ApiKeysModule = lazy(() => import("./modules/ApiKeys/ApiKeysModule").then(m => ({ default: m.ApiKeysModule })));
 const AppDetailModule = lazy(() => import("./modules/Apps/AppDetailModule").then(m => ({ default: m.AppDetailModule })));
@@ -81,10 +82,10 @@ const pages: RouteObject[] = [
       { path: "/deployments/:deploymentNumber", element: withPageLoading(<DeploymentDetailModule />) },
       { path: "/settings/api-keys", element: withPageLoading(<ApiKeysModule />) },
       { path: "/settings/account", element: (
-        <div className="space-y-6">
+        <PageScaffold title="Account settings" breadcrumbs={[{ label: "Settings" }, { label: "Account" }]}>
           <AccountFlowForm kind="settings" returnTo="/settings/account" />
           {withPageLoading(<SessionSettingsCard />)}
-        </div>
+        </PageScaffold>
       ) },
       { path: "/settings/team", element: withPageLoading(<TeamSettingsModule />) },
       { path: "/settings/github", element: withPageLoading(<GitHubSettingsModule />) }

@@ -82,7 +82,7 @@ export function CreateAppModule() {
   }
 
   if (!canCreate) {
-    return <PageScaffold title="Create app"><p role="alert">You do not have permission to create applications.</p></PageScaffold>;
+    return <PageScaffold breadcrumbs={[{ label: "Apps", to: dashboardRoutes.apps.path }, { label: "Create app" }]} title="Create app"><p role="alert">You do not have permission to create applications.</p></PageScaffold>;
   }
 
   return (

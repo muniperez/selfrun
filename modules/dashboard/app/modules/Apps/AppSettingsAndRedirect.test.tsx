@@ -212,6 +212,19 @@ describe("AppLandingRedirect & AppSettingsModule", () => {
     expect(screen.getByRole("button", { name: "Save sleep settings" })).toBeDisabled();
   });
 
+  it("links the application breadcrumb to its canonical landing route", async () => {
+    vi.mocked(getApplication).mockResolvedValue(sampleApplication());
+    const router = createMemoryRouter([
+      { path: "/apps/:applicationId/settings", element: <AppSettingsModule /> },
+      { path: "/apps/:applicationId", element: <div>Application landing</div> },
+    ], { initialEntries: ["/apps/appl_munipages/settings"] });
+    render(<RouterProvider router={router} />);
+    const appLink = await screen.findByRole("link", { name: "MuniPages" });
+    expect(appLink).toHaveAttribute("href", "/apps/appl_munipages");
+    fireEvent.click(appLink);
+    expect(await screen.findByText("Application landing")).toBeInTheDocument();
+  });
+
   it("discloses each environment's sleep policy in a full-width detail row", async () => {
     vi.mocked(getApplication).mockResolvedValue(sampleApplication());
     const router = createMemoryRouter([
@@ -227,7 +240,10 @@ describe("AppLandingRedirect & AppSettingsModule", () => {
     const policy = await screen.findByRole("group", { name: "Sleep policy for production" });
     const detailCell = policy.closest("td")!;
     expect(detailCell).toHaveAttribute("colspan", "7");
-    expect(detailCell).toHaveAttribute("data-label", "Sleep settings for production");
+    expect(detailCell).toHaveClass("col-span-full", "before:hidden");
+    const detailSurface = screen.getByRole("region", { name: "Sleep settings for production" });
+    expect(detailSurface).toHaveClass("w-full", "min-w-0");
+    expect(within(policy).getByLabelText("Idle timeout")).toHaveClass("w-full");
     expect(detailCell.closest("tr")).toHaveAttribute("id", triggers[0].getAttribute("aria-controls"));
     expect(triggers[0].closest("tr")?.nextElementSibling).toBe(detailCell.closest("tr"));
     expect(triggers[0]).toHaveAttribute("aria-expanded", "true");
