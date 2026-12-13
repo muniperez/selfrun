@@ -261,6 +261,68 @@ public sealed class CliDeploymentChangeDetectionTests
         }
     }
 
+    [Fact]
+    public async Task Unchanged_relay_service_does_not_block_changed_source_deploy_on_direct_only_server()
+    {
+        var directory = Directory.CreateTempSubdirectory("selfrun-relay-source-selection-");
+        try
+        {
+            RunGit(directory.FullName, "init", "--quiet");
+            var webDir = Directory.CreateDirectory(Path.Combine(directory.FullName, "web"));
+            await File.WriteAllTextAsync(Path.Combine(webDir.FullName, "Dockerfile"), "FROM node:20\nEXPOSE 3000\nCMD [\"node\", \"index.js\"]");
+            await File.WriteAllTextAsync(Path.Combine(webDir.FullName, "index.js"), "console.log('web');");
+            var relayDir = Directory.CreateDirectory(Path.Combine(directory.FullName, "relay"));
+            await File.WriteAllTextAsync(Path.Combine(relayDir.FullName, "Dockerfile"), "FROM scratch");
+            await File.WriteAllTextAsync(Path.Combine(relayDir.FullName, "index.js"), "console.log('relay');");
+            var configPath = Path.Combine(directory.FullName, "selfrun.yml");
+            await File.WriteAllTextAsync(configPath, $$"""
+                app: demo
+                appId: app_main
+                database: sqlite
+                services:
+                  web:
+                    buildMode: source
+                    sourcePath: {{webDir.FullName}}
+                    port: 3000
+                    public: true
+                    path: /
+                    healthPath: /health
+                  relay:
+                    buildMode: local
+                    imageTransport: relay
+                    sourcePath: {{relayDir.FullName}}
+                    port: 4000
+                    public: false
+                    path: /
+                    healthPath: /health
+                """);
+
+            var config = SelfrunConfigLoader.Load(configPath).Config!;
+            var relayHash = ServiceChecksumCalculator.Compute("relay",
+                config.Services["relay"] with { BuildPlatform = "linux/amd64" });
+            var handler = new ChangeDetectionHandler(
+                new Dictionary<string, string> { ["relay"] = relayHash },
+                buildTransports: ["direct"]);
+            var console = new TestConsole();
+            var environment = CliEnvironment.ForTests("https://api.example", directory.FullName);
+            var tokens = new TokenStore(environment);
+            tokens.SaveToken("mc_test");
+            var app = new CliApplication(console, environment, tokens,
+                new SelfrunApiClient(environment, tokens, new HttpClient(handler)));
+
+            var exitCode = await app.RunAsync(["deploy", "--config", configPath], CancellationToken.None);
+
+            Assert.True(exitCode == CliExitCodes.Success, console.Output);
+            Assert.Contains("Deploying changed services: web (skipping unchanged: relay)", console.Output);
+            Assert.Equal(1, handler.ImageBuildTargetsRequestedCount);
+            Assert.Equal(1, handler.ArtifactsCreatedCount);
+            Assert.Equal(1, handler.DeploymentsCreatedCount);
+            Assert.Equal("web", Assert.Single(handler.LastCreatedRequest!.Services).Name);
+            Assert.DoesNotContain("image_relay_unavailable", console.Output);
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Theory]
     [InlineData("source")]
     [InlineData("local")]
