@@ -68,6 +68,29 @@ def _cli_build_diagnostics(state):
     return lines[-5:]
 
 
+def _api_error_diagnostics(state):
+    try:
+        api_ids = _target(
+            state,
+            "docker ps --filter label=com.docker.compose.project=selfrun "
+            "--filter label=com.docker.compose.service=api --no-trunc --format '{{.ID}}'",
+        ).splitlines()
+        if len(api_ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", api_ids[0]):
+            return []
+        logs = _target(state, "docker logs --tail 100 {}".format(shlex.quote(api_ids[0])), timeout=30)
+    except StepFailed:
+        return []
+    lines = []
+    for line in logs.splitlines():
+        if not re.search(r"(?i)exception|error|failed|denied", line):
+            continue
+        line = re.sub(r"(?i)(authorization|bearer|token|secret|password|credential|access.?key)\S*",
+                      "[REDACTED]", line)
+        line = re.sub(r"https?://\S+", "[URL]", line)
+        lines.append(line[:300])
+    return lines[-5:]
+
+
 def _openssl(state, args, *, cwd):
     result = state.host.run(["openssl", *args], env=state.context.env, cwd=cwd, timeout=60)
     if not result.ok:
@@ -339,8 +362,8 @@ def step_relay_deploy(state):
     try:
         relay_result = seed_deploy.step_deploy_app(state)
     except StepFailed as exc:
-        diagnostics = _cli_build_diagnostics(state)
-        raise StepFailed("{}; sanitized CLI diagnostics: {}".format(
+        diagnostics = _cli_build_diagnostics(state) + _api_error_diagnostics(state)
+        raise StepFailed("{}; sanitized diagnostics: {}".format(
             exc, " | ".join(diagnostics) if diagnostics else "none"))
     relay_log = state.runner.sh("cat {}".format(shlex.quote(seed_deploy.APP_DEPLOY_LOG)), timeout=60)
     relay_text = relay_log.output
