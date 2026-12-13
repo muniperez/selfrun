@@ -85,6 +85,27 @@ public sealed class ImageRelayFoundationTests
     }
 
     [Fact]
+    public void Image_build_target_response_adds_transports_without_changing_flat_target_fields()
+    {
+        var response = new ImageBuildTargetResponse(
+            new string('a', 64),
+            "linux/amd64",
+            [ImagePublicationTransports.Direct, ImagePublicationTransports.Relay]
+        );
+        var json = System.Text.Json.JsonSerializer.Serialize(
+            response,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+        );
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<ImageBuildTarget>(
+            json,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+        );
+
+        Assert.Equal(response.Version, legacy!.Version);
+        Assert.Equal(response.Platform, legacy.Platform);
+    }
+
+    [Fact]
     public void Relay_options_require_https_unless_loopback_override_is_enabled()
     {
         var options = ValidRelayOptions("http://storage.example.test");
@@ -249,6 +270,132 @@ public sealed class ImageRelayFoundationTests
         Assert.Equal("relay_disabled", result.FailureCode);
     }
 
+    [Fact]
+    public async Task Prefix_listing_reports_key_and_last_modified()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.Objects =
+        [
+            new Amazon.S3.Model.S3Object
+            {
+                Key = "selfrun-relay/org/app/image/sha256/blob",
+                LastModified = DateTime.UtcNow.AddMinutes(-3),
+            },
+        ];
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var items = new List<ImageRelayListedObject>();
+        await foreach (
+            var item in storage.ListObjectsByPrefixAsync(
+                "selfrun-relay/org/app/",
+                CancellationToken.None
+            )
+        )
+        {
+            items.Add(item);
+        }
+
+        var listed = Assert.Single(items);
+        Assert.Equal("selfrun-relay/org/app/image/sha256/blob", listed.Key);
+        Assert.NotNull(listed.LastModified);
+        Assert.True(listed.LastModified.Value < DateTimeOffset.UtcNow.AddMinutes(-2));
+        Assert.Equal("selfrun-relay/org/app/", proxy.RequestedPrefix);
+    }
+
+    [Fact]
+    public async Task Prefix_cleanup_surfaces_per_object_delete_errors()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.Objects =
+        [
+            new Amazon.S3.Model.S3Object
+            {
+                Key = "selfrun-relay/org/app/image/sha256/blob",
+                LastModified = DateTime.UtcNow,
+            },
+        ];
+        proxy.DeleteErrors =
+        [
+            new Amazon.S3.Model.DeleteError { Key = proxy.Objects[0].Key, Code = "AccessDenied" },
+        ];
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            storage.DeleteObjectsByPrefixAsync("selfrun-relay/org/app/", CancellationToken.None)
+        );
+
+        Assert.Contains("failed to delete", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Prefix_multipart_sweep_lists_and_aborts_only_uploads_before_cutoff()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.MultipartUploads =
+        [
+            new Amazon.S3.Model.MultipartUpload
+            {
+                Key = "selfrun-relay/org/app/old/sha256/blob",
+                UploadId = "abandoned-upload",
+                Initiated = DateTime.UtcNow.AddDays(-2),
+            },
+            new Amazon.S3.Model.MultipartUpload
+            {
+                Key = "selfrun-relay/org/app/new/sha256/blob",
+                UploadId = "active-upload",
+                Initiated = DateTime.UtcNow.AddHours(-1),
+            },
+        ];
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var aborted = await storage.AbortMultipartUploadsByPrefixAsync(
+            "selfrun-relay/org/app/",
+            DateTimeOffset.UtcNow.AddDays(-1),
+            CancellationToken.None
+        );
+
+        Assert.Equal(1, aborted);
+        Assert.Equal("selfrun-relay/org/app/", proxy.RequestedPrefix);
+        var onlyAborted = Assert.Single(proxy.AbortedUploads);
+        Assert.Equal("selfrun-relay/org/app/old/sha256/blob", onlyAborted.Key);
+        Assert.Equal("abandoned-upload", onlyAborted.UploadId);
+    }
+
+    [Fact]
+    public void Publication_blob_key_uses_scoped_digest_path()
+    {
+        var key = ImageRelayObjectKeys.BlobKey(
+            "selfrun-relay/",
+            "org_test",
+            "app_test",
+            "img_test",
+            "sha256:" + new string('a', 64)
+        );
+
+        Assert.Equal("selfrun-relay/org_test/app_test/img_test/sha256/" + new string('a', 64), key);
+        Assert.Equal(
+            "selfrun-relay/org_test/app_test/img_test/",
+            ImageRelayObjectKeys.PublicationPrefix(
+                "selfrun-relay/",
+                "org_test",
+                "app_test",
+                "img_test"
+            )
+        );
+    }
+
     private static RegistryOptions ValidRelayOptions(string endpoint) =>
         new()
         {
@@ -279,6 +426,9 @@ public sealed class ImageRelayFoundationTests
     private static IAmazonS3 FailingS3Client() =>
         System.Reflection.DispatchProxy.Create<IAmazonS3, FailingS3Proxy>();
 
+    private static IAmazonS3 RecordingS3Client() =>
+        System.Reflection.DispatchProxy.Create<IAmazonS3, RecordingS3Proxy>();
+
     private static Dictionary<string, string> Query(Uri uri) =>
         uri
             .Query.TrimStart('?')
@@ -295,5 +445,54 @@ public sealed class ImageRelayFoundationTests
             System.Reflection.MethodInfo? targetMethod,
             object?[]? args
         ) => throw new AmazonS3Exception("Synthetic test failure.");
+    }
+
+    public class RecordingS3Proxy : System.Reflection.DispatchProxy
+    {
+        public List<Amazon.S3.Model.S3Object> Objects { get; set; } = [];
+        public List<Amazon.S3.Model.MultipartUpload> MultipartUploads { get; set; } = [];
+        public List<Amazon.S3.Model.DeleteError> DeleteErrors { get; set; } = [];
+        public List<Amazon.S3.Model.AbortMultipartUploadRequest> AbortedUploads { get; } = [];
+        public string? RequestedPrefix { get; private set; }
+
+        protected override object? Invoke(
+            System.Reflection.MethodInfo? targetMethod,
+            object?[]? args
+        )
+        {
+            switch (targetMethod?.Name)
+            {
+                case "ListObjectsV2Async":
+                    RequestedPrefix = ((Amazon.S3.Model.ListObjectsV2Request)args![0]!).Prefix;
+                    return Task.FromResult(
+                        new Amazon.S3.Model.ListObjectsV2Response { S3Objects = Objects }
+                    );
+                case "DeleteObjectsAsync":
+                    return Task.FromResult(
+                        new Amazon.S3.Model.DeleteObjectsResponse { DeleteErrors = DeleteErrors }
+                    );
+                case "ListMultipartUploadsAsync":
+                    RequestedPrefix = (
+                        (Amazon.S3.Model.ListMultipartUploadsRequest)args![0]!
+                    ).Prefix;
+                    return Task.FromResult(
+                        new Amazon.S3.Model.ListMultipartUploadsResponse
+                        {
+                            MultipartUploads = MultipartUploads,
+                            IsTruncated = false,
+                        }
+                    );
+                case "AbortMultipartUploadAsync":
+                    var request = (Amazon.S3.Model.AbortMultipartUploadRequest)args![0]!;
+                    AbortedUploads.Add(request);
+                    return Task.FromResult(new Amazon.S3.Model.AbortMultipartUploadResponse());
+                case "Dispose":
+                    return null;
+                default:
+                    throw new NotSupportedException(
+                        $"Synthetic S3 operation not supported: {targetMethod?.Name}"
+                    );
+            }
+        }
     }
 }

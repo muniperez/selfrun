@@ -4,6 +4,14 @@ namespace Selfrun.Common.Registry;
 
 public sealed record ImageRelayStorageProbeResult(bool Available, string? FailureCode);
 
+public sealed record ImageRelayListedObject(string Key, DateTimeOffset? LastModified);
+
+public sealed record ImageRelayMultipartUpload(
+    string Key,
+    string UploadId,
+    DateTimeOffset? InitiatedAt
+);
+
 public sealed class ImageRelayObject(Stream content, long contentLength, IDisposable owner)
     : IAsyncDisposable
 {
@@ -51,10 +59,19 @@ public interface IImageRelayStorage
     );
     Task<ImageRelayObject> GetObjectAsync(string key, CancellationToken cancellationToken);
     Task DeleteObjectAsync(string key, CancellationToken cancellationToken);
-    IAsyncEnumerable<string> ListObjectsByPrefixAsync(
+    IAsyncEnumerable<ImageRelayListedObject> ListObjectsByPrefixAsync(
         string prefix,
         CancellationToken cancellationToken
     );
     Task DeleteObjectsByPrefixAsync(string prefix, CancellationToken cancellationToken);
+    IAsyncEnumerable<ImageRelayMultipartUpload> ListMultipartUploadsByPrefixAsync(
+        string prefix,
+        CancellationToken cancellationToken
+    );
+    Task<int> AbortMultipartUploadsByPrefixAsync(
+        string prefix,
+        DateTimeOffset initiatedBefore,
+        CancellationToken cancellationToken
+    );
     Task<ImageRelayStorageProbeResult> ProbeAsync(CancellationToken cancellationToken);
 }
