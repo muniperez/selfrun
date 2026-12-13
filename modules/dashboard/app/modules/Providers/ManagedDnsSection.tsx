@@ -20,6 +20,7 @@ function message(error: unknown) {
     switch (error.code) {
       case "managed_dns_invalid": return error.message;
       case "revision_conflict": return "The credential changed. Reload the status before saving.";
+      case "cloudflare_token_in_use": return "The image relay uses the stored Cloudflare token. Disable the image relay before removing it.";
       case "managed_dns_in_use": return "Managed DNS is in use by environments with dynamic addresses. Disable sleep on them before removing it.";
       case "managed_dns_not_configured": return "No managed DNS credential is stored. Reload the status.";
       case "managed_dns_validation_unavailable": return "Cloudflare could not be reached. Try again later.";
@@ -48,6 +49,8 @@ export function ManagedDnsSection({ organizationId, canManage }: { organizationI
   }, [organizationId]);
 
   if (!status || status.ownerOrganizationId !== organizationId) return null;
+  // A token stored for the image relay can be reused, so managed DNS only needs a zone.
+  const sharedToken = status.source !== "stored" && status.cloudflareTokenStored === true;
 
   async function reload() {
     const result = await getManagedDns();
@@ -126,10 +129,8 @@ export function ManagedDnsSection({ organizationId, canManage }: { organizationI
         {notice && <p role="status" className="text-sm">{notice}</p>}
         {canManage && <div className="flex flex-wrap gap-2">
           <Button size="sm" onClick={() => { setZoneId(status.zoneId ?? ""); setError(null); setEditor(true); }} disabled={busy}>{status.source === "stored" ? "Rotate token" : "Set token"}</Button>
-          {status.source === "stored" && <>
-            <Button size="sm" variant="outline" onClick={() => void validate()} disabled={busy}>Validate</Button>
-            <Button size="sm" variant="outline" onClick={() => setRemoving(true)} disabled={busy}>Remove</Button>
-          </>}
+          {status.source === "stored" && <Button size="sm" variant="outline" onClick={() => void validate()} disabled={busy}>Validate</Button>}
+          {(status.source === "stored" || sharedToken) && <Button size="sm" variant="outline" onClick={() => setRemoving(true)} disabled={busy}>Remove</Button>}
         </div>}
       </CardContent></Card>
       <Dialog open={editor} onOpenChange={open => { if (!busy) { setEditor(open); if (!open) setError(null); } }}>
@@ -140,7 +141,8 @@ export function ManagedDnsSection({ organizationId, canManage }: { organizationI
           </DialogHeader>
           <form className="grid gap-4" onSubmit={event => void save(event)}>
             <div className="grid gap-1.5"><Label htmlFor="managed-dns-zone">Zone ID</Label><Input id="managed-dns-zone" required value={zoneId} onChange={event => setZoneId(event.target.value)} disabled={busy} /></div>
-            <div className="grid gap-1.5"><Label htmlFor="managed-dns-token">API token</Label><Input id="managed-dns-token" name="apiToken" type="password" autoComplete="new-password" required disabled={busy} /></div>
+            <div className="grid gap-1.5"><Label htmlFor="managed-dns-token">API token</Label><Input id="managed-dns-token" name="apiToken" type="password" autoComplete="new-password" required={!sharedToken} disabled={busy} />
+              {sharedToken && <p className="text-xs text-muted-foreground">Leave empty to use the Cloudflare token already stored for the image relay.</p>}</div>
             {error && <p role="alert" className="text-sm text-destructive">{error} {error.includes("Reload") && <button type="button" className="underline" onClick={() => { void reload().then(() => setError(null)).catch(() => setError("Unable to reload managed DNS.")); }}>Reload status</button>}</p>}
             <DialogFooter className="gap-2"><Button type="button" variant="outline" disabled={busy} onClick={() => { setEditor(false); setError(null); }}>Cancel</Button><Button type="submit" disabled={busy}>{busy ? "Saving…" : "Save token"}</Button></DialogFooter>
           </form>
@@ -148,7 +150,7 @@ export function ManagedDnsSection({ organizationId, canManage }: { organizationI
       </Dialog>
       <AlertDialog open={removing} onOpenChange={setRemoving}>
         <AlertDialogContent>
-          <AlertDialogHeader><AlertDialogTitle>Remove managed DNS credential?</AlertDialogTitle><AlertDialogDescription>Managed DNS will stop using this stored credential. This cannot be undone.</AlertDialogDescription></AlertDialogHeader>
+          <AlertDialogHeader><AlertDialogTitle>Remove managed DNS credential?</AlertDialogTitle><AlertDialogDescription>Managed DNS will stop using this stored credential. If the image relay is enabled, it keeps the token. Otherwise the token is deleted. This cannot be undone.</AlertDialogDescription></AlertDialogHeader>
           <AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction onClick={() => void remove()}>Remove credential</AlertDialogAction></AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

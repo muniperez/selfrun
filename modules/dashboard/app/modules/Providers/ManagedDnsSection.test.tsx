@@ -97,3 +97,20 @@ it("clears a failed rotation token and reloads a conflicting revision", async ()
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4));
   expect(JSON.parse(fetcher.mock.calls[3][1].body).revision).toBe(4);
 });
+
+it("enables managed DNS with the token stored for the image relay", async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(jsonResponse({
+      ...stored, configured: false, zoneId: null, zoneName: null, source: "none", validationStatus: null,
+      lastValidatedAt: null, revision: 2, cloudflareTokenStored: true,
+    }))
+    .mockResolvedValueOnce(jsonResponse({ ...stored, cloudflareTokenStored: true }));
+  vi.stubGlobal("fetch", fetcher);
+  render(<ManagedDnsSection organizationId="owner-org" canManage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Set token" }));
+  expect(screen.getByLabelText("API token")).not.toBeRequired();
+  fireEvent.change(screen.getByLabelText("Zone ID"), { target: { value: stored.zoneId } });
+  fireEvent.click(screen.getByRole("button", { name: "Save token" }));
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ zoneId: stored.zoneId, apiToken: "", revision: 2 });
+});

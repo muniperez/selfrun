@@ -10,6 +10,8 @@ export type ManagedDnsStatus = {
   validationStatus: string | null;
   lastValidatedAt: string | null;
   revision: number | null;
+  /** True when a Cloudflare token is stored, including one stored only for the image relay. */
+  cloudflareTokenStored?: boolean;
 };
 
 export function getManagedDns(signal?: AbortSignal) {

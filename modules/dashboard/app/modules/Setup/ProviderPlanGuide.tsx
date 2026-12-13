@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { listPlans, listProviders } from "../../api/providersApi";
 import { useAuth } from "../../core/auth/AuthProvider";
 import { PageScaffold } from "../../core/components/PageScaffold";
+import { CloudflareConnectStep } from "./CloudflareConnectStep";
 
 export function ProviderPlanGuide() {
   const { selectedOrganization } = useAuth();
   const organizationId = selectedOrganization?.id;
+  const [search] = useSearchParams();
+  const navigate = useNavigate();
+  const canManage = ["owner", "admin"].includes(selectedOrganization?.role?.toLowerCase() ?? "");
+  const connectCloudflare = search.get("connect") === "cloudflare" && canManage;
   const [counts, setCounts] = useState<{ accounts: number; plans: number } | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -27,6 +32,8 @@ export function ProviderPlanGuide() {
   return (
     <section className="max-w-2xl">
       <PageScaffold title="Provider and plan guide" breadcrumbs={[{ label: "Apps", to: "/apps" }, { label: "Provider and plan guide" }]}>
+        {connectCloudflare && organizationId ? <CloudflareConnectStep organizationId={organizationId}
+          onDone={() => navigate("/getting-started", { replace: true })} /> : null}
         <p>Your workspace is ready. This guide reads existing provider accounts and plans; it never creates infrastructure or submits credentials.</p>
         {!organizationId ? <p>Select a workspace, or <Link className="underline" to="/onboarding">create your workspace</Link> if your authenticated account has none.</p> : <>
           {!counts && !unavailable ? <p role="status">Checking provider accounts and plans…</p> : null}
