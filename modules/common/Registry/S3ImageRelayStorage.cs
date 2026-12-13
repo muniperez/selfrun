@@ -223,7 +223,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
                 },
                 cancellationToken
             );
-            foreach (var item in response.S3Objects)
+            foreach (var item in response.S3Objects ?? [])
             {
                 yield return new ImageRelayListedObject(item.Key, Utc(item.LastModified));
             }
@@ -276,7 +276,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
                 },
                 cancellationToken
             );
-            foreach (var upload in response.MultipartUploads)
+            foreach (var upload in response.MultipartUploads ?? [])
             {
                 yield return new ImageRelayMultipartUpload(
                     upload.Key,
@@ -401,7 +401,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
             new DeleteObjectsRequest { BucketName = _options.Relay.Bucket, Objects = keys },
             cancellationToken
         );
-        if (response.DeleteErrors.Count != 0)
+        if (response.DeleteErrors is { Count: > 0 })
         {
             throw new InvalidOperationException("One or more relay objects failed to delete.");
         }
