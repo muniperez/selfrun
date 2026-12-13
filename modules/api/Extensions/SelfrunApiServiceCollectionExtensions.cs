@@ -190,6 +190,8 @@ public static class SelfrunApiServiceCollectionExtensions
                 OpenBaoHttpHandler.Create(provider.GetRequiredService<IOptions<OpenBaoSecretStoreOptions>>().Value));
         services.AddHostedService<OpenBaoTokenRenewalService>();
         services.AddHostedService<ProviderCredentialCleanupWorker>();
+        services.AddScoped<ManagedDnsCredentialService>();
+        services.AddHostedService<Selfrun.Common.Providers.Dns.ManagedDnsLegacyConfigurationWarning>();
         services.AddSelfrunMaintenanceParticipant(configuration, "api");
         services.AddHostedService<MaintenanceParticipantRegistrationService>();
         // T90: GitHub dispatch client and DeploymentWorkflowMonitor decommissioned.

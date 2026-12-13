@@ -125,6 +125,14 @@ public sealed record ProviderOwnershipEvidence(
         ["env"] = EnvironmentName
     };
 
+    public IReadOnlyDictionary<string, string> ToLegacyMinicloudLabels() => new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["managed-by"] = "minicloud",
+        ["customer"] = OrganizationSlug,
+        ["app"] = AppSlug,
+        ["env"] = EnvironmentName
+    };
+
     public IReadOnlyList<string> ToTags() =>
     [
         "selfrun",

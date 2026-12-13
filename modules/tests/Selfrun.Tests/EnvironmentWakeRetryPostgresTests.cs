@@ -127,7 +127,7 @@ public sealed partial class ApplicationEnvironmentMigrationPostgresTests
             {
                 var policy = new EnvironmentSleepPolicyService(db, new IdGenerator(), TimeProvider.System,
                     null!, null!, new ManagedDomainDnsOwnershipService(db), preparations, null!, null!,
-                    Options.Create(new ManagedDomainOptions()), Options.Create(new CloudflareOptions()));
+                    Options.Create(new ManagedDomainOptions()), new NotConfiguredManagedDns());
                 var actor = new ActorIdentity("api_key", null, "retry", "org", new HashSet<string>());
                 var operation = await policy.RequestWakeAsync(await db.Apps.SingleAsync(ct), actor, null, ct);
                 if (beforeCommit is not null)
@@ -151,4 +151,12 @@ public sealed partial class ApplicationEnvironmentMigrationPostgresTests
             return ValueTask.FromResult(result);
         }
     }
+}
+
+file sealed class NotConfiguredManagedDns : Selfrun.Common.Providers.Dns.IManagedDnsCredentialProvider
+{
+    public Task<Selfrun.Common.Providers.Dns.ManagedDnsCredentialResolution?> ResolveAsync(CancellationToken ct) =>
+        Task.FromResult<Selfrun.Common.Providers.Dns.ManagedDnsCredentialResolution?>(null);
+
+    public Task<string> GetSourceAsync(CancellationToken ct) => Task.FromResult(Selfrun.Common.Contracts.ManagedDnsSources.None);
 }

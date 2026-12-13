@@ -49,6 +49,10 @@ until all of these are present in the selected source revision:
   `maintenance.sh`, `release-notes.md` and `upgrade-prerequisites.md`, plus any
   supporting scripts/configuration. Only regular files/directories are allowed.
   Keep operator secrets and generated execution output out of these assets.
+  The bundle no longer ships a Cloudflare token overlay: the installer imports
+  an opted-in managed DNS token into OpenBao over stdin and migrates mounted
+  legacy tokens on upgrade (see the
+  [server installer](../../docs/server-installer.md#optional-managed-application-dns)).
 - `packaging/server/release.json` supplies the server version, schema versions,
   dependency digests and CLI source policy. The prepared release permits the
   Selfrun CLI built from the exact server release source revision. See the

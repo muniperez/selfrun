@@ -64,6 +64,7 @@ import { Disclosure } from "../../core/components/Disclosure";
 import { EmptyState } from "../../core/components/EmptyState";
 import { PageScaffold } from "../../core/components/PageScaffold";
 import { ApiError } from "../../models/controlPlane";
+import { ManagedDnsSection } from "./ManagedDnsSection";
 
 const selectClass =
   "h-10 w-full rounded-md border border-input bg-background px-3 text-sm disabled:cursor-not-allowed disabled:opacity-60";
@@ -1464,6 +1465,7 @@ export function ProvidersModule({ view }: { view?: "plans" | "accounts" } = {}) 
               </CardContent>
             </Card>
           ) : null}
+          {organizationId && <ManagedDnsSection key={organizationId} organizationId={organizationId} canManage={canManage} />}
         </PageScaffold>
       )}
 

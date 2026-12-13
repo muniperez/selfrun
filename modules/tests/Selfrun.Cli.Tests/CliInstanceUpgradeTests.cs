@@ -241,6 +241,33 @@ public sealed class CliInstanceUpgradeTests : IDisposable
     }
 
     [Theory]
+    [InlineData("imported", "removed", null, "imported the legacy Cloudflare token")]
+    [InlineData("already_stored", "removed", null, "stored credential already existed and was kept")]
+    [InlineData("import_failed", "retained", "managed_dns_invalid", "import failed (managed_dns_invalid); legacy wiring was kept")]
+    [InlineData("import_failed", "retained", "Bad Code!", "import failed (managed_dns_import_failed)")]
+    public async Task Apply_reports_legacy_managed_dns_transition(string result, string wiring, string? code, string expected)
+    {
+        var archive = Archive();
+        var (app, console, _) = Create((args, input, handler) =>
+        {
+            if (input is not null) return Task.FromResult(new SeedProcessResult(0, ""));
+            var call = Invocation(args);
+            if (call.Action != "apply") return Task.FromResult(Response(call.Action, call.Request));
+            handler.Revision = Target;
+            return Task.FromResult(new SeedProcessResult(0, JsonSerializer.Serialize(new
+            {
+                protocolVersion = 1, state = "upgraded", sourceRevision = Target,
+                operationId = call.Request.GetProperty("operationId").GetString(),
+                managedDns = new { result, legacyWiring = wiring, code }
+            })));
+        });
+        Assert.Equal(0, await app.RunAsync(Upgrade(archive.Path, archive.Digest), default));
+        Assert.Contains("Managed DNS: ", console.Text);
+        Assert.Contains(expected, console.Text);
+        Assert.DoesNotContain("Bad Code!", console.Text);
+    }
+
+    [Theory]
     [InlineData("clear", true)]
     [InlineData("fenced", true)]
     [InlineData("unknown", true)]

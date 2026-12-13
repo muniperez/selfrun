@@ -914,6 +914,8 @@ class Maintenance:
                 advance("started_services")
             if not reached("verified"):
                 self.i.service_readiness()
+                # Move a mounted legacy token into OpenBao once; the new bundle no longer mounts it.
+                self.i.import_managed_dns()
                 readiness = self.i.readiness()
                 self.need(readiness["state"] in ("ready", "awaiting_operator"),
                           f"Upgraded release is not ready ({readiness['state']}).")

@@ -231,7 +231,8 @@ public sealed partial class EnvironmentPowerProcessorTests
     [Fact]
     public async Task DnsFailureLeavesPoweredOffServerForIdempotentRetry()
     {
-        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false, clock: clock);
         fixture.Dns.Fail = true;
 
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
@@ -246,8 +247,11 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.True(fixture.Provider.ServerExists);
         Assert.DoesNotContain("delete_server", fixture.Events);
         Assert.Contains("dns:app.example.apps.example.com", fixture.Events);
+        Assert.Equal(clock.GetUtcNow() + EnvironmentPowerProcessor.RetryDelay(1), operation.NextAttemptAt);
 
         fixture.Dns.Fail = false;
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+        clock.Advance(EnvironmentPowerProcessor.RetryDelay(1));
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
 
         Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
@@ -2392,7 +2396,7 @@ public sealed partial class EnvironmentPowerProcessorTests
             null!,
             null!,
             Options.Create(new ManagedDomainOptions()),
-            Options.Create(new CloudflareOptions()));
+            new NotConfiguredManagedDns());
         var wakeActor = new ActorIdentity("api_key", null, "key", application.OrganizationId, new HashSet<string>());
         var wakeError = await Assert.ThrowsAsync<EnvironmentSleepException>(() =>
             preparations.LockedAsync(app.Id, async () =>
@@ -2425,7 +2429,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         Selfrun.Common.Data.SelfrunDbContext db) =>
         new(db, new IdGenerator(), TimeProvider.System, null!, null!, new ManagedDomainDnsOwnershipService(db),
             CreatePreparations(db), null!, null!,
-            Options.Create(new ManagedDomainOptions()), Options.Create(new CloudflareOptions()));
+            Options.Create(new ManagedDomainOptions()), new NotConfiguredManagedDns());
 
     private sealed class FakeSecretStore : ISecretStore
     {
@@ -2449,7 +2453,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         CloudProvider providerType = CloudProvider.Hetzner,
         DbContextOptions<Selfrun.Common.Data.SelfrunDbContext>? postgresOptions = null,
         string operationId = "sleep-operation", string priorSnapshotId = "old-operation",
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, bool identityUpdates = true)
     {
         clock ??= TimeProvider.System;
         var harness = new WorkerSqliteTestHarness();
@@ -2473,7 +2477,9 @@ public sealed partial class EnvironmentPowerProcessorTests
             CloudProvider.Vultr => "ewr",
             _ => "nbg1"
         };
-        var provider = new FakeProvider(organization.Slug, app.Slug, providerType);
+        FakeProvider provider = identityUpdates
+            ? new IdentityFakeProvider(organization.Slug, app.Slug, providerType)
+            : new FakeProvider(organization.Slug, app.Slug, providerType);
         if (durableStorage)
             provider.AddVolume("123456", app.Id, "uploads", "provider-server");
         db.ProviderAccounts.Add(new ProviderAccount
@@ -2954,7 +2960,10 @@ public sealed partial class EnvironmentPowerProcessorTests
             new(status) { Content = System.Net.Http.Json.JsonContent.Create(body) };
     }
 
-    private sealed class FakeProvider(string organizationSlug, string appSlug, CloudProvider providerType)
+    private sealed class IdentityFakeProvider(string organizationSlug, string appSlug, CloudProvider providerType)
+        : FakeProvider(organizationSlug, appSlug, providerType), IVpsProviderServerIdentityClient;
+
+    private class FakeProvider(string organizationSlug, string appSlug, CloudProvider providerType)
         : IVpsProviderClient, IVpsProviderSnapshotClient, IVpsProviderAddressClient,
             IVpsProviderOfflineAddressClient, IStorageVolumeProvider
     {
@@ -3012,10 +3021,63 @@ public sealed partial class EnvironmentPowerProcessorTests
                 SnapshotLabels(operationId, organizationId, environmentId));
         }
 
+        // When set, the provider stores this exact identity instead of answering for any requested name.
+        public string? StoredName { get; set; }
+        public Dictionary<string, string>? StoredLabels { get; set; }
+        public bool FailAfterIdentityNameUpdate { get; set; }
+        public int ProviderCalls { get; private set; }
+        public Exception? FindServerFailure { get; set; }
+
+        public Dictionary<string, string> SelfrunLabels => new(StringComparer.Ordinal)
+        {
+            ["managed-by"] = "selfrun",
+            ["customer"] = organizationSlug,
+            ["app"] = appSlug,
+            ["env"] = "production"
+        };
+
+        public Task<ProviderServerInfo?> GetServerAsync(string serverId, CancellationToken ct)
+        {
+            ProviderCalls++;
+            Events.Add("get_server");
+            if (!ServerExists || serverId != ServerId)
+                return Task.FromResult<ProviderServerInfo?>(null);
+            return Task.FromResult<ProviderServerInfo?>(new ProviderServerInfo(
+                ServerId, StoredName ?? ServerName, ServerIp, ServerRunning ? "running" : "off",
+                Labels: new Dictionary<string, string>(StoredLabels ?? SelfrunLabels)));
+        }
+
+        public Task<ProviderServerInfo> UpdateServerIdentityAsync(
+            string serverId, string name, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
+        {
+            ProviderCalls++;
+            Events.Add("update_identity");
+            if (!ServerExists || serverId != ServerId)
+                throw new ProviderApiException("missing", HttpStatusCode.NotFound, Provider);
+            StoredName = name;
+            if (FailAfterIdentityNameUpdate)
+            {
+                FailAfterIdentityNameUpdate = false;
+                throw new HttpRequestException("Synthetic interrupted identity update.");
+            }
+            StoredLabels = new Dictionary<string, string>(labels);
+            return Task.FromResult(new ProviderServerInfo(
+                ServerId, name, ServerIp, ServerRunning ? "running" : "off",
+                Labels: new Dictionary<string, string>(labels)));
+        }
+
         public Task<ProviderServerInfo?> FindServerAsync(string name, CancellationToken cancellationToken = default)
         {
+            ProviderCalls++;
+            if (FindServerFailure is not null)
+                throw FindServerFailure;
             if (!ServerExists)
                 return Task.FromResult<ProviderServerInfo?>(null);
+            if (StoredName is not null)
+                return Task.FromResult<ProviderServerInfo?>(StoredName == name
+                    ? new ProviderServerInfo(ServerId, name, ServerIp, ServerRunning ? "running" : "off",
+                        Labels: new Dictionary<string, string>(StoredLabels ?? SelfrunLabels), Tags: RestoreTags)
+                    : null);
             return Task.FromResult<ProviderServerInfo?>(new ProviderServerInfo(
                 ServerId, name, ServerIp, ServerRunning ? "running" : "off",
                 Labels: new Dictionary<string, string>
@@ -3044,6 +3106,7 @@ public sealed partial class EnvironmentPowerProcessorTests
 
         public Task<ProviderServerStatus> GetServerStatusAsync(string serverId, CancellationToken cancellationToken = default)
         {
+            ProviderCalls++;
             if (RestoreStatus is not null)
                 return RestoreStatus(serverId, cancellationToken);
             if (StatusAdapter is not null)
@@ -3294,6 +3357,7 @@ public sealed partial class EnvironmentPowerProcessorTests
         public List<string> Commands { get; } = [];
         public List<SshTarget> Targets { get; } = [];
         public bool FailServiceStart { get; set; }
+        public bool FailQuiesce { get; set; }
         public Action<string>? AfterCommand { get; set; }
 
         public Task<SshDeploymentResult> ExecuteDeploymentAsync(
@@ -3310,6 +3374,8 @@ public sealed partial class EnvironmentPowerProcessorTests
                 ? "quiesce"
                 : "start_services");
             AfterCommand?.Invoke(command);
+            if (FailQuiesce && events[^1] == "quiesce")
+                return Task.FromResult(1);
             return Task.FromResult(FailServiceStart && command.Contains("compose up", StringComparison.Ordinal)
                 ? 1
                 : 0);
@@ -3325,4 +3391,12 @@ public sealed partial class EnvironmentPowerProcessorTests
             return Task.FromResult(provider.Guest.ReadObservation());
         }
     }
+}
+
+file sealed class NotConfiguredManagedDns : Selfrun.Common.Providers.Dns.IManagedDnsCredentialProvider
+{
+    public Task<Selfrun.Common.Providers.Dns.ManagedDnsCredentialResolution?> ResolveAsync(CancellationToken ct) =>
+        Task.FromResult<Selfrun.Common.Providers.Dns.ManagedDnsCredentialResolution?>(null);
+
+    public Task<string> GetSourceAsync(CancellationToken ct) => Task.FromResult(Selfrun.Common.Contracts.ManagedDnsSources.None);
 }

@@ -124,7 +124,8 @@ public sealed class ProviderAccountService(SelfrunDbContext db, ISecretStore sec
         var pending = (await db.ProviderCredentialCleanups.AsNoTracking().ToListAsync(ct)).Where(x => x.NotBefore <= now).Take(50);
         foreach (var item in pending)
         {
-            if (await db.ProviderAccounts.AnyAsync(x => x.CredentialPath == item.Path, ct)) continue;
+            if (await db.ProviderAccounts.AnyAsync(x => x.CredentialPath == item.Path, ct) ||
+                await db.ManagedDnsCredentials.AnyAsync(x => x.CredentialPath == item.Path, ct)) continue;
             await secrets.DeleteAsync(new StoredSecretReference(item.StoreProvider, item.Path, item.Version), ct);
             db.ProviderCredentialCleanups.Remove(item);
             await db.SaveChangesAsync(ct);

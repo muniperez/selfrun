@@ -45,6 +45,7 @@ public sealed class EnvironmentPowerProcessor(
     MaintenanceParticipant? maintenance = null,
     ILoggerFactory? loggerFactory = null)
 {
+    private const string Preflight = "preflight";
     private const string Quiesce = "quiesce";
     private const string PowerOff = "power_off";
     private const string Snapshot = "snapshot";
@@ -52,7 +53,14 @@ public sealed class EnvironmentPowerProcessor(
     private const string RemoveDns = "remove_dns";
     private const string DeleteServer = "delete_server";
     private const string Finish = "finish";
+    // Rollback after a provider power-off may have happened; it may power the server on.
     private const string Rollback = "rollback";
+    // Rollback before any provider power-off; it only restarts services over SSH.
+    private const string RollbackServices = "rollback_services";
+    private const string MinicloudRuntimeCode = "environment_runtime_layout_unsupported";
+    private const int MaxPreflightAttempts = 5;
+    private static readonly TimeSpan RetryBaseDelay = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan RetryMaxDelay = TimeSpan.FromMinutes(15);
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly EnvironmentPowerOptions options = powerOptions.Value;
@@ -150,12 +158,13 @@ public sealed class EnvironmentPowerProcessor(
                     SELECT power.* FROM environment_power_operations power
                     WHERE power.kind = 'sleep'
                       AND (
-                        power.status = 'queued'
+                        (power.status = 'queued'
+                          AND (power.next_attempt_at IS NULL OR power.next_attempt_at <= {now}))
                         OR (power.status IN ('running', 'cancelling')
                             AND (power.lease_expires_at IS NULL OR power.lease_expires_at <= {now}))
                       )
                       AND (
-                        power.step NOT IN ('quiesce', 'rollback')
+                        power.step NOT IN ('preflight', 'quiesce', 'rollback', 'rollback_services')
                         AND power.step IS NOT NULL
                         OR NOT EXISTS (
                         SELECT 1 FROM deployments deployment
@@ -194,14 +203,15 @@ public sealed class EnvironmentPowerProcessor(
                          x.Status == EnvironmentPowerOperationStatuses.Running ||
                          x.Status == EnvironmentPowerOperationStatuses.Cancelling))
                     .ToListAsync(ct))
-                    .Where(x => x.Status == EnvironmentPowerOperationStatuses.Queued ||
-                        x.LeaseExpiresAt is null || x.LeaseExpiresAt <= now)
+                    .Where(x => x.Status == EnvironmentPowerOperationStatuses.Queued
+                        ? x.NextAttemptAt is null || x.NextAttemptAt <= now
+                        : x.LeaseExpiresAt is null || x.LeaseExpiresAt <= now)
                     .OrderBy(x => x.UpdatedAt)
                     .ThenBy(x => x.CreatedAt);
                 operation = null;
                 foreach (var candidate in candidates)
                 {
-                    var candidatePreCommit = candidate.Step is null or Quiesce or Rollback;
+                    var candidatePreCommit = candidate.Step is null or Preflight or Quiesce or Rollback or RollbackServices;
                     if (!candidatePreCommit || !await HasConflictingWorkAsync(candidate.EnvironmentId, ct))
                     {
                         operation = candidate;
@@ -224,7 +234,7 @@ public sealed class EnvironmentPowerProcessor(
                     x.Id == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
             var settings = await db.EnvironmentSleepSettings.SingleOrDefaultAsync(
                 x => x.EnvironmentId == operation.EnvironmentId, ct);
-            var preCommit = operation.Step is null or Quiesce;
+            var preCommit = operation.Step is null or Preflight or Quiesce;
             var applicationDeleting = app?.ApplicationId is { } applicationId &&
                 await db.Applications.AnyAsync(x => x.Id == applicationId && x.DeletionStatus != null, ct);
             var invalid = app is null || settings is null ||
@@ -259,7 +269,31 @@ public sealed class EnvironmentPowerProcessor(
                     return;
                 }
 
-                operation.Step = Rollback;
+                if (operation.Step is null or Preflight)
+                {
+                    // No stop command or provider mutation has been issued for this operation.
+                    operation.ErrorCode = operation.Status == EnvironmentPowerOperationStatuses.Cancelling
+                        ? "environment_power_cancelled"
+                        : "environment_sleep_cancelled";
+                    operation.Status = EnvironmentPowerOperationStatuses.Cancelled;
+                    operation.Step = "completed";
+                    operation.ErrorMessage = "Sleep conditions changed before the environment services were stopped.";
+                    operation.CompletedAt = ineligibleAt;
+                    operation.NextAttemptAt = null;
+                    operation.OwnershipToken = null;
+                    operation.LeaseExpiresAt = null;
+                    operation.UpdatedAt = ineligibleAt;
+                    settings.PowerState = EnvironmentPowerStates.Awake;
+                    settings.LastErrorCode = null;
+                    settings.LastErrorMessage = null;
+                    settings.StateChangedAt = ineligibleAt;
+                    await authority.EnsureCommitAuthorityAsync(db, ct);
+                    await db.SaveChangesAsync(ct);
+                    await transaction.CommitAsync(ct);
+                    return;
+                }
+
+                operation.Step = RollbackServices;
                 operation.ErrorCode = operation.Status == EnvironmentPowerOperationStatuses.Cancelling
                     ? "environment_power_cancelled"
                     : "environment_sleep_cancelled";
@@ -268,6 +302,7 @@ public sealed class EnvironmentPowerProcessor(
                     ? EnvironmentPowerOperationStatuses.Cancelling
                     : EnvironmentPowerOperationStatuses.Queued;
                 operation.CompletedAt = null;
+                operation.NextAttemptAt = null;
                 operation.OwnershipToken = null;
                 operation.LeaseExpiresAt = null;
                 operation.UpdatedAt = ineligibleAt;
@@ -313,11 +348,12 @@ public sealed class EnvironmentPowerProcessor(
             claimedOperation.OwnershipToken = ownerToken;
             claimedOperation.LeaseExpiresAt = now + options.LeaseDuration;
             claimedOperation.AttemptCount++;
-            claimedOperation.Step ??= Quiesce;
+            claimedOperation.NextAttemptAt = null;
+            claimedOperation.Step ??= Preflight;
             claimedOperation.UpdatedAt = now;
             claimedSettings.PowerState = EnvironmentPowerStates.Sleeping;
             claimedSettings.StateChangedAt = now;
-            if (claimedOperation.Step != Rollback)
+            if (claimedOperation.Step is not (Rollback or RollbackServices))
             {
                 claimedSettings.LastErrorCode = null;
                 claimedSettings.LastErrorMessage = null;
@@ -355,7 +391,7 @@ public sealed class EnvironmentPowerProcessor(
 
         if (!await HasConflictingWorkAsync(operation.EnvironmentId, ct))
         {
-            var preCommit = operation.Step is null or Quiesce or PowerOff;
+            var preCommit = operation.Step is null or Preflight or Quiesce or PowerOff;
             return !preCommit ||
                 (settings.KeepAwakeUntil is not { } keepAwake || keepAwake <= clock.GetUtcNow()) &&
                 (operation.Trigger != "idle" || IsIdleDue(operation, settings));
@@ -404,15 +440,20 @@ public sealed class EnvironmentPowerProcessor(
         var state = await ReadOperationAsync(operation, ct);
         switch (state.Step)
         {
+            case Preflight:
+                await VerifyServerIdentityBeforeQuiesceAsync(operation, ct);
+                await SaveStepAsync(operation, Quiesce, ct);
+                goto case Quiesce;
+
             case Quiesce:
                 await QuiesceAsync(operation, ct);
                 await SaveStepAsync(operation, PowerOff, ct);
                 state = await ReadOperationAsync(operation, ct);
                 if (state.Status == EnvironmentPowerOperationStatuses.Cancelling)
                 {
-                    await BeginRollbackAsync(operation, "environment_power_cancelled",
+                    await BeginRollbackAsync(operation, RollbackServices, "environment_power_cancelled",
                         "Sleep was cancelled before the provider power-off request.", cancelled: true, ct);
-                    await RollbackAsync(operation, ct);
+                    await RollbackServicesAsync(operation, ct);
                     return;
                 }
                 await CheckCommitEligibilityAsync(operation, ct);
@@ -454,6 +495,10 @@ public sealed class EnvironmentPowerProcessor(
                 await RollbackAsync(operation, ct);
                 return;
 
+            case RollbackServices:
+                await RollbackServicesAsync(operation, ct);
+                return;
+
             default:
                 throw new InvalidOperationException("The sleep operation contains an unknown worker step.");
         }
@@ -484,9 +529,9 @@ public sealed class EnvironmentPowerProcessor(
         if (current is null || current.OwnershipToken != operation.OwnerToken ||
             current.Status == EnvironmentPowerOperationStatuses.Cancelling)
         {
-            await BeginRollbackAsync(operation, "environment_power_cancelled",
+            await BeginRollbackAsync(operation, RollbackServices, "environment_power_cancelled",
                 "Sleep was cancelled before the provider power-off request.", cancelled: true, ct);
-            await RollbackAsync(operation, ct);
+            await RollbackServicesAsync(operation, ct);
             throw new OperationCanceledException("Sleep was cancelled before provider power-off.", ct);
         }
         var settings = await db.EnvironmentSleepSettings.AsNoTracking()
@@ -494,9 +539,9 @@ public sealed class EnvironmentPowerProcessor(
         if (settings is null || settings.PowerState != EnvironmentPowerStates.Sleeping ||
             (current.Trigger == "idle" && !IsIdleDue(current, settings)))
         {
-            await BeginRollbackAsync(operation, "environment_sleep_cancelled",
+            await BeginRollbackAsync(operation, RollbackServices, "environment_sleep_cancelled",
                 "Sleep conditions changed before the provider power-off request.", cancelled: true, ct);
-            await RollbackAsync(operation, ct);
+            await RollbackServicesAsync(operation, ct);
             throw new OperationCanceledException("Sleep conditions changed before provider power-off.", ct);
         }
     }
@@ -505,7 +550,7 @@ public sealed class EnvironmentPowerProcessor(
     {
         var context = await LoadEnvironmentAsync(operation, ct);
         var client = context.Provider;
-        await EnsureProviderServerOwnedAsync(context, ct);
+        await EnsureProviderServerOwnedAsync(operation, context, ct);
         var status = await client.GetServerStatusAsync(Required(context.Server.ProviderServerId, "Server provider ID is missing."), ct);
         if (status.IsRunning)
             await context.Snapshots.PowerOffAsync(context.Server.ProviderServerId!, ct);
@@ -518,7 +563,7 @@ public sealed class EnvironmentPowerProcessor(
     private async Task CreateAndVerifySnapshotAsync(ClaimedOperation operation, CancellationToken ct)
     {
         var context = await LoadEnvironmentAsync(operation, ct);
-        await EnsureProviderServerOwnedAsync(context, ct);
+        await EnsureProviderServerOwnedAsync(operation, context, ct);
         var serverId = Required(context.Server.ProviderServerId, "Server provider ID is missing.");
         var serverStatus = await context.Provider.GetServerStatusAsync(serverId, ct);
         if (serverStatus.IsRunning)
@@ -1048,14 +1093,33 @@ public sealed class EnvironmentPowerProcessor(
         await transaction.CommitAsync(ct);
     }
 
-    private async Task RollbackAsync(ClaimedOperation operation, CancellationToken ct)
+    private async Task VerifyServerIdentityBeforeQuiesceAsync(ClaimedOperation operation, CancellationToken ct)
     {
         var context = await LoadEnvironmentAsync(operation, ct);
-        var serverId = Required(context.Server.ProviderServerId, "Server provider ID is missing.");
-        await EnsureProviderServerOwnedAsync(context, ct);
-        var status = await context.Provider.GetServerStatusAsync(serverId, ct);
+        await EnsureOwnedAsync(operation, ct);
+        await EnsureProviderServerOwnedAsync(operation, context, ct);
+    }
+
+    private async Task RollbackAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        var target = await LoadRollbackTargetAsync(operation, ct);
+        var serverId = Required(target.Server.ProviderServerId, "Server provider ID is missing.");
+        var accountId = Required(target.Server.ProviderAccountId, "Server provider account is missing.");
+        // Reading power state by the registered ID needs no name ownership; only power-on mutates the server.
+        var provider = await providerClients.CreateAsync(operation.OrganizationId, accountId, ct);
+        var status = await provider.GetServerStatusAsync(serverId, ct);
+        if (await IsMinicloudRuntimeAsync(operation, target, ct))
+        {
+            if (!status.IsRunning)
+                throw new EnvironmentPowerPermanentException(MinicloudRuntimeCode,
+                    "The Minicloud-era server is not running and Selfrun cannot restart its services. Start the server from the provider console, check the environment, then reprovision it on a Selfrun-managed server to use sleep.");
+            await CompleteUntouchedRollbackAsync(operation, ct);
+            return;
+        }
         if (!status.IsRunning)
         {
+            var context = await LoadEnvironmentAsync(operation, ct);
+            await EnsureProviderServerOwnedAsync(operation, context, ct);
             await EnsureOwnedAsync(operation, ct);
             await context.Snapshots.PowerOnAsync(serverId, ct);
             status = await context.Provider.GetServerStatusAsync(serverId, ct);
@@ -1063,18 +1127,97 @@ public sealed class EnvironmentPowerProcessor(
                 throw new InvalidOperationException("Provider did not confirm that the server powered on during rollback.");
         }
 
+        await StartServicesForRollbackAsync(operation, target, ct);
+        await CompleteRollbackAsync(operation, ct);
+    }
+
+    private async Task RollbackServicesAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        var target = await LoadRollbackTargetAsync(operation, ct);
+        if (await IsMinicloudRuntimeAsync(operation, target, ct))
+        {
+            await CompleteUntouchedRollbackAsync(operation, ct);
+            return;
+        }
+        await StartServicesForRollbackAsync(operation, target, ct);
+        await CompleteRollbackAsync(operation, ct);
+    }
+
+    // The Selfrun stop command connects as the Selfrun SSH user and targets the Selfrun app directory
+    // and Compose project, so it cannot have stopped services on a Minicloud-era server. Rollback then
+    // leaves the services alone instead of retrying a restart that can never authenticate.
+    private async Task<bool> IsMinicloudRuntimeAsync(
+        ClaimedOperation operation, RollbackTarget target, CancellationToken ct)
+    {
+        if (target.Server.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime)
+            return true;
+        if (target.Server.ProviderIdentityStatus is not null)
+            return false;
+
+        // Operations queued before the sleep preflight existed reach rollback without an identity check.
+        EnvironmentContext context;
+        try
+        {
+            context = await LoadEnvironmentAsync(operation, ct);
+        }
+        catch (EnvironmentPowerPermanentException)
+        {
+            return false;
+        }
+        if (context.Provider is not IVpsProviderServerIdentityClient identity)
+            return false;
+        var registeredId = Required(context.Server.ProviderServerId, "Server provider ID is missing.");
+        var server = await identity.GetServerAsync(registeredId, ct);
+        if (server is null || server.Id != registeredId ||
+            ClassifyServerIdentity(context, server) != ServerIdentityKind.Minicloud)
+            return false;
+        await RecordServerIdentityAsync(operation, context.Server.Id, ServerProviderIdentityStatuses.MinicloudRuntime, ct);
+        return true;
+    }
+
+    private async Task CompleteUntouchedRollbackAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        logger?.LogWarning(
+            "Sleep operation {OperationId} rolled back without restarting services because the server uses the Minicloud runtime layout.",
+            operation.Id);
+        await CompleteRollbackAsync(operation, ct,
+            (MinicloudRuntimeCode, "Sleep stopped before the environment services were changed. " + MinicloudRuntimeUnsupported().Message));
+    }
+
+    private async Task StartServicesForRollbackAsync(
+        ClaimedOperation operation, RollbackTarget target, CancellationToken ct)
+    {
         await EnsureOwnedAsync(operation, ct);
         var result = await ssh.ExecuteCommandAsync(
-            new SshTarget(context.Server.Id, Required(context.Server.IpAddress, "Server address is missing."),
-                context.Server.HostKeyFingerprint),
+            new SshTarget(target.Server.Id, Required(target.Server.IpAddress, "Server address is missing."),
+                target.Server.HostKeyFingerprint),
             sshOptions.Value.Username,
             GetPrivateKey(),
-            await BuildStartServicesCommandAsync(context.App.Id, context.App.Slug, ct),
+            await BuildStartServicesCommandAsync(target.App.Id, target.App.Slug, ct),
             (_, _) => Task.CompletedTask,
             ct);
         if (result != 0)
             throw new RemoteQuiescenceException("The environment services could not be restarted during rollback.");
+    }
 
+    private async Task<RollbackTarget> LoadRollbackTargetAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        db.ChangeTracker.Clear();
+        var app = await db.Apps.AsNoTracking().SingleAsync(x =>
+            x.Id == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId, ct);
+        var servers = await db.ServerInstances.AsNoTracking().Where(x =>
+            x.AppId == operation.EnvironmentId &&
+            x.OrganizationId == operation.OrganizationId &&
+            x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
+        if (servers.Count != 1)
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid",
+                "The environment does not have exactly one active server registration.");
+        return new RollbackTarget(app, servers[0]);
+    }
+
+    private async Task CompleteRollbackAsync(
+        ClaimedOperation operation, CancellationToken ct, (string Code, string Message)? untouchedFailure = null)
+    {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         db.ChangeTracker.Clear();
         var settings = await db.EnvironmentSleepSettings.SingleAsync(
@@ -1084,6 +1227,11 @@ public sealed class EnvironmentPowerProcessor(
             operationRow.ErrorCode == "environment_power_cancelled" ||
             operationRow.ErrorCode == "environment_sleep_cancelled";
         var now = clock.GetUtcNow();
+        if (!wasCancelled && untouchedFailure is { } failure)
+        {
+            operationRow.ErrorCode = failure.Code;
+            operationRow.ErrorMessage = failure.Message;
+        }
         settings.PowerState = EnvironmentPowerStates.Awake;
         settings.StateChangedAt = now;
         settings.LastErrorCode = wasCancelled ? null : operationRow.ErrorCode;
@@ -1093,6 +1241,7 @@ public sealed class EnvironmentPowerProcessor(
             : EnvironmentPowerOperationStatuses.Failed;
         operationRow.Step = "completed";
         operationRow.CompletedAt = now;
+        operationRow.NextAttemptAt = null;
         operationRow.OwnershipToken = null;
         operationRow.LeaseExpiresAt = null;
         operationRow.UpdatedAt = now;
@@ -1102,7 +1251,7 @@ public sealed class EnvironmentPowerProcessor(
     }
 
     private async Task BeginRollbackAsync(
-        ClaimedOperation operation, string code, string message, bool cancelled, CancellationToken ct)
+        ClaimedOperation operation, string step, string code, string message, bool cancelled, CancellationToken ct)
     {
         await EnsureOwnedAsync(operation, ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
@@ -1110,7 +1259,7 @@ public sealed class EnvironmentPowerProcessor(
         var operationRow = await GetOwnedOperationForUpdateAsync(operation, ct);
         var settings = await db.EnvironmentSleepSettings.SingleAsync(
             x => x.EnvironmentId == operation.EnvironmentId, ct);
-        operationRow.Step = Rollback;
+        operationRow.Step = step;
         operationRow.ErrorCode = code;
         operationRow.ErrorMessage = message;
         if (cancelled)
@@ -1135,47 +1284,147 @@ public sealed class EnvironmentPowerProcessor(
             return;
 
         var code = FailureCode(current.Step, error);
-        var message = FailureMessage(current.Step, code);
-        logger?.LogWarning("Sleep operation {OperationId} failed at {Step} ({FailureType}, {ErrorCode}).",
-            operation.Id, current.Step, error.GetType().Name, code);
+        var message = FailureMessage(current.Step, code, error);
+        var permanent = error is EnvironmentPowerPermanentException;
+        logger?.LogWarning(
+            "Sleep operation {OperationId} failed at {Step} ({FailureType}, {ErrorCode}, {Permanence}): {FailureMessage}",
+            operation.Id, current.Step, error.GetType().Name, code, permanent ? "permanent" : "transient",
+            SafeLogMessage(error));
 
-        if (current.Step is null or Quiesce)
+        if (current.Step is null or Preflight)
         {
-            await BeginRollbackAsync(operation, code, message, cancelled: false, ct);
-            try
-            {
-                await RollbackAsync(operation, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (UnauthorizedAccessException) { throw; }
-            catch (Exception rollbackError)
-            {
-                await QueueRetryAsync(operation, code, message, rollbackError, ct, keepRollbackStep: true);
-            }
+            // Nothing was stopped or powered off, so the environment is still awake.
+            if (permanent || current.AttemptCount >= MaxPreflightAttempts)
+                await FailWithoutMutationAsync(operation, code, message, ct);
+            else
+                await QueueRetryAsync(operation, current.AttemptCount, code, message, error, ct, Preflight);
+            return;
+        }
+
+        if (current.Step is Rollback or RollbackServices)
+        {
+            await HandleRollbackFailureAsync(operation, current, error, ct);
+            return;
+        }
+
+        if (current.Step == Quiesce || (current.Step == PowerOff && permanent))
+        {
+            // A permanent failure at power-off happens before the power-off request, but the
+            // status-based rollback still powers the server on if a previous attempt turned it off.
+            var step = current.Step == Quiesce ? RollbackServices : Rollback;
+            await BeginRollbackAsync(operation, step, code, message, cancelled: false, ct);
+            await RunRollbackAsync(operation, step, ct);
             return;
         }
 
         if (current.Step == Snapshot)
         {
             await MarkFailedSnapshotAsync(operation, ct);
-            await BeginRollbackAsync(operation, "snapshot_failed",
+            await BeginRollbackAsync(operation, Rollback, "snapshot_failed",
                 "The replacement snapshot could not be verified; the previous snapshot and server were retained.", false, ct);
-            try
-            {
-                await RollbackAsync(operation, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (UnauthorizedAccessException) { throw; }
-            catch (Exception rollbackError)
-            {
-                await QueueRetryAsync(operation, "snapshot_failed",
-                    "Snapshot creation failed and the environment rollback is still retrying.", rollbackError,
-                    ct, keepRollbackStep: true);
-            }
+            await RunRollbackAsync(operation, Rollback, ct);
             return;
         }
 
-        await QueueRetryAsync(operation, code, message, error, ct, keepRollbackStep: false);
+        // After power-off the environment cannot be left awake by giving up, so later steps keep
+        // retrying the same idempotent step with bounded backoff.
+        await QueueRetryAsync(operation, current.AttemptCount, code, message, error, ct, current.Step);
+    }
+
+    private async Task RunRollbackAsync(ClaimedOperation operation, string step, CancellationToken ct)
+    {
+        try
+        {
+            if (step == RollbackServices)
+                await RollbackServicesAsync(operation, ct);
+            else
+                await RollbackAsync(operation, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (UnauthorizedAccessException) { throw; }
+        catch (Exception rollbackError)
+        {
+            db.ChangeTracker.Clear();
+            var current = await db.EnvironmentPowerOperations.AsNoTracking()
+                .SingleAsync(x => x.Id == operation.Id, ct);
+            logger?.LogWarning(
+                "Sleep operation {OperationId} rollback failed at {Step} ({FailureType}): {FailureMessage}",
+                operation.Id, step, rollbackError.GetType().Name, SafeLogMessage(rollbackError));
+            await HandleRollbackFailureAsync(operation, current, rollbackError, ct);
+        }
+    }
+
+    private async Task HandleRollbackFailureAsync(
+        ClaimedOperation operation, EnvironmentPowerOperation current, Exception error, CancellationToken ct)
+    {
+        // Keep the original sleep failure code so a completed rollback reports why sleep stopped.
+        var code = current.ErrorCode ?? FailureCode(current.Step, error);
+        if (error is EnvironmentPowerPermanentException permanent)
+        {
+            await FailRollbackAsync(operation, permanent.Code,
+                $"The environment rollback cannot complete: {permanent.Message}", ct);
+            return;
+        }
+
+        var message = current.ErrorMessage is { Length: > 0 } original
+            ? original
+            : "The environment rollback is retrying.";
+        await QueueRetryAsync(operation, current.AttemptCount, code, message, error, ct, current.Step);
+    }
+
+    private async Task FailWithoutMutationAsync(
+        ClaimedOperation operation, string code, string message, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        var operationRow = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(
+            x => x.EnvironmentId == operation.EnvironmentId, ct);
+        var now = clock.GetUtcNow();
+        operationRow.Status = EnvironmentPowerOperationStatuses.Failed;
+        operationRow.Step = "completed";
+        operationRow.ErrorCode = code;
+        operationRow.ErrorMessage = message;
+        operationRow.CompletedAt = now;
+        operationRow.NextAttemptAt = null;
+        operationRow.OwnershipToken = null;
+        operationRow.LeaseExpiresAt = null;
+        operationRow.UpdatedAt = now;
+        settings.PowerState = EnvironmentPowerStates.Awake;
+        settings.StateChangedAt = now;
+        settings.LastErrorCode = code;
+        settings.LastErrorMessage = message;
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private async Task FailRollbackAsync(
+        ClaimedOperation operation, string code, string message, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        var operationRow = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var settings = await db.EnvironmentSleepSettings.SingleAsync(
+            x => x.EnvironmentId == operation.EnvironmentId, ct);
+        var now = clock.GetUtcNow();
+        operationRow.Status = EnvironmentPowerOperationStatuses.Failed;
+        operationRow.Step = "completed";
+        operationRow.ErrorCode = code;
+        operationRow.ErrorMessage = message;
+        operationRow.CompletedAt = now;
+        operationRow.NextAttemptAt = null;
+        operationRow.OwnershipToken = null;
+        operationRow.LeaseExpiresAt = null;
+        operationRow.UpdatedAt = now;
+        // Services may be stopped or the server powered off, so the environment needs operator attention.
+        settings.PowerState = EnvironmentPowerStates.SleepFailed;
+        settings.StateChangedAt = now;
+        settings.LastErrorCode = code;
+        settings.LastErrorMessage = message;
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     private async Task MarkFailedSnapshotAsync(ClaimedOperation operation, CancellationToken ct)
@@ -1189,8 +1438,8 @@ public sealed class EnvironmentPowerProcessor(
     }
 
     private async Task QueueRetryAsync(
-        ClaimedOperation operation, string code, string message, Exception error,
-        CancellationToken ct, bool keepRollbackStep)
+        ClaimedOperation operation, int attemptCount, string code, string message, Exception error,
+        CancellationToken ct, string? step)
     {
         db.ChangeTracker.Clear();
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
@@ -1198,24 +1447,40 @@ public sealed class EnvironmentPowerProcessor(
         var settings = await db.EnvironmentSleepSettings.SingleAsync(
             x => x.EnvironmentId == operation.EnvironmentId, ct);
         var now = clock.GetUtcNow();
+        var nextAttemptAt = now + RetryDelay(attemptCount);
+        var unmutated = step is null or Preflight;
         operationRow.Status = EnvironmentPowerOperationStatuses.Queued;
-        if (keepRollbackStep)
-            operationRow.Step = Rollback;
+        operationRow.Step = step;
         operationRow.ErrorCode = code;
         operationRow.ErrorMessage = message;
         operationRow.CompletedAt = null;
+        operationRow.NextAttemptAt = nextAttemptAt;
         operationRow.OwnershipToken = null;
         operationRow.LeaseExpiresAt = null;
         operationRow.UpdatedAt = now;
-        settings.PowerState = EnvironmentPowerStates.SleepFailed;
+        settings.PowerState = unmutated ? EnvironmentPowerStates.Awake : EnvironmentPowerStates.SleepFailed;
         settings.StateChangedAt = now;
         settings.LastErrorCode = code;
         settings.LastErrorMessage = message;
         await authority.EnsureCommitAuthorityAsync(db, ct);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        logger?.LogWarning("Sleep operation {OperationId} remains queued at {Step} after {FailureType}.",
-            operation.Id, operationRow.Step, error.GetType().Name);
+        logger?.LogWarning(
+            "Sleep operation {OperationId} remains queued at {Step} until {NextAttemptAt} after {FailureType}.",
+            operation.Id, operationRow.Step ?? "claim", nextAttemptAt, error.GetType().Name);
+    }
+
+    internal static TimeSpan RetryDelay(int attemptCount)
+    {
+        var exponent = Math.Clamp(attemptCount - 1, 0, 16);
+        var delay = TimeSpan.FromTicks(RetryBaseDelay.Ticks * (1L << exponent));
+        return delay < RetryMaxDelay ? delay : RetryMaxDelay;
+    }
+
+    private static string SafeLogMessage(Exception error)
+    {
+        var message = TokenRedactor.Redact(error.Message).ReplaceLineEndings(" ");
+        return message.Length <= 500 ? message : message[..500];
     }
 
     private async Task MarkSnapshotDeletedAsync(ClaimedOperation operation, string rowId, CancellationToken ct)
@@ -1281,30 +1546,30 @@ public sealed class EnvironmentPowerProcessor(
             x.OrganizationId == operation.OrganizationId &&
             x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
         if (servers.Count != 1)
-            throw new InvalidOperationException("The environment does not have exactly one active server registration.");
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "The environment does not have exactly one active server registration.");
         var server = servers[0];
         if (string.IsNullOrWhiteSpace(server.ProviderAccountId) ||
             !Enum.TryParse<CloudProvider>(server.Provider, true, out var providerType) ||
             !Enum.IsDefined(providerType))
-            throw new InvalidOperationException("The server provider account or type is invalid.");
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "The server provider account or type is invalid.");
 
         var runtimeRows = await db.RuntimeServers.AsNoTracking().Where(x =>
             x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId).ToListAsync(ct);
         if (runtimeRows.Count != 1 || runtimeRows[0].ProviderServerId != server.ProviderServerId ||
             runtimeRows[0].ProviderAccountId != server.ProviderAccountId ||
             !string.Equals(runtimeRows[0].Provider, server.Provider, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Runtime and provider server ownership do not match.");
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "Runtime and provider server ownership do not match.");
         await EnsureNoSharedServerRegistrationAsync(server, ct);
 
         var account = await db.ProviderAccounts.AsNoTracking().SingleOrDefaultAsync(x =>
             x.Id == server.ProviderAccountId && x.OrganizationId == operation.OrganizationId, ct)
-            ?? throw new InvalidOperationException("The provider account does not belong to the environment organization.");
+            ?? throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "The provider account does not belong to the environment organization.");
         if (account.ProviderType != providerType)
-            throw new InvalidOperationException("The provider account type does not match the server registration.");
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "The provider account type does not match the server registration.");
         var client = await providerClients.CreateAsync(operation.OrganizationId, account.Id, ct);
         if (client.Provider != providerType ||
             client is not IVpsProviderSnapshotClient snapshotClient)
-            throw new InvalidOperationException("The registered provider does not expose snapshot operations.");
+            throw new EnvironmentPowerPermanentException("provider_sleep_unsupported", "The registered provider does not expose snapshot operations.");
         var address = settings.AddressMode == EnvironmentAddressModes.Retained
             ? await db.EnvironmentRetainedAddresses.AsNoTracking().SingleOrDefaultAsync(x =>
                 x.EnvironmentId == operation.EnvironmentId &&
@@ -1314,12 +1579,12 @@ public sealed class EnvironmentPowerProcessor(
         if (settings.AddressMode == EnvironmentAddressModes.Retained &&
             (address is null || address.ProviderAccountId != account.Id ||
              !string.Equals(address.Provider, server.Provider, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("The retained address is not owned by the environment provider account.");
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "The retained address is not owned by the environment provider account.");
         if (address?.ProviderAddressId.StartsWith("pending:", StringComparison.Ordinal) == true)
             throw new InvalidOperationException("The retained-address allocation requires provider reconciliation.");
         var addressClient = client as IVpsProviderAddressClient;
         if (settings.AddressMode == EnvironmentAddressModes.Retained && addressClient is null)
-            throw new InvalidOperationException("The registered provider does not expose retained-address operations.");
+            throw new EnvironmentPowerPermanentException("provider_sleep_unsupported", "The registered provider does not expose retained-address operations.");
 
         return new EnvironmentContext(
             app, organization, settings, server, client, snapshotClient, addressClient,
@@ -1343,29 +1608,187 @@ public sealed class EnvironmentPowerProcessor(
         return snapshotClient;
     }
 
-    private async Task EnsureProviderServerOwnedAsync(EnvironmentContext context, CancellationToken ct)
+    private async Task EnsureProviderServerOwnedAsync(
+        ClaimedOperation operation, EnvironmentContext context, CancellationToken ct)
     {
+        if (context.Server.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime)
+            throw MinicloudRuntimeUnsupported();
         await EnsureNoSharedServerRegistrationAsync(context.Server, ct);
+        var registeredId = Required(context.Server.ProviderServerId, "Server provider ID is missing.");
         var found = await context.Provider.FindServerAsync(context.ServerName, ct);
-        if (found is null)
-            throw new InvalidOperationException("The registered provider server could not be found.");
-        VerifyServerOwnership(context, found);
-        if (found.Id != context.Server.ProviderServerId)
-            throw new InvalidOperationException("The provider server ID differs from the environment registration.");
+        if (found is not null && (found.Id != registeredId || IsOwnedServer(context, found)))
+        {
+            if (found.Id != registeredId)
+                await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.Mismatch,
+                    "provider_server_identity_mismatch",
+                    "The provider server with the Selfrun name is not the environment's registered server.", ct);
+            await MarkServerIdentityVerifiedAsync(operation, context, ct);
+            return;
+        }
+
+        await RejectUnlistedServerAsync(operation, context, registeredId, ct);
     }
+
+    // Classifies a registered server that is not listed under its Selfrun identity. A server with
+    // Minicloud's name or labels was provisioned by Minicloud with its runtime layout, which the
+    // Selfrun stop and start commands cannot manage, so sleep refuses it without changing the server.
+    private async Task RejectUnlistedServerAsync(
+        ClaimedOperation operation, EnvironmentContext context, string registeredId, CancellationToken ct)
+    {
+        var identity = context.Provider as IVpsProviderServerIdentityClient;
+        if (identity is null)
+            await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.AdoptionUnsupported,
+                "provider_server_adoption_unsupported",
+                "The registered server does not have the Selfrun identity and this provider cannot report its identity.", ct);
+
+        var server = await identity!.GetServerAsync(registeredId, ct);
+        if (server is null || server.Id != registeredId)
+            await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.Mismatch,
+                "provider_server_identity_mismatch",
+                "The environment's registered provider server was not found under its provider account.", ct);
+
+        switch (ClassifyServerIdentity(context, server!))
+        {
+            case ServerIdentityKind.Selfrun:
+                throw new InvalidOperationException("The provider has not listed the Selfrun server yet.");
+            case ServerIdentityKind.Minicloud:
+                await RecordServerIdentityAsync(operation, context.Server.Id, ServerProviderIdentityStatuses.MinicloudRuntime, ct);
+                throw MinicloudRuntimeUnsupported();
+            default:
+                await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.Mismatch,
+                    "provider_server_identity_mismatch",
+                    "The registered provider server's name and labels match neither the Selfrun nor the Minicloud identity for this environment.", ct);
+                break;
+        }
+    }
+
+    private static ServerIdentityKind ClassifyServerIdentity(EnvironmentContext context, ProviderServerInfo server)
+    {
+        var evidence = OwnershipEvidence(context);
+        var selfrunLabels = evidence.ToLabels();
+        var selfrunName = string.Equals(server.Name, context.ServerName, StringComparison.Ordinal);
+        var selfrunLabelsMatch = HasExactLabels(server.Labels, selfrunLabels);
+        if (selfrunName && selfrunLabelsMatch)
+            return ServerIdentityKind.Selfrun;
+        var legacyName = ManagedServerName.LegacyMinicloudForApp(context.Organization.Slug, context.App.Slug);
+        var nameKnown = selfrunName ||
+            (legacyName is not null && string.Equals(server.Name, legacyName, StringComparison.Ordinal));
+        // An identity update applied by an earlier Selfrun version may leave either half in the Selfrun form.
+        var labelsKnown = selfrunLabelsMatch || HasExactLabels(server.Labels, evidence.ToLegacyMinicloudLabels());
+        return nameKnown && labelsKnown ? ServerIdentityKind.Minicloud : ServerIdentityKind.Unknown;
+    }
+
+    private static EnvironmentPowerPermanentException MinicloudRuntimeUnsupported() =>
+        new(MinicloudRuntimeCode,
+            "The environment's server was provisioned by Minicloud and keeps the Minicloud runtime layout, which Selfrun cannot stop and restart safely. Reprovision the environment on a Selfrun-managed server to use sleep.");
+
+    private async Task MarkServerIdentityVerifiedAsync(
+        ClaimedOperation operation, EnvironmentContext context, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var row = await db.ServerInstances.SingleAsync(x => x.Id == context.Server.Id, ct);
+        if (row.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime)
+            throw MinicloudRuntimeUnsupported();
+        if (row.ProviderIdentityStatus == ServerProviderIdentityStatuses.Verified)
+            return;
+        var now = clock.GetUtcNow();
+        row.ProviderIdentityStatus = ServerProviderIdentityStatuses.Verified;
+        row.ProviderIdentityCheckedAt = now;
+        var adoptionAudits = await db.AuditEvents.AsNoTracking()
+            .Where(x => x.AppId == operation.EnvironmentId && x.OrganizationId == operation.OrganizationId &&
+                (x.Action == "environment.server_adoption_requested" || x.Action == "environment.server_adopted"))
+            .Select(x => new { x.Action, x.Details, x.CreatedAt })
+            .ToListAsync(ct);
+        var requested = adoptionAudits.Where(x => x.Action == "environment.server_adoption_requested").ToList();
+        var pending = requested.Count > adoptionAudits.Count(x => x.Action == "environment.server_adopted")
+            ? requested.OrderBy(x => x.CreatedAt).Last()
+            : null;
+        if (pending is not null)
+        {
+            db.AuditEvents.Add(new AuditEvent
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                OrganizationId = operation.OrganizationId,
+                AppId = operation.EnvironmentId,
+                Actor = "worker",
+                Action = "environment.server_adopted",
+                Details = pending.Details,
+                CreatedAt = now
+            });
+        }
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private async Task AddOwnedAuditAsync(
+        ClaimedOperation operation, string action, object details, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        db.AuditEvents.Add(new AuditEvent
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            OrganizationId = operation.OrganizationId,
+            AppId = operation.EnvironmentId,
+            Actor = "worker",
+            Action = action,
+            Details = JsonSerializer.Serialize(details, JsonOptions),
+            CreatedAt = clock.GetUtcNow()
+        });
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private async Task RejectServerIdentityAsync(
+        ClaimedOperation operation, EnvironmentContext context, string status, string code, string message,
+        CancellationToken ct)
+    {
+        await RecordServerIdentityAsync(operation, context.Server.Id, status, ct);
+        throw new EnvironmentPowerPermanentException(code, message);
+    }
+
+    private async Task RecordServerIdentityAsync(
+        ClaimedOperation operation, string serverInstanceId, string status, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        db.ChangeTracker.Clear();
+        _ = await GetOwnedOperationForUpdateAsync(operation, ct);
+        var row = await db.ServerInstances.SingleAsync(x => x.Id == serverInstanceId, ct);
+        if (row.ProviderIdentityStatus == status)
+            return;
+        row.ProviderIdentityStatus = status;
+        row.ProviderIdentityCheckedAt = clock.GetUtcNow();
+        await authority.EnsureCommitAuthorityAsync(db, ct);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
+    private static bool HasExactLabels(
+        IReadOnlyDictionary<string, string>? observed, IReadOnlyDictionary<string, string> expected) =>
+        observed is not null && observed.Count == expected.Count &&
+        ProviderOwnershipVerifier.HasExpectedLabels(observed, expected);
+
+    private static ProviderOwnershipEvidence OwnershipEvidence(EnvironmentContext context) => new(
+        context.Organization.Slug,
+        context.App.Slug,
+        "production",
+        context.Organization.Id,
+        context.Server.ProviderAccountId,
+        context.App.Id);
+
+    private static bool IsOwnedServer(EnvironmentContext context, ProviderServerInfo discovered) =>
+        ProviderOwnershipVerifier.VerifyDiscoveredServer(
+            BuiltInProviderDescriptors.ForBuiltIn(context.Provider.Provider), discovered, context.ServerName,
+            OwnershipEvidence(context));
 
     private static void VerifyServerOwnership(EnvironmentContext context, ProviderServerInfo discovered)
     {
-        var ownership = new ProviderOwnershipEvidence(
-            context.Organization.Slug,
-            context.App.Slug,
-            "production",
-            context.Organization.Id,
-            context.Server.ProviderAccountId,
-            context.App.Id);
-        var descriptor = BuiltInProviderDescriptors.ForBuiltIn(context.Provider.Provider);
-        if (!ProviderOwnershipVerifier.VerifyDiscoveredServer(
-                descriptor, discovered, context.ServerName, ownership))
+        if (!IsOwnedServer(context, discovered))
             throw new InvalidOperationException("Provider server ownership could not be verified.");
     }
 
@@ -1383,7 +1806,7 @@ public sealed class EnvironmentPowerProcessor(
                 x.Provider.ToLower() == server.Provider.ToLower() &&
                 x.ProviderServerId == providerId, ct);
         if (shared)
-            throw new InvalidOperationException("The provider server is registered to another environment.");
+            throw new EnvironmentPowerPermanentException("environment_server_registration_invalid", "The provider server is registered to another environment.");
     }
 
     private async Task SaveStepAsync(ClaimedOperation operation, string step, CancellationToken ct)
@@ -1458,6 +1881,8 @@ public sealed class EnvironmentPowerProcessor(
 
     private static string FailureCode(string? step, Exception error)
     {
+        if (error is EnvironmentPowerPermanentException permanent)
+            return permanent.Code;
         if (step == RemoveDns)
             return "dns_removal_failed";
         if (step == PowerOff)
@@ -1473,12 +1898,19 @@ public sealed class EnvironmentPowerProcessor(
         return "environment_sleep_failed";
     }
 
+    private static string FailureMessage(string? step, string code, Exception error) => error switch
+    {
+        EnvironmentPowerPermanentException permanent => permanent.Message,
+        _ => FailureMessage(step, code)
+    };
+
     private static string FailureMessage(string? step, string code) => step switch
     {
+        Preflight or null => $"Sleep could not start ({code}); the environment was not changed.",
         RemoveDns => "Managed DNS records could not be removed; the powered-off server was retained.",
         Snapshot => "The replacement snapshot could not be verified; the previous snapshot and server were retained.",
         DeleteServer => "The powered-off server could not be deleted; retrying the same sleep step.",
-        Rollback => "The environment rollback is still retrying.",
+        Rollback or RollbackServices => "The environment rollback is retrying.",
         _ => $"Sleep could not complete at step '{step ?? "claim"}' ({code}); retrying safely."
     };
 
@@ -1531,6 +1963,10 @@ public sealed class EnvironmentPowerProcessor(
     private sealed record ClaimedOperation(
         string Id, string OrganizationId, string EnvironmentId, string OwnerToken);
 
+    private sealed record RollbackTarget(SelfrunApp App, ServerInstance Server);
+
+    private enum ServerIdentityKind { Selfrun, Minicloud, Unknown }
+
     private sealed record OperationState(string? Step, string Status, string Trigger, string? ErrorCode);
 
     private sealed record EnvironmentContext(
@@ -1544,4 +1980,13 @@ public sealed class EnvironmentPowerProcessor(
         EnvironmentRetainedAddress? Address,
         ProviderAccount Account,
         string ServerName);
+}
+
+/// <summary>
+/// A sleep failure that retrying cannot fix, such as a configuration or provider identity mismatch.
+/// </summary>
+internal sealed class EnvironmentPowerPermanentException(string code, string message)
+    : InvalidOperationException(message)
+{
+    public string Code { get; } = code;
 }
