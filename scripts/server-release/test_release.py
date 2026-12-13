@@ -142,7 +142,8 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(manifest, release.verify_assets(self.output, tag))
         with tarfile.open(self.output / manifest["bundle"]["name"]) as archive:
             for name in ("compose.email-recovery.yml", "identity.recovery.schema.json",
-                         "email-recovery.smtp.example.json", "server_install.py"):
+                         "email-recovery.smtp.example.json", "compose.registry-relay.yml",
+                         "server_install.py"):
                 data = archive.extractfile(name).read()
                 self.assertEqual((payload / name).read_bytes(), data)
                 self.assertEqual(release.sha256(data), manifest["files"][name])
