@@ -203,6 +203,40 @@ internal static class SqliteHistoricalUpgrade
         return true;
     }
 
+    internal static async Task AddImagePublicationRelayTablesAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyList<SchemaObject> target,
+        CancellationToken cancellationToken)
+    {
+        var relayTables = new[] { "image_publication_relay_plans", "image_publication_relay_blobs" };
+        var actual = await ReadSchemaAsync(connection, transaction, cancellationToken);
+        foreach (var tableName in relayTables)
+        {
+            if (actual.Any(entry => entry.Type == "table" && entry.Name == tableName))
+            {
+                continue;
+            }
+
+            var table = target.SingleOrDefault(entry => entry.Type == "table" && entry.Name == tableName)
+                ?? throw new InvalidOperationException(
+                    $"SQLite target schema is missing relay table {tableName}.");
+            await ExecuteAsync(connection, transaction, table.Sql!, cancellationToken);
+            actual.Add(table);
+        }
+
+        foreach (var index in target.Where(entry =>
+            entry.Type == "index" && relayTables.Contains(entry.TableName, StringComparer.Ordinal)))
+        {
+            if (actual.Any(entry => entry.Type == "index" && entry.Name == index.Name))
+            {
+                continue;
+            }
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+            actual.Add(index);
+        }
+    }
+
     internal static async Task AddRetryAndRetainedAddressRecoveryAsync(
         SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
         IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)

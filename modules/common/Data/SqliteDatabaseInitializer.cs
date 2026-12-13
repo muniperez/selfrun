@@ -109,6 +109,8 @@ public static class SqliteDatabaseInitializer
             {
                 await SqliteHistoricalUpgrade.AddImagePublicationTransportAsync(
                     connection, transaction, reference, baseSchema, cancellationToken);
+                await SqliteHistoricalUpgrade.AddImagePublicationRelayTablesAsync(
+                    connection, transaction, baseSchema, cancellationToken);
                 await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(connection, transaction, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -224,7 +226,7 @@ public static class SqliteDatabaseInitializer
     private static string QuoteIdentifier(string value) =>
         $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
 
-    private static async Task<List<SchemaObject>> ReadSchemaAsync(
+    internal static async Task<List<SchemaObject>> ReadSchemaAsync(
         SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();

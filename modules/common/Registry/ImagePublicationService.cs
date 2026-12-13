@@ -40,17 +40,9 @@ public sealed class ImagePublicationService(
         var transports = new List<string> { ImagePublicationTransports.Direct };
         if (_options.Relay.Enabled && _relayStorage is not null)
         {
-            try
+            if ((await _relayStorage.ProbeAsync(ct)).Available)
             {
-                if ((await _relayStorage.ProbeAsync(ct)).Available)
-                {
-                    transports.Add(ImagePublicationTransports.Relay);
-                }
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                // A failed probe makes relay unavailable; direct publication remains usable.
+                transports.Add(ImagePublicationTransports.Relay);
             }
         }
         return new ImageBuildTargetResponse(target.Version, target.Platform, transports);
@@ -263,7 +255,7 @@ public sealed class ImagePublicationService(
     )
     {
         RequireEnabled();
-        RequireRelayStorage();
+        var storage = RequireRelayStorage();
         RequireRelayEnabled();
         RequireRelayPublication(publication);
         await CheckMaintenanceAsync(ct);
@@ -289,6 +281,7 @@ public sealed class ImagePublicationService(
                 throw Error(ImagePublicationErrors.Incomplete, "Image relay plan is unavailable for URL refresh.");
             }
 
+            await RequireRelayProbeAsync(storage, ct);
             var blobs = new List<ImageRelayBlobUrlsResponse>();
             foreach (var requested in request.Blobs)
             {
@@ -306,7 +299,7 @@ public sealed class ImagePublicationService(
                     }
                     blobs.Add(new ImageRelayBlobUrlsResponse(
                         blob.Digest,
-                        RequireRelayStorage().CreatePresignedPutUrl(
+                        storage.CreatePresignedPutUrl(
                             blob.ObjectKey!,
                             blob.MediaType,
                             blob.SizeBytes,
@@ -328,7 +321,7 @@ public sealed class ImagePublicationService(
                     .Select(part => new ImageRelayPartUrl(
                         part,
                         PartSize(blob.SizeBytes, _options.Relay.PartSizeBytes, part),
-                        RequireRelayStorage().CreatePresignedPartUrl(
+                        storage.CreatePresignedPartUrl(
                             blob.ObjectKey!,
                             blob.UploadId,
                             part,
@@ -418,7 +411,9 @@ public sealed class ImagePublicationService(
                     );
                 }
                 catch (OperationCanceledException) { throw; }
-                catch
+                catch (Exception exception) when (
+                    S3ImageRelayStorage.IsExpectedRelayNetworkFailure(exception)
+                )
                 {
                     if (!await RelayObjectHasSizeAsync(storage, blob.ObjectKey!, blob.SizeBytes, ct))
                     {
@@ -713,13 +708,7 @@ public sealed class ImagePublicationService(
 
     private async Task RequireRelayProbeAsync(IImageRelayStorage storage, CancellationToken ct)
     {
-        ImageRelayStorageProbeResult probe;
-        try { probe = await storage.ProbeAsync(ct); }
-        catch (OperationCanceledException) { throw; }
-        catch
-        {
-            throw Error(ImagePublicationErrors.RegistryUnavailable, "Image relay storage is temporarily unavailable.");
-        }
+        var probe = await storage.ProbeAsync(ct);
         if (!probe.Available)
         {
             throw Error(ImagePublicationErrors.RegistryUnavailable, "Image relay storage is temporarily unavailable.");
@@ -901,11 +890,16 @@ public sealed class ImagePublicationService(
     {
         try
         {
-            await using var stored = await storage.GetObjectAsync(key, ct);
-            return stored.ContentLength == expectedSize;
+            var contentLength = await storage.GetObjectContentLengthAsync(key, ct);
+            return contentLength == expectedSize;
         }
         catch (OperationCanceledException) { throw; }
-        catch { return false; }
+        catch (Exception exception) when (
+            S3ImageRelayStorage.IsExpectedRelayNetworkFailure(exception)
+        )
+        {
+            return false;
+        }
     }
 
     private static bool ValidCompletedParts(

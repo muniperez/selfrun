@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -174,6 +175,29 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
     {
         var response = await Client.GetObjectAsync(_options.Relay.Bucket, key, cancellationToken);
         return new ImageRelayObject(response.ResponseStream, response.ContentLength, response);
+    }
+
+    public async Task<long?> GetObjectContentLengthAsync(
+        string key,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            var response = await Client.GetObjectMetadataAsync(
+                _options.Relay.Bucket,
+                key,
+                cancellationToken
+            );
+            return response.ContentLength;
+        }
+        catch (AmazonS3Exception exception) when (
+            exception.StatusCode == HttpStatusCode.NotFound
+            || string.Equals(exception.ErrorCode, "NoSuchKey", StringComparison.Ordinal)
+        )
+        {
+            return null;
+        }
     }
 
     public async Task DeleteObjectAsync(string key, CancellationToken cancellationToken)
@@ -392,7 +416,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
         }
     }
 
-    private static bool IsExpectedStorageFailure(Exception exception) =>
+    internal static bool IsExpectedStorageFailure(Exception exception) =>
         exception
             is AmazonClientException
                 or AmazonServiceException
@@ -401,6 +425,43 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
                 or IOException
                 or TimeoutException
                 or OperationCanceledException;
+
+    internal static bool IsExpectedRelayNetworkFailure(Exception exception)
+    {
+        if (IsNetworkFailure(exception))
+        {
+            return true;
+        }
+
+        if (exception is AmazonS3Exception s3Exception)
+        {
+            return s3Exception.StatusCode is HttpStatusCode.RequestTimeout
+                or HttpStatusCode.TooManyRequests
+                || (int)s3Exception.StatusCode >= 500
+                || string.Equals(s3Exception.ErrorCode, "NoSuchUpload", StringComparison.Ordinal);
+        }
+
+        return exception is AmazonClientException clientException
+            && HasNetworkFailureInnerException(clientException.InnerException);
+    }
+
+    private static bool HasNetworkFailureInnerException(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (IsNetworkFailure(current))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsNetworkFailure(Exception exception) =>
+        exception is HttpRequestException or SocketException or TimeoutException
+            || (exception is IOException
+                and not FileNotFoundException
+                and not DirectoryNotFoundException);
 
     private static DateTimeOffset? Utc(DateTime? timestamp) =>
         timestamp is null ? null

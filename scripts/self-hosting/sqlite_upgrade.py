@@ -132,6 +132,11 @@ def snapshot(db):
 
 def assert_preserved(db, before, require_restore):
     after = snapshot(db)
+    current_tables = set(tables(db))
+    assert {
+        "image_publication_relay_plans",
+        "image_publication_relay_blobs",
+    } <= current_tables, "Current SQLite schema is missing image relay persistence tables"
     for table, (old_columns, old_rows) in before.items():
         assert table in after, f"Missing table {table}"
         new_columns, new_rows = after[table]
