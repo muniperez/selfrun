@@ -144,12 +144,22 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
 
 def _enable_relay(state, ca_path, access_key, secret_key):
     secret_dir = "/opt/selfrun/secrets"
-    installation_id = _target(
+    runtime = json.loads(_target(
         state,
-        "python3 -c 'import json; print(json.load(open(\"/opt/selfrun/installation.json\"))[\"installationId\"])'",
-    )
+        "python3 -c 'import json; s=json.load(open(\"/opt/selfrun/installation.json\")); "
+        "c=s[\"configuration\"]; print(json.dumps({k:c[k] for k in "
+        "(\"apiUrl\", \"consoleUrl\", \"apiHostname\", \"consoleHostname\", \"appDomain\")} | "
+        "{\"installationId\":s[\"installationId\"], \"manageDnsRecords\":c.get(\"manageDnsRecords\", False), "
+        "\"sourceUrl\":c.get(\"sourceUrl\", \"https://github.com/muniperez/selfrun\")}))'",
+    ))
+    installation_id = runtime.get("installationId", "")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", installation_id):
         raise StepFailed("running API container has no valid persistent installation identity")
+    host_id = _target(
+        state,
+        "python3 -c 'from pathlib import Path; p=Path(\"/opt/selfrun/host-id\"); "
+        "print(p.read_text().strip() if p.exists() else \"\")'",
+    )
     for name, value in (
         ("registry-relay-access-key-id", access_key),
         ("registry-relay-secret-access-key", secret_key),
@@ -158,7 +168,17 @@ def _enable_relay(state, ca_path, access_key, secret_key):
             shlex.quote(value), secret_dir, name, secret_dir, name))
 
     env_values = {
+        "API_URL": runtime["apiUrl"],
+        "CONSOLE_URL": runtime["consoleUrl"],
+        "API_HOSTNAME": runtime["apiHostname"],
+        "CONSOLE_HOSTNAME": runtime["consoleHostname"],
+        "APP_DOMAIN": runtime["appDomain"],
+        "MANAGE_DNS_RECORDS": str(runtime["manageDnsRecords"]).lower(),
+        "SELFRUN_SOURCE_URL": runtime["sourceUrl"],
         "SELFRUN_INSTALLATION_ID": installation_id,
+        "SELFRUN_SECRETS_DIR": secret_dir,
+        "SELFRUN_HOST_ID": host_id,
+        "SELFRUN_GOOGLE_OIDC_ENABLED": "false",
         "Registry__Enabled": "true",
         "SELFRUN_REGISTRY_RELAY_ENDPOINT": "https://{}:9000".format(state.target["ipv4"]),
         "SELFRUN_REGISTRY_RELAY_REGION": "us-east-1",
@@ -172,12 +192,17 @@ def _enable_relay(state, ca_path, access_key, secret_key):
     _target(state, "cat >> /opt/selfrun/bundle/images.env", input_bytes=lines.encode())
     _target(state, "chmod 0600 /opt/selfrun/bundle/images.env")
 
+    runtime_env = " ".join("{}={}".format(key, shlex.quote(value))
+                           for key, value in env_values.items()
+                           if key in {"API_URL", "CONSOLE_URL", "API_HOSTNAME", "CONSOLE_HOSTNAME", "APP_DOMAIN",
+                                      "MANAGE_DNS_RECORDS", "SELFRUN_SOURCE_URL", "SELFRUN_INSTALLATION_ID",
+                                      "SELFRUN_SECRETS_DIR", "SELFRUN_HOST_ID", "SELFRUN_GOOGLE_OIDC_ENABLED"})
     compose = (
-        "docker compose --project-name selfrun --project-directory /opt/selfrun/bundle "
+        "env {runtime_env} docker compose --project-name selfrun --project-directory /opt/selfrun/bundle "
         "--env-file /opt/selfrun/bundle/images.env "
         "-f /opt/selfrun/bundle/compose.yml "
         "-f /opt/selfrun/bundle/compose.registry-relay.yml up -d api worker"
-    )
+    ).format(runtime_env=runtime_env)
     _target(state, compose, timeout=600)
 
     test_ca = state.dns.verify_root()
