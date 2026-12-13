@@ -220,7 +220,7 @@ minio_ca=$1
 acme_ca=$2
 for service in api worker; do
   ids=$(docker ps --filter label=com.docker.compose.project=selfrun \
-    --filter label=com.docker.compose.service="$service" --format '{{.ID}}')
+    --filter label=com.docker.compose.service="$service" --no-trunc --format '{{.ID}}')
   [ "$(printf '%s\n' "$ids" | sed '/^$/d' | wc -l | tr -d ' ')" = 1 ] || {
     echo "expected one running selfrun $service container" >&2; exit 31;
   }
