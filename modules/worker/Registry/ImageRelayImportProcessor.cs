@@ -255,6 +255,7 @@ public sealed class ImageRelayImportProcessor(
                 "image_relay_manifest_invalid",
                 "Sealed image manifest has no media type.");
         }
+        await publications.CheckMaintenanceAsync(ct);
         await registry.PushManifestAsync(
             snapshot.Repository,
             snapshot.ExpectedManifestDigest,
