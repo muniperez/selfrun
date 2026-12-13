@@ -5,7 +5,6 @@ import { AppShell } from "./core/layout/AppShell";
 import { AuthLayout } from "./core/layout/AuthLayout";
 import { SignInModule } from "./modules/Auth/SignInModule";
 import { AccountFlowForm } from "./modules/Auth/AccountFlowForm";
-import { PageScaffold } from "./core/components/PageScaffold";
 
 const ApiKeysModule = lazy(() => import("./modules/ApiKeys/ApiKeysModule").then(m => ({ default: m.ApiKeysModule })));
 const AppDetailModule = lazy(() => import("./modules/Apps/AppDetailModule").then(m => ({ default: m.AppDetailModule })));
@@ -14,7 +13,7 @@ const AppSettingsModule = lazy(() => import("./modules/Apps/AppSettingsModule").
 const AppsModule = lazy(() => import("./modules/Apps/AppsModule").then(m => ({ default: m.AppsModule })));
 const CreateAppModule = lazy(() => import("./modules/Apps/CreateAppModule").then(m => ({ default: m.CreateAppModule })));
 const ProviderContinuationModule = lazy(() => import("./modules/Auth/ProviderContinuationModule").then(m => ({ default: m.ProviderContinuationModule })));
-const SessionSettingsCard = lazy(() => import("./modules/Auth/SessionSettingsCard").then(m => ({ default: m.SessionSettingsCard })));
+const SettingsModule = lazy(() => import("./modules/Settings/SettingsModule").then(m => ({ default: m.SettingsModule })));
 const CliLoginModule = lazy(() => import("./modules/CliLogin/CliLoginModule").then(m => ({ default: m.CliLoginModule })));
 const DatabasesModule = lazy(() => import("./modules/Databases/DatabasesModule").then(m => ({ default: m.DatabasesModule })));
 const DatabaseDetailModule = lazy(() => import("./modules/Databases/DatabaseDetailModule").then(m => ({ default: m.DatabaseDetailModule })));
@@ -81,12 +80,7 @@ const pages: RouteObject[] = [
       { path: "/deployments", element: withPageLoading(<DeploymentsModule />) },
       { path: "/deployments/:deploymentNumber", element: withPageLoading(<DeploymentDetailModule />) },
       { path: "/settings/api-keys", element: withPageLoading(<ApiKeysModule />) },
-      { path: "/settings/account", element: (
-        <PageScaffold title="Account settings" breadcrumbs={[{ label: "Settings" }, { label: "Account" }]}>
-          <AccountFlowForm kind="settings" returnTo="/settings/account" />
-          {withPageLoading(<SessionSettingsCard />)}
-        </PageScaffold>
-      ) },
+      { path: "/settings/account", element: withPageLoading(<SettingsModule />) },
       { path: "/settings/team", element: withPageLoading(<TeamSettingsModule />) },
       { path: "/settings/github", element: withPageLoading(<GitHubSettingsModule />) }
     ]

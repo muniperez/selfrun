@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { matchRoutes, MemoryRouter } from "react-router-dom";
 import { AuthContext } from "../../core/auth/AuthProvider";
@@ -251,7 +251,7 @@ describe("account browser forms", () => {
 
   it.each([
     [410, "auth_flow_expired", "This form expired. Restart to try again."],
-    [403, "session_refresh_required", "Log out and sign in again before updating account settings."],
+    [403, "session_refresh_required", "Confirm your identity before updating account settings."],
     [503, "auth_unavailable", "Account service is unavailable. Retry when it is available."]
   ])("shows an actionable settings error for %s without replaying the password", async (status, code, message) => {
     const flow = browserFlow("settings");
@@ -278,6 +278,71 @@ describe("account browser forms", () => {
       expect(fetcher.mock.calls[2][0]).toContain("/api/account/flows/settings/browser?");
       expect(fetcher.mock.calls.filter(call => call[1].method === "POST")).toHaveLength(1);
     }
+  });
+
+  it.each(["loading", "saving"])("confirms identity after an upstream cookie rejection while %s without replaying a change", async stage => {
+    const settings = browserFlow("settings");
+    settings.ui.nodes = settings.ui.nodes.filter(node => node.name !== "identifier");
+    const reauthentication = browserFlow("reauthentication");
+    const fetcher = vi.fn();
+    if (stage === "saving") fetcher.mockResolvedValueOnce(jsonResponse({ flow: settings, session: null }));
+    fetcher.mockResolvedValueOnce(jsonResponse({ error: { code: "session_refresh_required", message: "Confirm identity" } }, 403))
+      .mockResolvedValueOnce(jsonResponse({ flow: reauthentication, session: null }))
+      .mockResolvedValueOnce(jsonResponse({ flow: null, session: accountSession }))
+      .mockResolvedValueOnce(jsonResponse({ flow: settings, session: null }))
+      .mockResolvedValueOnce(jsonResponse({ flow: null, session: accountSession }));
+    vi.stubGlobal("fetch", fetcher);
+    setCsrfToken("original-session-csrf");
+    const auth = authFixture({
+      capabilities: { ...accountCapabilities, keepSignedIn: true },
+      session: { ...accountSession, keepSignedIn: true }
+    });
+    render(
+      <AuthContext.Provider value={auth}>
+        <MemoryRouter>
+          <AccountFlowForm kind="settings" returnTo="/settings/account" />
+          <SessionSettingsCard />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    );
+    if (stage === "saving") {
+      fireEvent.change(await screen.findByLabelText("Password"), { target: { value: "discarded-password" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save password" }));
+    }
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your Selfrun session may still be active");
+    expect(screen.getByRole("checkbox", { name: "Keep me signed in on this device" })).toBeChecked();
+    expect(auth.refreshSession).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Restart form" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Re-authenticate now" }));
+    const confirmation = within(await screen.findByRole("region", { name: "Re-authenticate" }));
+    fireEvent.change(confirmation.getByLabelText("Email"), { target: { value: "operator@example.test" } });
+    fireEvent.change(confirmation.getByLabelText("Password"), { target: { value: "current-password" } });
+    fireEvent.click(confirmation.getByRole("button", { name: "Confirm identity" }));
+    expect(await screen.findByText("Identity confirmed. You can now update account settings.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save password" })).toBeEnabled());
+    expect(auth.refreshSession).toHaveBeenCalledOnce();
+    expect(screen.getByRole("checkbox", { name: "Keep me signed in on this device" })).toBeChecked();
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    const settingsPosts = () => fetcher.mock.calls.filter(([url, request]) =>
+      url.includes("/flows/settings?") && request.method === "POST");
+    expect(settingsPosts()).toHaveLength(stage === "saving" ? 1 : 0);
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "replacement-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save password" }));
+    expect(await screen.findByText("Password updated.")).toBeInTheDocument();
+    const [, request] = settingsPosts().at(-1)!;
+    expect(request.headers).toHaveProperty("X-Selfrun-CSRF", accountSession.csrfToken);
+    expect(JSON.parse(request.body)).toMatchObject({ password: "replacement-password" });
+    expect(document.body.textContent).not.toContain("current-password");
+  });
+
+  it("does not mistake a rejected local session for a request to confirm identity", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({
+      error: { code: "unauthenticated", message: "A browser session is required." }
+    }, 401)));
+    mount("settings");
+    expect(await screen.findByRole("alert")).toHaveTextContent("session expired");
+    expect(screen.queryByRole("button", { name: "Re-authenticate now" })).not.toBeInTheDocument();
   });
 
   it("hides Google unless both runtime capabilities and the flow expose the provider", async () => {
@@ -316,6 +381,20 @@ describe("account browser forms", () => {
     mount("settings", false, true);
     fireEvent.click(await screen.findByRole("button", { name: "Link Google account" }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("offers identity confirmation for a rejected settings provider flow without redirecting or replaying it", async () => {
+    const assign = vi.spyOn(browserNavigation, "assign").mockImplementation(() => {});
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ flow: googleFlow("settings"), session: null }))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "session_refresh_required", message: "Confirm identity" } }, 403));
+    vi.stubGlobal("fetch", fetcher);
+    setCsrfToken("synthetic-csrf");
+    mount("settings", false, true);
+    fireEvent.click(await screen.findByRole("button", { name: "Link Google account" }));
+    expect(await screen.findByRole("button", { name: "Re-authenticate now" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Link Google account" })).toBeDisabled();
+    expect(fetcher).toHaveBeenCalledTimes(2);
     expect(assign).not.toHaveBeenCalled();
   });
 });
@@ -623,7 +702,7 @@ describe("passkey sign-in and settings", () => {
     });
     fireEvent.click(await screen.findByRole("button", { name: "Add passkey" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Log out and sign in again before updating account settings.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Confirm your identity before updating account settings.");
     expect(fetcher).toHaveBeenCalledTimes(2);
     const reauthButton = screen.getByRole("button", { name: "Re-authenticate now" });
     fireEvent.click(reauthButton);

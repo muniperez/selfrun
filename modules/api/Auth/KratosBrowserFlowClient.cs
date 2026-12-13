@@ -115,7 +115,8 @@ public sealed class KratosBrowserFlowClient(HttpClient client, IOptions<KratosOp
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, upstreamToken);
             if (response.StatusCode is HttpStatusCode.Gone or HttpStatusCode.NotFound) throw ExpiredFlow();
             if (response.StatusCode == HttpStatusCode.Unauthorized)
-                throw new AccountFlowException("unauthenticated", 401, "Authentication was rejected.");
+                throw kind == "settings" ? SettingsReauthenticationRequired() :
+                    new AccountFlowException("unauthenticated", 401, "Authentication was rejected.");
             if (kind == "settings" &&
                 (response.StatusCode == HttpStatusCode.Forbidden || changesPassword && response.StatusCode == HttpStatusCode.BadRequest) &&
                 await ReadSettingsErrorAsync(response, id, upstreamToken) is { } settingsError)
@@ -238,7 +239,11 @@ public sealed class KratosBrowserFlowClient(HttpClient client, IOptions<KratosOp
             var updatedCookies = ReadCookies(response);
             if (response.StatusCode is HttpStatusCode.Gone or HttpStatusCode.NotFound) throw ExpiredFlow();
             if (response.StatusCode == HttpStatusCode.Unauthorized)
-                throw new AccountFlowException("unauthenticated", 401, "Authentication was rejected.");
+                throw kind == "settings" ? SettingsReauthenticationRequired() :
+                    new AccountFlowException("unauthenticated", 401, "Authentication was rejected.");
+            if (kind == "settings" && response.StatusCode == HttpStatusCode.Forbidden &&
+                await ReadSettingsErrorAsync(response, id, timeout.Token) is { } settingsError)
+                throw settingsError;
             if (response.StatusCode == HttpStatusCode.Forbidden)
                 throw new AccountFlowException("csrf_invalid", 403, "The account form is invalid.");
             if (response.StatusCode == HttpStatusCode.BadRequest) throw InvalidFlow();
@@ -857,6 +862,11 @@ public sealed class KratosBrowserFlowClient(HttpClient client, IOptions<KratosOp
         return document.RootElement.Clone();
     }
 
+    // The controller separately requires an active local browser session. Its remembered cookie may
+    // outlive Kratos's browser cookie; confirming identity restores that cookie without replaying a change.
+    private static AccountFlowException SettingsReauthenticationRequired() =>
+        new("session_refresh_required", 403, "Confirm your identity before updating account settings.");
+
     private static async Task<AccountFlowException?> ReadSettingsErrorAsync(
         HttpResponseMessage response, Guid? id, CancellationToken cancellationToken)
     {
@@ -869,11 +879,11 @@ public sealed class KratosBrowserFlowClient(HttpClient client, IOptions<KratosOp
                 return null;
             if (response.StatusCode == HttpStatusCode.Forbidden)
             {
-                // The redirect and continuity cookie belong to Kratos. Require a fresh Selfrun sign-in and form instead.
+                // Never follow the upstream redirect or replay the attempted change.
                 if (payload.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object &&
                     error.TryGetProperty("id", out var errorId) && errorId.ValueKind == JsonValueKind.String &&
                     errorId.ValueEquals("session_refresh_required"))
-                    return new AccountFlowException("session_refresh_required", 403, "Log out and sign in again before updating account settings.");
+                    return SettingsReauthenticationRequired();
             }
             else if (payload.Deserialize<UpstreamFlow>(JsonOptions) is { Type: "browser", Ui.Nodes: { } nodes } flow &&
                 Guid.TryParse(flow.Id, out var returnedId) && returnedId == id &&

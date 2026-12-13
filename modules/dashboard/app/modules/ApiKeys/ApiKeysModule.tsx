@@ -154,7 +154,7 @@ export function ApiKeysModule() {
     );
   return (
     <PageScaffold
-      breadcrumbs={[{ label: "Settings" }, { label: "API Keys" }]}
+      breadcrumbs={[{ label: "Settings", to: "/settings/account" }, { label: "API Keys" }]}
       title="API Keys"
     >
       <CollectionToolbar
