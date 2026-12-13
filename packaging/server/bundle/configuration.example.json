@@ -5,6 +5,7 @@
   "apiHostname": "api.cloud.example.com",
   "consoleHostname": "cloud.example.com",
   "manageDnsRecords": false,
+  "registryRelay": { "enabled": false },
   "googleOidc": { "enabled": false },
   "portalSessions": {
     "keepSignedInEnabled": true,
