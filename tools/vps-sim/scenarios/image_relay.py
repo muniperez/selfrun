@@ -82,13 +82,13 @@ def _api_error_diagnostics(state):
         return []
     lines = []
     for line in logs.splitlines():
-        if not re.search(r"(?i)exception|error|failed|denied", line):
+        if not re.search(r"(?i)registry|amazon|s3|minio|exception|error|failed|denied", line):
             continue
         line = re.sub(r"(?i)(authorization|bearer|token|secret|password|credential|access.?key)\S*",
                       "[REDACTED]", line)
         line = re.sub(r"https?://\S+", "[URL]", line)
         lines.append(line[:300])
-    return lines[-5:]
+    return lines[-20:]
 
 
 def _openssl(state, args, *, cwd):
