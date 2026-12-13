@@ -257,6 +257,10 @@ public sealed partial class CliApplication
         var selectedLocalServices = !noPublish
             ? config.Services.Where(x => x.Value.BuildMode == ServiceBuildModes.Local && !string.IsNullOrWhiteSpace(x.Value.SourcePath)).ToArray()
             : [];
+        const string RelayUnavailableMessage =
+            "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. " +
+            "An operator can enable the image upload relay in the dashboard on the Provider accounts page (Cloudflare image relay) or with the server installer. " +
+            "Or retry with --image-transport direct.";
         var requestedRelay = selectedLocalServices.Any(x => x.Value.ImageTransport == ImageTransportModes.Relay);
         var localImageTransports = new Dictionary<string, string>(StringComparer.Ordinal);
         string? localBuilderName = null;
@@ -267,7 +271,7 @@ public sealed partial class CliApplication
                 if (requestedRelay)
                 {
                     throw new CliCommandException(CliExitCodes.ValidationError,
-                        "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. Retry with --image-transport direct.");
+                        RelayUnavailableMessage);
                 }
                 throw new CliCommandException(CliExitCodes.ValidationError,
                     "local_build_unavailable: this API does not support or enable local image publication. Nothing has been uploaded. Retry with selfrun deploy --build-mode source, or set buildMode: source on each sourcePath service in selfrun.yml.");
@@ -275,7 +279,7 @@ public sealed partial class CliApplication
             if (requestedRelay && !ImageTransportModes.IsRelayAdvertised(buildTarget.Transports))
             {
                 throw new CliCommandException(CliExitCodes.ValidationError,
-                    "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. Retry with --image-transport direct.");
+                    RelayUnavailableMessage);
             }
             foreach (var (name, service) in selectedLocalServices)
             {
