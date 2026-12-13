@@ -13,12 +13,17 @@ namespace Selfrun.Common.Registry;
 public sealed class ImagePublicationService(
     SelfrunDbContext db, IOptions<RegistryOptions> options, ImageBuildTargetService targets,
     ImagePublicationLifecycleService lifecycle, RegistryClient registry, ControlPlaneAuthorization authorization,
-    IIdGenerator ids, TimeProvider clock, AuditEventService audit)
+    IIdGenerator ids, TimeProvider clock, AuditEventService audit,
+    IImageRelayStorage? relayStorage = null, IImagePublicationRelayRepository? relayRepository = null)
 {
     private readonly RegistryOptions _options = options.Value;
+    private readonly IImageRelayStorage? _relayStorage = relayStorage;
+    private readonly IImagePublicationRelayRepository? _relayRepository = relayRepository;
     public bool Enabled => _options.Enabled;
     public string RepositoryScope(string organizationId, string appId) => new Uri(_options.PublicUrl).Authority + "/" + ImagePublicationValidation.Repository(organizationId, appId, "scope")[..^5];
     public const long LockKey = 714615415;
+    private const long MaximumRelayBlobBytes = 5_000_000_000_000L;
+    private const int MaximumMultipartParts = 10_000;
 
     public void RequireEnabled()
     {
@@ -27,6 +32,443 @@ public sealed class ImagePublicationService(
         {
             throw Error(ImagePublicationErrors.Unavailable, "Local image publication is not enabled. Retry with selfrun deploy --build-mode source, or set buildMode: source on each sourcePath service in selfrun.yml.");
         }
+    }
+
+    public async Task<ImageBuildTargetResponse> TargetResponseAsync(SelfrunApp app, CancellationToken ct)
+    {
+        var target = await targets.ResolveAsync(app, ct);
+        var transports = new List<string> { ImagePublicationTransports.Direct };
+        if (_options.Relay.Enabled && _relayStorage is not null)
+        {
+            if ((await _relayStorage.ProbeAsync(ct)).Available)
+            {
+                transports.Add(ImagePublicationTransports.Relay);
+            }
+        }
+        return new ImageBuildTargetResponse(target.Version, target.Platform, transports);
+    }
+
+    public async Task<ImageRelayPlanResponse> PlanRelayAsync(
+        ImagePublication publication,
+        PlanImageRelayRequest request,
+        ActorIdentity actor,
+        CancellationToken ct
+    )
+    {
+        RequireEnabled();
+        var storage = RequireRelayStorage();
+        RequireRelayEnabled();
+        RequireRelayPublication(publication);
+        await CheckMaintenanceAsync(ct);
+        await RequireActiveAppAsync(publication.AppId, ct);
+
+        VerifiedRegistryImage verified;
+        try
+        {
+            if (request.Manifest is null || request.Config is null || request.Layers is null)
+            {
+                throw Error(ImagePublicationErrors.Unsupported, "Image relay plan is incomplete.");
+            }
+            var manifestDigest = RegistryImageValidator.Digest(request.Manifest);
+            verified = RegistryImageValidator.Verify(
+                request.Manifest,
+                request.Config,
+                manifestDigest,
+                publication.Platform
+            );
+            ValidateRelayDescriptors(request.Layers, verified);
+            ValidateRelaySizes(verified);
+            await RequireRelayProbeAsync(storage, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            await AuditRelayFailureAsync(publication, actor, ex, ct);
+            throw;
+        }
+
+        var present = new Dictionary<string, bool>(StringComparer.Ordinal)
+        {
+            [verified.Config.Digest] = await registry.BlobExistsAsync(
+                publication.Repository,
+                verified.Config.Digest,
+                verified.Config.Size,
+                ct
+            )
+        };
+        foreach (var layer in verified.Layers.DistinctBy(x => x.Digest))
+        {
+            present[layer.Digest] = await registry.BlobExistsAsync(
+                publication.Repository,
+                layer.Digest,
+                layer.Size,
+                ct
+            );
+        }
+
+        var manifestDigestExpected = verified.ManifestDigest;
+        var plan = await LockedAsync(async () =>
+        {
+            await CheckMaintenanceAsync(ct);
+            await db.Entry(publication).ReloadAsync(ct);
+            RequireRelayPublication(publication);
+            if (publication.ExpiresAt <= clock.GetUtcNow()
+                || publication.Status is not (ImagePublicationStatus.Pending or ImagePublicationStatus.Uploading))
+            {
+                throw Error(ImagePublicationErrors.Incomplete, "Image publication is no longer available for relay upload.");
+            }
+
+            var existing = await db.ImagePublicationRelayPlans
+                .Include(x => x.Blobs)
+                .SingleOrDefaultAsync(x => x.PublicationId == publication.Id, ct);
+            if (existing is not null)
+            {
+                if (!SameRelayPlan(existing, request, verified))
+                {
+                    throw Error(ImagePublicationErrors.Unsupported, "A different relay plan already exists for this publication.");
+                }
+                if (existing.State != ImagePublicationRelayPlanState.Planned)
+                {
+                    throw Error(ImagePublicationErrors.Incomplete, "Image relay plan is no longer accepting uploads.");
+                }
+                return existing;
+            }
+
+            var now = clock.GetUtcNow();
+            var openSessions = await db.RegistrySessions
+                .Where(x => x.Kind == RegistrySessionKind.Push && x.ReclaimedAt == null)
+                .ToListAsync(ct);
+            var relayPublications = await db.ImagePublications
+                .Where(x =>
+                x.Transport == ImagePublicationTransports.Relay
+                && (x.Status == ImagePublicationStatus.Uploading || x.Status == ImagePublicationStatus.Importing)
+                && x.RetiredAt == null)
+                .ToListAsync(ct);
+            var openRelay = relayPublications.Count(x => x.ExpiresAt > now);
+            if (openSessions.Count(x => x.RevokedAt == null && x.ExpiresAt > now) + openRelay >= 8
+                || openSessions.Count(x => x.AppId == publication.AppId && x.RevokedAt == null && x.ExpiresAt > now)
+                    + relayPublications.Count(x => x.AppId == publication.AppId && x.ExpiresAt > now) >= 2)
+            {
+                throw Error(ImagePublicationErrors.QuotaExceeded, "Too many active image uploads; retry later.");
+            }
+
+            var currentReservations = await CurrentStorageReservationsAsync(now, ct);
+            CheckStorage(verified.SizeBytes, currentReservations);
+            var objectPrefix = ImageRelayObjectKeys.PublicationPrefix(
+                _options.Relay.Prefix,
+                publication.OrganizationId,
+                publication.AppId,
+                publication.Id
+            );
+            var layerBlobs = verified.Layers
+                .DistinctBy(x => x.Digest)
+                .Select(layer =>
+                {
+                    var alreadyPresent = present.TryGetValue(layer.Digest, out var exists) && exists;
+                    return new ImagePublicationRelayBlob
+                    {
+                        PublicationId = publication.Id,
+                        Digest = layer.Digest,
+                        SizeBytes = layer.Size,
+                        MediaType = layer.MediaType,
+                        ObjectKey = alreadyPresent ? null : ImageRelayObjectKeys.BlobKey(
+                            _options.Relay.Prefix,
+                            publication.OrganizationId,
+                            publication.AppId,
+                            publication.Id,
+                            layer.Digest
+                        ),
+                        ImportState = alreadyPresent
+                            ? ImagePublicationRelayBlobState.AlreadyPresent
+                            : ImagePublicationRelayBlobState.Pending
+                    };
+                })
+                .ToList();
+            var descriptorsByDigest = new Dictionary<string, (long Size, bool Present)>(StringComparer.Ordinal)
+            {
+                [verified.ManifestDigest] = (request.Manifest.LongLength, false),
+                [verified.Config.Digest] = (verified.Config.Size, present[verified.Config.Digest])
+            };
+            foreach (var layer in verified.Layers.DistinctBy(x => x.Digest))
+            {
+                descriptorsByDigest.TryAdd(layer.Digest, (layer.Size, present[layer.Digest]));
+            }
+            var reservedBytes = descriptorsByDigest.Values
+                .Where(x => !x.Present)
+                .Aggregate(0L, (total, x) => checked(total + x.Size));
+
+            var created = new ImagePublicationRelayPlan
+            {
+                PublicationId = publication.Id,
+                ManifestBytes = request.Manifest.ToArray(),
+                ExpectedManifestDigest = manifestDigestExpected,
+                ManifestSizeBytes = request.Manifest.LongLength,
+                ManifestImportState = ImagePublicationRelayBlobState.Pending,
+                ConfigBytes = request.Config.ToArray(),
+                ConfigDigest = verified.Config.Digest,
+                ConfigSizeBytes = verified.Config.Size,
+                ConfigMediaType = verified.Config.MediaType,
+                ConfigImportState = present[verified.Config.Digest]
+                    ? ImagePublicationRelayBlobState.AlreadyPresent
+                    : ImagePublicationRelayBlobState.Pending,
+                TotalSizeBytes = verified.SizeBytes,
+                ReservedBytes = reservedBytes,
+                ObjectPrefix = objectPrefix,
+                State = ImagePublicationRelayPlanState.Planned,
+                CreatedAt = now,
+                UpdatedAt = now,
+                Revision = 1,
+                Blobs = layerBlobs
+            };
+            lifecycle.BeginUpload(publication);
+            db.ImagePublicationRelayPlans.Add(created);
+            await audit.AppendAsync(
+                publication.OrganizationId,
+                publication.AppId,
+                actor.Describe(),
+                "image_publication.relay_planned",
+                publication.Id + " " + manifestDigestExpected,
+                ct
+            );
+            return created;
+        }, ct);
+
+        try
+        {
+            await EnsureRelayMultipartUploadsAsync(plan.PublicationId, ct);
+            return await CreateRelayPlanResponseAsync(plan.PublicationId, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            throw Error(ImagePublicationErrors.RegistryUnavailable, "Image relay planning failed.");
+        }
+    }
+
+    public async Task<RefreshImageRelayUrlsResponse> RefreshRelayUrlsAsync(
+        ImagePublication publication,
+        RefreshImageRelayUrlsRequest request,
+        CancellationToken ct
+    )
+    {
+        RequireEnabled();
+        var storage = RequireRelayStorage();
+        RequireRelayEnabled();
+        RequireRelayPublication(publication);
+        await CheckMaintenanceAsync(ct);
+        await RequireActiveAppAsync(publication.AppId, ct);
+        if (request?.Blobs is null || request.Blobs.Count == 0
+            || request.Blobs.Select(x => x.Digest).Distinct(StringComparer.Ordinal).Count() != request.Blobs.Count)
+        {
+            throw Error(ImagePublicationErrors.Unsupported, "Image relay URL refresh request is invalid.");
+        }
+
+        return await LockedAsync(async () =>
+        {
+            await CheckMaintenanceAsync(ct);
+            await db.Entry(publication).ReloadAsync(ct);
+            var now = clock.GetUtcNow();
+            var plan = await db.ImagePublicationRelayPlans
+                .AsNoTracking()
+                .Include(x => x.Blobs)
+                .SingleOrDefaultAsync(x => x.PublicationId == publication.Id, ct);
+            if (plan is null || plan.State != ImagePublicationRelayPlanState.Planned
+                || publication.Status != ImagePublicationStatus.Uploading || publication.ExpiresAt <= now)
+            {
+                throw Error(ImagePublicationErrors.Incomplete, "Image relay plan is unavailable for URL refresh.");
+            }
+
+            await RequireRelayProbeAsync(storage, ct);
+            var blobs = new List<ImageRelayBlobUrlsResponse>();
+            foreach (var requested in request.Blobs)
+            {
+                var blob = plan.Blobs.SingleOrDefault(x => x.Digest == requested.Digest);
+                if (blob is null || blob.ImportState == ImagePublicationRelayBlobState.AlreadyPresent)
+                {
+                    throw Error(ImagePublicationErrors.Unsupported, "Image relay URL refresh references an unavailable blob.");
+                }
+
+                if (blob.SizeBytes <= _options.Relay.PartSizeBytes)
+                {
+                    if (requested.PartNumbers.Count != 0)
+                    {
+                        throw Error(ImagePublicationErrors.Unsupported, "Single-part relay uploads do not accept part numbers.");
+                    }
+                    blobs.Add(new ImageRelayBlobUrlsResponse(
+                        blob.Digest,
+                        storage.CreatePresignedPutUrl(
+                            blob.ObjectKey!,
+                            blob.MediaType,
+                            blob.SizeBytes,
+                            _options.Relay.UrlLifetime
+                        ),
+                        []
+                    ));
+                    continue;
+                }
+
+                var partCount = PartCount(blob.SizeBytes, _options.Relay.PartSizeBytes);
+                if (blob.UploadId is null || blob.MultipartCompleted || requested.PartNumbers.Count == 0
+                    || requested.PartNumbers.Distinct().Count() != requested.PartNumbers.Count
+                    || requested.PartNumbers.Any(x => x < 1 || x > partCount))
+                {
+                    throw Error(ImagePublicationErrors.Unsupported, "Multipart relay URL refresh request is invalid.");
+                }
+                var parts = requested.PartNumbers.Order()
+                    .Select(part => new ImageRelayPartUrl(
+                        part,
+                        PartSize(blob.SizeBytes, _options.Relay.PartSizeBytes, part),
+                        storage.CreatePresignedPartUrl(
+                            blob.ObjectKey!,
+                            blob.UploadId,
+                            part,
+                            PartSize(blob.SizeBytes, _options.Relay.PartSizeBytes, part),
+                            _options.Relay.UrlLifetime
+                        )
+                    ))
+                    .ToArray();
+                blobs.Add(new ImageRelayBlobUrlsResponse(blob.Digest, null, parts));
+            }
+
+            return new RefreshImageRelayUrlsResponse(now.Add(_options.Relay.UrlLifetime), blobs);
+        }, ct);
+    }
+
+    public async Task<CompleteImageRelayResponse> CompleteRelayAsync(
+        ImagePublication publication,
+        CompleteImageRelayRequest request,
+        ActorIdentity actor,
+        CancellationToken ct
+    )
+    {
+        RequireEnabled();
+        var storage = RequireRelayStorage();
+        RequireRelayEnabled();
+        RequireRelayPublication(publication);
+        await CheckMaintenanceAsync(ct);
+        await RequireActiveAppAsync(publication.AppId, ct);
+        if (request?.Uploads is null)
+        {
+            throw Error(ImagePublicationErrors.Unsupported, "Image relay completion request is invalid.");
+        }
+
+        return await LockedAsync(async () =>
+        {
+            await CheckMaintenanceAsync(ct);
+            await db.Entry(publication).ReloadAsync(ct);
+            var current = await db.ImagePublicationRelayPlans
+                .Include(x => x.Publication)
+                .Include(x => x.Blobs)
+                .SingleOrDefaultAsync(x => x.PublicationId == publication.Id, ct);
+            if (current is null || current.State != ImagePublicationRelayPlanState.Planned
+                || current.Publication.Status != ImagePublicationStatus.Uploading
+                || current.Publication.ExpiresAt <= clock.GetUtcNow())
+            {
+                throw Error(ImagePublicationErrors.Incomplete, "Image relay plan changed before it could be sealed.");
+            }
+
+            var multipart = current.Blobs
+                .Where(x => x.ImportState != ImagePublicationRelayBlobState.AlreadyPresent
+                    && x.SizeBytes > _options.Relay.PartSizeBytes)
+                .ToDictionary(x => x.Digest, StringComparer.Ordinal);
+            if (request.Uploads.Select(x => x.Digest).Distinct(StringComparer.Ordinal).Count() != request.Uploads.Count
+                || request.Uploads.Any(x => !multipart.ContainsKey(x.Digest)))
+            {
+                throw Error(ImagePublicationErrors.Unsupported, "Image relay completion contains an unexpected multipart upload.");
+            }
+            foreach (var (digest, blob) in multipart)
+            {
+                var upload = request.Uploads.SingleOrDefault(x => x.Digest == digest);
+                if (blob.MultipartCompleted)
+                {
+                    if (upload is not null && upload.UploadId != blob.UploadId)
+                    {
+                        throw Error(ImagePublicationErrors.Unsupported, "Image relay multipart upload identity changed.");
+                    }
+                    continue;
+                }
+                if (blob.UploadId is null || upload is null || upload.UploadId != blob.UploadId
+                    || !ValidCompletedParts(blob, upload.Parts, _options.Relay.PartSizeBytes))
+                {
+                    throw Error(ImagePublicationErrors.Unsupported, "Image relay multipart completion is incomplete or invalid.");
+                }
+            }
+
+            foreach (var upload in request.Uploads)
+            {
+                var blob = multipart[upload.Digest];
+                if (blob.MultipartCompleted) { continue; }
+                try
+                {
+                    await storage.CompleteMultipartUploadAsync(
+                        blob.ObjectKey!,
+                        blob.UploadId!,
+                        upload.Parts.OrderBy(x => x.PartNumber).ToArray(),
+                        ct
+                    );
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception exception) when (
+                    S3ImageRelayStorage.IsExpectedRelayNetworkFailure(exception)
+                )
+                {
+                    if (!await RelayObjectHasSizeAsync(storage, blob.ObjectKey!, blob.SizeBytes, ct))
+                    {
+                        throw Error(ImagePublicationErrors.RegistryUnavailable, "Image relay multipart completion failed.");
+                    }
+                }
+                blob.MultipartCompleted = true;
+                Touch(current, clock.GetUtcNow());
+            }
+
+            foreach (var blob in current.Blobs.Where(x =>
+                x.ImportState != ImagePublicationRelayBlobState.AlreadyPresent))
+            {
+                if (!await RelayObjectHasSizeAsync(storage, blob.ObjectKey!, blob.SizeBytes, ct))
+                {
+                    throw Error(ImagePublicationErrors.Incomplete, "An image relay layer is missing or has an invalid size.");
+                }
+            }
+
+            if (current.Blobs.Any(x => x.SizeBytes > _options.Relay.PartSizeBytes
+                && x.ImportState != ImagePublicationRelayBlobState.AlreadyPresent
+                && !x.MultipartCompleted))
+            {
+                throw Error(ImagePublicationErrors.Incomplete, "Image relay multipart uploads are not complete.");
+            }
+            current.State = ImagePublicationRelayPlanState.Sealed;
+            current.SealedAt = clock.GetUtcNow();
+            current.Publication.Status = ImagePublicationStatus.Importing;
+            current.Publication.ManifestDigest = current.ExpectedManifestDigest;
+            current.Publication.SizeBytes = current.TotalSizeBytes;
+            current.Publication.UpdatedAt = current.SealedAt.Value;
+            current.Publication.Revision++;
+            Touch(current, current.SealedAt.Value);
+            await audit.AppendAsync(
+                current.Publication.OrganizationId,
+                current.Publication.AppId,
+                actor.Describe(),
+                "image_publication.relay_sealed",
+                current.PublicationId + " " + current.ExpectedManifestDigest,
+                ct
+            );
+            return new CompleteImageRelayResponse(
+                current.ExpectedManifestDigest,
+                current.Publication.Status.ToString().ToLowerInvariant()
+            );
+        }, ct);
+    }
+
+    public Task<ImagePublicationRelayCancelResult> RequestRelayCancelAsync(
+        ImagePublication publication,
+        CancellationToken ct
+    )
+    {
+        RequireRelayPublication(publication);
+        return RequireRelayRepository().RequestCancelAsync(publication.Id, ct);
     }
 
     public async Task LockAsync(CancellationToken ct)
@@ -95,9 +537,19 @@ public sealed class ImagePublicationService(
             lifecycle.BeginUpload(publication);
             var now = clock.GetUtcNow();
             var open = await db.RegistrySessions.Where(x => x.Kind == RegistrySessionKind.Push && x.ReclaimedAt == null).ToListAsync(ct);
-            if (open.Count(x => x.RevokedAt == null && x.ExpiresAt > now) >= 8 || open.Count(x => x.AppId == publication.AppId && x.RevokedAt == null && x.ExpiresAt > now) >= 2)
+            var relayPublications = await db.ImagePublications
+                .Where(x =>
+                x.Transport == ImagePublicationTransports.Relay
+                && (x.Status == ImagePublicationStatus.Uploading || x.Status == ImagePublicationStatus.Importing)
+                && x.RetiredAt == null)
+                .ToListAsync(ct);
+            var relayInstanceUploads = relayPublications.Count(x => x.ExpiresAt > now);
+            var relayAppUploads = relayPublications.Count(x =>
+                x.AppId == publication.AppId && x.ExpiresAt > now);
+            if (open.Count(x => x.RevokedAt == null && x.ExpiresAt > now) + relayInstanceUploads >= 8
+                || open.Count(x => x.AppId == publication.AppId && x.RevokedAt == null && x.ExpiresAt > now) + relayAppUploads >= 2)
             { throw Error(ImagePublicationErrors.QuotaExceeded, "Too many active image uploads; retry later."); }
-            CheckStorage();
+            CheckStorage(0, await CurrentStorageReservationsAsync(now, ct));
             var secret = RegistryTokens.NewSecret();
             var session = new RegistrySession
             {
@@ -118,12 +570,15 @@ public sealed class ImagePublicationService(
         }, ct);
     }
 
-    public void CheckStorage()
+    public void CheckStorage(long requiredBytes = 0, long existingReservations = 0)
     {
         if (!Directory.Exists(_options.StoragePath)) { throw Error(ImagePublicationErrors.RegistryUnavailable, "Registry storage volume is not mounted."); }
+        if (requiredBytes < 0 || existingReservations < 0 || requiredBytes > long.MaxValue - existingReservations)
+        { throw Error(ImagePublicationErrors.QuotaExceeded, "Registry shared-volume reserve is exhausted."); }
         var drive = new DriveInfo(_options.StoragePath);
         var floor = Math.Max(_options.MinFreeBytes, (long)(drive.TotalSize * 0.15));
-        if (drive.AvailableFreeSpace < floor)
+        var reservation = requiredBytes + existingReservations;
+        if (drive.AvailableFreeSpace < floor || drive.AvailableFreeSpace - floor < reservation)
         { throw Error(ImagePublicationErrors.QuotaExceeded, "Registry shared-volume reserve is exhausted."); }
     }
 
@@ -182,12 +637,338 @@ public sealed class ImagePublicationService(
     {
         await CheckMaintenanceAsync(ct);
         var drive = new DriveInfo(_options.StoragePath);
-        if (drive.AvailableFreeSpace - bytes < Math.Max(_options.MinFreeBytes, (long)(drive.TotalSize * 0.15)))
-        { throw Error(ImagePublicationErrors.QuotaExceeded, "Registry shared-volume reserve is exhausted."); }
         var now = clock.GetUtcNow();
+        var reservations = await CurrentStorageReservationsAsync(now, ct);
+        var floor = Math.Max(_options.MinFreeBytes, (long)(drive.TotalSize * 0.15));
+        if (bytes < 0 || drive.AvailableFreeSpace < floor
+            || drive.AvailableFreeSpace - floor < bytes
+            || drive.AvailableFreeSpace - floor - bytes < reservations)
+        { throw Error(ImagePublicationErrors.QuotaExceeded, "Registry shared-volume reserve is exhausted."); }
         var changed = await db.RegistrySessions.Where(x => x.Id == id && x.Kind == RegistrySessionKind.Push && x.RevokedAt == null && x.ExpiresAt > now && x.ChargedBytes <= long.MaxValue - bytes)
             .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.ChargedBytes, x => x.ChargedBytes + bytes).SetProperty(x => x.Revision, x => x.Revision + 1), ct);
         if (changed != 1) { throw Error(ImagePublicationErrors.QuotaExceeded, "Upload session is unavailable or byte accounting overflowed."); }
+    }
+
+    private IImageRelayStorage RequireRelayStorage() =>
+        _relayStorage ?? throw Error(ImagePublicationErrors.Unavailable, "Image relay storage is unavailable.");
+
+    private IImagePublicationRelayRepository RequireRelayRepository() =>
+        _relayRepository ?? throw Error(ImagePublicationErrors.Unavailable, "Image relay persistence is unavailable.");
+
+    private void RequireRelayEnabled()
+    {
+        if (!_options.Relay.Enabled)
+        {
+            throw Error(ImagePublicationErrors.Unavailable, "Image relay is not enabled on this registry.");
+        }
+    }
+
+    private static void RequireRelayPublication(ImagePublication publication)
+    {
+        if (publication.Transport != ImagePublicationTransports.Relay)
+        {
+            throw Error(ImagePublicationErrors.Unsupported, "Image publication does not use relay transport.");
+        }
+    }
+
+    private static void ValidateRelayDescriptors(
+        IReadOnlyList<ImageRelayBlobDescriptor> requested,
+        VerifiedRegistryImage verified
+    )
+    {
+        if (requested.Count != verified.Layers.Count)
+        {
+            throw Error(ImagePublicationErrors.Incomplete, "Layer descriptors do not match the manifest.");
+        }
+        for (var index = 0; index < requested.Count; index++)
+        {
+            var actual = verified.Layers[index];
+            var claimed = requested[index];
+            if (claimed is null || claimed.Digest != actual.Digest
+                || claimed.SizeBytes != actual.Size
+                || claimed.MediaType != actual.MediaType)
+            {
+                throw Error(ImagePublicationErrors.Incomplete, "Layer descriptors do not match the manifest.");
+            }
+        }
+    }
+
+    private void ValidateRelaySizes(VerifiedRegistryImage verified)
+    {
+        foreach (var blob in verified.Layers.DistinctBy(x => x.Digest))
+        {
+            if (blob.Size < 0 || blob.Size > MaximumRelayBlobBytes
+                || (blob.Size > _options.Relay.PartSizeBytes
+                    && PartCount(blob.Size, _options.Relay.PartSizeBytes) > MaximumMultipartParts))
+            {
+                throw Error(ImagePublicationErrors.Unsupported, "Image layer exceeds the relay size limit.");
+            }
+        }
+    }
+
+    private async Task RequireRelayProbeAsync(IImageRelayStorage storage, CancellationToken ct)
+    {
+        var probe = await storage.ProbeAsync(ct);
+        if (!probe.Available)
+        {
+            throw Error(ImagePublicationErrors.RegistryUnavailable, "Image relay storage is temporarily unavailable.");
+        }
+    }
+
+    private async Task<long> CurrentStorageReservationsAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        var relayPlans = await db.ImagePublicationRelayPlans
+            .Include(x => x.Publication)
+            .Where(x => x.State == ImagePublicationRelayPlanState.Planned
+                || x.State == ImagePublicationRelayPlanState.Sealed
+                || x.State == ImagePublicationRelayPlanState.Importing
+                || x.State == ImagePublicationRelayPlanState.CancelRequested)
+            .ToListAsync(ct);
+        var relay = relayPlans
+            .Where(x => x.State != ImagePublicationRelayPlanState.Planned
+                || x.Publication.ExpiresAt > now)
+            .Sum(x => x.ReservedBytes);
+        var openSessions = await db.RegistrySessions
+            .Where(x => x.Kind == RegistrySessionKind.Push && x.RevokedAt == null
+                && x.ReclaimedAt == null)
+            .ToListAsync(ct);
+        var sessions = openSessions.Where(x => x.ExpiresAt > now).Sum(x => x.ReservedBytes);
+        if (relay > long.MaxValue - sessions)
+        {
+            throw Error(ImagePublicationErrors.QuotaExceeded, "Registry shared-volume reserve is exhausted.");
+        }
+        return relay + sessions;
+    }
+
+    private static bool SameRelayPlan(
+        ImagePublicationRelayPlan plan,
+        PlanImageRelayRequest request,
+        VerifiedRegistryImage verified
+    )
+    {
+        if (plan.ExpectedManifestDigest != verified.ManifestDigest
+            || !plan.ManifestBytes.AsSpan().SequenceEqual(request.Manifest)
+            || !plan.ConfigBytes.AsSpan().SequenceEqual(request.Config)
+            || plan.ConfigDigest != verified.Config.Digest
+            || plan.ConfigSizeBytes != verified.Config.Size
+            || plan.ConfigMediaType != verified.Config.MediaType)
+        {
+            return false;
+        }
+        var expected = verified.Layers.DistinctBy(x => x.Digest).OrderBy(x => x.Digest, StringComparer.Ordinal).ToArray();
+        var actual = plan.Blobs.OrderBy(x => x.Digest, StringComparer.Ordinal).ToArray();
+        return expected.Length == actual.Length
+            && expected.Zip(actual).All(pair => pair.First.Digest == pair.Second.Digest
+                && pair.First.Size == pair.Second.SizeBytes
+                && pair.First.MediaType == pair.Second.MediaType);
+    }
+
+    private async Task EnsureRelayMultipartUploadsAsync(string publicationId, CancellationToken ct)
+    {
+        var storage = RequireRelayStorage();
+        while (true)
+        {
+            var started = await LockedAsync(async () =>
+            {
+                var plan = await db.ImagePublicationRelayPlans
+                    .Include(x => x.Blobs)
+                    .SingleAsync(x => x.PublicationId == publicationId, ct);
+                if (plan.State != ImagePublicationRelayPlanState.Planned)
+                {
+                    throw Error(ImagePublicationErrors.Incomplete, "Image relay plan is no longer available.");
+                }
+                var blob = plan.Blobs.FirstOrDefault(x =>
+                    x.ImportState != ImagePublicationRelayBlobState.AlreadyPresent
+                    && x.SizeBytes > _options.Relay.PartSizeBytes
+                    && x.UploadId is null);
+                if (blob is null)
+                {
+                    return false;
+                }
+
+                blob.UploadId = await storage.BeginMultipartUploadAsync(
+                    blob.ObjectKey!,
+                    blob.MediaType,
+                    ct
+                );
+                Touch(plan, clock.GetUtcNow());
+                return true;
+            }, ct);
+            if (!started)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task<ImageRelayPlanResponse> CreateRelayPlanResponseAsync(
+        string publicationId,
+        CancellationToken ct
+    )
+    {
+        var plan = await db.ImagePublicationRelayPlans
+            .AsNoTracking()
+            .Include(x => x.Blobs)
+            .SingleAsync(x => x.PublicationId == publicationId, ct);
+        if (plan.State != ImagePublicationRelayPlanState.Planned)
+        {
+            throw Error(ImagePublicationErrors.Incomplete, "Image relay plan is no longer available.");
+        }
+
+        var storage = RequireRelayStorage();
+        var blobs = new List<ImageRelayBlobPlan>();
+        foreach (var blob in plan.Blobs.OrderBy(x => x.Digest, StringComparer.Ordinal))
+        {
+            if (blob.ImportState == ImagePublicationRelayBlobState.AlreadyPresent)
+            {
+                blobs.Add(new ImageRelayBlobPlan(blob.Digest, blob.SizeBytes, true, null, null, []));
+            }
+            else if (blob.SizeBytes <= _options.Relay.PartSizeBytes)
+            {
+                blobs.Add(new ImageRelayBlobPlan(
+                    blob.Digest,
+                    blob.SizeBytes,
+                    false,
+                    storage.CreatePresignedPutUrl(
+                        blob.ObjectKey!,
+                        blob.MediaType,
+                        blob.SizeBytes,
+                        _options.Relay.UrlLifetime
+                    ),
+                    null,
+                    []
+                ));
+            }
+            else
+            {
+                if (blob.MultipartCompleted)
+                {
+                    throw Error(ImagePublicationErrors.Incomplete, "Multipart upload is already complete; retry the seal request.");
+                }
+                if (blob.UploadId is null)
+                {
+                    throw Error(ImagePublicationErrors.RegistryUnavailable, "Image relay multipart upload is unavailable.");
+                }
+                var parts = Enumerable.Range(1, PartCount(blob.SizeBytes, _options.Relay.PartSizeBytes))
+                    .Select(part => new ImageRelayPartUrl(
+                        part,
+                        PartSize(blob.SizeBytes, _options.Relay.PartSizeBytes, part),
+                        storage.CreatePresignedPartUrl(
+                            blob.ObjectKey!,
+                            blob.UploadId,
+                            part,
+                            PartSize(blob.SizeBytes, _options.Relay.PartSizeBytes, part),
+                            _options.Relay.UrlLifetime
+                        )
+                    ))
+                    .ToArray();
+                blobs.Add(new ImageRelayBlobPlan(
+                    blob.Digest,
+                    blob.SizeBytes,
+                    false,
+                    null,
+                    blob.UploadId,
+                    parts
+                ));
+            }
+        }
+        return new ImageRelayPlanResponse(
+            plan.ExpectedManifestDigest,
+            plan.TotalSizeBytes,
+            _options.Relay.PartSizeBytes,
+            clock.GetUtcNow().Add(_options.Relay.UrlLifetime),
+            blobs
+        );
+    }
+
+    private async Task<bool> RelayObjectHasSizeAsync(
+        IImageRelayStorage storage,
+        string key,
+        long expectedSize,
+        CancellationToken ct
+    )
+    {
+        try
+        {
+            var contentLength = await storage.GetObjectContentLengthAsync(key, ct);
+            return contentLength == expectedSize;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception exception) when (
+            S3ImageRelayStorage.IsExpectedRelayNetworkFailure(exception)
+        )
+        {
+            return false;
+        }
+    }
+
+    private static bool ValidCompletedParts(
+        ImagePublicationRelayBlob blob,
+        IReadOnlyList<ImageRelayCompletedPart> parts,
+        long partSize
+    )
+    {
+        var count = PartCount(blob.SizeBytes, partSize);
+        if (parts is null || parts.Count != count
+            || parts.Select(x => x.PartNumber).Distinct().Count() != count
+            || parts.Any(x => x.PartNumber < 1 || x.PartNumber > count
+                || string.IsNullOrWhiteSpace(x.ETag) || x.ETag.Length > 256
+                || x.ETag.Any(char.IsControl)))
+        {
+            return false;
+        }
+        return parts.Select(x => x.PartNumber).Order().SequenceEqual(Enumerable.Range(1, count));
+    }
+
+    private static int PartCount(long sizeBytes, long partSizeBytes)
+    {
+        if (sizeBytes <= 0 || partSizeBytes <= 0)
+        {
+            return 0;
+        }
+        var count = sizeBytes / partSizeBytes + (sizeBytes % partSizeBytes == 0 ? 0 : 1);
+        return count > int.MaxValue ? int.MaxValue : (int)count;
+    }
+
+    private static long PartSize(long blobSize, long partSize, int partNumber)
+    {
+        var start = (long)(partNumber - 1) * partSize;
+        return Math.Min(partSize, blobSize - start);
+    }
+
+    private async Task AuditRelayFailureAsync(
+        ImagePublication publication,
+        ActorIdentity actor,
+        Exception exception,
+        CancellationToken ct
+    )
+    {
+        var code = exception is RegistryImageValidationException validation
+            ? validation.Code
+            : ImagePublicationErrors.RegistryUnavailable;
+        try
+        {
+            await LockedAsync(async () =>
+            {
+                await audit.AppendAsync(
+                    publication.OrganizationId,
+                    publication.AppId,
+                    actor.Describe(),
+                    "image_publication.relay_failed",
+                    publication.Id + " " + code,
+                    ct
+                );
+                return true;
+            }, ct);
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private static void Touch(ImagePublicationRelayPlan plan, DateTimeOffset now)
+    {
+        plan.UpdatedAt = now;
+        plan.Revision++;
     }
 
     public async Task<ImagePublicationCredentialsResponse> PullCredentialsAsync(Deployment deployment, ImagePublication publication, string serverId, CancellationToken ct)

@@ -13,7 +13,7 @@ namespace Selfrun.Api.Controllers;
 [ApiController]
 [Authorize]
 [Route("api/environments/{appId}")]
-public sealed class ImagePublicationsController(SelfrunDbContext db, ControlPlaneAuthorization authorization, ImagePublicationService publications, ImageBuildTargetService targets, TimeProvider clock) : ControllerBase
+public sealed class ImagePublicationsController(SelfrunDbContext db, ControlPlaneAuthorization authorization, ImagePublicationService publications, TimeProvider clock) : ControllerBase
 {
     [HttpGet("image-build-target")]
     public Task<IResult> Target(string appId, CancellationToken ct) => Handle(async () =>
@@ -21,7 +21,7 @@ public sealed class ImagePublicationsController(SelfrunDbContext db, ControlPlan
         var (app, error) = await App(appId, OrganizationAction.CreateDeployments, ct);
         if (error is not null) { return error; }
         publications.RequireEnabled();
-        return Results.Ok(await targets.ResolveAsync(app!, ct));
+        return Results.Ok(await publications.TargetResponseAsync(app!, ct));
     });
 
     [HttpPost("image-publications")]
@@ -53,6 +53,41 @@ public sealed class ImagePublicationsController(SelfrunDbContext db, ControlPlan
         return Results.Ok(await publications.CredentialsAsync(publication, EndpointResults.RequirePrincipal(HttpContext).ToActorIdentity(), ct));
     });
 
+    [HttpPost("image-publications/{id}/relay")]
+    public Task<IResult> PlanRelay(string appId, string id, PlanImageRelayRequest request, CancellationToken ct) => Handle(async () =>
+    {
+        var (_, error) = await App(appId, OrganizationAction.CreateDeployments, ct);
+        if (error is not null) { return error; }
+        var publication = await db.ImagePublications.SingleOrDefaultAsync(x => x.Id == id && x.AppId == appId, ct);
+        if (publication is null) { return EndpointResults.NotFound("image_publication_not_found", "Image publication was not found."); }
+        Response.Headers.CacheControl = "no-store, private";
+        Response.Headers.Pragma = "no-cache";
+        return Results.Ok(await publications.PlanRelayAsync(publication, request, EndpointResults.RequirePrincipal(HttpContext).ToActorIdentity(), ct));
+    });
+
+    [HttpPost("image-publications/{id}/relay/urls")]
+    public Task<IResult> RefreshRelayUrls(string appId, string id, RefreshImageRelayUrlsRequest request, CancellationToken ct) => Handle(async () =>
+    {
+        var (_, error) = await App(appId, OrganizationAction.CreateDeployments, ct);
+        if (error is not null) { return error; }
+        var publication = await db.ImagePublications.SingleOrDefaultAsync(x => x.Id == id && x.AppId == appId, ct);
+        if (publication is null) { return EndpointResults.NotFound("image_publication_not_found", "Image publication was not found."); }
+        Response.Headers.CacheControl = "no-store, private";
+        Response.Headers.Pragma = "no-cache";
+        return Results.Ok(await publications.RefreshRelayUrlsAsync(publication, request, ct));
+    });
+
+    [HttpPost("image-publications/{id}/relay/complete")]
+    public Task<IResult> CompleteRelay(string appId, string id, CompleteImageRelayRequest request, CancellationToken ct) => Handle(async () =>
+    {
+        var (_, error) = await App(appId, OrganizationAction.CreateDeployments, ct);
+        if (error is not null) { return error; }
+        var publication = await db.ImagePublications.SingleOrDefaultAsync(x => x.Id == id && x.AppId == appId, ct);
+        if (publication is null) { return EndpointResults.NotFound("image_publication_not_found", "Image publication was not found."); }
+        Response.Headers.CacheControl = "no-store, private";
+        return Results.Ok(await publications.CompleteRelayAsync(publication, request, EndpointResults.RequirePrincipal(HttpContext).ToActorIdentity(), ct));
+    });
+
     [HttpPost("image-publications/{id}/complete")]
     public Task<IResult> Complete(string appId, string id, CompleteImagePublicationRequest request, CancellationToken ct) => Handle(async () =>
     {
@@ -68,6 +103,17 @@ public sealed class ImagePublicationsController(SelfrunDbContext db, ControlPlan
     {
         var (_, error) = await App(appId, OrganizationAction.CreateDeployments, ct);
         if (error is not null) { return error; }
+        var relayPublication = await db.ImagePublications.SingleOrDefaultAsync(x => x.Id == id && x.AppId == appId, ct);
+        if (relayPublication is null) { return EndpointResults.NotFound("image_publication_not_found", "Image publication was not found."); }
+        if (relayPublication.Transport == ImagePublicationTransports.Relay)
+        {
+            if (await db.DeploymentServices.AnyAsync(x => x.ImagePublicationId == id, ct))
+            { return EndpointResults.Conflict("image_publication_in_use", "Image publication is referenced by a deployment."); }
+            var result = await publications.RequestRelayCancelAsync(relayPublication, ct);
+            return result == ImagePublicationRelayCancelResult.NotCancelable
+                ? EndpointResults.Conflict("image_publication_unavailable", "Image publication can no longer be canceled.")
+                : Results.NoContent();
+        }
         return await publications.LockedAsync<IResult>(async () =>
         {
             var publication = await db.ImagePublications.SingleOrDefaultAsync(x => x.Id == id && x.AppId == appId, ct);

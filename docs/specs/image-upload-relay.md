@@ -1,6 +1,6 @@
 # Image upload relay through object storage
 
-Status: specification only; not implemented or qualified by this document.
+Status: implementation in progress; staging qualification is pending.
 Date: 2026-12-12 UTC.
 
 ## Outcome
@@ -148,6 +148,8 @@ Operator documentation must cover the following:
    The object key is
    `{prefix}{organizationId}/{appId}/{publicationId}/sha256/{hex}`. The
    publication moves to `uploading`.
+   Transport advertisement is advisory: each plan request probes the relay
+   again before it creates presigned URLs.
 4. **Upload.** The CLI uploads parts concurrently. Concurrency defaults to 8 and
    is set with `--upload-concurrency 1-32`. Each part is retried with backoff,
    and expiring URLs are refreshed through
@@ -177,7 +179,9 @@ Operator documentation must cover the following:
    aborts its incomplete multipart uploads after import, failure, cancellation
    (`DELETE image-publications/{id}`) or expiry. `RegistryMaintenanceService`
    sweeps objects and multipart uploads under the prefix that are older than
-   `ObjectMaxAge` or have no active publication.
+   `ObjectMaxAge` or have no active publication. Cancellation is recorded as
+   `CancelRequested`; the leased worker owns object and multipart cleanup and
+   marks the publication canceled only after cleanup.
 
 ### Limits and isolation
 

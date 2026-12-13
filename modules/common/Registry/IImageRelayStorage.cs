@@ -57,6 +57,7 @@ public interface IImageRelayStorage
         string uploadId,
         CancellationToken cancellationToken
     );
+    Task<long?> GetObjectContentLengthAsync(string key, CancellationToken cancellationToken);
     Task<ImageRelayObject> GetObjectAsync(string key, CancellationToken cancellationToken);
     Task DeleteObjectAsync(string key, CancellationToken cancellationToken);
     IAsyncEnumerable<ImageRelayListedObject> ListObjectsByPrefixAsync(

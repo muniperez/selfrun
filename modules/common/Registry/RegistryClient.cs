@@ -27,6 +27,24 @@ public sealed class RegistryClient(HttpClient http, IOptions<RegistryOptions> op
         return request;
     }
 
+    public async Task<bool> BlobExistsAsync(string repository, string digest, long expectedSize, CancellationToken ct)
+    {
+        if (!ValidRepository(repository) || !ImagePublicationValidation.IsDigest(digest) || expectedSize < 0)
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.Unsupported, "Registry blob identity is invalid.");
+        }
+
+        using var request = Request(HttpMethod.Head, $"/v2/{repository}/blobs/{digest}", repository);
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (response.StatusCode == HttpStatusCode.NotFound) { return false; }
+        if (response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentLength == expectedSize) { return true; }
+        if (response.StatusCode == HttpStatusCode.OK)
+        {
+            throw new RegistryImageValidationException(ImagePublicationErrors.Incomplete, "Registry blob has an incorrect size.");
+        }
+        throw new RegistryImageValidationException(ImagePublicationErrors.RegistryUnavailable, "Registry blob lookup failed.");
+    }
+
     public async Task DeleteAsync(string repository, string kind, string identity, CancellationToken ct)
     {
         using var request = Request(HttpMethod.Delete, $"/v2/{repository}/{kind}/{identity}", repository, true);
@@ -72,5 +90,22 @@ public sealed class RegistryClient(HttpClient http, IOptions<RegistryOptions> op
             }
         }
         return (image, manifest, config);
+    }
+
+    private static bool ValidRepository(string repository)
+    {
+        var segments = repository.Split('/');
+        if (segments.Length != 6 || segments[0] != "org" || segments[2] != "app" || segments[4] != "service")
+        {
+            return false;
+        }
+        try
+        {
+            return ImagePublicationValidation.Repository(segments[1], segments[3], segments[5]) == repository;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 }
