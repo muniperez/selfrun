@@ -27,6 +27,24 @@ export function imageRelayErrorMessage(error: unknown) {
   return "Unable to update the image relay. Try again.";
 }
 
+const validationMessages: Record<string, string> = {
+  cloudflare_token_invalid: "Cloudflare rejected the stored API token.",
+  cloudflare_token_inactive: "The stored Cloudflare API token is not active.",
+  cloudflare_zone_unreadable: "The token cannot read the managed DNS zone, so the account could not be determined.",
+  cloudflare_account_mismatch: "The account does not own the managed DNS zone.",
+  cloudflare_account_invalid: "The Cloudflare account ID is invalid.",
+  cloudflare_account_required: "Enter the Cloudflare account ID.",
+  cloudflare_r2_permission_missing: "The token lacks the Workers R2 Storage Write permission for this account.",
+  cloudflare_r2_bucket_invalid: "The bucket name is invalid.",
+  cloudflare_r2_bucket_unavailable: "The R2 bucket could not be created or used.",
+  cloudflare_r2_lifecycle_failed: "Cloudflare rejected the bucket lifecycle rule.",
+  cloudflare_r2_storage_probe_failed: "R2 rejected the S3 credentials derived from the token.",
+};
+
+export function imageRelayValidationMessage(code: string) {
+  return `Last validation failed: ${validationMessages[code] ?? "Cloudflare rejected the relay settings."}`;
+}
+
 function maxAge(seconds: number) {
   const hours = Math.round(seconds / 3600);
   return hours >= 48 ? `${Math.round(hours / 24)} days` : `${hours} hours`;
@@ -107,7 +125,7 @@ export function ImageRelaySection({ organizationId, canManage }: { organizationI
           </>}
           <div><dt className="text-muted-foreground">Objects expire after</dt><dd>{maxAge(status.objectMaxAgeSeconds)}</dd></div>
         </dl>
-        {status.validationError && !installer && <p className="text-sm text-destructive">{status.validationError}</p>}
+        {status.validationError && !installer && <p className="text-sm text-destructive">{imageRelayValidationMessage(status.validationError)}</p>}
         {error && !editor && <p role="alert" className="text-sm text-destructive">{error} <button type="button" className="underline" onClick={() => { void reload().then(() => setError(null)).catch(() => setError("Unable to reload the image relay.")); }}>Reload status</button></p>}
         {notice && <p role="status" className="text-sm">{notice}</p>}
         {canManage && !installer && <div className="flex flex-wrap gap-2">
