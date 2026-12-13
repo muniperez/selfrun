@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+using System.Diagnostics;
 using Selfrun.Cli;
 using Selfrun.Cli.Api;
 using Selfrun.Cli.Auth;
@@ -225,18 +226,20 @@ public sealed class LocalBuildConfigTests
         var directory = Directory.CreateTempSubdirectory("selfrun-relay-preflight-");
         try
         {
-            var yaml = """
+            RunGit(directory.FullName, "init", "--quiet");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Dockerfile"), "FROM scratch");
+            var yaml = $$"""
                 app: demo
                 appId: app_demo
                 services:
                   api:
-                    sourcePath: .
+                    sourcePath: {{directory.FullName}}
                     port: 8080
                     public: true
                     path: /
                     healthPath: /health
                 """;
-            if (selection == "config") { yaml = yaml.Replace("sourcePath: .", "sourcePath: .\n    imageTransport: relay", StringComparison.Ordinal); }
+            if (selection == "config") { yaml = yaml.Replace($"sourcePath: {directory.FullName}", $"sourcePath: {directory.FullName}\n    imageTransport: relay", StringComparison.Ordinal); }
             var path = Path.Combine(directory.FullName, "selfrun.yml");
             await File.WriteAllTextAsync(path, yaml);
             var environment = CliEnvironment.ForTests("https://example.invalid", directory.FullName);
@@ -255,9 +258,10 @@ public sealed class LocalBuildConfigTests
                 "GET /api/me",
                 "GET /api/apps/app_demo",
                 "GET /api/environments/app_demo",
-                "GET /api/environments/app_demo/image-build-target"
+                "GET /api/environments/app_demo/image-build-target",
+                "GET /api/domains/services"
             ], handler.Requests);
-            Assert.False(File.Exists(Path.Combine(directory.FullName, "Dockerfile")));
+            Assert.Equal("FROM scratch", await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Dockerfile")));
         }
         finally { directory.Delete(true); }
     }
@@ -340,6 +344,7 @@ public sealed class LocalBuildConfigTests
                 "/api/apps/app_demo" => System.Text.Json.JsonSerializer.Serialize(CliApiFixtures.Application("app_demo", "org", "app_demo")),
                 "/api/environments/app_demo" => """{"id":"app_demo","applicationId":"app_demo","organizationId":"org","name":"Demo","slug":"demo","plan":"p0","branches":[]}""",
                 "/api/environments/app_demo/image-build-target" => """{"version":"target-v1","platform":"linux/amd64"}""",
+                "/api/domains/services" => "[]",
                 _ => throw new InvalidOperationException($"Unexpected request: {request.Method} {path}")
             };
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
@@ -356,6 +361,16 @@ public sealed class LocalBuildConfigTests
         };
         if (value is not null) { lines.Add($"    buildMode: {value}"); }
         return SelfrunConfigLoader.Parse(lines);
+    }
+
+    private static void RunGit(string directory, params string[] arguments)
+    {
+        var start = new ProcessStartInfo("git") { WorkingDirectory = directory, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
     }
 
     private sealed class NoNetwork : HttpMessageHandler

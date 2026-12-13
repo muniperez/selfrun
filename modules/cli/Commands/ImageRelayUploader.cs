@@ -300,15 +300,19 @@ internal sealed class ImageRelayUploader : IDisposable
     {
         private readonly SemaphoreSlim _refreshGate = new(1, 1);
         private readonly Dictionary<int, string> _partUrls = plan.Parts.ToDictionary(x => x.PartNumber, x => x.Url);
+        private readonly Dictionary<int, DateTimeOffset> _partUrlExpiries = plan.Parts.ToDictionary(x => x.PartNumber, _ => expiresAt);
         private string? _putUrl = plan.PutUrl;
-        private DateTimeOffset _expiresAt = expiresAt;
+        private DateTimeOffset _putUrlExpiresAt = expiresAt;
 
         public async Task<string> GetUrlAsync(SelfrunApiClient api, TimeProvider time, int? partNumber, bool forceRefresh, CancellationToken ct)
         {
             await _refreshGate.WaitAsync(ct);
             try
             {
-                if (!forceRefresh && _expiresAt > time.GetUtcNow().AddMinutes(2))
+                var expiresAt = partNumber is null
+                    ? _putUrlExpiresAt
+                    : _partUrlExpiries.GetValueOrDefault(partNumber.Value);
+                if (!forceRefresh && expiresAt > time.GetUtcNow().AddMinutes(2))
                 {
                     if (partNumber is null && _putUrl is not null) { return _putUrl; }
                     if (partNumber is { } part && _partUrls.TryGetValue(part, out var existing)) { return existing; }
@@ -319,18 +323,19 @@ internal sealed class ImageRelayUploader : IDisposable
                     appId,
                     publicationId,
                     new RefreshImageRelayUrlsRequest([new RefreshImageRelayBlobUrlsRequest(digest, partNumbers)]), ct);
-                _expiresAt = response.UrlsExpireAt;
                 var refreshed = response.Blobs.SingleOrDefault(x => x.Digest == digest)
                     ?? throw new CliCommandException(CliExitCodes.ValidationError, "Selfrun returned no refreshed relay URL.");
                 if (partNumber is null)
                 {
                     _putUrl = refreshed.PutUrl is null ? null : ValidatePresignedUrl(refreshed.PutUrl);
+                    _putUrlExpiresAt = response.UrlsExpireAt;
                     return _putUrl ?? throw new CliCommandException(CliExitCodes.ValidationError, "Selfrun returned no refreshed relay URL.");
                 }
                 var refreshedPart = refreshed.Parts.SingleOrDefault(x => x.PartNumber == partNumber.Value)
                     ?? throw new CliCommandException(CliExitCodes.ValidationError, "Selfrun returned no refreshed multipart URL.");
                 var url = ValidatePresignedUrl(refreshedPart.Url);
                 _partUrls[partNumber.Value] = url;
+                _partUrlExpiries[partNumber.Value] = response.UrlsExpireAt;
                 return url;
             }
             finally { _refreshGate.Release(); }

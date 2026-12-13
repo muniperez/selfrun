@@ -138,11 +138,6 @@ public sealed partial class CliApplication
             ? config.Services.Where(x => requestedServiceNames.Contains(x.Key, StringComparer.Ordinal))
             : config.Services;
         var hasLocalCandidate = !noPublish && candidates.Any(x => x.Value.BuildMode == ServiceBuildModes.Local && !string.IsNullOrWhiteSpace(x.Value.SourcePath));
-        var requestedRelay = !noPublish && candidates.Any(x =>
-            x.Value.BuildMode == ServiceBuildModes.Local &&
-            !string.IsNullOrWhiteSpace(x.Value.SourcePath) &&
-            x.Value.ImageTransport == ImageTransportModes.Relay);
-        var localImageTransports = new Dictionary<string, string>(StringComparer.Ordinal);
         var activeServiceSetValidated = false;
 
         var me = await _apiClient.GetMeAsync(cancellationToken);
@@ -193,33 +188,18 @@ public sealed partial class CliApplication
         }
 
         ImageBuildTargetResponse? buildTarget = null;
-        string? localBuilderName = null;
         if (hasLocalCandidate)
         {
             try { buildTarget = await _apiClient.GetImageBuildTargetAsync(app.Id, cancellationToken); }
             catch (ApiException ex) when (ex.StatusCode == 404 || ex.Code == ImagePublicationErrors.Unavailable)
             {
-                if (requestedRelay)
-                {
-                    throw new CliCommandException(CliExitCodes.ValidationError,
-                        "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. Retry with --image-transport direct.");
-                }
                 throw new CliCommandException(CliExitCodes.ValidationError,
                     "local_build_unavailable: this API does not support or enable local image publication. Nothing has been uploaded. Retry with selfrun deploy --build-mode source, or set buildMode: source on each sourcePath service in selfrun.yml.");
             }
-            var relayAvailable = ImageTransportModes.IsRelayAdvertised(buildTarget.Transports);
-            if (requestedRelay && !relayAvailable)
+            if (buildTarget is not null)
             {
-                throw new CliCommandException(CliExitCodes.ValidationError,
-                    "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. Retry with --image-transport direct.");
+                config = config with { Services = config.Services.ToDictionary(x => x.Key, x => x.Value.BuildMode == ServiceBuildModes.Local && !string.IsNullOrWhiteSpace(x.Value.SourcePath) ? x.Value with { BuildPlatform = buildTarget.Platform } : x.Value) };
             }
-            foreach (var (name, service) in candidates.Where(x =>
-                x.Value.BuildMode == ServiceBuildModes.Local && !string.IsNullOrWhiteSpace(x.Value.SourcePath)))
-            {
-                localImageTransports[name] = ImageTransportModes.Resolve(service.ImageTransport, buildTarget.Transports);
-            }
-            localBuilderName = await LocalImageBuilder.PreflightAsync(buildTarget.Platform, cancellationToken);
-            config = config with { Services = config.Services.ToDictionary(x => x.Key, x => x.Value.BuildMode == ServiceBuildModes.Local && !string.IsNullOrWhiteSpace(x.Value.SourcePath) ? x.Value with { BuildPlatform = buildTarget.Platform } : x.Value) };
         }
         if (noPublish)
         { config = config with { Services = config.Services.ToDictionary(x => x.Key, x => x.Value with { BuildMode = ServiceBuildModes.Source }) }; }
@@ -272,6 +252,36 @@ public sealed partial class CliApplication
                 PrintDiagnostics(imageDiagnostics);
                 return CliExitCodes.ValidationError;
             }
+        }
+
+        var selectedLocalServices = !noPublish
+            ? config.Services.Where(x => x.Value.BuildMode == ServiceBuildModes.Local && !string.IsNullOrWhiteSpace(x.Value.SourcePath)).ToArray()
+            : [];
+        var requestedRelay = selectedLocalServices.Any(x => x.Value.ImageTransport == ImageTransportModes.Relay);
+        var localImageTransports = new Dictionary<string, string>(StringComparer.Ordinal);
+        string? localBuilderName = null;
+        if (selectedLocalServices.Length > 0)
+        {
+            if (buildTarget is null)
+            {
+                if (requestedRelay)
+                {
+                    throw new CliCommandException(CliExitCodes.ValidationError,
+                        "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. Retry with --image-transport direct.");
+                }
+                throw new CliCommandException(CliExitCodes.ValidationError,
+                    "local_build_unavailable: this API does not support or enable local image publication. Nothing has been uploaded. Retry with selfrun deploy --build-mode source, or set buildMode: source on each sourcePath service in selfrun.yml.");
+            }
+            if (requestedRelay && !ImageTransportModes.IsRelayAdvertised(buildTarget.Transports))
+            {
+                throw new CliCommandException(CliExitCodes.ValidationError,
+                    "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. Retry with --image-transport direct.");
+            }
+            foreach (var (name, service) in selectedLocalServices)
+            {
+                localImageTransports[name] = ImageTransportModes.Resolve(service.ImageTransport, buildTarget.Transports);
+            }
+            localBuilderName = await LocalImageBuilder.PreflightAsync(buildTarget.Platform, cancellationToken);
         }
 
         await ValidateDeploymentSecretsAsync(app.Id, config, cancellationToken);
@@ -359,15 +369,19 @@ public sealed partial class CliApplication
                     }
                     finally
                     {
-                        await LocalImageBuilder.RemoveImagesAsync(localImages.Values);
+                        await LocalImageBuilder.RemoveImagesAsync(
+                            localImages.Values,
+                            warning => _console.WriteError("Warning: " + warning));
                         foreach (var publication in relayPublications.Where(x => !imagePublications.ContainsKey(x.Key)).Select(x => x.Value))
                         {
                             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                            try { await _apiClient.CancelImagePublicationAsync(app.Id, publication.Id, cleanup.Token); } catch { }
+                            try { await _apiClient.CancelImagePublicationAsync(app.Id, publication.Id, cleanup.Token); }
+                            catch { _console.WriteError($"Warning: could not cancel image publication '{publication.Id}'; it will expire automatically."); }
                         }
                         foreach (var workspace in relayWorkspaces.Values)
                         {
-                            try { Directory.Delete(workspace, recursive: true); } catch { }
+                            try { Directory.Delete(workspace, recursive: true); }
+                            catch { _console.WriteError($"Warning: could not remove private OCI build workspace '{workspace}'; remove it manually."); }
                         }
                     }
                 }

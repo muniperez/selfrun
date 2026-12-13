@@ -13,6 +13,10 @@ using Selfrun.Common.Contracts;
 
 namespace Selfrun.Tests;
 
+[CollectionDefinition("DockerHostEnvironment", DisableParallelization = true)]
+public sealed class DockerHostEnvironmentCollection { }
+
+[Collection("DockerHostEnvironment")]
 public sealed class CliDeploymentChangeDetectionTests
 {
     [Theory]
@@ -133,6 +137,128 @@ public sealed class CliDeploymentChangeDetectionTests
             Assert.NotNull(handler.LastCreatedRequest!.Services.Single().ArtifactId);
         }
         finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Unchanged_relay_service_does_not_block_noop_when_server_advertises_direct_only()
+    {
+        var directory = Directory.CreateTempSubdirectory("selfrun-relay-noop-");
+        var previousDockerHost = Environment.GetEnvironmentVariable("DOCKER_HOST");
+        try
+        {
+            RunGit(directory.FullName, "init", "--quiet");
+            Environment.SetEnvironmentVariable("DOCKER_HOST", "tcp://remote.example:2375");
+            var serviceDir = Directory.CreateDirectory(Path.Combine(directory.FullName, "web"));
+            await File.WriteAllTextAsync(Path.Combine(serviceDir.FullName, "Dockerfile"), "FROM scratch");
+            var configPath = Path.Combine(directory.FullName, "selfrun.yml");
+            await File.WriteAllTextAsync(configPath, $$"""
+                app: demo
+                appId: app_main
+                database: sqlite
+                services:
+                  web:
+                    buildMode: local
+                    imageTransport: relay
+                    sourcePath: {{serviceDir.FullName}}
+                    port: 3000
+                    public: true
+                    path: /
+                    healthPath: /health
+                """);
+
+            var config = SelfrunConfigLoader.Load(configPath).Config!;
+            var expectedHash = ServiceChecksumCalculator.Compute("web",
+                config.Services["web"] with { BuildPlatform = "linux/amd64" });
+            var handler = new ChangeDetectionHandler(
+                new Dictionary<string, string> { ["web"] = expectedHash },
+                buildTransports: ["direct"]);
+            var console = new TestConsole();
+            var environment = CliEnvironment.ForTests("https://api.example", directory.FullName);
+            var tokens = new TokenStore(environment);
+            tokens.SaveToken("mc_test");
+            var app = new CliApplication(console, environment, tokens,
+                new SelfrunApiClient(environment, tokens, new HttpClient(handler)));
+
+            var exitCode = await app.RunAsync(["deploy", "--config", configPath], CancellationToken.None);
+
+            Assert.Equal(CliExitCodes.Success, exitCode);
+            Assert.Contains("No services have changed since the last deployment.", console.Output);
+            Assert.Equal(1, handler.ImageBuildTargetsRequestedCount);
+            Assert.Equal(0, handler.DeploymentsCreatedCount);
+            Assert.DoesNotContain("image_relay_unavailable", console.Output);
+            Assert.DoesNotContain("current Docker context points to a remote host", console.Output);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DOCKER_HOST", previousDockerHost);
+            directory.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task Unchanged_relay_service_does_not_block_changed_direct_local_deploy_selection()
+    {
+        var directory = Directory.CreateTempSubdirectory("selfrun-relay-direct-selection-");
+        var previousDockerHost = Environment.GetEnvironmentVariable("DOCKER_HOST");
+        try
+        {
+            RunGit(directory.FullName, "init", "--quiet");
+            Environment.SetEnvironmentVariable("DOCKER_HOST", "tcp://remote.example:2375");
+            var directDir = Directory.CreateDirectory(Path.Combine(directory.FullName, "web"));
+            await File.WriteAllTextAsync(Path.Combine(directDir.FullName, "Dockerfile"), "FROM scratch");
+            var relayDir = Directory.CreateDirectory(Path.Combine(directory.FullName, "relay"));
+            await File.WriteAllTextAsync(Path.Combine(relayDir.FullName, "Dockerfile"), "FROM scratch");
+            var configPath = Path.Combine(directory.FullName, "selfrun.yml");
+            await File.WriteAllTextAsync(configPath, $$"""
+                app: demo
+                appId: app_main
+                database: sqlite
+                services:
+                  web:
+                    buildMode: local
+                    imageTransport: direct
+                    sourcePath: {{directDir.FullName}}
+                    port: 3000
+                    public: true
+                    path: /
+                    healthPath: /health
+                  relay:
+                    buildMode: local
+                    imageTransport: relay
+                    sourcePath: {{relayDir.FullName}}
+                    port: 4000
+                    public: false
+                    path: /
+                    healthPath: /health
+                """);
+
+            var config = SelfrunConfigLoader.Load(configPath).Config!;
+            var relayHash = ServiceChecksumCalculator.Compute("relay",
+                config.Services["relay"] with { BuildPlatform = "linux/amd64" });
+            var handler = new ChangeDetectionHandler(
+                new Dictionary<string, string> { ["relay"] = relayHash },
+                buildTransports: ["direct"]);
+            var console = new TestConsole();
+            var environment = CliEnvironment.ForTests("https://api.example", directory.FullName);
+            var tokens = new TokenStore(environment);
+            tokens.SaveToken("mc_test");
+            var app = new CliApplication(console, environment, tokens,
+                new SelfrunApiClient(environment, tokens, new HttpClient(handler)));
+
+            var exitCode = await app.RunAsync(["deploy", "--config", configPath], CancellationToken.None);
+
+            Assert.Equal(CliExitCodes.ValidationError, exitCode);
+            Assert.Contains("Deploying changed services: web (skipping unchanged: relay)", console.Output);
+            Assert.Contains("current Docker context points to a remote host", console.Output);
+            Assert.DoesNotContain("image_relay_unavailable", console.Output);
+            Assert.Equal(1, handler.ImageBuildTargetsRequestedCount);
+            Assert.Equal(0, handler.DeploymentsCreatedCount);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DOCKER_HOST", previousDockerHost);
+            directory.Delete(true);
+        }
     }
 
     [Theory]
@@ -591,7 +717,8 @@ public sealed class CliDeploymentChangeDetectionTests
         IReadOnlyDictionary<string, string> deployedHashes,
         bool failArtifactUpload = false,
         bool failDeploymentValidation = false,
-        bool registryUnavailable = false) : HttpMessageHandler
+        bool registryUnavailable = false,
+        string[]? buildTransports = null) : HttpMessageHandler
     {
         public int DeploymentsCreatedCount { get; private set; }
         public int ArtifactsCreatedCount { get; private set; }
@@ -650,7 +777,9 @@ public sealed class CliDeploymentChangeDetectionTests
                 }
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = JsonContent.Create(new { registry = "registry.example", repository = "example", platform = "linux/amd64" })
+                    Content = buildTransports is null
+                        ? JsonContent.Create(new { registry = "registry.example", repository = "example", platform = "linux/amd64" })
+                        : JsonContent.Create(new { version = "target-v1", platform = "linux/amd64", transports = buildTransports })
                 };
             }
 
