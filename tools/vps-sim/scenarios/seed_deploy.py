@@ -848,6 +848,10 @@ def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
     for name, data in app_source(marker, prepared["applicationId"], prepared["applicationSlug"],
                                  build_mode=build_mode, image_transport=image_transport).items():
         state.runner.upload(data, APP_DIR + "/" + name, mode="0755" if name.startswith("www/cgi-bin/") else "0644")
+    state.runner.check(
+        "touch -m -d '2020-01-01T00:00:00Z' {}/www/index.html {}/www/cgi-bin/value".format(
+            shlex.quote(APP_DIR), shlex.quote(APP_DIR)),
+        what="normalize simulator image build inputs")
     git = "git -c user.name=vps-sim -c user.email=vps-sim@example.com"
     deploy = ("cd {d} && mkdir -p {tmp} && TMPDIR={tmp} SELFRUN_API_URL={api} "
               "SELFRUN_TOKEN=\"$(cat {t})\" NO_COLOR=1 {w}/bin/selfrun deploy "

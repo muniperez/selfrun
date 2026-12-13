@@ -535,7 +535,8 @@ def step_relay_deploy(state):
     if direct_log.returncode or "using direct transport" not in direct_text or not direct_match:
         raise StepFailed("local deployment did not prove direct transport and report its image digest")
     if direct_match.group(1) != relay_match.group(1):
-        raise StepFailed("direct and relay builds produced different image digests")
+        raise StepFailed("direct and relay builds produced different image digests "
+                         "(relay {}, direct {})".format(relay_match.group(1), direct_match.group(1)))
 
     direct_cleanup_wait = _wait_for_empty_relay_bucket(state, list_command)
     return {
