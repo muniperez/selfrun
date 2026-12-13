@@ -168,10 +168,13 @@ public sealed class ImageRelayImportProcessor(
             }
             else
             {
+                var s3Error = error as AmazonS3Exception;
                 logger.LogWarning(
-                    "Relay import deferred for publication {PublicationId} ({ErrorType}).",
+                    "Relay import deferred for publication {PublicationId} ({ErrorType}; S3 error {S3ErrorCode}, HTTP {S3StatusCode}).",
                     claim.PublicationId,
-                    error.GetType().Name);
+                    error.GetType().Name,
+                    s3Error?.ErrorCode,
+                    s3Error?.StatusCode);
             }
         }
         finally

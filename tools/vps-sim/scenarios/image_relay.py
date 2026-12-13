@@ -102,7 +102,7 @@ def _worker_relay_diagnostics(state):
         worker_ids = [value for value in worker_ids if re.fullmatch(r"[0-9a-f]{64}", value)]
         if len(worker_ids) != 1:
             return []
-        logs = _target(state, "docker logs --tail 100 {}".format(shlex.quote(worker_ids[0])), timeout=30)
+        logs = _target(state, "docker logs --tail 2000 {}".format(shlex.quote(worker_ids[0])), timeout=30)
     except StepFailed:
         return []
     lines = []
