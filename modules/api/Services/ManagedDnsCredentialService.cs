@@ -55,15 +55,7 @@ public sealed class ManagedDnsCredentialService(
         var row = await db.ManagedDnsCredentials.AsNoTracking().SingleOrDefaultAsync(ct);
         if (row is not null)
             return ToStatus(row);
-        ManagedDnsCredentialResolution? legacy;
-        try
-        {
-            legacy = ManagedDnsCredentialProvider.LegacyConfiguration(cloudflare.Value);
-        }
-        catch (InvalidOperationException)
-        {
-            legacy = null;
-        }
+        var legacy = ManagedDnsCredentialProvider.LegacyConfiguration(cloudflare.Value);
         return legacy is null
             ? new(false, ManagedDnsCredential.CloudflareProvider, null, null, ManagedDnsSources.None, null, null, null)
             : new(true, ManagedDnsCredential.CloudflareProvider, legacy.ZoneId, null, ManagedDnsSources.LegacyConfiguration,
