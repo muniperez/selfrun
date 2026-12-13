@@ -90,6 +90,27 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
             len(launch_id) == 12 and not container_id.startswith(launch_id)):
         raise StepFailed("MinIO container identity did not match its Docker launch result")
 
+    ca_data = _read(ca_path)
+    ca_remote = WORKDIR + "/relay/minio-ca.crt"
+    state.runner.upload(ca_data, ca_remote, mode="0644")
+    state.runner.root(
+        "set -e; install -d -m 0755 /usr/local/share/ca-certificates; "
+        "install -m 0644 {source} /usr/local/share/ca-certificates/vps-sim-minio.crt; "
+        "update-ca-certificates >/dev/null".format(source=shlex.quote(ca_remote)),
+        timeout=120)
+    endpoint = "https://{}:9000/minio/health/ready".format(ip)
+    for _ in range(60):
+        probe = state.runner.sh(
+            "curl -fsS --max-time 3 --cacert {ca} {url}".format(
+                ca=shlex.quote(ca_remote), url=shlex.quote(endpoint)),
+            timeout=10)
+        if probe.returncode == 0 and not probe.output.strip():
+            break
+        time.sleep(1)
+    else:
+        logs = _target(state, "docker logs --tail 12 vps-sim-minio", timeout=30)
+        raise StepFailed("MinIO did not become ready: {}".format(logs[-500:]))
+
     client = (
         "docker run --pull=missing --rm --network host --entrypoint /bin/sh "
         "--env MINIO_ROOT_USER={access} --env MINIO_ROOT_PASSWORD={secret} {image} -c "
@@ -105,19 +126,6 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
         ).format(ip=ip, bucket=MINIO_BUCKET))
     _target(state, client, timeout=1200)
 
-    ca_data = _read(ca_path)
-    state.runner.upload(ca_data, WORKDIR + "/relay/minio-ca.crt", mode="0644")
-    state.runner.root(
-        "set -e; install -d -m 0755 /usr/local/share/ca-certificates; "
-        "install -m 0644 {source} /usr/local/share/ca-certificates/vps-sim-minio.crt; "
-        "update-ca-certificates >/dev/null".format(source=shlex.quote(WORKDIR + "/relay/minio-ca.crt")),
-        timeout=120)
-    probe = state.runner.sh(
-        "curl -fsS --max-time 10 --cacert {ca} https://{ip}:9000/minio/health/ready".format(
-            ca=shlex.quote(WORKDIR + "/relay/minio-ca.crt"), ip=shlex.quote(ip)),
-        timeout=30)
-    if probe.returncode or probe.output.strip():
-        raise StepFailed("MinIO did not become ready over the simulator network")
     image_id = _target(state, "docker image inspect --format '{{.Id}}' {}".format(shlex.quote(image)))
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise StepFailed("MinIO image did not report a verified local image ID")
