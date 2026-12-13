@@ -16,8 +16,8 @@ from .runner_vm import WORKDIR
 
 NAME = "image-relay"
 MINIO_IMAGES = {
-    "linux/amd64": "ghcr.io/disaster37/minio@sha256:8d88a9d762c5c823049ce013249b260203f7b9f1e2a07f2ecacff3203016257c",
-    "linux/arm64": "ghcr.io/disaster37/minio@sha256:6a111dbf03f745a88ca6d95d2a7342175cff2b59340f7a94e66cb4e4796cc068",
+    "linux/amd64": "ghcr.io/disaster37/minio@sha256:a447f50c0c9402081a5056ce33fac756c0ca8ce3843671e0ef4ed6e267516fa3",
+    "linux/arm64": "ghcr.io/disaster37/minio@sha256:f75baa31e11b695a12a5252bf8f2bd44e38fb6f5467d8a90984360bb36ce5dd0",
 }
 REGISTRY_IMAGE = "registry:3.1.2@sha256:01cd312e67026f06f5d89c3e133a4a9adc7cb9eeb9b1194e0b2954dfd770efd2"
 MINIO_ROOT = "/var/lib/selfrun-vps-sim-relay"
