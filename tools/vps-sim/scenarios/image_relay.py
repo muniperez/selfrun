@@ -75,9 +75,12 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
         "--env MINIO_ROOT_PASSWORD={secret} {image} server /data --address :9000"
     ).format(ip=shlex.quote(ip), certs=shlex.quote(MINIO_CERTS), data=shlex.quote(MINIO_DATA),
              access=shlex.quote(access_key), secret=shlex.quote(secret_key), image=shlex.quote(image))
-    container_id = _target(state, command, timeout=1200)
-    if not re.fullmatch(r"[0-9a-f]{64}", container_id):
-        raise StepFailed("MinIO did not report a full container ID")
+    short_id = _target(state, command, timeout=1200)
+    if not re.fullmatch(r"[0-9a-f]{12}", short_id):
+        raise StepFailed("MinIO did not report a valid Docker container ID")
+    container_id = _target(state, "docker inspect --format '{{.Id}}' vps-sim-minio")
+    if not re.fullmatch(r"[0-9a-f]{64}", container_id) or not container_id.startswith(short_id):
+        raise StepFailed("MinIO container identity did not match its Docker launch result")
 
     client = (
         "docker run --pull=missing --rm --network host --entrypoint /bin/sh "
