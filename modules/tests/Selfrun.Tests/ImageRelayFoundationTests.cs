@@ -428,6 +428,31 @@ public sealed class ImageRelayFoundationTests
     }
 
     [Fact]
+    public async Task Prefix_listing_treats_a_missing_object_collection_as_empty()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.ReturnNullObjects = true;
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var items = new List<ImageRelayListedObject>();
+        await foreach (
+            var item in storage.ListObjectsByPrefixAsync(
+                "selfrun-relay/org/app/",
+                CancellationToken.None
+            )
+        )
+        {
+            items.Add(item);
+        }
+
+        Assert.Empty(items);
+    }
+
+    [Fact]
     public async Task Prefix_cleanup_surfaces_per_object_delete_errors()
     {
         var client = RecordingS3Client();
@@ -454,6 +479,65 @@ public sealed class ImageRelayFoundationTests
         );
 
         Assert.Contains("failed to delete", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Prefix_cleanup_sets_a_checksum_for_object_deletes()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.Objects =
+        [
+            new Amazon.S3.Model.S3Object
+            {
+                Key = "selfrun-relay/org/app/image/sha256/blob",
+                LastModified = DateTime.UtcNow,
+            },
+        ];
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        await storage.DeleteObjectsByPrefixAsync(
+            "selfrun-relay/org/app/",
+            CancellationToken.None
+        );
+
+        Assert.Equal(Amazon.S3.ChecksumAlgorithm.SHA256, proxy.DeleteObjectsChecksumAlgorithm);
+    }
+
+    [Fact]
+    public async Task Prefix_cleanup_treats_missing_upload_and_delete_error_collections_as_empty()
+    {
+        var client = RecordingS3Client();
+        var proxy = (RecordingS3Proxy)client;
+        proxy.Objects =
+        [
+            new Amazon.S3.Model.S3Object
+            {
+                Key = "selfrun-relay/org/app/image/sha256/blob",
+                LastModified = DateTime.UtcNow,
+            },
+        ];
+        proxy.ReturnNullMultipartUploads = true;
+        proxy.ReturnNullDeleteErrors = true;
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var aborted = await storage.AbortMultipartUploadsByPrefixAsync(
+            "selfrun-relay/org/app/",
+            DateTimeOffset.UtcNow,
+            CancellationToken.None
+        );
+        await storage.DeleteObjectsByPrefixAsync(
+            "selfrun-relay/org/app/",
+            CancellationToken.None
+        );
+
+        Assert.Equal(0, aborted);
     }
 
     [Fact]
@@ -685,7 +769,11 @@ public sealed class ImageRelayFoundationTests
         public List<Amazon.S3.Model.MultipartUpload> MultipartUploads { get; set; } = [];
         public List<Amazon.S3.Model.DeleteError> DeleteErrors { get; set; } = [];
         public List<Amazon.S3.Model.AbortMultipartUploadRequest> AbortedUploads { get; } = [];
+        public bool ReturnNullObjects { get; set; }
+        public bool ReturnNullMultipartUploads { get; set; }
+        public bool ReturnNullDeleteErrors { get; set; }
         public string? RequestedPrefix { get; private set; }
+        public Amazon.S3.ChecksumAlgorithm? DeleteObjectsChecksumAlgorithm { get; private set; }
 
         protected override object? Invoke(
             System.Reflection.MethodInfo? targetMethod,
@@ -697,11 +785,20 @@ public sealed class ImageRelayFoundationTests
                 case "ListObjectsV2Async":
                     RequestedPrefix = ((Amazon.S3.Model.ListObjectsV2Request)args![0]!).Prefix;
                     return Task.FromResult(
-                        new Amazon.S3.Model.ListObjectsV2Response { S3Objects = Objects }
+                        new Amazon.S3.Model.ListObjectsV2Response
+                        {
+                            S3Objects = ReturnNullObjects ? null! : Objects,
+                        }
                     );
                 case "DeleteObjectsAsync":
+                    DeleteObjectsChecksumAlgorithm = (
+                        (Amazon.S3.Model.DeleteObjectsRequest)args![0]!
+                    ).ChecksumAlgorithm;
                     return Task.FromResult(
-                        new Amazon.S3.Model.DeleteObjectsResponse { DeleteErrors = DeleteErrors }
+                        new Amazon.S3.Model.DeleteObjectsResponse
+                        {
+                            DeleteErrors = ReturnNullDeleteErrors ? null! : DeleteErrors,
+                        }
                     );
                 case "ListMultipartUploadsAsync":
                     RequestedPrefix = (
@@ -710,7 +807,7 @@ public sealed class ImageRelayFoundationTests
                     return Task.FromResult(
                         new Amazon.S3.Model.ListMultipartUploadsResponse
                         {
-                            MultipartUploads = MultipartUploads,
+                            MultipartUploads = ReturnNullMultipartUploads ? null! : MultipartUploads,
                             IsTruncated = false,
                         }
                     );

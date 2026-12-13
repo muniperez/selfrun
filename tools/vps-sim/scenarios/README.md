@@ -64,6 +64,50 @@ The assumed interfaces of unfinished components are listed in
 [capabilities.py](capabilities.py). Steps never emulate or bypass a missing
 component.
 
+## `image-relay`
+
+`vps-sim run image-relay` runs the seed lifecycle without the source-build
+`deploy-app` step, then:
+
+1. Starts the digest-pinned MinIO server and client image from the
+   `ghcr.io/disaster37/minio` release mirror on the
+   simulator target, using a run-scoped synthetic access key and a short-lived
+   TLS identity for the target's simulator IP.
+2. Adds only that test CA to the disposable API, worker and runner trust
+   stores, then selects the already-packaged `compose.registry-relay.yml`
+   overlay. It does not modify Selfrun product configuration or use R2.
+3. Installs Docker/Buildx in the disposable runner, deploys the sample app
+   with `buildMode: local` and `imageTransport: relay`, checks the deployed
+   page and data path, and verifies that the relay bucket is empty after
+   import.
+4. Deploys the unchanged app with `imageTransport: direct` and verifies that
+   both transports produced the same image digest and the bucket remains
+   empty.
+
+The scenario needs the same three simulator VMs as `seed-deploy`, plus network
+access to pull the MinIO images. Normal manifest teardown removes the target
+and runner VMs, including MinIO and synthetic credentials. It is an opt-in
+experimental scenario, not a required check or provider/R2/staging
+qualification. Its offline companion coverage includes tampered and missing
+objects, cancel cleanup, expiry cleanup and relay-disabled behavior:
+
+```sh
+dotnet test modules/tests/Selfrun.Worker.Tests --configuration Release \
+  --filter "FullyQualifiedName~ImageRelayImportProcessorTests|FullyQualifiedName~RegistryMaintenanceRelaySweepTests"
+dotnet test modules/tests/Selfrun.Tests --configuration Release \
+  --filter FullyQualifiedName~ImageRelayFoundationTests
+dotnet test modules/tests/Selfrun.Cli.Tests --configuration Release \
+  --filter FullyQualifiedName~LocalBuildConfigTests
+```
+
+Run the simulator scenario from a clean committed source checkout:
+
+```sh
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" \
+  tools/vps-sim/vps-sim --checkout /path/to/main/checkout \
+  run image-relay --source /path/to/clean/committed/source
+```
+
 ## `sleep-wake`
 
 `vps-sim run sleep-wake` runs every `seed-deploy` step, then sleeps and wakes the

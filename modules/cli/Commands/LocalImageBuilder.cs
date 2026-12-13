@@ -61,7 +61,7 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
     {
         var archivePath = Path.Combine(workspace, "image.oci.tar");
         var args = new List<string> { "buildx", "build", "--builder", builderName, "--platform", target.Platform,
-            "--provenance=false", "--sbom=false", "--output", $"type=oci,dest={archivePath}", "--progress", "rawjson",
+            "--provenance=false", "--sbom=false", "--output", $"type=oci,dest={archivePath},oci-mediatypes=false", "--progress", "rawjson",
             "--tag", $"selfrun-export:{Guid.NewGuid():N}",
             "--file", service.Dockerfile! };
         foreach (var pair in service.BuildEnv ?? new Dictionary<string, string>())

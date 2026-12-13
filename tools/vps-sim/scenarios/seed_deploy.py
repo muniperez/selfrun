@@ -767,10 +767,14 @@ esac
 """
 
 
-def app_source(marker: str, application_id: str, slug: str) -> Dict[str, bytes]:
-    """The test app: BusyBox httpd serving `marker` at `/` and the value CGI, built on the app server."""
-    config = ("app: {}\nappId: {}\ndatabase: sqlite\nservices:\n  web:\n    sourcePath: .\n    buildMode: source\n"
-              "    port: 8080\n    public: true\n    path: /\n    healthPath: /\n").format(slug, application_id)
+def app_source(marker: str, application_id: str, slug: str, *, build_mode: str = "source",
+               image_transport: Optional[str] = None) -> Dict[str, bytes]:
+    """The test app: BusyBox httpd serving `marker` at `/` and the value CGI."""
+    config = ("app: {}\nappId: {}\ndatabase: sqlite\nservices:\n  web:\n    sourcePath: .\n    buildMode: {}\n"
+              "    port: 8080\n    public: true\n    path: /\n    healthPath: /\n").format(
+                  slug, application_id, build_mode)
+    if image_transport is not None:
+        config += "    imageTransport: {}\n".format(image_transport)
     return {"selfrun.yml": config.encode(), "Dockerfile": APP_DOCKERFILE.encode(),
             "www/index.html": (marker + "\n").encode(), "www" + APP_DATA_PATH: APP_VALUE_CGI.encode()}
 
@@ -826,23 +830,35 @@ class DeployProgress:
 
 
 def step_deploy_app(state: SeedDeployState) -> Dict[str, Any]:
-    """Provider, guest-architecture plan and app through the API, then `selfrun deploy` (source build mode; seed installs have
-    no managed image publication) from `r`. The worker creates the app server through the emulator and builds the
-    image there. The app hostnames are published in the test zone at the app server's IP once both exist, then the
-    page and a PUT/GET round trip on the data path are checked over HTTPS trusting the test root."""
+    """Provider, guest-architecture plan and app through the API, then `selfrun deploy` from `r`.
+
+    The default seed-deploy scenario uses a source build. Image-publication scenarios may set
+    `state.facts["app_build_mode"]` and `state.facts["app_image_transport"]` to exercise local builds.
+    The worker creates the app server through the emulator; the page and durable data path are then
+    checked over HTTPS trusting the test root.
+    """
     state.capabilities.require(state.source_root, ["control-plane-routing", "app-acme"])
     marker = "vps-sim app " + state.seed_id[:12]
     started = time.monotonic()
     prepared = _owner(state, "prepare", "--credential-file {w}/seed/credential --region {r}".format(
         w=WORKDIR, r=REGION))
     evidence: Dict[str, Any] = {k: prepared.get(k) for k in ("applicationId", "environmentId", "planName")}
-    for name, data in app_source(marker, prepared["applicationId"], prepared["applicationSlug"]).items():
+    build_mode = state.facts.get("app_build_mode", "source")
+    image_transport = state.facts.get("app_image_transport")
+    for name, data in app_source(marker, prepared["applicationId"], prepared["applicationSlug"],
+                                 build_mode=build_mode, image_transport=image_transport).items():
         state.runner.upload(data, APP_DIR + "/" + name, mode="0755" if name.startswith("www/cgi-bin/") else "0644")
+    state.runner.check(
+        "touch -m -d '2020-01-01T00:00:00Z' {}/www/index.html {}/www/cgi-bin/value".format(
+            shlex.quote(APP_DIR), shlex.quote(APP_DIR)),
+        what="normalize simulator image build inputs")
     git = "git -c user.name=vps-sim -c user.email=vps-sim@example.com"
-    deploy = ("cd {d} && SELFRUN_API_URL={api} SELFRUN_TOKEN=\"$(cat {t})\" NO_COLOR=1 {w}/bin/selfrun deploy "
+    deploy = ("cd {d} && mkdir -p {tmp} && TMPDIR={tmp} SELFRUN_API_URL={api} "
+              "SELFRUN_TOKEN=\"$(cat {t})\" NO_COLOR=1 {w}/bin/selfrun deploy "
               "--environment {e} </dev/null >{log} 2>&1; echo $? >{x}").format(
                   d=APP_DIR, api=shlex.quote("https://api." + DOMAIN), t=shlex.quote(OWNER_DIR + "/api-token"),
-                  w=WORKDIR, e=shlex.quote(prepared["environmentName"]), log=APP_DEPLOY_LOG, x=APP_DEPLOY_EXIT)
+                  tmp=shlex.quote(WORKDIR + "/tmp"), w=WORKDIR,
+                  e=shlex.quote(prepared["environmentName"]), log=APP_DEPLOY_LOG, x=APP_DEPLOY_EXIT)
     launched = state.runner.sh("set -e; umask 077; cd {d}; rm -f {x}; [ -d .git ] || git init -q -b main .; {g} add -A; "
                                "{g} commit -qm 'vps-sim app' || true; nohup setsid bash -c {c} >/dev/null 2>&1 </dev/null &"
                                .format(d=APP_DIR, x=APP_DEPLOY_EXIT, g=git, c=shlex.quote(deploy)), timeout=120)

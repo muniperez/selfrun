@@ -223,7 +223,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
                 },
                 cancellationToken
             );
-            foreach (var item in response.S3Objects)
+            foreach (var item in response.S3Objects ?? [])
             {
                 yield return new ImageRelayListedObject(item.Key, Utc(item.LastModified));
             }
@@ -235,19 +235,25 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
     public async Task DeleteObjectsByPrefixAsync(string prefix, CancellationToken cancellationToken)
     {
         var batch = new List<KeyVersion>(1000);
+        var deletedObjectCount = 0;
         await foreach (var item in ListObjectsByPrefixAsync(prefix, cancellationToken))
         {
             batch.Add(new KeyVersion { Key = item.Key });
             if (batch.Count == 1000)
             {
                 await DeleteBatchAsync(batch, cancellationToken);
+                deletedObjectCount += batch.Count;
                 batch.Clear();
             }
         }
         if (batch.Count != 0)
         {
             await DeleteBatchAsync(batch, cancellationToken);
+            deletedObjectCount += batch.Count;
         }
+        _logger?.LogInformation(
+            "Deleted {ObjectCount} relay objects by configured prefix.",
+            deletedObjectCount);
     }
 
     public async IAsyncEnumerable<ImageRelayMultipartUpload> ListMultipartUploadsByPrefixAsync(
@@ -270,7 +276,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
                 },
                 cancellationToken
             );
-            foreach (var upload in response.MultipartUploads)
+            foreach (var upload in response.MultipartUploads ?? [])
             {
                 yield return new ImageRelayMultipartUpload(
                     upload.Key,
@@ -392,10 +398,15 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
     private async Task DeleteBatchAsync(List<KeyVersion> keys, CancellationToken cancellationToken)
     {
         var response = await Client.DeleteObjectsAsync(
-            new DeleteObjectsRequest { BucketName = _options.Relay.Bucket, Objects = keys },
+            new DeleteObjectsRequest
+            {
+                BucketName = _options.Relay.Bucket,
+                Objects = keys,
+                ChecksumAlgorithm = ChecksumAlgorithm.SHA256,
+            },
             cancellationToken
         );
-        if (response.DeleteErrors.Count != 0)
+        if (response.DeleteErrors is { Count: > 0 })
         {
             throw new InvalidOperationException("One or more relay objects failed to delete.");
         }
