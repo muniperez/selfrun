@@ -278,15 +278,17 @@ public sealed partial class CliApplication
                 _console.WriteLine("Deploy services to Selfrun");
                 _console.WriteLine();
                 _console.WriteLine("Usage:");
-                _console.WriteLine("  selfrun deploy [service ...] [--all] [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--build-jobs N] [--no-publish]");
+                _console.WriteLine("  selfrun deploy [service ...] [--all] [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--image-transport auto|direct|relay] [--upload-concurrency N] [--build-jobs N] [--no-publish]");
                 _console.WriteLine("  selfrun deploy cancel <deployment-number> [--organization <id>]");
-                _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--build-jobs N] [--no-publish]");
+                _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--image-transport auto|direct|relay] [--upload-concurrency N] [--build-jobs N] [--no-publish]");
                 _console.WriteLine();
                 _console.WriteLine("Details:");
                 _console.WriteLine("  - Automatically checks SHA-256 checksums of each service against active API state and deploys only changed services.");
                 _console.WriteLine("  - Specify service names (e.g. 'selfrun deploy api') to deploy only those services.");
                 _console.WriteLine("  - Local image builds are the default for sourcePath services; buildMode: source opts into server builds.");
                 _console.WriteLine("  - --build-mode source|local overrides selected services; local requires a local Docker buildx builder.");
+                _console.WriteLine("  - imageTransport: auto|direct|relay selects local image upload; auto uses relay when the instance advertises it.");
+                _console.WriteLine("  - --image-transport overrides service settings; old servers resolve auto to direct and reject explicit relay before building.");
                 _console.WriteLine("  - 'selfrun deploy all' or '--all' deploys all configured services unconditionally.");
                 _console.WriteLine("  - --environment <name> selects a named environment; required when more than one exists.");
                 _console.WriteLine("  - --plan <name> overrides YAML plan, then the selected environment's saved plan. No provider argument is needed.");
@@ -297,6 +299,8 @@ public sealed partial class CliApplication
                 _console.WriteLine("  --config <path>         Path to config file (default: selfrun.yml)");
                 _console.WriteLine("  --database <type>       Provision database (e.g. postgres, none)");
                 _console.WriteLine("  --pgpassword <pwd>      Postgres database password");
+                _console.WriteLine("  --image-transport MODE Override service imageTransport (auto, direct, relay; default: auto)");
+                _console.WriteLine("  --upload-concurrency N  Concurrent relay part uploads, 1 to 32 (default: 8)");
                 _console.WriteLine($"  --build-jobs N          Run 1 to {SelfrunConfigValidator.MaxDeploymentServices} local builds at once. Overrides buildJobs in selfrun.yml (default: {DefaultBuildJobs})");
                 _console.WriteLine("  --no-publish            Deploy pre-built images without building or publishing");
                 return CliExitCodes.Success;
@@ -339,7 +343,7 @@ public sealed partial class CliApplication
                 _console.WriteLine("Deploy all services to an isolated branch environment");
                 _console.WriteLine();
                 _console.WriteLine("Usage:");
-                _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--build-jobs N] [--no-publish]");
+                _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--image-transport auto|direct|relay] [--upload-concurrency N] [--build-jobs N] [--no-publish]");
                 _console.WriteLine();
                 _console.WriteLine("Details:");
                 _console.WriteLine("  Creates or reuses an isolated child preview app for the current Git branch and deploys all services.");
@@ -350,7 +354,7 @@ public sealed partial class CliApplication
                 _console.WriteLine("Manage branch environments");
                 _console.WriteLine();
                 _console.WriteLine("Usage:");
-                _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--build-jobs N] [--no-publish]");
+                _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--image-transport auto|direct|relay] [--upload-concurrency N] [--build-jobs N] [--no-publish]");
                 _console.WriteLine("  selfrun branch destroy [branch] [--config selfrun.yml]");
                 _console.WriteLine();
                 _console.WriteLine("Details:");

@@ -90,6 +90,10 @@ public static class SelfrunConfigWriter
             {
                 builder.AppendLine($"    buildMode: {Escape(service.BuildMode)}");
             }
+            if (service.ImageTransport != ImageTransportModes.Auto)
+            {
+                builder.AppendLine($"    imageTransport: {Escape(service.ImageTransport)}");
+            }
             if (!string.IsNullOrWhiteSpace(service.SourcePath))
             {
                 builder.AppendLine($"    sourcePath: {Escape(service.SourcePath)}");

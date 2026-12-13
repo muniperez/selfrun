@@ -58,6 +58,10 @@ public static class SelfrunConfigValidator
             {
                 diagnostics.Add(new ConfigDiagnostic($"services.{name}.buildMode", "Build mode must be source or local."));
             }
+            if (!ImageTransportModes.IsSupported(service.ImageTransport))
+            {
+                diagnostics.Add(new ConfigDiagnostic($"services.{name}.imageTransport", "Image transport must be auto, direct, or relay."));
+            }
             ValidateSlug(diagnostics, name, $"services.{name}", "Service name must use lowercase letters, numbers, dashes, and underscores.");
 
             if (service.Port is null)
