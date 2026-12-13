@@ -183,7 +183,6 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
 
 
 def _start_registry(state, registry_cert):
-    data = MINIO_ROOT + "/registry-data"
     cert = MINIO_ROOT + "/registry-signing.crt"
     _write_target(state, cert, _read(registry_cert), "0644")
     network = _target(
@@ -193,11 +192,25 @@ def _start_registry(state, registry_cert):
     ).splitlines()
     if len(network) != 1 or not re.fullmatch(r"[a-z0-9_-]+", network[0]):
         raise StepFailed("could not identify the Selfrun private Compose network")
+    api_ids = _target(
+        state,
+        "docker ps --filter label=com.docker.compose.project=selfrun "
+        "--filter label=com.docker.compose.service=api --no-trunc --format '{{.ID}}'",
+    ).splitlines()
+    if len(api_ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", api_ids[0]):
+        raise StepFailed("could not identify the API container for registry storage")
+    volume = _target(
+        state,
+        "docker inspect --format '{{{{range .Mounts}}}}{{{{if eq .Destination \"/var/lib/selfrun/registry\"}}}}"
+        "{{{{.Name}}}}{{{{end}}}}{{{{end}}}}' {}".format(shlex.quote(api_ids[0])),
+    )
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", volume):
+        raise StepFailed("the API registry storage volume is not mounted")
     command = (
         "set -eu; docker rm -f vps-sim-registry >/dev/null 2>&1 || true; "
         "docker run --pull=missing --detach --name vps-sim-registry --restart=no --user 0:0 "
         "--network {network} --network-alias registry "
-        "--volume {cert}:/auth/cert.pem:ro --volume {data}:/var/lib/registry "
+        "--volume {cert}:/auth/cert.pem:ro --volume {volume}:/var/lib/registry "
         "--env REGISTRY_LOG_LEVEL=warn --env REGISTRY_HTTP_ADDR=0.0.0.0:5000 "
         "--env REGISTRY_HTTP_RELATIVEURLS=true --env REGISTRY_HTTP_SECRET={secret} "
         "--env REGISTRY_STORAGE_DELETE_ENABLED=true --env REGISTRY_AUTH=token "
@@ -208,7 +221,7 @@ def _start_registry(state, registry_cert):
         "--env OTEL_TRACES_EXPORTER=none {image}; "
         "sleep 2; test \"$(docker inspect --format '{{{{.State.Status}}}}' vps-sim-registry)\" = running"
     ).format(
-        network=shlex.quote(network[0]), cert=shlex.quote(cert), data=shlex.quote(data),
+        network=shlex.quote(network[0]), cert=shlex.quote(cert), volume=shlex.quote(volume),
         secret=shlex.quote(secrets.token_hex(32)), image=shlex.quote(REGISTRY_IMAGE))
     _target(state, command, timeout=1200)
     registry_image_id = _target(
@@ -274,10 +287,18 @@ def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registr
     environment:
       Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
       Registry__BackendUrl: ${Registry__BackendUrl:?set local registry backend}
+      Registry__StoragePath: /var/lib/selfrun/registry
+    volumes:
+      - registry-data:/var/lib/selfrun/registry
   worker:
     environment:
       Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
       Registry__BackendUrl: ${Registry__BackendUrl:?set local registry backend}
+      Registry__StoragePath: /var/lib/selfrun/registry
+    volumes:
+      - registry-data:/var/lib/selfrun/registry
+volumes:
+  registry-data:
 """
     registry_url_overlay_path = MINIO_ROOT + "/compose.registry-url.yml"
     _write_target(state, registry_url_overlay_path, registry_url_overlay.encode(), "0600")
