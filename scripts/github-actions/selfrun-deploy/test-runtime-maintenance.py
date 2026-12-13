@@ -129,6 +129,30 @@ class MaintenanceTests(unittest.TestCase):
             self.assertIn('--preserve', result.stdout)
             self.assertNotIn('restart docker', calls.read_text())
             self.assertIn('enable --now selfrun-maintenance.timer', calls.read_text())
+            self.assertNotIn('minicloud-maintenance', calls.read_text())
+
+    def test_installation_retires_legacy_minicloud_maintenance_before_enabling_selfrun_timer(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            bundle = root / 'bundle'
+            bundle.mkdir()
+            (bundle / 'runtime-maintenance.py').write_text('')
+            (root / 'systemd/system').mkdir(parents=True)
+            (root / 'systemd/system/minicloud-maintenance.timer').write_text('[Timer]\n')
+            source = Path(__file__).with_name('remote-deploy.sh').read_text()
+            function = source[source.index('install_runtime_maintenance() {'):source.index('prepare_paths() {')]
+            function = function.replace('/opt/selfrun', str(root / 'host')).replace('/etc/systemd', str(root / 'systemd')).replace('-o root -g root ', '')
+            calls = root / 'calls'
+            shell = 'sudo() { if [ "$1" = systemctl ]; then echo "$*" >> "$CALLS"; else "$@"; fi; }\n'
+            result = subprocess.run(['bash', '-euo', 'pipefail', '-c', shell + function + '\ninstall_runtime_maintenance'],
+                env={**os.environ, 'PAYLOAD_FILE': str(bundle / 'payload.json'), 'APP_DIR': str(root / 'app'), 'DEPLOYMENT_ID': 'dep_current', 'CALLS': str(calls)},
+                capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            lines = calls.read_text().splitlines()
+            disable = lines.index('systemctl disable --now minicloud-maintenance.timer')
+            stop = lines.index('systemctl stop minicloud-maintenance.service')
+            self.assertLess(max(disable, stop), lines.index('systemctl enable --now selfrun-maintenance.timer'))
 
     def test_active_deployment_lock_skips_timer_without_work(self):
         import fcntl

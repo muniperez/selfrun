@@ -67,6 +67,7 @@ With the project configured, your agent can run `selfrun deploy --environment <n
 
 For a beta install from the latest `main` source, follow the
 [beta testing guide](docs/beta-testing.md).
+For an existing instance, follow the [instance upgrade guide](docs/instance-upgrades.md).
 
 Server **1.0.0** and CLI **1.0.0** are being prepared from the same source
 revision; this is not a signed release announcement or live qualification.
@@ -113,5 +114,7 @@ dotnet run --project modules/cli -- --help
 ```
 
 Some integration tests require Docker. Start local PostgreSQL and OpenBao with `docker compose -f compose.dev.yml up -d postgres openbao openbao-init`. This Compose file is for development only.
+
+To choose between local end-to-end tests on disposable local VMs and a live VPS, see [test tiers](docs/local-e2e.md).
 
 [Licensing](docs/licensing.md) · [Report a vulnerability](SECURITY.md)

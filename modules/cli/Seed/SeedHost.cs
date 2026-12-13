@@ -294,6 +294,8 @@ else:
 
     public async Task<string> InstallAsync(SeedState state, string directory, bool statusOnly, CancellationToken ct)
     {
+        SeedGuard.Require(state.Plan.Simulator is null || localSource && SeedSimulator.Enabled,
+            "VPS simulator bindings are only valid for local-source installs from a simulator-only CLI build.");
         var existingMetadata = await MetadataAsync(state, directory, ct);
         var basePath = Remote(state);
         var s = state.Plan.Selection;
@@ -313,7 +315,10 @@ else:
                 + "if not p.exists() and not p.is_symlink(): p.mkdir(mode=0o700)\n"
                 + "s=p.lstat()\nassert stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and stat.S_IMODE(s.st_mode) == 0o700\n"), null, ct);
             SeedGuard.Require(mkdir.ExitCode == 0, "Protected source asset directory conflicts.");
-            foreach (var name in new[] { "source.tar.gz", "local-source.py" })
+            var (simulatorVerify, simulatorArguments) = SeedSimulator.InstallArguments(state, directory, localAssets, Quote);
+            var uploads = new List<string> { "source.tar.gz", "local-source.py" };
+            if (state.Plan.Simulator?.TestAcmeDirectory is not null) uploads.Add(SeedSimulator.CaFile);
+            foreach (var name in uploads)
             {
                 var path = Path.Combine(directory, "release", name);
                 SeedFiles.Check(path);
@@ -323,12 +328,13 @@ else:
             var runnerDigest = Convert.ToHexStringLower(SHA256.HashData(
                 await File.ReadAllBytesAsync(Path.Combine(directory, "release", "local-source.py"), ct)));
             var verify = $"cd {Quote(localAssets)} && printf '%s  %s\\n' {Quote(state.Plan.ReleaseDigest)} source.tar.gz "
-                + $"{Quote(runnerDigest)} local-source.py | sha256sum --check --strict --status && "
+                + $"{Quote(runnerDigest)} local-source.py{simulatorVerify} | sha256sum --check --strict --status && "
                 + $"python3 -B local-source.py install --archive {Quote(localAssets + "/source.tar.gz")} "
                 + $"--sha256 {Quote(state.Plan.ReleaseDigest)} --tag {Quote(s.ServerVersion)} "
                 + $"--config {Quote(basePath + "/configuration.json")} --recovery-dir {Quote(basePath + "/recovery")} "
                 + $"--public-address {Quote(state.Server!.Address!)}"
-                + (state.Plan.PreviousLocalSourceDigest is { } previous ? " --previous-source-sha256 " + Quote(previous) : "");
+                + (state.Plan.PreviousLocalSourceDigest is { } previous ? " --previous-source-sha256 " + Quote(previous) : "")
+                + simulatorArguments;
             var installed = await SshAsync(state, directory, "bash -c " + Quote(verify), null, ct);
             await MetadataAsync(state, directory, ct);
             SeedGuard.Require(installed.ExitCode is 0 or 2,
@@ -404,10 +410,34 @@ else:
             && value.GetProperty("publicAddresses").EnumerateArray().Select(x => x.GetString()).SequenceEqual([state.Server!.Address])
             && value.GetProperty("configuration").GetProperty("consoleUrl").GetString() == "https://" + state.Plan.Selection.Domain
             && value.GetProperty("configuration").GetProperty("apiUrl").GetString() == "https://api." + state.Plan.Selection.Domain
-            && value.GetProperty("configuration").GetProperty("appDomain").GetString() == state.Plan.Selection.AppDomain,
+            && value.GetProperty("configuration").GetProperty("appDomain").GetString() == state.Plan.Selection.AppDomain
+            && SameTestAcme(value, state.Plan.Simulator)
+            && SameTestHetzner(value, state.Plan.Simulator),
             "Remote installation identity/configuration differs; never adopt it.");
         state.InstallationId = id; state.InstallerOperationId = operation;
         return value.Clone();
+    }
+
+    // An installed test ACME authority must equal the approved one; never switch or drop it on resume.
+    private static bool SameTestAcme(JsonElement installation, SeedSimulatorBinding? binding)
+    {
+        if (!installation.TryGetProperty("testAcme", out var acme) || acme.ValueKind == JsonValueKind.Null)
+            return binding?.TestAcmeDirectory is null;
+        return binding?.TestAcmeDirectory is { } directory && acme.ValueKind == JsonValueKind.Object
+            && acme.EnumerateObject().Count() == 2
+            && acme.TryGetProperty("directory", out var url) && url.ValueKind == JsonValueKind.String && url.GetString() == directory
+            && acme.TryGetProperty("directoryCaSha256", out var hash) && hash.ValueKind == JsonValueKind.String
+            && hash.GetString() == binding.TestAcmeDirectoryCaSha256;
+    }
+
+    // An installed Hetzner emulator route must equal the approved one; never switch or drop it on resume.
+    private static bool SameTestHetzner(JsonElement installation, SeedSimulatorBinding? binding)
+    {
+        if (!installation.TryGetProperty("testHetzner", out var hetzner) || hetzner.ValueKind == JsonValueKind.Null)
+            return binding?.TestHetznerApi is null;
+        return binding?.TestHetznerApi is { } api && hetzner.ValueKind == JsonValueKind.Object
+            && hetzner.EnumerateObject().Count() == 1
+            && hetzner.TryGetProperty("baseUrl", out var url) && url.ValueKind == JsonValueKind.String && url.GetString() == api;
     }
 
     public async Task ExportAsync(SeedState state, string directory, string destination, bool setupToken, CancellationToken ct)

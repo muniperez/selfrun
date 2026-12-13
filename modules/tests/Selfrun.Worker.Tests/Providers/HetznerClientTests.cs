@@ -37,7 +37,7 @@ public class HetznerClientTests
                     "status": "running",
                     "public_net": {
                         "ipv4": { "ip": "159.69.1.2" },
-                        "ipv6": { "ip": "2a01:4f8:1c1c::1" }
+                        "ipv6": { "ip": "2a01:4f8:1c1c::/64" }
                     },
                     "labels": { "managed-by": "selfrun", "env": "prod" }
                 }
@@ -272,5 +272,60 @@ public class HetznerClientTests
         Assert.NotNull(ex.ResponseBody);
         Assert.DoesNotContain("hcloud-secret-token-12345", ex.ResponseBody);
         Assert.Contains("[REDACTED]", ex.ResponseBody);
+    }
+
+    [Fact]
+    public async Task GetServerAsync_ReadsRegisteredServerById()
+    {
+        _handler.QueueJsonResponse("""
+        {"server": {"id": 1001, "name": "minicloud-acme-production-web", "status": "running",
+          "labels": {"managed-by": "minicloud", "app": "web"}}}
+        """);
+        _handler.QueueJsonResponse("{}", HttpStatusCode.NotFound);
+        var client = CreateClient();
+
+        var server = await client.GetServerAsync("1001", CancellationToken.None);
+        var missing = await client.GetServerAsync("1002", CancellationToken.None);
+
+        Assert.NotNull(server);
+        Assert.Equal("1001", server.Id);
+        Assert.Equal("minicloud-acme-production-web", server.Name);
+        Assert.Equal("minicloud", server.Labels?["managed-by"]);
+        Assert.Null(missing);
+        Assert.EndsWith("servers/1001", _handler.RecordedRequests[0].Uri);
+    }
+
+    [Fact]
+    public async Task UpdateServerIdentityAsync_ReplacesNameAndLabelsInOneRequest()
+    {
+        _handler.QueueJsonResponse("""
+        {"server": {"id": 1001, "name": "selfrun-acme-production-web", "status": "running",
+          "labels": {"managed-by": "selfrun", "app": "web"}}}
+        """);
+        var client = CreateClient();
+
+        var updated = await client.UpdateServerIdentityAsync("1001", "selfrun-acme-production-web",
+            new Dictionary<string, string> { ["managed-by"] = "selfrun", ["app"] = "web" }, CancellationToken.None);
+
+        Assert.Equal("selfrun-acme-production-web", updated.Name);
+        var request = Assert.Single(_handler.RecordedRequests);
+        Assert.Equal(HttpMethod.Put, request.Method);
+        Assert.EndsWith("servers/1001", request.Uri);
+        using var body = System.Text.Json.JsonDocument.Parse(request.Body!);
+        Assert.Equal("selfrun-acme-production-web", body.RootElement.GetProperty("name").GetString());
+        Assert.Equal("selfrun", body.RootElement.GetProperty("labels").GetProperty("managed-by").GetString());
+        Assert.Equal(2, body.RootElement.GetProperty("labels").EnumerateObject().Count());
+    }
+
+    [Fact]
+    public async Task UpdateServerIdentityAsync_RejectsResponseForAnotherServer()
+    {
+        _handler.QueueJsonResponse("""
+        {"server": {"id": 2002, "name": "selfrun-acme-production-web", "status": "running", "labels": {}}}
+        """);
+        var client = CreateClient();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => client.UpdateServerIdentityAsync("1001",
+            "selfrun-acme-production-web", new Dictionary<string, string>(), CancellationToken.None));
     }
 }

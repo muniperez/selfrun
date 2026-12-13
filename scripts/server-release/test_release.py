@@ -142,7 +142,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(manifest, release.verify_assets(self.output, tag))
         with tarfile.open(self.output / manifest["bundle"]["name"]) as archive:
             for name in ("compose.email-recovery.yml", "identity.recovery.schema.json",
-                         "email-recovery.smtp.example.json", "compose.cloudflare.yml", "server_install.py"):
+                         "email-recovery.smtp.example.json", "server_install.py"):
                 data = archive.extractfile(name).read()
                 self.assertEqual((payload / name).read_bytes(), data)
                 self.assertEqual(release.sha256(data), manifest["files"][name])
@@ -276,6 +276,38 @@ class ReleaseTests(unittest.TestCase):
         (self.payload / "maintenance.sh").unlink()
         with self.assertRaisesRegex(release.ReleaseError, "Missing bundle assets"):
             release.preflight(self.root, self.config, self.payload, TAG, SOURCE)
+
+    def test_signed_release_never_packages_or_verifies_test_acme(self):
+        (self.payload / release.TEST_ACME_FILE).write_text("-----BEGIN CERTIFICATE-----\n")
+        with self.assertRaisesRegex(release.ReleaseError, "test-only ACME"):
+            release.payload_files(self.payload)
+        (self.payload / release.TEST_ACME_FILE).unlink()
+        compose = self.payload / "compose.yml"
+        original = compose.read_bytes()
+        compose.write_bytes(original + b"\n      Worker__Pipeline__TestAcmeDirectory: https://pebble.vps-sim.example.com:14000/dir\n")
+        with self.assertRaisesRegex(release.ReleaseError, "test-only ACME authority for app proxies"):
+            release.payload_files(self.payload)
+        compose.write_bytes(original)
+        manifest = self.package()
+        release.validate_manifest(manifest, TAG)
+        for extra in ({"testAcme": {"directory": "https://pebble.vps-sim.example.com:14000/dir",
+                                    "directoryCaSha256": HASH}},
+                      {"artifactTrust": "operator-pinned-local-source", "testAcme": {}}):
+            with self.subTest(fields=sorted(extra)), self.assertRaisesRegex(release.ReleaseError, "field set"):
+                release.validate_manifest(manifest | extra, TAG)
+
+    def test_signed_release_never_packages_or_verifies_test_hetzner_routing(self):
+        compose = self.payload / "compose.yml"
+        original = compose.read_bytes()
+        compose.write_bytes(original + b"\n  Hetzner__BaseUrl: http://192.168.5.2:18480/v1/\n")
+        with self.assertRaisesRegex(release.ReleaseError, "Hetzner emulator overlay is local-source only"):
+            release.payload_files(self.payload)
+        compose.write_bytes(original)
+        manifest = self.package()
+        for extra in ({"testHetzner": {"baseUrl": "http://192.168.5.2:18480/v1/"}},
+                      {"artifactTrust": "operator-pinned-local-source", "testHetzner": {}}):
+            with self.subTest(fields=sorted(extra)), self.assertRaisesRegex(release.ReleaseError, "field set"):
+                release.validate_manifest(manifest | extra, TAG)
 
     def test_preflight_rejects_payload_symlinks_stale_migrations_and_duplicate_json_keys(self):
         (self.payload / "link").symlink_to(self.config)

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Globalization;
 using Microsoft.Extensions.DependencyInjection;
@@ -193,7 +194,7 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         var status = server.Status ?? "unknown";
         var isRunning = string.Equals(status, "running", StringComparison.OrdinalIgnoreCase);
         var ipv4 = server.PublicNet?.Ipv4?.Ip;
-        var ipv6 = server.PublicNet?.Ipv6?.Ip;
+        var ipv6 = HostIpv6Address(server.PublicNet?.Ipv6?.Ip);
 
         return new ProviderServerStatus(serverId, status, ipv4, ipv6, isRunning, RawStatus: status);
     }
@@ -220,8 +221,29 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         }
 
         await EnsureSuccessAsync(response, cancellationToken);
+        // Hetzner hides the server before its delete action finishes and releases attached Primary IPs.
+        if (await ReadOptionalActionAsync(response, cancellationToken) is { Id: > 0 } action)
+            await WaitForActionAsync(action, _options.ServerDeleteTimeout, cancellationToken);
         _logger?.LogInformation("Deleted Hetzner server {ServerId}.", serverId);
     }
+
+    private static async Task<HetznerSnapshotAction?> ReadOptionalActionAsync(
+        HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+        try
+        {
+            return JsonSerializer.Deserialize<HetznerSnapshotResponse>(body, ActionJsonOptions)?.Action;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static readonly JsonSerializerOptions ActionJsonOptions = new(JsonSerializerDefaults.Web);
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string path)
     {
@@ -236,6 +258,12 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
 
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        if (_options.SimulatorOnly && !string.Equals(_options.ApiToken, HetznerOptions.SimulatorCredential, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "This installation routes Hetzner to a test-only emulator and accepts only the synthetic simulator credential.");
+        }
+
         return await _httpClient.SendAsync(request, cancellationToken);
     }
 
@@ -254,10 +282,47 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
             }
 
             var redactedBody = TokenRedactor.Redact(body, _options.ApiToken);
-            var message = $"Hetzner API request failed with HTTP {(int)response.StatusCode}.";
+            var errorCode = ReadErrorCode(body);
+            var message = errorCode is null
+                ? $"Hetzner API request failed with HTTP {(int)response.StatusCode}."
+                : $"Hetzner API request failed with HTTP {(int)response.StatusCode} ({errorCode}).";
             _logger?.LogError("Hetzner API call failed: {Message}", message);
-            throw new ProviderApiException(message, response.StatusCode, Provider, redactedBody);
+            throw new ProviderApiException(message, response.StatusCode, Provider, redactedBody, providerErrorCode: errorCode);
         }
+    }
+
+    private static string? ReadErrorCode(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("error", out var error) &&
+                error.ValueKind == JsonValueKind.Object &&
+                error.TryGetProperty("code", out var code) &&
+                code.ValueKind == JsonValueKind.String &&
+                code.GetString() is { Length: > 0 and <= 64 } value &&
+                value.All(c => c is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_'))
+                return value;
+        }
+        catch (JsonException)
+        {
+        }
+        return null;
+    }
+
+    // Hetzner reports the server's /64 network; the server itself is configured with ::1 in it.
+    internal static string? HostIpv6Address(string? network)
+    {
+        if (string.IsNullOrWhiteSpace(network) || !network.Contains('/'))
+            return network;
+        if (!System.Net.IPNetwork.TryParse(network, out var parsed))
+            return null;
+        var bytes = parsed.BaseAddress.GetAddressBytes();
+        bytes[^1] |= 1;
+        return new System.Net.IPAddress(bytes).ToString();
     }
 
     private static ProviderServerInfo MapServerInfo(HetznerServerDto server)
@@ -265,7 +330,7 @@ public sealed partial class HetznerClient : IVpsProviderClient, IVpsProviderSshK
         var id = server.Id.ToString();
         var name = server.Name ?? string.Empty;
         var ipv4 = server.PublicNet?.Ipv4?.Ip ?? string.Empty;
-        var ipv6 = server.PublicNet?.Ipv6?.Ip;
+        var ipv6 = HostIpv6Address(server.PublicNet?.Ipv6?.Ip);
         var status = server.Status ?? "unknown";
 
         return new ProviderServerInfo(id, name, ipv4, status, ipv6, server.Labels);

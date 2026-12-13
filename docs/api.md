@@ -45,6 +45,29 @@ it does not imply that CLI and server versions match. Source builds without
 release metadata leave these additional fields null. See the
 [server release contract](../packaging/server/README.md).
 
+## Managed DNS credential
+
+The Cloudflare zone and API token used for managed application DNS are one
+instance-level credential. Only the installation owner organization (the
+organization created by setup) can use these endpoints. Reads require
+`OrganizationAction.ReadProviders` and changes `ManageProviders`; API keys need
+the matching provider scopes. The token is write-only: it is stored in OpenBao
+and never returned, logged or audited.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /api/instance/managed-dns` | `{ configured, provider, zoneId, zoneName, source, validationStatus, lastValidatedAt, revision, ownerOrganizationId }`. `source` is `stored`, `legacy_configuration` or `none`. `ownerOrganizationId` is the installation owner organization, so clients can tell which of the caller's organizations manages the credential. PUT and validate return the same shape. |
+| `PUT /api/instance/managed-dns` | Body `{ zoneId, apiToken, revision? }`. `revision` is required once a credential is stored; a stale value returns `409 revision_conflict`. The token is validated with Cloudflare before storage: the zone ID must be 32 hexadecimal characters, the zone must be readable, its name must equal or be a parent of the managed application domain, and DNS records must be listable. A failure returns `400 managed_dns_invalid` and stores nothing. A new generation replaces the previous one, which is deleted after a short delay. |
+| `POST /api/instance/managed-dns/validate` | Revalidates the stored credential and records `validationStatus` and `lastValidatedAt`. An invalid credential is recorded as `invalid`, kept and reported with `400 managed_dns_invalid`. Without a stored credential: `404 managed_dns_not_configured`. |
+| `DELETE /api/instance/managed-dns` | Returns `204`. Refused with `409 managed_dns_in_use` while a sleep-enabled or not-awake environment uses `dynamic` addressing. Removes the reference and deletes the secret; an unreachable secret store leaves a durable cleanup intent. |
+
+If Cloudflare cannot be reached during validation the endpoints return
+`503 managed_dns_validation_unavailable`. If OpenBao is unavailable they
+return `503 managed_dns_credentials_unavailable`. Audit events:
+`managed_dns.configured`, `managed_dns.rotated`, `managed_dns.validated` and
+`managed_dns.removed`. Host operators can store the same credential with the
+[managed DNS import command](self-hosting.md#managed-dns-credential).
+
 Application creation accepts nested `initialEnvironment` configuration. Unknown
 flat creation fields are rejected. Configuration `appId` is a canonical
 application ID. Deployments require environment selection when multiple active
@@ -218,6 +241,9 @@ operation, or `409 environment_sleep_ineligible` / `environment_power_busy`.
 minutes). It returns `202` with the wake operation, or `200` with the sleep
 state after recording keep-awake activity when the environment is already
 awake. A wake request joining a queued/running wake returns that operation.
+Every accepted wake request records the keep-awake deadline from the request
+time, extending any later existing deadline; it remains in effect after the
+wake completes, so idle sleep waits for it.
 A retry after a committed restore requeues the exact acknowledged wake operation
 when its current snapshot, registration, runtime and verified SSH pin still
 match. The worker revalidates snapshot, provider-operation and volume ownership;
@@ -227,10 +253,23 @@ rejected. A terminal failed/canceled deployment is detached, not revived; a new
 deployment may own the resumed wake.
 When sleep is already running, wake is durably queued behind it and returns
 `202`; when sleep is queued but the environment is still awake, the keep-awake
-request prevents that sleep from reaching provider power-off.
+request prevents that sleep from reaching provider power-off. If that sleep
+rolls back and leaves the original server running, the queued wake completes
+without a restore and any deployment that requested it stays queued.
 Creating or manually dispatching a deployment for an asleep environment queues
 or joins a deployment-triggered wake. The deployment remains queued until the
 restore, service-health check, and required managed-DNS propagation complete.
+Sleep eligibility reasons include `provider_server_identity_mismatch` (the
+registered provider server matches neither its Selfrun nor its Minicloud-era
+identity), `provider_server_adoption_unsupported` (a server without the Selfrun
+identity on a provider that cannot report it) and
+`environment_runtime_layout_unsupported` (a Minicloud-era server, which must be
+reprovisioned on a Selfrun-managed server to sleep). The worker records these at
+the first sleep attempt; saving an enabled or changed policy clears the first two
+for a re-check, and enabling a policy on a Minicloud-era server fails with
+`environment_runtime_layout_unsupported`. Failed sleep operations report the same codes, and
+`environment_server_registration_invalid` when the environment's server
+registration is inconsistent.
 Permanent restore failures fail the linked deployment with
 `environment_wake_failed`; transient provider and DNS failures remain queued for
 idempotent retry.

@@ -1,5 +1,6 @@
 using PlanMapping = Selfrun.Common.Services.ProviderPlanMapping;
 using System.Net.Sockets;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -164,6 +165,12 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
             }
             else
             {
+                if (_options.TestAcme is not null && mapping.Provider != CloudProvider.Hetzner)
+                {
+                    // The simulator only emulates Hetzner; a real provider's server must never trust the test issuer.
+                    throw new PipelineStepException(FailureCode,
+                        "Test ACME app-proxy configuration is limited to the Hetzner VPS simulator; refusing provisioning.");
+                }
                 await EnsureNewAppAsync(context, cancellationToken);
                 await EnsureAllocationEnabledAsync(context, cancellationToken);
                 IReadOnlyList<string> sshKeyReferences;
@@ -189,7 +196,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
                     mapping.Region,
                     // The public key is installed for selfrun by cloud-init, not a provider key ID.
                     sshKeyReferences,
-                    BuildCloudInit(orgSlug, appSlug, _options.SshPublicKey),
+                    BuildCloudInit(orgSlug, appSlug, _options.SshPublicKey, _options.TestAcme),
                     new Dictionary<string, string>
                     {
                         ["managed-by"] = "selfrun",
@@ -227,7 +234,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         {
             throw new PipelineStepException(ex.Code, ex.Message);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // An internal deadline such as HttpClient.Timeout is a provider transport failure, not deployment cancellation.
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             throw new PipelineStepException(FailureCode,
                 $"VPS provisioning failed for server {serverName}. Check the selected provider account and quota.");
@@ -673,7 +681,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
         return ManagedServerName.ForApp(orgSlug, appSlug);
     }
 
-    internal static string BuildCloudInit(string orgSlug, string appSlug, string? sshPublicKey = null)
+    internal static string BuildCloudInit(string orgSlug, string appSlug, string? sshPublicKey = null,
+        TestAcmeAuthority? testAcme = null)
     {
         var lines = new List<string>
         {
@@ -696,7 +705,28 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
             lines.Add($"      - {sshPublicKey.Trim()}");
         }
 
+        if (testAcme is not null)
+        {
+            lines.Add("write_files:");
+            foreach (var (path, content) in new[]
+                     { (TestAcmeAuthority.HostCaPath, testAcme.DirectoryCaPem), (TestAcmeAuthority.HostGlobalPath, testAcme.GlobalOptions) })
+            {
+                lines.Add($"  - path: {path}");
+                lines.Add("    owner: root:root");
+                lines.Add("    permissions: '0644'");
+                lines.Add("    encoding: b64");
+                lines.Add($"    content: {Convert.ToBase64String(Encoding.UTF8.GetBytes(content))}");
+            }
+        }
+
         lines.Add("runcmd:");
+
+        if (testAcme is not null)
+        {
+            // cloud-init writes one script for runcmd. Exit before package installation or
+            // any Caddy configuration if the installed CA does not match the verified bytes.
+            lines.Add($"  - printf '%s  %s\\n' {testAcme.DirectoryCaSha256} {TestAcmeAuthority.HostCaPath} | sha256sum --check --strict || exit 1");
+        }
 
         lines.AddRange(new[]
         {
@@ -727,7 +757,18 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
             "    fi",
             "  - usermod -aG docker selfrun",
             "  - mkdir -p /opt/selfrun/bin /opt/selfrun/caddy/apps /opt/selfrun/apps /opt/selfrun/logs",
-            "  - printf 'import /opt/selfrun/caddy/apps/*.caddy\\n' > /etc/caddy/Caddyfile",
+        });
+        if (testAcme is not null)
+        {
+            // The test issuer must be the first Caddyfile block.
+            lines.Add($"  - printf 'import {TestAcmeAuthority.HostGlobalPath}\\nimport /opt/selfrun/caddy/apps/*.caddy\\n' > /etc/caddy/Caddyfile");
+        }
+        else
+        {
+            lines.Add("  - printf 'import /opt/selfrun/caddy/apps/*.caddy\\n' > /etc/caddy/Caddyfile");
+        }
+        lines.AddRange(new[]
+        {
             "  - chown -R selfrun:selfrun /opt/selfrun/apps /opt/selfrun/logs",
             "  - ufw allow OpenSSH",
             "  - ufw allow 80/tcp",

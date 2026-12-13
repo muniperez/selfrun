@@ -117,10 +117,18 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
+      - name: Verify the fake VPS simulator
+        run: |
+          python3 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py' -q
+          python3 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/harness/tests -q
+          python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim -q
+          python3 -B -m unittest discover -s tools/vps-sim/dns-acme -p 'test_*.py' -q
       - name: Verify runtime bootstrap ordering and argument handling
         run: python3 scripts/github-actions/selfrun-deploy/test-runtime-bootstrap.py
       - name: Verify health-gated app rollout and rollback
         run: python3 -B scripts/github-actions/selfrun-deploy/test-runtime-rollout.py
+      - name: Verify runtime maintenance installation and cleanup
+        run: python3 -B scripts/github-actions/selfrun-deploy/test-runtime-maintenance.py
       - name: Build the disposable SSH bootstrap test fixture
         run: docker build --tag "$SELFRUN_TEST_PREFLIGHT_SSH_IMAGE" --file modules/tests/Selfrun.Worker.Tests/Fixtures/SshBootstrap.Dockerfile .
       - name: Verify database capture, restore, retention and isolation
@@ -166,6 +174,11 @@ jobs:
           if-no-files-found: ignore
       - name: Run backend, worker, CLI and deployment integration tests
         run: dotnet test Selfrun.slnx --configuration Release -m:1
+      - name: Run CLI simulator-only tests in a VPS simulator build
+        run: >-
+          dotnet test modules/tests/Selfrun.Cli.Tests --configuration Release -p:EnableVpsSimulator=true
+          --artifacts-path "$GITHUB_WORKSPACE/.local/artifacts/vps-sim-cli-tests"
+          --filter "FullyQualifiedName~Simulator|FullyQualifiedName~CliHelpAndVersionTests"
       - name: Publish and smoke-test the source-built CLI
         env:
           SOURCE_REVISION: ${{ github.sha }}

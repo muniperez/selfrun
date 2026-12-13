@@ -126,7 +126,8 @@ public sealed partial class CliApplication
             return CliExitCodes.ValidationError;
         }
         catch (ApiException ex) when (ex.StatusCode is 400 or 409 && (ex.Code.StartsWith("plan_", StringComparison.Ordinal)
-            || ex.Code.StartsWith("provider_", StringComparison.Ordinal) || ex.Code == "revision_conflict"))
+            || ex.Code.StartsWith("provider_", StringComparison.Ordinal) || ex.Code == "revision_conflict")
+            || ex.StatusCode is 400 or 404 or 409 && ex.Code.StartsWith("managed_dns_", StringComparison.Ordinal))
         {
             _console.WriteError($"API error ({ex.Code}): {ex.Message}");
             return CliExitCodes.ValidationError;
@@ -215,7 +216,7 @@ public sealed partial class CliApplication
         _console.WriteLine("  secrets         Manage encrypted environment secrets");
         _console.WriteLine("  login           Log in to Selfrun using an API token");
         _console.WriteLine("  token           Set active API authentication token");
-        _console.WriteLine("  instance        Add, list, or switch Selfrun instances");
+        _console.WriteLine("  instance        Manage Selfrun instances");
         _console.WriteLine("  help            Show help for Selfrun commands (or 'selfrun help <command>')");
         _console.WriteLine("  version         Show the current CLI version (-v, --version)");
         _console.WriteLine();
@@ -245,11 +246,33 @@ public sealed partial class CliApplication
             case "instance add":
             case "instance list":
             case "instance use":
+            case "instance dns":
+            case "instance dns status":
+            case "instance dns set":
+            case "instance dns validate":
+            case "instance dns remove":
                 _console.WriteLine("Manage Selfrun instances (add validates and activates the instance)");
                 _console.WriteLine("  selfrun instance add <name> <url>");
                 _console.WriteLine("  selfrun instance list");
                 _console.WriteLine("  selfrun instance use <name>");
+                _console.WriteLine("  selfrun instance upgrade <url> --ssh <target> --source-dir <checkout> --version <X.Y.Z-local.N> [--check | --prepare-only]");
+                _console.WriteLine("  selfrun instance dns status [--json]");
+                _console.WriteLine("  selfrun instance dns set --zone-id <id> [--token-file <path> | --token-stdin] [--json]");
+                _console.WriteLine("  selfrun instance dns validate [--json]");
+                _console.WriteLine("  selfrun instance dns remove [--yes]");
+                _console.WriteLine("The managed DNS (Cloudflare) token is read from a hidden prompt, an owner-only file (0600/0400) or one line of stdin; never from an argument.");
                 _console.WriteLine("URL is the main service hostname, e.g. cloud.example.com; the API is api.cloud.example.com.");
+                return CliExitCodes.Success;
+            case "instance upgrade":
+                _console.WriteLine("Usage: selfrun instance upgrade <url> --ssh <target> --source <archive> --sha256 <digest> [--ssh-key <path>] [--check | --prepare-only] [--operation <uuid>] [--project <name>] [--json]");
+                _console.WriteLine("Or: selfrun instance upgrade <url> --ssh <target> --source-dir <clean-checkout> --version <X.Y.Z-local.N> [--revision <full-sha>] [same optional flags]");
+                _console.WriteLine("Source-directory mode uses Git and .NET to package the exact clean HEAD under the checkout's ignored .local/artifacts/; no Python is required locally.");
+                _console.WriteLine("Trust and verify a local source archive, then prepare and apply its release-owned upgrade runner. SSH requires an already trusted host key.");
+                _console.WriteLine("Use --check for compatibility without building or activation; --prepare-only builds without activation.");
+                _console.WriteLine("Status: selfrun instance upgrade status <url> --ssh <target> --operation <uuid> [--ssh-key <path>]");
+                _console.WriteLine("Restore: selfrun instance upgrade restore <url> --ssh <target> --operation <uuid> --confirm-operation <uuid> [--ssh-key <path>]");
+                _console.WriteLine("Restore stays fenced when required. After independent recovery verification, repeat restore with --confirm-restored to explicitly release that fence.");
+                _console.WriteLine("Add --json to any upgrade/status/restore command for one final protocol JSON object on stdout; errors remain nonzero.");
                 return CliExitCodes.Success;
             case "assets":
             case "assets publish":

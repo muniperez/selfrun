@@ -145,7 +145,7 @@ public sealed partial class HetznerClient : IVpsProviderSnapshotClient
 
     private async Task WaitForActionAsync(HetznerSnapshotAction action, TimeSpan timeout, CancellationToken ct)
     {
-        var completed = await SnapshotOperations.PollAsync(token => ReadActionAsync(action, token), timeout, ct)
+        var completed = await SnapshotOperations.PollAsync(token => ReadActionAsync(action, token), timeout, ct, _options.ActionPollInterval)
             ?? throw new TimeoutException($"Hetzner action {action.Id} did not complete.");
         if (completed.Status == "error")
             throw new ProviderApiException($"Hetzner action {action.Id} failed.", provider: Provider, providerErrorCode: completed.Error?.Code);

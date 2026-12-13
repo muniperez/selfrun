@@ -181,6 +181,18 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "before OpenBao"):
             local.refresh_partial(subject, dict(selected, sourceRevision="c" * 40), "b" * 64, installer)
 
+    def test_persisted_artifact_authority_binds_selected_manifest(self):
+        local = dict(self.manifest, artifactTrust="operator-pinned-local-source", sourceArchiveSha256="a" * 64)
+        (self.assets / "server-manifest.json").write_text(json.dumps(local))
+        self.args.command = "prepare"
+        self.subject().execute()
+        self.subject().load_state()
+        # A signed release or another reviewed source never adopts the installation.
+        for selected in (self.manifest, dict(local, sourceArchiveSha256="b" * 64)):
+            with self.subTest(selected=selected.get("sourceArchiveSha256")):
+                with self.assertRaisesRegex(installer.InstallError, "Persisted artifact authority mismatch"):
+                    self.subject().load_state(manifest=selected)
+
     def test_explicit_deferred_dns_initializes_but_does_not_claim_https_ready(self):
         self.host.dns_ready = False
         subject = self.subject()
@@ -752,6 +764,51 @@ class InstallerTests(unittest.TestCase):
                 bootstrap["main"]()
             command.assert_not_called()
 
+    def test_signed_installer_refuses_simulator_flag_after_signed_inventory_verification(self):
+        helper = (BUNDLE / "server_install.py").read_bytes()
+        self.payload["server_install.py"] = helper
+        archive = self.assets / self.manifest["bundle"]["name"]
+        with tarfile.open(archive, "w:gz") as target:
+            for name, data in self.payload.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                target.addfile(member, io.BytesIO(data))
+        self.manifest["files"]["server_install.py"] = hashlib.sha256(helper).hexdigest()
+        self.manifest["bundle"]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
+        argv = self.signed_fixture() + [
+            "--root", str(self.args.root), "--recovery-dir", str(self.recovery),
+            "--public-address", "192.168.64.10", "--vps-simulator-ipv4=192.168.64.10",
+        ]
+        bootstrap = self.bootstrap_namespace()
+        errors = io.StringIO()
+        with mock.patch("sys.argv", argv), mock.patch.object(subprocess, "run") as command, \
+             mock.patch("sys.stderr", errors):
+            with self.assertRaises(SystemExit) as result:
+                bootstrap["main"]()
+        self.assertEqual(2, result.exception.code)
+        self.assertIn("unrecognized arguments: --vps-simulator-ipv4", errors.getvalue())
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual("cosign", calls[0][0])
+        self.assertEqual(["docker", "info"], calls[1][:2])
+        self.assertIn(str(self.assets / "verify-server-release.py"), calls[2])
+        self.assertFalse(self.args.root.exists())
+
+    def test_signed_preflight_rejects_private_ipv4_despite_simulator_environment(self):
+        self.args.public_address = ["192.168.64.10"]
+        host = installer.Host()
+        subject = installer.Installer(self.args, host)
+        with mock.patch.dict(os.environ, {"SELFRUN_VPS_SIM_HETZNER_API": "http://127.0.0.1:12345/v1/",
+                                          "SELFRUN_VPS_SIM_PRIVATE_IP": "192.168.64.10"}), \
+             mock.patch.object(host, "tools", return_value={"DockerRootDir": str(ARTIFACTS)}), \
+             mock.patch.object(host, "resources"), mock.patch.object(host, "ports"), \
+             mock.patch.object(host, "conflicts", return_value=set()), \
+             mock.patch.object(installer.socket, "getaddrinfo") as resolve:
+            with self.assertRaisesRegex(installer.InstallError, "public"):
+                subject.preflight()
+            resolve.assert_not_called()
+        self.assertFalse(self.args.root.exists())
+
     def signed_fixture(self):
         for name in ("install-server.sh", "verify-server-release.py", "checksums.txt.sigstore.json"):
             self.write(self.assets / name, b"synthetic fixture only")
@@ -829,6 +886,27 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(b"downloaded-by-this-invocation", (self.assets / "checksums.txt.partial").read_bytes())
 
 
+class ManagedDnsImport:
+    """Simulates the API container's host import command; every other command runs normally."""
+
+    def __init__(self, zone="a" * 32, *, returncode=0, stdout=None, stderr=b""):
+        self.calls = []
+        self.returncode, self.stderr = returncode, stderr
+        self.stdout = stdout if stdout is not None else json.dumps({"outcome": "configured", "status": {
+            "configured": True, "provider": "cloudflare", "zoneId": zone, "zoneName": "example.com",
+            "source": "stored", "validationStatus": "valid", "revision": 1}}).encode()
+        self.original = subprocess.run
+
+    def __call__(self, command, *args, **kwargs):
+        if "managed-dns" not in command:
+            return self.original(command, *args, **kwargs)
+        self.calls.append((command, kwargs["input"], kwargs["env"]))
+        return subprocess.CompletedProcess(command, self.returncode, self.stdout, self.stderr)
+
+    def patch(self):
+        return mock.patch.object(installer.subprocess, "run", self)
+
+
 class ManagedDnsTests(unittest.TestCase):
     setUp = InstallerTests.setUp
     write = staticmethod(InstallerTests.write)
@@ -852,51 +930,88 @@ class ManagedDnsTests(unittest.TestCase):
         self.manifest["files"] = {name: hashlib.sha256(data).hexdigest() for name, data in self.payload.items()}
         (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
 
-    def enable(self):
+    def enable(self, zone="a" * 32):
         path = self.base / "cloudflare-token"
         token = b"synthetic-cloudflare-token"
-        self.write(path, token + b"\r\n")
-        self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(path)})
-        self.payload[installer.CLOUDFLARE_FILE] = (BUNDLE / installer.CLOUDFLARE_FILE).read_bytes()
-        self.package()
+        if not path.exists():
+            self.write(path, token + b"\r\n")
+        self.configure(manageDnsRecords=True, cloudflare={"zoneId": zone, "apiTokenFile": str(path)})
         return path, token
 
-    def test_default_and_explicit_false_need_no_new_credentials_or_overlay(self):
+    def install(self, importer=None):
+        importer = importer or ManagedDnsImport()
+        subject = self.subject()
+        with importer.patch():
+            result = subject.execute()
+        return subject, result, importer
+
+    def assert_no_token(self, token, *values):
+        self.assertNotIn(token.decode(), json.dumps(values, default=str))
+
+    def test_default_and_explicit_false_need_no_credentials_overlay_or_import(self):
         for option in ({}, {"manageDnsRecords": False}):
             with self.subTest(option=option):
                 self.args.root = self.base / ("default" if not option else "disabled")
                 self.configure(**option)
-                subject = self.subject()
-                subject.execute()
+                subject, _, importer = self.install()
                 command, env = subject.compose_invocation("config")
+                self.assertEqual([], importer.calls)
                 self.assertIsNone(subject.cloudflare_token)
+                self.assertNotIn("managedDnsCredential", subject.state)
                 self.assertFalse((subject.root / "secrets/cloudflare-api-token").exists())
                 self.assertNotIn("SELFRUN_CLOUDFLARE_ZONE_ID", env)
                 self.assertNotIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), command)
                 self.subject().load_state()
 
-    def test_opted_in_token_is_protected_redacted_and_preserved_on_resume(self):
-        path, token = self.enable()
-        subject = self.subject()
-        result = subject.execute()
-        secret = subject.root / "secrets/cloudflare-api-token"
-        original_state = subject.state_path.read_bytes()
-        self.assertEqual(token, secret.read_bytes())
-        self.assertEqual(0o600, secret.stat().st_mode & 0o777)
-        command, env = subject.compose_invocation("up", "-d", "api", "worker")
-        self.assertIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), command)
-        self.assertEqual("a" * 32, env["SELFRUN_CLOUDFLARE_ZONE_ID"])
-        self.assertNotIn(token.decode(), json.dumps([command, env, subject.state, result]))
-        self.assertEqual(str(path), subject.state["configuration"]["cloudflare"]["apiTokenFile"])
-        resumed = self.subject()
-        resumed.execute()
-        resumed.load_state(manifest=self.manifest)
-        self.assertEqual(token, secret.read_bytes())
-        self.assertEqual(original_state, resumed.state_path.read_bytes())
-        overlay = subject.root / "bundle" / installer.CLOUDFLARE_FILE
-        overlay.write_bytes(overlay.read_bytes() + b"\n# modified\n")
-        with self.assertRaisesRegex(installer.InstallError, "Installed bundle content"):
-            resumed.compose_invocation("config")
+    def test_install_imports_token_on_stdin_after_api_starts_and_never_mounts_it(self):
+        path, token = self.enable(zone="A" * 32)
+        subject, result, importer = self.install(ManagedDnsImport(zone="a" * 32))
+        self.assertEqual(1, len(importer.calls))
+        command, stdin, env = importer.calls[0]
+        self.assertEqual(["exec", "-T", "api", "dotnet", "Selfrun.Api.dll", "managed-dns", "import",
+                          "--zone-id", "a" * 32, "--stdin"], command[command.index("exec"):])
+        self.assertEqual(token + b"\n", stdin)
+        self.assertEqual(("up", "-d", "--wait", "--wait-timeout", "180", "caddy"), subject.events[-1],
+                         "Import runs only after API, worker and Caddy start.")
+        self.assertEqual("stored", subject.state["managedDnsCredential"])
+        self.assertFalse((subject.root / "secrets/cloudflare-api-token").exists())
+        rendered, rendered_env = subject.compose_invocation("up", "-d", "api", "worker")
+        self.assertNotIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), rendered)
+        self.assertNotIn("SELFRUN_CLOUDFLARE_ZONE_ID", rendered_env)
+        installation = [item.read_bytes() for item in subject.root.rglob("*") if item.is_file()]
+        self.assertFalse(any(token in data for data in installation))
+        self.assert_no_token(token, command, env, rendered, rendered_env, subject.state, result, subject.events)
+        self.assertEqual(token + b"\r\n", path.read_bytes())
+        # Resume never re-imports: that could overwrite a token rotated later through the API.
+        resumed, _, again = self.install()
+        self.assertEqual([], again.calls)
+        self.assertEqual("stored", resumed.state["managedDnsCredential"])
+
+    def test_import_failures_fail_install_clearly_without_disclosure_then_resume(self):
+        _, token = self.enable()
+        failures = (
+            (ManagedDnsImport(returncode=1, stderr=json.dumps({
+                "code": "managed_dns_invalid",
+                "message": "Cloudflare rejected " + token.decode() + "."}).encode() + b"\n"),
+             r"managed_dns_invalid\).*does not cover appDomain"),
+            (ManagedDnsImport(returncode=1, stderr=b'{"code":"managed_dns_credentials_unavailable","message":"x"}'),
+             "OpenBao credential storage was unavailable"),
+            (ManagedDnsImport(returncode=126, stderr=b"OCI runtime exec failed"), r"could not run .*exit 126"),
+            (ManagedDnsImport(stdout=json.dumps({"outcome": "unchanged", "status": {
+                "configured": True, "zoneId": "a" * 32, "source": "legacy_configuration"}}).encode()),
+             "did not report a stored credential"),
+        )
+        for importer, message in failures:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(installer.InstallError, message) as raised:
+                    self.install(importer)
+                self.assertNotIn(token.decode(), str(raised.exception))
+                state = json.loads((self.args.root / "installation.json").read_text())
+                self.assertNotIn("managedDnsCredential", state)
+                self.assertNotEqual("awaiting_dns_tls", state["phase"])
+        subject, _, importer = self.install()
+        self.assertEqual(1, len(importer.calls))
+        self.assertEqual("stored", subject.state["managedDnsCredential"])
 
     def test_invalid_or_inactive_configuration_fails_before_host_mutation(self):
         valid = {"zoneId": "a" * 32, "apiTokenFile": str(self.base / "missing-token")}
@@ -945,68 +1060,73 @@ class ManagedDnsTests(unittest.TestCase):
                     self.subject()
         self.assertFalse(self.args.root.exists())
 
-    def test_enabled_requires_verified_overlay_before_mutation(self):
-        self.enable()
-        del self.manifest["files"][installer.CLOUDFLARE_FILE]
-        (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
-        with self.assertRaisesRegex(installer.InstallError, "does not support packaged Cloudflare"):
-            self.subject()
-        self.assertFalse(self.args.root.exists())
-
-    def test_resume_rejects_moved_changed_or_missing_credentials_without_replacing_them(self):
-        path, token = self.enable()
-        subject = self.subject()
-        subject.execute()
-        secret = subject.root / "secrets/cloudflare-api-token"
+    def test_resume_requires_original_configuration(self):
+        _, token = self.enable()
+        self.install()
         other = self.base / "moved-token"
         self.write(other, token)
         self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(other)})
         with self.assertRaisesRegex(installer.InstallError, "original configuration"):
             self.subject().execute()
-        self.configure(manageDnsRecords=True, cloudflare={"zoneId": "a" * 32, "apiTokenFile": str(path)})
-        path.write_bytes(b"synthetic-changed-token")
-        with mock.patch.object(self.host, "tools", side_effect=AssertionError("No host calls")):
-            for manifest in (None, self.manifest):
-                with self.assertRaisesRegex(installer.InstallError, "Cloudflare credential differs"):
-                    self.subject().load_state(manifest=manifest)
-        self.assertEqual(token, secret.read_bytes())
-        path.write_bytes(token)
-        path.unlink()
-        with self.assertRaisesRegex(installer.InstallError, "Invalid protected Cloudflare token input"):
-            self.subject().execute()
-        self.assertEqual(token, secret.read_bytes())
-        self.write(path, token)
-        secret.write_bytes(b"synthetic-changed-mounted-token")
-        with self.assertRaisesRegex(installer.InstallError, "Cloudflare credential differs"):
-            subject.compose_invocation("up", "-d", "api", "worker")
-        secret.write_bytes(token)
-        secret.unlink()
-        with self.assertRaisesRegex(installer.InstallError, "Established credential missing"):
-            self.subject().execute()
-        self.assertFalse(secret.exists())
 
-    def test_recovery_inventory_and_writer_preserve_imported_token_and_original_input_path(self):
+    def legacy_installation(self):
+        """A pre-secret-store installation: its bundle ships the overlay and mounts an installer-owned copy."""
         path, token = self.enable()
+        self.payload[installer.CLOUDFLARE_FILE] = b"# synthetic legacy overlay\n"
+        self.package()
+        subject, _, _ = self.install()
+        del subject.state["managedDnsCredential"]
+        installer.atomic_json(subject.state_path, subject.state)
+        self.write(subject.root / "secrets/cloudflare-api-token", token)
+        self.args.command = "maintenance"
         subject = self.subject()
-        subject.execute()
-        spec = importlib.util.spec_from_file_location("dns_maintenance", BUNDLE / "server_maintenance.py")
-        maintenance = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(maintenance)
-        operation = maintenance.Maintenance(subject, vars(installer))
-        with tarfile.open(fileobj=io.BytesIO(operation.installation_bytes())) as archive:
-            installation = {item.name: archive.extractfile(item).read() for item in archive}
-        self.assertEqual(token, installation["secrets/cloudflare-api-token"])
-        state = json.loads(installation["installation.json"])
-        self.assertEqual(str(path), state["configuration"]["cloudflare"]["apiTokenFile"])
-        secret = subject.root / "secrets/cloudflare-api-token"
-        secret.write_bytes(b"synthetic-changed-after-backup")
-        operation.write_installation(state, installation, "synthetic-restore")
-        self.assertEqual(token, secret.read_bytes())
-        self.assertEqual(0o600, secret.stat().st_mode & 0o777)
-        self.assertEqual(token + b"\r\n", path.read_bytes())
-        self.subject().load_state()
+        subject.load_state()
+        return subject, path, token
 
-    def test_compose_renders_same_protected_zone_and_token_for_api_and_worker_only(self):
+    def test_upgrade_imports_legacy_mounted_token_once_then_drops_overlay(self):
+        subject, path, token = self.legacy_installation()
+        legacy = subject.root / "secrets/cloudflare-api-token"
+        # The previous release keeps its mount until the bundle switches (stop and rollback paths).
+        command, env = subject.compose_invocation("stop", "api", "worker")
+        self.assertIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), command)
+        self.assertEqual("a" * 32, env["SELFRUN_CLOUDFLARE_ZONE_ID"])
+        del self.payload[installer.CLOUDFLARE_FILE]
+        self.package()
+        os.rename(subject.root / "bundle", subject.root / "bundle-previous")
+        subject.manifest = subject.installed = self.manifest
+        subject.extract()
+        failed = ManagedDnsImport(returncode=1, stderr=b'{"code":"managed_dns_validation_unavailable","message":"x"}')
+        with failed.patch(), self.assertRaisesRegex(installer.InstallError, "validation was unavailable"):
+            subject.import_managed_dns()
+        self.assertEqual(token, legacy.read_bytes())
+        self.assertNotIn("managedDnsCredential", subject.state)
+        importer = ManagedDnsImport()
+        with importer.patch():
+            subject.import_managed_dns()
+            subject.import_managed_dns()
+        self.assertEqual(1, len(importer.calls))
+        imported, stdin, imported_env = importer.calls[0]
+        self.assertEqual(token + b"\n", stdin)
+        self.assert_no_token(token, imported, imported_env, subject.state)
+        self.assertNotIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), imported)
+        self.assertFalse(legacy.exists())
+        self.assertEqual("stored", json.loads(subject.state_path.read_text())["managedDnsCredential"])
+        self.assertEqual(token + b"\r\n", path.read_bytes(), "The operator's input file is never removed.")
+        command, env = subject.compose_invocation("up", "-d", "api", "worker")
+        self.assertNotIn(str(subject.root / "bundle" / installer.CLOUDFLARE_FILE), command)
+        self.assertNotIn("SELFRUN_CLOUDFLARE_ZONE_ID", env)
+
+    def test_legacy_copy_is_kept_while_the_installed_bundle_still_mounts_it(self):
+        subject, _, token = self.legacy_installation()
+        legacy = subject.root / "secrets/cloudflare-api-token"
+        with ManagedDnsImport().patch():
+            subject.import_managed_dns()
+        self.assertEqual(token, legacy.read_bytes())
+        legacy.write_bytes(b"bad token\n")
+        with self.assertRaisesRegex(installer.InstallError, "Legacy Cloudflare credential is incomplete"):
+            subject.compose_invocation("config")
+
+    def test_compose_renders_no_cloudflare_token_secret_or_environment(self):
         if shutil.which("docker") is None or subprocess.run(
                 ["docker", "compose", "version"], capture_output=True).returncode:
             self.skipTest("docker compose CLI unavailable")
@@ -1017,34 +1137,15 @@ class ManagedDnsTests(unittest.TestCase):
         self.manifest["dependencies"] = {name: f"example.test/{name}@sha256:" + "b" * 64
                                          for name in ("postgres", "openbao", "kratos", "caddy")}
         self.package()
-        base = self.subject()
-        base.execute()
-        command, env = base.compose_invocation("config", "--format", "json")
-        plain = json.loads(subprocess.run(command, env=env, capture_output=True, check=True).stdout)
-        for name in ("api", "worker"):
-            self.assertEqual("false", plain["services"][name]["environment"]["ManagedDomains__ManageDnsRecords"])
-            self.assertNotIn("Cloudflare__ApiTokenFile", plain["services"][name]["environment"])
-        self.args.root = self.base / "managed-installation"
         _, token = self.enable()
-        managed = self.subject()
-        managed.execute()
+        managed, _, _ = self.install()
         command, env = managed.compose_invocation("config", "--format", "json")
         output = subprocess.run(command, env=env, capture_output=True, check=True).stdout
         self.assertNotIn(token, output)
+        self.assertNotIn(b"cloudflare", output.lower())
         rendered = json.loads(output)
-        self.assertEqual(str(managed.root / "secrets/cloudflare-api-token"),
-                         rendered["secrets"]["cloudflare-api-token"]["file"])
-        for name, service in rendered["services"].items():
-            environment = service.get("environment", {})
-            if name in ("api", "worker"):
-                self.assertEqual("true", environment["ManagedDomains__ManageDnsRecords"])
-                self.assertEqual("a" * 32, environment["Cloudflare__ZoneId"])
-                self.assertEqual("/run/secrets/cloudflare-api-token", environment["Cloudflare__ApiTokenFile"])
-                self.assertIn("cloudflare-api-token", [entry["source"] for entry in service["secrets"]])
-                self.assertNotIn("Cloudflare__ApiToken", environment)
-            else:
-                self.assertNotIn("Cloudflare__ApiTokenFile", environment)
-            self.assertEqual(plain["services"][name]["image"], service["image"])
+        for name in ("api", "worker"):
+            self.assertEqual("true", rendered["services"][name]["environment"]["ManagedDomains__ManageDnsRecords"])
 
 
 if __name__ == "__main__":

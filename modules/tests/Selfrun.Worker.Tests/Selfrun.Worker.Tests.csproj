@@ -24,6 +24,7 @@
     <ProjectReference Include="..\..\api\Selfrun.Api.csproj" />
     <ProjectReference Include="..\..\worker\Selfrun.Worker.csproj" />
     <ProjectReference Include="..\..\common\Selfrun.Common.csproj" />
+    <ProjectReference Include="..\..\cli\Selfrun.Cli.csproj" />
   </ItemGroup>
 
 </Project>

@@ -35,9 +35,18 @@ Keep changes focused. Never push code unless explicitly asked.
 ### Independent validation and final merge
 
 1. After integrating the implementation, the coordinator creates a **Work validation** issue linked to the coordinator or bug issue, the coordinator PR, and the feature spec when applicable. Describe what was implemented, the acceptance criteria, the code tests and browser flows to run, the staging target, and the evidence required for acceptance.
-2. Before final merge, the coordinator starts a validator subagent that did not implement the changes. Using the Work validation issue, the validator runs Selfrun locally, runs the code tests, exercises the relevant flows in a browser, deploys the PR revision to the designated staging environment, and verifies the deployment. Record the tested commit, test results, staging deployment reference, and blockers on the issue.
+2. Before final merge, the coordinator starts a validator subagent that did not implement the changes. Using the Work validation issue, the validator runs Selfrun locally, runs the code tests and any [available local-e2e scenarios](docs/local-e2e.md#local-e2e-scenarios) that cover the change, exercises the relevant flows in a browser, deploys the PR revision to the designated staging environment, and verifies the deployment. Record the tested commit, test results, staging deployment reference, and blockers on the issue.
 3. If the validator finds a problem, they open a GitHub issue with reproduction steps and evidence, link it to the validation issue and coordinator PR, and notify the coordinator. The coordinator assigns a different implementation subagent to fix it, verifies the fix PR, and merges it into the coordinator branch. The coordinator sends the updated revision back to the validator to continue, rerun affected checks, and redeploy and verify staging. Repeat until the validator records acceptance for the final PR revision.
 4. Keep the PR pending while required validation is blocked. Hand the accepted PR to the user with the validation issue, tested commit, and staging result. The coordinator may perform the final merge only with explicit user authorization and after the final revision passes independent validation and all required checks.
+
+## Test tiers
+
+Follow the [test-tier policy](docs/local-e2e.md#choose-a-tier).
+
+- Run the affected unit and contract tests for every change.
+- Prefer local-e2e on the [local VPS simulator](docs/local-e2e.md) to a real VPS for each scenario the policy marks as available. Do not treat a pending local-e2e scenario as a required check, and do not report a local-e2e pass as provider qualification.
+- Use a real provider or VPS only for the cases the policy lists under [Live provider required](docs/local-e2e.md#live-provider-required). This includes the staging deployment for independent validation. Before creating paid resources, confirm that the task authorizes them.
+- Record the evidence the policy requires for each tier on the issue.
 
 ## Generated artifacts
 
@@ -45,3 +54,13 @@ Keep changes focused. Never push code unless explicitly asked.
 - This includes screenshots and browser recordings, benchmark results, SQL dumps and execution plans, logs, traces, coverage/build reports, and agent implementation/validation/handoff reports. Never put these outputs in `docs/`, source folders, or the Git index; never force-add ignored artifacts.
 - Keep reusable scripts/tests and concise, maintained documentation in source control. Deliberately authored product assets and explicitly requested deliverables are not intermediate execution output.
 - Before finishing, check `git status` and `git check-ignore` to ensure generated outputs cannot enter the change set. Move any misplaced outputs into `.local/artifacts/` and update producers and references.
+
+## Disk cleanup
+
+Agent worktrees share one limited disk volume. Each checkout's `node_modules`, `bin`/`obj`, and artifacts can grow to several gigabytes.
+
+- Reuse one fixed directory per check, such as `.local/artifacts/<check>/`, and clear it before rerunning. Don't create a new artifact directory for every attempt.
+- Delete bulky intermediate output, such as publish folders, package archives, extracted install trees, and copied build output, once its result is recorded. Keep only the small logs and reports cited on the issue or PR.
+- Check free space with `df -h` before heavy builds, test runs, or package smokes. If less than about 5 GB is free, clean up your own artifacts first. If that isn't enough, record a blocker on the issue instead of deleting other agents' checkouts.
+- When your PR is merged or your assignment ends, delete `.local/artifacts/`, `bin/`, `obj/`, and `node_modules/` in your worktree.
+- After a child PR is merged or closed and its agent has stopped, the coordinator removes the child's worktree with `git worktree remove` and runs `git worktree prune`. Never remove a worktree that has uncommitted or unpushed work. Push it or record it on the issue first.

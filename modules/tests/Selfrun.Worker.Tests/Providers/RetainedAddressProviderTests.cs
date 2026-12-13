@@ -68,8 +68,58 @@ public class RetainedAddressProviderTests
         await client.EnsureSurvivesServerDeletionAsync("21");
         await client.ReleaseRetainedAddressAsync("21");
 
-        Assert.Equal(HttpMethod.Get, _handler.RecordedRequests[0].Method);
-        Assert.Equal(HttpMethod.Delete, _handler.RecordedRequests[1].Method);
+        Assert.Equal(
+            [HttpMethod.Get, HttpMethod.Get],
+            _handler.RecordedRequests.Select(x => x.Method));
+    }
+
+    [Fact]
+    public async Task HetznerServerDeleteWaitsForTheDeleteActionToComplete()
+    {
+        _handler.QueueJsonResponse("""{"action":{"id":7,"command":"delete_server","status":"running"}}""");
+        _handler.QueueJsonResponse("""{"action":{"id":7,"status":"running"}}""");
+        _handler.QueueJsonResponse("""{"action":{"id":7,"status":"success"}}""");
+
+        await CreateHetznerClient().DeleteServerAsync("41");
+
+        Assert.Equal(
+            ["/v1/servers/41", "/v1/servers/actions/7", "/v1/servers/actions/7"],
+            _handler.RecordedRequests.Select(x => new Uri(x.Uri).PathAndQuery));
+    }
+
+    [Fact]
+    public async Task HetznerReleaseWaitsForUnassignmentAndRetriesRejectedDelete()
+    {
+        const string assigned = """{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"server","assignee_id":41}}""";
+        const string unassigned = """{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"unassigned","assignee_id":null}}""";
+        _handler.QueueJsonResponse(assigned);
+        _handler.QueueJsonResponse(unassigned);
+        _handler.QueueJsonResponse("""{"error":{"code":"must_be_unassigned","message":"assigned"}}""", HttpStatusCode.UnprocessableEntity);
+        _handler.QueueJsonResponse(unassigned);
+        _handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+
+        await CreateHetznerClient().ReleaseRetainedAddressAsync("21");
+
+        Assert.Equal(
+            [HttpMethod.Get, HttpMethod.Get, HttpMethod.Delete, HttpMethod.Get, HttpMethod.Delete],
+            _handler.RecordedRequests.Select(x => x.Method));
+    }
+
+    [Fact]
+    public async Task HetznerReleaseIsBoundedAndSurfacesTheProviderErrorCode()
+    {
+        for (var i = 0; i < 500; i++)
+        {
+            _handler.QueueJsonResponse("""{"primary_ip":{"id":21,"ip":"192.0.2.21","assignee_type":"unassigned","assignee_id":null}}""");
+            _handler.QueueJsonResponse("""{"error":{"code":"must_be_unassigned","message":"assigned"}}""", HttpStatusCode.UnprocessableEntity);
+        }
+        var client = CreateHetznerClient(TimeSpan.FromMilliseconds(100));
+
+        var error = await Assert.ThrowsAsync<ProviderApiException>(() => client.ReleaseRetainedAddressAsync("21"));
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, error.StatusCode);
+        Assert.Equal("must_be_unassigned", error.ProviderErrorCode);
+        Assert.Contains("must_be_unassigned", error.Message);
     }
 
     [Fact]
@@ -415,8 +465,13 @@ public class RetainedAddressProviderTests
         Assert.Single(handler.RecordedRequests);
     }
 
-    private HetznerClient CreateHetznerClient() =>
-        new(new HttpClient(_handler) { BaseAddress = new Uri(HetznerBaseUrl) }, new HetznerOptions { ApiToken = "fixture" });
+    private HetznerClient CreateHetznerClient(TimeSpan? releaseTimeout = null) =>
+        new(new HttpClient(_handler) { BaseAddress = new Uri(HetznerBaseUrl) }, new HetznerOptions
+        {
+            ApiToken = "fixture",
+            ActionPollInterval = TimeSpan.FromMilliseconds(1),
+            PrimaryIpReleaseTimeout = releaseTimeout ?? TimeSpan.FromMinutes(3)
+        });
 
     private VultrClient CreateVultrClient() =>
         new(new HttpClient(_handler) { BaseAddress = new Uri(VultrBaseUrl) }, new VultrOptions { ApiKey = "fixture", DefaultOsId = 2284 });

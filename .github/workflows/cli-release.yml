@@ -72,7 +72,9 @@ jobs:
           for rid in linux-x64 linux-arm64 osx-arm64 win-x64; do
             output="$PAYLOAD/$rid"
             dotnet publish modules/cli/Selfrun.Cli.csproj --configuration Release \
-              --runtime "$rid" --output "$output" -p:PublishProfile=Seed \
+              --runtime "$rid" --output "$output" \
+              --artifacts-path "$GITHUB_WORKSPACE/.local/artifacts/cli-release-build/$rid" \
+              -p:PublishProfile=Seed -p:EnableVpsSimulator=false \
               -p:Version="${RELEASE_TAG#v}" -p:SourceRevisionId="$SOURCE_REVISION" \
               -p:IncludeSourceRevisionInInformationalVersion=false \
               -p:InformationalVersion="${RELEASE_TAG#v}+sha.$SOURCE_REVISION"

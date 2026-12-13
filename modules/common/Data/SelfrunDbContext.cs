@@ -55,6 +55,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     public DbSet<ProviderPlan> ProviderPlans => Set<ProviderPlan>();
     public DbSet<ProviderPlanName> ProviderPlanNames => Set<ProviderPlanName>();
     public DbSet<ProviderCredentialCleanup> ProviderCredentialCleanups => Set<ProviderCredentialCleanup>();
+    public DbSet<ManagedDnsCredential> ManagedDnsCredentials => Set<ManagedDnsCredential>();
 
     public DbSet<ManagedDatabaseServer> ManagedDatabaseServers => Set<ManagedDatabaseServer>();
     public DbSet<ManagedDatabase> ManagedDatabases => Set<ManagedDatabase>();
@@ -209,6 +210,19 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
         {
             entity.ToTable("provider_credential_cleanups");
             entity.HasKey(x => x.Id);
+        });
+        modelBuilder.Entity<ManagedDnsCredential>(entity =>
+        {
+            entity.ToTable("managed_dns_credentials");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Id).HasMaxLength(64);
+            entity.Property(x => x.Provider).HasMaxLength(32);
+            entity.Property(x => x.ZoneId).HasMaxLength(32);
+            entity.Property(x => x.ZoneName).HasMaxLength(255);
+            entity.Property(x => x.ValidationStatus).HasMaxLength(32);
+            entity.Property(x => x.Revision).IsConcurrencyToken();
+            // One live credential per installation and provider.
+            entity.HasIndex(x => x.Provider).IsUnique();
         });
         modelBuilder.Entity<ProviderSshKey>(entity =>
         {
@@ -576,6 +590,8 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             entity.Property(x => x.HostKeyFingerprint).HasColumnName("host_key_fingerprint");
             entity.Property(x => x.HostKeyVerifiedAt).HasColumnName("host_key_verified_at");
             entity.Property(x => x.HostKeyEnrollmentSecret).HasColumnName("host_key_enrollment_secret");
+            entity.Property(x => x.ProviderIdentityStatus).HasColumnName("provider_identity_status").HasMaxLength(32);
+            entity.Property(x => x.ProviderIdentityCheckedAt).HasColumnName("provider_identity_checked_at");
             entity.Property(x => x.CreatedAt).HasColumnName("created_at");
             entity.Property(x => x.UpdatedAt).HasColumnName("updated_at");
         });

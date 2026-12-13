@@ -267,6 +267,13 @@ public sealed partial class CliApplication
                     error?.Code ?? (operationCancelled ? "operation_cancelled" : $"{action}_failed"),
                     error?.Message ?? $"The {action} operation did not complete.");
             }
+            if (action == "wake" && matchesOperation && sleep.State == "wake_failed" &&
+                sleep.LastError is { } reconciliationError &&
+                reconciliationError.Code is "provider_restore_server_unavailable" or
+                    "provider_restore_processing_failed" or "provider_restore_reconciliation_required")
+            {
+                return WriteEnvironmentPowerFailure(action, reconciliationError.Code, reconciliationError.Message);
+            }
 
             if (observedOperation && sleep.State == targetState &&
                 (currentOperation is null || matchesOperation && currentOperation.Status is ("succeeded" or "completed")))
