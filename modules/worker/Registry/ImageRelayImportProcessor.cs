@@ -58,12 +58,10 @@ public sealed class ImageRelayImportProcessor(
 
             await publications.CheckMaintenanceAsync(processing.Token);
             ValidatePlan(snapshot);
-            await ImportManifestAsync(claim, snapshot, processing.Token);
             await ImportConfigAsync(claim, snapshot, processing.Token);
 
             var processedDigests = new HashSet<string>(StringComparer.Ordinal)
             {
-                snapshot.ExpectedManifestDigest,
                 snapshot.ConfigDigest
             };
             foreach (var blob in snapshot.Blobs)
@@ -76,6 +74,7 @@ public sealed class ImageRelayImportProcessor(
                 await ImportLayerAsync(claim, snapshot, blob, processing.Token);
             }
 
+            await ImportManifestAsync(claim, snapshot, processing.Token);
             var verified = await registry.VerifyAsync(
                 snapshot.Repository,
                 snapshot.ExpectedManifestDigest,
