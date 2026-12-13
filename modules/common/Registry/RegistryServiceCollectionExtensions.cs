@@ -15,6 +15,7 @@ public static class RegistryServiceCollectionExtensions
         services.AddSingleton<IImageRelayStorage, S3ImageRelayStorage>();
         services.AddScoped<ImageBuildTargetService>();
         services.AddScoped<ImagePublicationLifecycleService>();
+        services.AddScoped<IImagePublicationRelayRepository, ImagePublicationRelayRepository>();
         services.AddScoped<ImagePublicationService>();
         services.AddScoped<RegistryMaintenanceService>();
         services.AddHttpClient<RegistryClient>().ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
