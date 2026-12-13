@@ -5,6 +5,13 @@ from scenarios import image_relay, registry, seed_deploy
 
 
 class ImageRelayScenarioTests(unittest.TestCase):
+    def test_docker_launch_output_accepts_full_or_abbreviated_container_ids(self):
+        short_id = "0123456789ab"
+        full_id = short_id + "c" * 52
+        self.assertEqual(short_id, image_relay._reported_container_id("pulling image\n" + short_id + "\n"))
+        self.assertEqual(full_id, image_relay._reported_container_id(full_id + "\n"))
+        self.assertIsNone(image_relay._reported_container_id("docker launch failed"))
+
     def test_registered_scenario_keeps_the_seed_path_and_adds_real_relay_deploy(self):
         scenario = image_relay.build()
         names = [step.name for step in scenario.steps]

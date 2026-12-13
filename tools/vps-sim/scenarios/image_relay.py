@@ -46,6 +46,12 @@ def _read(path):
         return handle.read()
 
 
+def _reported_container_id(output):
+    ids = [line.strip() for line in output.splitlines()
+           if re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{64})", line.strip())]
+    return ids[-1] if ids else None
+
+
 def _openssl(state, args, *, cwd):
     result = state.host.run(["openssl", *args], env=state.context.env, cwd=cwd, timeout=60)
     if not result.ok:
@@ -75,11 +81,13 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
         "--env MINIO_ROOT_PASSWORD={secret} {image} server /data --address :9000"
     ).format(ip=shlex.quote(ip), certs=shlex.quote(MINIO_CERTS), data=shlex.quote(MINIO_DATA),
              access=shlex.quote(access_key), secret=shlex.quote(secret_key), image=shlex.quote(image))
-    short_id = _target(state, command, timeout=1200)
-    if not re.fullmatch(r"[0-9a-f]{12}", short_id):
+    launch_id = _reported_container_id(_target(state, command, timeout=1200))
+    if launch_id is None:
         raise StepFailed("MinIO did not report a valid Docker container ID")
-    container_id = _target(state, "docker inspect --format '{{.Id}}' vps-sim-minio")
-    if not re.fullmatch(r"[0-9a-f]{64}", container_id) or not container_id.startswith(short_id):
+    container_id = launch_id if len(launch_id) == 64 else _target(
+        state, "docker inspect --format '{{.Id}}' vps-sim-minio")
+    if not re.fullmatch(r"[0-9a-f]{64}", container_id) or (
+            len(launch_id) == 12 and not container_id.startswith(launch_id)):
         raise StepFailed("MinIO container identity did not match its Docker launch result")
 
     client = (
