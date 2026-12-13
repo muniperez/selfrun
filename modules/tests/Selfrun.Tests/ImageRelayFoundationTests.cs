@@ -1,3 +1,4 @@
+using System.Net;
 using Amazon;
 using Amazon.Runtime;
 using Amazon.S3;
@@ -326,6 +327,71 @@ public sealed class ImageRelayFoundationTests
     }
 
     [Fact]
+    public async Task Object_content_length_uses_metadata_without_getting_object_bytes()
+    {
+        var client = MetadataS3Client();
+        var proxy = (MetadataS3Proxy)client;
+        proxy.ContentLength = 123;
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var contentLength = await storage.GetObjectContentLengthAsync(
+            "selfrun-relay/org/app/image/blob",
+            CancellationToken.None
+        );
+
+        Assert.Equal(123, contentLength);
+        Assert.Equal("selfrun-relay/org/app/image/blob", proxy.RequestedKey);
+        Assert.False(proxy.GetObjectCalled);
+    }
+
+    [Fact]
+    public async Task Object_content_length_returns_null_only_for_not_found()
+    {
+        var client = MetadataS3Client();
+        var proxy = (MetadataS3Proxy)client;
+        proxy.MetadataFailure = new AmazonS3Exception("Missing")
+        {
+            StatusCode = HttpStatusCode.NotFound,
+            ErrorCode = "NoSuchKey"
+        };
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        Assert.Null(
+            await storage.GetObjectContentLengthAsync(
+                "selfrun-relay/org/app/image/missing",
+                CancellationToken.None
+            )
+        );
+    }
+
+    [Fact]
+    public async Task Object_content_length_propagates_unexpected_metadata_errors()
+    {
+        var client = MetadataS3Client();
+        ((MetadataS3Proxy)client).MetadataFailure =
+            new InvalidOperationException("Unexpected programming error.");
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            storage.GetObjectContentLengthAsync(
+                "selfrun-relay/org/app/image/blob",
+                CancellationToken.None
+            )
+        );
+
+        Assert.Equal("Unexpected programming error.", error.Message);
+    }
+
+    [Fact]
     public async Task Prefix_listing_reports_key_and_last_modified()
     {
         var client = RecordingS3Client();
@@ -495,6 +561,9 @@ public sealed class ImageRelayFoundationTests
     private static IAmazonS3 RecordingS3Client() =>
         System.Reflection.DispatchProxy.Create<IAmazonS3, RecordingS3Proxy>();
 
+    private static IAmazonS3 MetadataS3Client() =>
+        System.Reflection.DispatchProxy.Create<IAmazonS3, MetadataS3Proxy>();
+
     private static Dictionary<string, string> Query(Uri uri) =>
         uri
             .Query.TrimStart('?')
@@ -543,6 +612,42 @@ public sealed class ImageRelayFoundationTests
                         throw DeleteFailure;
                     }
                     return Task.FromResult(new DeleteObjectResponse());
+                case "Dispose":
+                    return null;
+                default:
+                    throw new NotSupportedException(
+                        $"Synthetic S3 operation not supported: {targetMethod?.Name}"
+                    );
+            }
+        }
+    }
+
+    public class MetadataS3Proxy : System.Reflection.DispatchProxy
+    {
+        public long ContentLength { get; set; }
+        public string? RequestedKey { get; private set; }
+        public bool GetObjectCalled { get; private set; }
+        public Exception? MetadataFailure { get; set; }
+
+        protected override object? Invoke(
+            System.Reflection.MethodInfo? targetMethod,
+            object?[]? args
+        )
+        {
+            switch (targetMethod?.Name)
+            {
+                case "GetObjectMetadataAsync":
+                    RequestedKey = (string)args![1]!;
+                    if (MetadataFailure is not null)
+                    {
+                        throw MetadataFailure;
+                    }
+                    return Task.FromResult(
+                        new GetObjectMetadataResponse { ContentLength = ContentLength }
+                    );
+                case "GetObjectAsync":
+                    GetObjectCalled = true;
+                    throw new InvalidOperationException("Object bytes must not be downloaded.");
                 case "Dispose":
                     return null;
                 default:
