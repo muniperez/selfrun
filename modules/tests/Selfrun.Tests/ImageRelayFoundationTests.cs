@@ -3,6 +3,7 @@ using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
@@ -248,15 +249,69 @@ public sealed class ImageRelayFoundationTests
     [Fact]
     public async Task Failed_canary_probe_returns_unavailable_instead_of_throwing()
     {
+        const string privateDetail =
+            "https://storage.example.test/object?X-Amz-Signature=synthetic-secret";
+        var logger = new CapturingLogger<S3ImageRelayStorage>();
         var storage = new S3ImageRelayStorage(
             ValidRelayOptions("https://storage.example.test"),
-            FailingS3Client()
+            FailingS3Client(new AmazonS3Exception(privateDetail)),
+            logger
         );
 
         var result = await storage.ProbeAsync(CancellationToken.None);
 
         Assert.False(result.Available);
         Assert.Equal("relay_probe_failed", result.FailureCode);
+        Assert.Contains(logger.Entries, entry => entry.Contains("AmazonS3Exception"));
+        Assert.DoesNotContain(
+            logger.Entries,
+            entry => entry.Contains(privateDetail, StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public async Task Canary_probe_logs_provider_and_cleanup_failures_without_sensitive_details()
+    {
+        const string privateDetail =
+            "https://storage.example.test/object?X-Amz-Signature=synthetic-secret";
+        var client = ProbeS3Client();
+        client.GetFailure = new AmazonS3Exception(privateDetail);
+        client.DeleteFailure = new AmazonS3Exception(privateDetail);
+        var logger = new CapturingLogger<S3ImageRelayStorage>();
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            (IAmazonS3)client,
+            logger
+        );
+
+        var result = await storage.ProbeAsync(CancellationToken.None);
+
+        Assert.False(result.Available);
+        Assert.Equal("relay_probe_failed", result.FailureCode);
+        Assert.Contains(logger.Entries, entry => entry.Contains("probe failed"));
+        Assert.Contains(logger.Entries, entry => entry.Contains("cleanup failed"));
+        Assert.DoesNotContain(
+            logger.Entries,
+            entry => entry.Contains(privateDetail, StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public async Task Canary_probe_does_not_convert_unexpected_exceptions_to_unavailable()
+    {
+        var logger = new CapturingLogger<S3ImageRelayStorage>();
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            FailingS3Client(new InvalidOperationException("Unexpected programming error.")),
+            logger
+        );
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            storage.ProbeAsync(CancellationToken.None)
+        );
+
+        Assert.Equal("Unexpected programming error.", error.Message);
+        Assert.Empty(logger.Entries);
     }
 
     [Fact]
@@ -423,8 +478,19 @@ public sealed class ImageRelayFoundationTests
             }
         );
 
-    private static IAmazonS3 FailingS3Client() =>
-        System.Reflection.DispatchProxy.Create<IAmazonS3, FailingS3Proxy>();
+    private static IAmazonS3 FailingS3Client(Exception? failure = null)
+    {
+        var client = System.Reflection.DispatchProxy.Create<IAmazonS3, FailingS3Proxy>();
+        ((FailingS3Proxy)client).Failure =
+            failure ?? new AmazonS3Exception("Synthetic test failure.");
+        return client;
+    }
+
+    private static ProbeS3Proxy ProbeS3Client()
+    {
+        var client = System.Reflection.DispatchProxy.Create<IAmazonS3, ProbeS3Proxy>();
+        return (ProbeS3Proxy)client;
+    }
 
     private static IAmazonS3 RecordingS3Client() =>
         System.Reflection.DispatchProxy.Create<IAmazonS3, RecordingS3Proxy>();
@@ -441,10 +507,71 @@ public sealed class ImageRelayFoundationTests
 
     public class FailingS3Proxy : System.Reflection.DispatchProxy
     {
+        public Exception Failure { get; set; } = new AmazonS3Exception("Synthetic test failure.");
+
         protected override object? Invoke(
             System.Reflection.MethodInfo? targetMethod,
             object?[]? args
-        ) => throw new AmazonS3Exception("Synthetic test failure.");
+        ) => throw Failure;
+    }
+
+    public class ProbeS3Proxy : System.Reflection.DispatchProxy
+    {
+        public Exception? GetFailure { get; set; }
+        public Exception? DeleteFailure { get; set; }
+
+        protected override object? Invoke(
+            System.Reflection.MethodInfo? targetMethod,
+            object?[]? args
+        )
+        {
+            switch (targetMethod?.Name)
+            {
+                case "PutObjectAsync":
+                    return Task.FromResult(new PutObjectResponse());
+                case "GetObjectAsync":
+                    if (GetFailure is not null)
+                    {
+                        throw GetFailure;
+                    }
+                    return Task.FromResult(
+                        new GetObjectResponse { ResponseStream = new MemoryStream() }
+                    );
+                case "DeleteObjectAsync":
+                    if (DeleteFailure is not null)
+                    {
+                        throw DeleteFailure;
+                    }
+                    return Task.FromResult(new DeleteObjectResponse());
+                case "Dispose":
+                    return null;
+                default:
+                    throw new NotSupportedException(
+                        $"Synthetic S3 operation not supported: {targetMethod?.Name}"
+                    );
+            }
+        }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<string> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            Entries.Add(formatter(state, exception));
+        }
     }
 
     public class RecordingS3Proxy : System.Reflection.DispatchProxy
