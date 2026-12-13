@@ -76,7 +76,7 @@ it("keeps the settings landing in the shared navigation row at the account URL",
     </AuthContext.Provider>
   );
   expect(await screen.findByText("Active sessions")).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
+  expect(screen.getByRole("heading", { name: /^Settings$/ })).toBeVisible();
   const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
   expect(breadcrumb.querySelector('[aria-current="page"]')).toHaveTextContent("Settings");
   expect(breadcrumb.querySelector("a")).toBeNull();
