@@ -96,10 +96,10 @@ def _worker_relay_diagnostics(state):
     try:
         worker_ids = _target(
             state,
-            "docker ps --filter label=com.docker.compose.project=selfrun "
-            "--filter label=com.docker.compose.service=worker --no-trunc --format '{{.ID}}'",
+            "docker ps -a --filter name=worker --no-trunc --format '{{.ID}}'",
         ).splitlines()
-        if len(worker_ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", worker_ids[0]):
+        worker_ids = [value for value in worker_ids if re.fullmatch(r"[0-9a-f]{64}", value)]
+        if len(worker_ids) != 1:
             return []
         logs = _target(state, "docker logs --tail 100 {}".format(shlex.quote(worker_ids[0])), timeout=30)
     except StepFailed:
@@ -428,9 +428,13 @@ def _wait_for_empty_relay_bucket(state, command):
         if not result.output.strip():
             return attempt * 2
         time.sleep(2)
-    diagnostics = _worker_relay_diagnostics(state)
-    raise StepFailed("relay objects remained in the MinIO bucket after cleanup polling; worker diagnostics: {}".format(
-        " | ".join(diagnostics) if diagnostics else "none"))
+    worker_diagnostics = _worker_relay_diagnostics(state)
+    api_diagnostics = _api_error_diagnostics(state)
+    raise StepFailed(
+        "relay objects remained in the MinIO bucket after cleanup polling; "
+        "worker diagnostics: {}; API diagnostics: {}".format(
+            " | ".join(worker_diagnostics) if worker_diagnostics else "none",
+            " | ".join(api_diagnostics) if api_diagnostics else "none"))
 
 
 def step_minio(state):
