@@ -98,8 +98,8 @@ provider. Secret-store outages surface through existing
 
 ### Legacy configuration
 
-`Cloudflare:ApiToken`, `Cloudflare:ApiTokenFile`, `CLOUDFLARE_API_TOKEN` and
-`CLOUDFLARE_ZONE_ID` remain readable only as a migration fallback when no
+`Cloudflare:ApiToken`, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID`
+remain readable only as a migration fallback when no
 stored credential exists. Status reports `source: legacy_configuration`, and
 API and worker each log one startup warning naming the import command. A
 stored credential always wins. The fallback is documented as deprecated.
@@ -155,16 +155,15 @@ Organization settings for the installation owner organization gain a
 
 - `server_install.py` keeps accepting `cloudflare.zoneId` and
   `cloudflare.apiTokenFile`, but after the API is healthy it runs the host
-  import command and no longer mounts the token into API or worker.
-  `compose.cloudflare.yml` and the `cloudflare-api-token` runtime secret are
-  removed; recovery relies on OpenBao recovery.
-- Upgrades of installations that used the mounted file import it once, then
-  drop the overlay. Document the manual equivalent for other operators.
-- `selfrun instance upgrade` of a pre-installer Compose stack does the same
-  for legacy token environment, file bindings and Compose secrets on the API
-  and worker: after the candidate is healthy it keeps an already stored
-  credential or imports the token on stdin, then recreates API and worker
-  without the wiring. If the import fails, the wiring stays.
+  import command and no longer mounts the token into API or worker. The
+  mounted token file, `Cloudflare:ApiTokenFile` and their installer overlay
+  were never released and are removed without a migration path (#636);
+  recovery relies on OpenBao recovery.
+- `selfrun instance upgrade` of a pre-installer Compose stack migrates legacy
+  inline token environment on the API and worker: after the candidate is
+  healthy it keeps an already stored credential or imports the token on
+  stdin, then recreates API and worker without the wiring. If the import
+  fails, the wiring stays. Document the manual import for other operators.
 
 ## Acceptance
 
