@@ -181,6 +181,97 @@ public sealed class AccountBrowserFlowTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RememberedSessionWithoutKratosBrowserCookieCanExplicitlyReauthenticateAndChangePassword()
+    {
+        using var login = Submit("login", LoginFields(), keepSignedIn: true);
+        var loggedIn = await _client.SendAsync(login);
+        var loginCookies = loggedIn.Headers.GetValues("Set-Cookie").ToArray();
+        Assert.Contains("expires=", Assert.Single(loginCookies, value => value.StartsWith("__Host-selfrun-session=")));
+        Assert.DoesNotContain("expires=", Assert.Single(loginCookies, value => value.StartsWith("ory_kratos_session=")));
+        var cookie = LocalCookie(loggedIn);
+        var csrf = (await loggedIn.Content.ReadFromJsonAsync<AccountFlowResponse>())!.Session!.CsrfToken;
+        _factory.Upstream.RequireSettingsCookie = true;
+        _factory.Upstream.Requests.Clear();
+
+        // A browser restart can retain the local cookie but drop the upstream browser-session cookie.
+        using var start = new HttpRequestMessage(HttpMethod.Get, "/api/account/flows/settings/browser");
+        start.Headers.Add("Cookie", cookie);
+        var rejected = await _client.SendAsync(start);
+        Assert.Equal(HttpStatusCode.Forbidden, rejected.StatusCode);
+        Assert.Contains("session_refresh_required", await rejected.Content.ReadAsStringAsync());
+        Assert.False(rejected.Headers.Contains("Set-Cookie"));
+        using (var check = new HttpRequestMessage(HttpMethod.Get, "/api/account/session"))
+        {
+            check.Headers.Add("Cookie", cookie);
+            Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(check)).StatusCode);
+        }
+
+        using var confirm = new HttpRequestMessage(HttpMethod.Get, "/api/account/flows/reauthentication/browser");
+        confirm.Headers.Add("Cookie", cookie);
+        var confirmation = await _client.SendAsync(confirm);
+        Assert.Equal(HttpStatusCode.OK, confirmation.StatusCode);
+        var binding = confirmation.Headers.GetValues("Set-Cookie")
+            .Single(value => value.StartsWith("__Host-selfrun-reauthentication=")).Split(';')[0];
+        using var authenticate = new HttpRequestMessage(HttpMethod.Post, $"/api/account/flows/reauthentication?flow={FlowId}")
+        { Content = JsonContent.Create(LoginFields()) };
+        authenticate.Headers.Add("Cookie", cookie + "; " + binding);
+        authenticate.Headers.Add("Origin", Dashboard);
+        authenticate.Headers.Add("X-Selfrun-CSRF", csrf);
+        var confirmed = await _client.SendAsync(authenticate);
+        Assert.Equal(HttpStatusCode.OK, confirmed.StatusCode);
+        var session = (await confirmed.Content.ReadFromJsonAsync<AccountFlowResponse>())!.Session!;
+        Assert.True(session.KeepSignedIn);
+        Assert.NotEqual(csrf, session.CsrfToken);
+        var restored = LocalCookie(confirmed) + "; " + confirmed.Headers.GetValues("Set-Cookie")
+            .Single(value => value.StartsWith("ory_kratos_session=")).Split(';')[0];
+        Assert.DoesNotContain(_factory.Upstream.Requests, request => request.Uri.AbsolutePath == "/self-service/settings");
+
+        using var fresh = new HttpRequestMessage(HttpMethod.Get, "/api/account/flows/settings/browser");
+        fresh.Headers.Add("Cookie", restored);
+        Assert.Equal(HttpStatusCode.OK, (await _client.SendAsync(fresh)).StatusCode);
+        using var save = new HttpRequestMessage(HttpMethod.Post, $"/api/account/flows/settings?flow={FlowId}")
+        { Content = JsonContent.Create(PasswordChangeFields()) };
+        save.Headers.Add("Cookie", restored);
+        save.Headers.Add("Origin", Dashboard);
+        save.Headers.Add("X-Selfrun-CSRF", session.CsrfToken);
+        var saved = await _client.SendAsync(save);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        Assert.True((await saved.Content.ReadFromJsonAsync<AccountFlowResponse>())!.Session!.KeepSignedIn);
+        Assert.Single(_factory.Upstream.Requests, request => request.Uri.AbsolutePath == "/self-service/settings");
+    }
+
+    [Theory]
+    [InlineData("browser", false)]
+    [InlineData("?id=" + FlowId, false)]
+    [InlineData("?flow=" + FlowId, true)]
+    [InlineData("oidc?flow=" + FlowId, true)]
+    public async Task RejectedKratosCookieRequiresConfirmationButMissingLocalSessionRemainsUnauthenticated(string path, bool submit)
+    {
+        EnableGoogle();
+        _factory.Upstream.RequireSettingsCookie = true;
+        var target = "/api/account/flows/settings" + (path.StartsWith('?') ? "" : "/") + path;
+        using (var anonymous = new HttpRequestMessage(HttpMethod.Get, "/api/account/flows/settings/browser"))
+            Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(anonymous)).StatusCode);
+        Assert.Empty(_factory.Upstream.Requests);
+        var (cookie, csrf) = await Login();
+        _factory.Upstream.Requests.Clear();
+        using var request = new HttpRequestMessage(submit ? HttpMethod.Post : HttpMethod.Get, target);
+        request.Headers.Add("Cookie", cookie + "; ory_kratos_session=rejected-ory-session");
+        request.Headers.Add("Origin", Dashboard);
+        request.Headers.Add("X-Selfrun-CSRF", csrf);
+        if (submit) request.Content = JsonContent.Create(path.StartsWith("oidc")
+            ? new { csrf_token = "flow-csrf", provider = "google" } as object
+            : PasswordChangeFields());
+        var response = await _client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("session_refresh_required", await response.Content.ReadAsStringAsync());
+        Assert.DoesNotContain("private upstream diagnostic", await response.Content.ReadAsStringAsync());
+        Assert.False(response.Headers.Contains("Set-Cookie"));
+        Assert.Single(_factory.Upstream.Requests);
+        Assert.Null((await StoredSession()).RevokedAt);
+    }
+
+    [Fact]
     public async Task SettingsPasswordCanCompleteAfterKratosBreachLookupRetries()
     {
         var (cookie, csrf) = await Login();
@@ -789,6 +880,22 @@ public sealed class AccountBrowserFlowTests : IAsyncLifetime
             JsonSerializer.Deserialize<Dictionary<string, string>>(_factory.Upstream.Requests.Last().Body));
         Assert.Contains(response.Headers.GetValues("Set-Cookie"),
             value => value.StartsWith("__Host-selfrun-oidc=settings."));
+    }
+
+    [Fact]
+    public async Task SettingsLinkRequiresExplicitConfirmationWhenKratosRequiresAFreshIdentityCheck()
+    {
+        var (cookie, csrf) = await Login();
+        EnableGoogle();
+        _factory.Upstream.ProviderStatus = 403;
+        using var request = ProviderStart("settings", cookie: cookie);
+        request.Headers.Add("X-Selfrun-CSRF", csrf);
+        var response = await _client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("session_refresh_required", await response.Content.ReadAsStringAsync());
+        Assert.False(response.Headers.Contains("Set-Cookie"));
+        Assert.Null(response.Headers.Location);
+        Assert.Null((await StoredSession()).RevokedAt);
     }
 
     [Fact]
@@ -1695,6 +1802,7 @@ public sealed class AccountBrowserFlowTests : IAsyncLifetime
         public string Identity { get; set; } = IdentityId;
         public string UpstreamSessionId { get; set; } = SessionId;
         public int Status { get; set; } = 200;
+        public bool RequireSettingsCookie { get; set; }
         public TimeSpan SettingsPasswordDelay { get; set; }
         public (int Status, string Body)? SettingsPasswordError { get; set; }
         public Func<string, HttpResponseMessage>? RecoverySubmit { get; set; }
@@ -1712,6 +1820,10 @@ public sealed class AccountBrowserFlowTests : IAsyncLifetime
             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
             Requests.Add((request.RequestUri!, request.Headers.TryGetValues("Cookie", out var cookies) ? cookies.Single() : "",
                 request.Headers.TryGetValues("Origin", out var origin) ? origin.Single() : "", body, request.Headers.Accept.ToString()));
+            if (RequireSettingsCookie && request.RequestUri!.AbsolutePath.StartsWith("/self-service/settings") &&
+                !Requests.Last().Cookie.Contains("ory_kratos_session=synthetic-ory-session", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                { Content = JsonContent.Create(new { error = new { id = "session_inactive", reason = "private upstream diagnostic" } }) };
             if (request.RequestUri.AbsolutePath == "/self-service/login" && request.Method == HttpMethod.Post &&
                 DuringLogin is { } during)
             {
@@ -1794,7 +1906,7 @@ public sealed class AccountBrowserFlowTests : IAsyncLifetime
                 {
                     Content = JsonContent.Create(new
                     {
-                        error = new { id = "browser_location_change_required", code = 422 },
+                        error = new { id = ProviderStatus == 403 ? "session_refresh_required" : "browser_location_change_required", code = ProviderStatus },
                         redirect_browser_to = ProviderRedirect
                     })
                 };

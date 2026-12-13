@@ -78,7 +78,7 @@ export function GitHubSettingsModule() {
     setRepositories([]); await refresh();
   }
 
-  return <PageScaffold breadcrumbs={[{ label: "Settings" }, { label: "GitHub" }]} title="GitHub">
+  return <PageScaffold breadcrumbs={[{ label: "Settings", to: "/settings/account" }, { label: "GitHub" }]} title="GitHub">
     <p>Register your own private GitHub App, then install it on the same personal account or organization.
       Creating an App does not install it or grant repository access.</p>
     <p>Requests Contents and Pull requests read/write and mandatory Metadata read.

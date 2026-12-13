@@ -21,10 +21,10 @@ const routes = [
   ["/deployments/20261110.1", "Deployment 20261110.1", "/deployments"],
   ["/plans", "Plans"],
   ["/plans/accounts", "Provider accounts", "/plans"],
-  ["/settings/account", "Account"],
+  ["/settings/account", "Settings"],
   ["/settings/team", "Team"],
-  ["/settings/github", "GitHub"],
-  ["/settings/api-keys", "API Keys"],
+  ["/settings/github", "GitHub", "/settings/account"],
+  ["/settings/api-keys", "API Keys", "/settings/account"],
   ["/getting-started", "Provider and plan guide", "/apps"],
 ];
 const results = [];
