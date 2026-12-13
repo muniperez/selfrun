@@ -171,6 +171,51 @@ public sealed class ImageRelayCliTests
     }
 
     [Fact]
+    public async Task Refreshing_one_multipart_url_does_not_extend_another_parts_expiry()
+    {
+        var fixture = new RelayFixture();
+        await using var disposable = fixture;
+        using var uploadClient = new HttpClient(fixture.UploadHandler);
+        var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        using var uploader = new ImageRelayUploader(fixture.Api, 1, uploadClient, time);
+        var layout = fixture.CreateLayout(Encoding.UTF8.GetBytes("ab"));
+        var descriptor = Assert.Single(layout.Layers);
+        fixture.ApiHandler.Plan = new ImageRelayPlanResponse(
+            layout.ManifestDigest,
+            descriptor.SizeBytes,
+            1,
+            time.GetUtcNow().AddMinutes(1),
+            [new ImageRelayBlobPlan(descriptor.Digest, descriptor.SizeBytes, false, null, "multipart-upload",
+            [
+                new ImageRelayPartUrl(1, 1, "https://objects.example/part1?sig=old"),
+                new ImageRelayPartUrl(2, 1, "https://objects.example/part2?sig=old")
+            ])]);
+        fixture.ApiHandler.RefreshExpiry = () => time.GetUtcNow().AddMinutes(20);
+        var refreshCount = 0;
+        fixture.ApiHandler.AfterRefresh = () =>
+        {
+            if (Interlocked.Increment(ref refreshCount) == 1) { time.Advance(TimeSpan.FromMinutes(2)); }
+        };
+        fixture.ApiHandler.PublicationStatuses.Enqueue("ready");
+
+        var ready = await uploader.PublishAsync("app", "publication", layout, null, null, default);
+
+        Assert.Equal("ready", ready.Status);
+        var refreshBodies = fixture.ApiHandler.Bodies
+            .Where(x => x.Path.EndsWith("/relay/urls", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(2, refreshBodies.Length);
+        var refreshedPartNumbers = new List<int>();
+        foreach (var body in refreshBodies)
+        {
+            using var json = JsonDocument.Parse(body.Body);
+            refreshedPartNumbers.AddRange(json.RootElement.GetProperty("blobs")[0]
+                .GetProperty("partNumbers").EnumerateArray().Select(number => number.GetInt32()));
+        }
+        Assert.Equal(new[] { 1, 2 }, refreshedPartNumbers.Order().ToArray());
+    }
+
+    [Fact]
     public async Task Repeated_object_store_failures_do_not_expose_presigned_urls()
     {
         var fixture = new RelayFixture();
@@ -200,6 +245,22 @@ public sealed class ImageRelayCliTests
     }
 
     private static string Digest(byte[] bytes) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    private sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        private readonly object _lock = new();
+        private DateTimeOffset _now = now;
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (_lock) { return _now; }
+        }
+
+        public void Advance(TimeSpan duration)
+        {
+            lock (_lock) { _now += duration; }
+        }
+    }
 
     private sealed class RelayFixture : IAsyncDisposable
     {
@@ -242,6 +303,8 @@ public sealed class ImageRelayCliTests
     {
         public ImageRelayPlanResponse Plan { get; set; } = new("", 0, 5, DateTimeOffset.UtcNow.AddMinutes(20), []);
         public string RefreshedUrl { get; set; } = "https://objects.example/refreshed?sig=new";
+        public Func<DateTimeOffset>? RefreshExpiry { get; set; }
+        public Action? AfterRefresh { get; set; }
         public List<(string Path, string Body)> Bodies { get; } = [];
         public List<string> Requests { get; } = [];
         public Queue<string> PublicationStatuses { get; } = new();
@@ -255,9 +318,7 @@ public sealed class ImageRelayCliTests
             object response = path switch
             {
                 "/api/environments/app/image-publications/publication/relay" => Plan,
-                "/api/environments/app/image-publications/publication/relay/urls" =>
-                    new RefreshImageRelayUrlsResponse(DateTimeOffset.UtcNow.AddMinutes(20),
-                        [new ImageRelayBlobUrlsResponse(Plan.Blobs[0].Digest, RefreshedUrl, [])]),
+                "/api/environments/app/image-publications/publication/relay/urls" => CreateRefreshResponse(body),
                 "/api/environments/app/image-publications/publication/relay/complete" =>
                     new CompleteImageRelayResponse(Plan.ManifestDigest, "importing"),
                 "/api/environments/app/image-publications/publication" =>
@@ -265,6 +326,25 @@ public sealed class ImageRelayCliTests
                 _ => throw new InvalidOperationException($"Unexpected API request: {request.Method} {path}")
             };
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(response) };
+        }
+
+        private RefreshImageRelayUrlsResponse CreateRefreshResponse(string body)
+        {
+            using var request = JsonDocument.Parse(body);
+            var blobRequest = request.RootElement.GetProperty("blobs")[0];
+            var digest = blobRequest.GetProperty("digest").GetString()!;
+            var partNumbers = blobRequest.GetProperty("partNumbers").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+            var plan = Plan.Blobs.Single(x => x.Digest == digest);
+            var parts = partNumbers.Select(number =>
+            {
+                var part = plan.Parts.Single(x => x.PartNumber == number);
+                return new ImageRelayPartUrl(number, part.SizeBytes, $"https://objects.example/part{number}?sig=new");
+            }).ToArray();
+            var response = new RefreshImageRelayUrlsResponse(
+                RefreshExpiry?.Invoke() ?? DateTimeOffset.UtcNow.AddMinutes(20),
+                [new ImageRelayBlobUrlsResponse(digest, partNumbers.Length == 0 ? RefreshedUrl : null, parts)]);
+            AfterRefresh?.Invoke();
+            return response;
         }
 
         private static ImagePublicationResponse Publication(string status, string manifestDigest) =>

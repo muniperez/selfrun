@@ -138,15 +138,21 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         catch
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); } catch { }
+            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); }
+            catch { output.Output(name, $"Warning: could not cancel image publication '{publication.Id}'; it will expire automatically."); }
             throw;
         }
         finally
         {
-            try { directory?.Delete(true); }
-            finally
+            if (directory is not null)
             {
-                if (remoteImage is not null) { await RemoveImagesAsync([remoteImage]); }
+                try { directory.Delete(true); }
+                catch { output.Output(name, $"Warning: could not remove private Docker credentials workspace '{directory.FullName}'; remove it manually."); }
+            }
+            if (remoteImage is not null)
+            {
+                await RemoveImagesAsync([remoteImage],
+                    warning => output.Output(name, "Warning: " + warning));
             }
         }
     }
@@ -170,7 +176,8 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         catch
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); } catch { }
+            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); }
+            catch { output.Output(name, $"Warning: could not cancel image publication '{publication.Id}'; it will expire automatically."); }
             throw;
         }
     }
@@ -201,10 +208,13 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(privateConfig, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
     }
 
-    public static async Task RemoveImagesAsync(IEnumerable<string> images)
+    public static async Task RemoveImagesAsync(IEnumerable<string> images, Action<string> warning)
     {
+        var imageList = images.Where(image => !string.IsNullOrWhiteSpace(image)).Distinct(StringComparer.Ordinal).ToArray();
+        if (imageList.Length == 0) { return; }
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        try { await RunAsync(["image", "rm", "--no-prune", .. images], null, null, cleanup.Token); } catch { }
+        try { await RunAsync(["image", "rm", "--no-prune", .. imageList], null, null, cleanup.Token); }
+        catch (Exception ex) { warning($"Could not remove temporary local Docker images: {ex.Message}"); }
     }
 
     private static async Task<string> RunAsync(IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? environment, Action<string>? output, CancellationToken ct)
