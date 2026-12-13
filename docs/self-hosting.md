@@ -142,6 +142,7 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `APP_DOMAIN` | The managed application domain suffix. |
 | `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. Explicit installer opt-in requires the [protected Cloudflare configuration](server-installer.md#optional-managed-application-dns). |
 | `SELFRUN_CLOUDFLARE_ZONE_ID` | Deprecated fallback used only by legacy installations that still mount a token file; see [managed DNS credential](#managed-dns-credential). The installer now imports the token into OpenBao instead. Never put a token in the environment. |
+| `Registry__Enabled`, `Registry__Relay__*` | Set only when `registryRelay.enabled` is explicitly selected. Relay settings are shared by API and worker; access-key and secret-key values are mounted from protected files. |
 | `SELFRUN_SOURCE_URL` | Optional. The public source link shown in the dashboard. |
 | `SELFRUN_GOOGLE_OIDC_ENABLED` | Defaults to `false`; the installer derives it only from explicit `googleOidc.enabled`. Shared API/Kratos switch, not a qualification assertion. |
 | `SELFRUN_EMAIL_RECOVERY_ENABLED` | Unset by default; set to `true` only when the verified installer selects `compose.email-recovery.yml` for an explicit first-install `emailRecovery.enabled` opt-in. Basic password installs need no SMTP configuration. |
@@ -175,6 +176,11 @@ independent random values:
 - `cloudflare-api-token`: not needed. Earlier installers mounted this file into
   API and worker for managed DNS. Import it into the
   [stored managed DNS credential](#managed-dns-credential) instead.
+- `registry-relay-access-key-id` and `registry-relay-secret-access-key`: only
+  for an explicitly enabled image-upload relay. Imported from the protected
+  `registryRelay.accessKeyIdFile` and `registryRelay.secretAccessKeyFile`
+  inputs, then mounted read-only into API and worker. Never place either value
+  in `images.env`, configuration, command arguments or logs.
 - `kratos.env`: credentials only. See `secrets.env.example`. The `DSN`
   password must match `kratos-db-password`, URL-encoded. Explicit Google opt-in
   also imports the single fixed Google provider JSON here, and explicit
@@ -189,6 +195,66 @@ independent random values:
   `openbao-configure`.
 - `deploy-ssh-public-key`, plus `ssh/deploy-key` and an optional
   `ssh/host-pins` override file. See [SSH host-key trust](#ssh-host-key-trust).
+
+### Optional image-upload relay
+
+The relay is disabled when `registryRelay` is omitted. When enabled, the CLI
+uploads local image blobs to an S3-compatible object store; the control plane
+downloads and verifies them before importing them into its private registry.
+Deployments continue to pull from that private registry. Image contents
+therefore pass through the selected object-storage provider. The first release
+does not encrypt relay objects client-side, so the provider can process and
+store the image data. Use a private, dedicated bucket and HTTPS; do not use
+this path for images whose contents must be hidden from that provider.
+
+For Cloudflare R2:
+
+1. Create a private bucket dedicated to Selfrun relay objects.
+2. Create an R2 API token restricted to that bucket with object read and write
+   permissions. Do not grant account-wide access or use an account API token.
+3. On the host, create a root-owned `0700` directory outside the installation,
+   recovery and release-asset directories. Write the access key ID and secret
+   access key to separate root-owned `0600` files there, one printable
+   single-line value per file. Keep their contents out of shell arguments and
+   logs.
+4. Add a bucket lifecycle rule matching the configured prefix (default
+   `selfrun-relay/`) to delete objects after **one day**. Also configure
+   incomplete multipart uploads to be aborted after one day when the provider
+   offers that lifecycle action. The relay normally removes data after import,
+   failure, cancellation or expiry; the lifecycle rule is the backstop.
+5. Add the optional settings below to the protected installer configuration.
+   The endpoint, bucket, region and prefix are non-secret. The two file paths
+   refer to the protected inputs; credential values are never accepted inline.
+
+```json
+"registryRelay": {
+  "enabled": true,
+  "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+  "region": "auto",
+  "bucket": "private-image-relay",
+  "prefix": "selfrun-relay/",
+  "accessKeyIdFile": "/etc/selfrun-operator/r2-access-key-id",
+  "secretAccessKeyFile": "/etc/selfrun-operator/r2-secret-access-key",
+  "partSizeBytes": 33554432,
+  "urlLifetime": "00:30:00",
+  "objectMaxAge": "1.00:00:00"
+}
+```
+
+`partSizeBytes` defaults to 32 MiB (minimum 5 MiB), `urlLifetime` defaults to
+30 minutes (maximum two hours), and `objectMaxAge` defaults to one day. The
+installer imports the two credential files into the root-protected secrets
+directory and configures API and worker to read them as files. Do not copy
+credential values into installer arguments, `images.env`, environment values,
+or logs. Omit the whole object to keep the existing direct upload behavior.
+
+For a health check, `GET /health` confirms that the API is ready, but does not
+by itself test R2. Check the authenticated
+`GET /api/environments/{appId}/image-build-target` response: the relay is
+available only when its `transports` list includes `relay`. The control plane
+probes the configured bucket at startup and during health checks; startup
+continues if the relay is unavailable, and an unavailable relay is not
+advertised.
 
 ### SSH host-key trust
 

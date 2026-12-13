@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import errno
 import hashlib
 import importlib.util
@@ -1146,6 +1147,191 @@ class ManagedDnsTests(unittest.TestCase):
         rendered = json.loads(output)
         for name in ("api", "worker"):
             self.assertEqual("true", rendered["services"][name]["environment"]["ManagedDomains__ManageDnsRecords"])
+
+
+class RegistryRelayTests(unittest.TestCase):
+    setUp = InstallerTests.setUp
+    write = staticmethod(InstallerTests.write)
+    fixture_chain = InstallerTests.fixture_chain
+    subject = InstallerTests.subject
+
+    def configure(self, **options):
+        config = json.loads(self.config.read_text())
+        config.pop("registryRelay", None)
+        config.update(options)
+        self.config.write_text(json.dumps(config))
+
+    def package(self):
+        archive = self.assets / self.manifest["bundle"]["name"]
+        with tarfile.open(archive, "w:gz") as target:
+            for name, data in self.payload.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                target.addfile(member, io.BytesIO(data))
+        self.manifest["bundle"]["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.manifest["files"] = {name: hashlib.sha256(data).hexdigest() for name, data in self.payload.items()}
+        (self.assets / "server-manifest.json").write_text(json.dumps(self.manifest))
+
+    def enable(self, **overrides):
+        access_key = self.base / "relay-access-key-id"
+        secret_key = self.base / "relay-secret-access-key"
+        access_value = b"synthetic-relay-access-key"
+        secret_value = b"synthetic-relay-secret+/="
+        self.write(access_key, access_value + b"\n")
+        self.write(secret_key, secret_value + b"\r\n")
+        settings = {
+            "enabled": True,
+            "endpoint": "https://account-id.r2.cloudflarestorage.com",
+            "region": "auto",
+            "bucket": "private-image-relay",
+            "accessKeyIdFile": str(access_key),
+            "secretAccessKeyFile": str(secret_key),
+        }
+        settings.update(overrides)
+        self.configure(registryRelay=settings)
+        self.payload[installer.REGISTRY_RELAY_FILE] = (BUNDLE / installer.REGISTRY_RELAY_FILE).read_bytes()
+        self.package()
+        return access_value, secret_value
+
+    def test_omitted_relay_preserves_existing_install_and_adds_no_secrets_or_compose_settings(self):
+        subject = self.subject()
+        subject.execute()
+        secrets_before = {
+            path.relative_to(subject.root / "secrets"): path.read_bytes()
+            for path in (subject.root / "secrets").rglob("*") if path.is_file()
+        }
+        command, env = subject.compose_invocation("config")
+        self.assertIsNone(subject.registry_relay)
+        self.assertIsNone(subject.registry_relay_credentials)
+        self.assertNotIn(str(subject.root / "bundle" / installer.REGISTRY_RELAY_FILE), command)
+        self.assertFalse(any(key.startswith("SELFRUN_REGISTRY_RELAY_") for key in env))
+        self.assertFalse(any("registry-relay-" in path.as_posix() for path in secrets_before))
+
+        resumed = self.subject()
+        resumed.execute()
+        resumed.load_state(manifest=self.manifest)
+        self.assertEqual(secrets_before, {
+            path.relative_to(resumed.root / "secrets"): path.read_bytes()
+            for path in (resumed.root / "secrets").rglob("*") if path.is_file()
+        })
+
+    def test_enabled_relay_imports_root_protected_credentials_without_leaking_them(self):
+        access_value, secret_value = self.enable()
+        subject = self.subject()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = subject.execute()
+        command, env = subject.compose_invocation("up", "-d", "api", "worker")
+        output = stdout.getvalue() + stderr.getvalue()
+        values = (access_value.decode(), secret_value.decode())
+        for value in values:
+            self.assertNotIn(value, output)
+            self.assertNotIn(value, json.dumps([command, env, subject.state, result]))
+            self.assertNotIn(value.encode(), (subject.root / "bundle/images.env").read_bytes())
+
+        secrets_dir = subject.root / "secrets"
+        for name, value in (("registry-relay-access-key-id", access_value),
+                        ("registry-relay-secret-access-key", secret_value)):
+            path = secrets_dir / name
+            self.assertEqual(value, path.read_bytes())
+            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        self.assertIn(str(subject.root / "bundle" / installer.REGISTRY_RELAY_FILE), command)
+        self.assertEqual("https://account-id.r2.cloudflarestorage.com", env["SELFRUN_REGISTRY_RELAY_ENDPOINT"])
+        self.assertEqual("33554432", env["SELFRUN_REGISTRY_RELAY_PART_SIZE_BYTES"])
+        self.assertNotIn("Registry__Relay__AccessKeyId", env)
+        self.assertNotIn("Registry__Relay__SecretAccessKey", env)
+        state_bytes = subject.state_path.read_bytes()
+        resumed = self.subject()
+        resumed.execute()
+        resumed.load_state(manifest=self.manifest)
+        self.assertEqual(state_bytes, resumed.state_path.read_bytes())
+        self.assertEqual(access_value, (secrets_dir / "registry-relay-access-key-id").read_bytes())
+        self.assertEqual(secret_value, (secrets_dir / "registry-relay-secret-access-key").read_bytes())
+        external_secret = Path(json.loads(self.config.read_text())["registryRelay"]["secretAccessKeyFile"])
+        external_secret.write_bytes(b"synthetic-changed-relay-secret")
+        with self.assertRaisesRegex(installer.InstallError, "Registry relay credential differs"):
+            self.subject().load_state(manifest=self.manifest)
+        self.assertEqual(secret_value, (secrets_dir / "registry-relay-secret-access-key").read_bytes())
+
+    def test_relay_settings_are_validated_before_host_mutation_and_input_errors_are_redacted(self):
+        access_value, secret_value = self.enable()
+        valid = json.loads(self.config.read_text())["registryRelay"]
+        invalid = (
+            {"endpoint": "http://objects.example.test"},
+            {"endpoint": "https://user:password@objects.example.test"},
+            {"endpoint": "https://objects.example.test/path"},
+            {"endpoint": "http://127.0.0.1:9000", "allowInsecureLoopback": False},
+            {"bucket": "../unsafe"},
+            {"prefix": "../unsafe/"},
+            {"partSizeBytes": 1024},
+            {"urlLifetime": "03:00:00"},
+            {"accessKeyId": access_value.decode()},
+        )
+        for change in invalid:
+            with self.subTest(change=change):
+                self.configure(registryRelay=valid | change)
+                with mock.patch.object(self.host, "tools", side_effect=AssertionError("No host calls")):
+                    with self.assertRaises(installer.InstallError) as raised:
+                        self.subject().execute()
+                self.assertNotIn(access_value.decode(), str(raised.exception))
+                self.assertNotIn(secret_value.decode(), str(raised.exception))
+                self.assertFalse(self.args.root.exists())
+
+        self.configure(registryRelay=None)
+        with self.assertRaises(installer.InstallError):
+            self.subject()
+        self.assertFalse(self.args.root.exists())
+
+        secret_path = Path(valid["secretAccessKeyFile"])
+        secret_path.write_bytes(secret_value + b"\nleaked-line\n")
+        with self.assertRaises(installer.InstallError) as raised:
+            self.subject()
+        self.assertNotIn(secret_value.decode(), str(raised.exception))
+        self.assertFalse(self.args.root.exists())
+
+    def test_loopback_http_is_only_enabled_by_explicit_test_override(self):
+        self.enable(endpoint="http://127.0.0.1:9000", allowInsecureLoopback=True)
+        self.assertIsNotNone(self.subject().registry_relay)
+
+    def test_compose_mounts_relay_credentials_only_into_api_and_worker(self):
+        if shutil.which("docker") is None or subprocess.run(
+                ["docker", "compose", "version"], capture_output=True).returncode:
+            self.skipTest("docker compose CLI unavailable")
+        self.payload["compose.yml"] = (BUNDLE / "compose.yml").read_bytes()
+        self.payload["images.env"] = b""
+        self.manifest["images"] = {
+            name: f"example.test/{name}@sha256:" + "a" * 64
+            for name in ("api", "dashboard", "worker")
+        }
+        self.manifest["dependencies"] = {
+            name: f"example.test/{name}@sha256:" + "b" * 64
+            for name in ("postgres", "openbao", "kratos", "caddy")
+        }
+        access_value, secret_value = self.enable()
+        subject = self.subject()
+        subject.execute()
+        command, env = subject.compose_invocation("config", "--format", "json")
+        output = subprocess.run(command, env=env, capture_output=True, check=True).stdout
+        self.assertNotIn(access_value, output)
+        self.assertNotIn(secret_value, output)
+        rendered = json.loads(output)
+        for service_name in ("api", "worker"):
+            service = rendered["services"][service_name]
+            self.assertEqual("true", service["environment"]["Registry__Enabled"])
+            self.assertEqual("true", service["environment"]["Registry__Relay__Enabled"])
+            self.assertEqual("/run/secrets/registry-relay-access-key-id",
+                             service["environment"]["Registry__Relay__AccessKeyIdFile"])
+            self.assertEqual("/run/secrets/registry-relay-secret-access-key",
+                             service["environment"]["Registry__Relay__SecretAccessKeyFile"])
+            sources = [entry["source"] for entry in service["secrets"]]
+            self.assertIn("registry-relay-access-key-id", sources)
+            self.assertIn("registry-relay-secret-access-key", sources)
+        for service_name, service in rendered["services"].items():
+            if service_name not in ("api", "worker"):
+                self.assertNotIn("registry-relay-access-key-id",
+                                 [entry["source"] for entry in service.get("secrets", [])])
+                self.assertNotIn("registry-relay-secret-access-key",
+                                 [entry["source"] for entry in service.get("secrets", [])])
 
 
 if __name__ == "__main__":
