@@ -82,6 +82,25 @@ public sealed class RegistryPersistenceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Importing_relay_publication_persists_status_and_transport()
+    {
+        var publication = Publication();
+        publication.Status = ImagePublicationStatus.Importing;
+        publication.Transport = ImagePublicationTransports.Relay;
+        await using (var seed = CreateContext())
+        {
+            seed.ImagePublications.Add(publication);
+            await seed.SaveChangesAsync();
+        }
+
+        await using var check = CreateContext();
+        var persisted = await check.ImagePublications.SingleAsync(x => x.Id == publication.Id);
+
+        Assert.Equal(ImagePublicationStatus.Importing, persisted.Status);
+        Assert.Equal(ImagePublicationTransports.Relay, persisted.Transport);
+    }
+
+    [Fact]
     public async Task Sessions_retain_accounting_after_revocation_and_reject_stale_updates()
     {
         var publication = Publication();
@@ -226,6 +245,65 @@ public sealed class RegistryPersistenceTests : IAsyncLifetime
         Assert.Contains("shared-volume reserve", error.Message);
     }
 
+    [Fact]
+    public async Task Relay_publication_creation_requires_relay_to_be_enabled()
+    {
+        await using var db = CreateContext();
+        var settings = new RegistryOptions { Enabled = true, PublicUrl = "https://registry.example.invalid", StoragePath = Path.GetTempPath() };
+        var services = RegistryServices(db, settings);
+        var actor = new ActorIdentity("api_key", null, "key", _app.OrganizationId, new HashSet<string>());
+        var request = new CreateImagePublicationRequest("api", new string('b', 64),
+            new ImageBuildTarget(new string('a', 64), "linux/amd64"), Guid.NewGuid().ToString("D"),
+            ImagePublicationTransports.Relay);
+
+        var error = await Assert.ThrowsAsync<RegistryImageValidationException>(() =>
+            services.Publications.CreateAsync(_app, request, actor, default));
+
+        Assert.Contains("relay is not enabled", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(await db.ImagePublications.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Direct_credentials_reject_relay_publications()
+    {
+        await using var db = CreateContext();
+        var image = Publication(transport: ImagePublicationTransports.Relay);
+        db.ImagePublications.Add(image);
+        await db.SaveChangesAsync();
+        image.Transport = ImagePublicationTransports.Direct;
+        var settings = new RegistryOptions { Enabled = true, PublicUrl = "https://registry.example.invalid",
+            StoragePath = Path.GetTempPath(), MinFreeBytes = 0 };
+        var services = RegistryServices(db, settings);
+        var actor = new ActorIdentity("api_key", null, "key", _app.OrganizationId, new HashSet<string>());
+
+        var error = await Assert.ThrowsAsync<RegistryImageValidationException>(() =>
+            services.Publications.CredentialsAsync(image, actor, default));
+
+        Assert.Contains("relay upload flow", error.Message, StringComparison.Ordinal);
+        Assert.Empty(await db.RegistrySessions.ToListAsync());
+    }
+
+    [Fact]
+    public async Task Direct_completion_rejects_relay_publications_before_registry_verification()
+    {
+        await using var db = CreateContext();
+        var image = Publication(transport: ImagePublicationTransports.Relay);
+        image.Status = ImagePublicationStatus.Uploading;
+        db.ImagePublications.Add(image);
+        await db.SaveChangesAsync();
+        image.Transport = ImagePublicationTransports.Direct;
+        var services = RegistryServices(db, new RegistryOptions { Enabled = true,
+            PublicUrl = "https://registry.example.invalid", StoragePath = Path.GetTempPath() });
+        var actor = new ActorIdentity("api_key", null, "key", _app.OrganizationId, new HashSet<string>());
+
+        var error = await Assert.ThrowsAsync<RegistryImageValidationException>(() =>
+            services.Publications.CompleteAsync(image, "sha256:" + new string('c', 64), actor, default));
+
+        Assert.Contains("relay upload flow", error.Message, StringComparison.Ordinal);
+        Assert.Equal(ImagePublicationStatus.Uploading,
+            (await db.ImagePublications.SingleAsync(x => x.Id == image.Id)).Status);
+    }
+
     private static RegistryMaintenanceService Maintenance(SelfrunDbContext db, RegistryOptions settings)
     {
         var services = RegistryServices(db, settings);
@@ -253,8 +331,8 @@ public sealed class RegistryPersistenceTests : IAsyncLifetime
 
     private SelfrunDbContext CreateContext() => new(_options);
 
-    private ImagePublication Publication(string? key = null) => new ImagePublicationLifecycleService(new IdGenerator(), TimeProvider.System)
-        .Create(_app, new CreateImagePublicationRequest("api", new string('b', 64), new ImageBuildTarget(new string('a', 64), "linux/amd64"), key ?? Guid.NewGuid().ToString("D")),
+    private ImagePublication Publication(string? key = null, string transport = ImagePublicationTransports.Direct) => new ImagePublicationLifecycleService(new IdGenerator(), TimeProvider.System)
+        .Create(_app, new CreateImagePublicationRequest("api", new string('b', 64), new ImageBuildTarget(new string('a', 64), "linux/amd64"), key ?? Guid.NewGuid().ToString("D"), transport),
             new ImageBuildTarget(new string('a', 64), "linux/amd64"));
 
     public async Task DisposeAsync()

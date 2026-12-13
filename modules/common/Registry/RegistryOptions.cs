@@ -13,4 +13,20 @@ public sealed class RegistryOptions
     public string Audience { get; set; } = "selfrun-registry";
     public long MinFreeBytes { get; set; } = 10L * 1024 * 1024 * 1024;
     public Dictionary<string, string> PlannedPlatforms { get; set; } = new(StringComparer.Ordinal);
+    public RegistryRelayOptions Relay { get; set; } = new();
+}
+
+public sealed class RegistryRelayOptions
+{
+    public bool Enabled { get; set; }
+    public bool AllowInsecureLoopback { get; set; }
+    public string Endpoint { get; set; } = "";
+    public string Region { get; set; } = "auto";
+    public string Bucket { get; set; } = "";
+    public string Prefix { get; set; } = "selfrun-relay/";
+    public string AccessKeyIdFile { get; set; } = "";
+    public string SecretAccessKeyFile { get; set; } = "";
+    public long PartSizeBytes { get; set; } = 32L * 1024 * 1024;
+    public TimeSpan UrlLifetime { get; set; } = TimeSpan.FromMinutes(30);
+    public TimeSpan ObjectMaxAge { get; set; } = TimeSpan.FromHours(24);
 }

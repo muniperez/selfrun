@@ -59,6 +59,8 @@ public sealed class ImagePublicationService(
     {
         RequireEnabled();
         if (!ImagePublicationValidation.Validate(request).IsValid) { throw Error(ImagePublicationErrors.Unsupported, "Invalid image publication request."); }
+        if (request.Transport == ImagePublicationTransports.Relay && !_options.Relay.Enabled)
+        { throw Error(ImagePublicationErrors.Unavailable, "Image relay is not enabled on this registry."); }
         return await LockedAsync(async () =>
         {
             await CheckMaintenanceAsync(ct);
@@ -66,7 +68,7 @@ public sealed class ImagePublicationService(
             var existing = await db.ImagePublications.SingleOrDefaultAsync(x => x.AppId == app.Id && x.IdempotencyKey == key, ct);
             if (existing is not null)
             {
-                if (existing.ServiceName != request.ServiceName || existing.InputSha256 != request.InputSha256 || existing.TargetVersion != request.Target.Version || existing.Platform != request.Target.Platform)
+                if (existing.ServiceName != request.ServiceName || existing.InputSha256 != request.InputSha256 || existing.TargetVersion != request.Target.Version || existing.Platform != request.Target.Platform || existing.Transport != request.Transport)
                 { throw Error(ImagePublicationErrors.Unsupported, "Idempotency key was already used for different image inputs."); }
                 return existing;
             }
@@ -88,6 +90,7 @@ public sealed class ImagePublicationService(
         {
             await CheckMaintenanceAsync(ct);
             await db.Entry(publication).ReloadAsync(ct);
+            RequireDirectTransport(publication);
             await RequireActiveAppAsync(publication.AppId, ct);
             lifecycle.BeginUpload(publication);
             var now = clock.GetUtcNow();
@@ -130,9 +133,10 @@ public sealed class ImagePublicationService(
         return await LockedAsync(async () =>
         {
             await CheckMaintenanceAsync(ct);
+            await db.Entry(publication).ReloadAsync(ct);
+            RequireDirectTransport(publication);
             await RequireActiveAppAsync(publication.AppId, ct);
             var verified = await registry.VerifyAsync(publication.Repository, digest, publication.Platform, ct);
-            await db.Entry(publication).ReloadAsync(ct);
             if (publication.Status != ImagePublicationStatus.Ready)
             {
                 var app = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == publication.AppId, ct);
@@ -221,6 +225,12 @@ public sealed class ImagePublicationService(
         { throw Error(ImagePublicationErrors.Incomplete, "Application is unavailable or being deleted."); }
     }
 
+    private static void RequireDirectTransport(ImagePublication publication)
+    {
+        if (publication.Transport != ImagePublicationTransports.Direct)
+        { throw Error(ImagePublicationErrors.Unsupported, "Relay publications must use the relay upload flow."); }
+    }
+
     public async Task FinalizeDeploymentAsync(SelfrunApp app, Deployment deployment, CancellationToken ct, SelfrunDbContext? bindingDb = null)
     {
         RequireEnabled();
@@ -244,7 +254,7 @@ public sealed class ImagePublicationService(
     }
 
     public static ImagePublicationResponse Response(ImagePublication x) => new(x.Id, x.AppId, x.ServiceName, x.Status.ToString().ToLowerInvariant(), x.Repository, x.CandidateTag,
-        new ImageBuildTarget(x.TargetVersion, x.Platform), x.InputSha256, x.ManifestDigest, x.SizeBytes, x.CreatedAt, x.ExpiresAt, x.FailureCode);
+        new ImageBuildTarget(x.TargetVersion, x.Platform), x.InputSha256, x.ManifestDigest, x.SizeBytes, x.CreatedAt, x.ExpiresAt, x.FailureCode, x.Transport);
 
     private static RegistryImageValidationException Error(string code, string message) => new(code, message);
 }
