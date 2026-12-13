@@ -198,14 +198,67 @@ independent random values:
 
 ### Optional image-upload relay
 
-The relay is disabled when `registryRelay` is omitted. When enabled, the CLI
-uploads local image blobs to an S3-compatible object store; the control plane
-downloads and verifies them before importing them into its private registry.
-Deployments continue to pull from that private registry. Image contents
-therefore pass through the selected object-storage provider. The first release
-does not encrypt relay objects client-side, so the provider can process and
-store the image data. Use a private, dedicated bucket and HTTPS; do not use
-this path for images whose contents must be hidden from that provider.
+The relay is off by default. When it is on, the CLI uploads local image blobs
+to S3-compatible object storage. The control plane downloads and verifies them
+before importing them into its private registry. Deployments continue to pull
+from that private registry. Image contents therefore pass through the
+object-storage provider. Relay objects are not encrypted client-side, so the
+provider can process and store the image data. Do not use the relay for images
+whose contents must be hidden from that provider. The built-in registry must be
+enabled.
+
+There are two ways to turn it on:
+
+- **Dashboard (Cloudflare R2, recommended):** an owner or admin of the
+  installation owner organization enables **Cloudflare image relay** on the
+  **Provider accounts** page, or connects Cloudflare in the optional step after
+  setup. It uses the same stored Cloudflare API token as
+  [managed DNS](#managed-dns-credential). No restart is needed.
+- **Installer (any S3-compatible store):** the advanced `registryRelay`
+  installer settings below. When `registryRelay.enabled` is set, it takes
+  precedence and the dashboard shows the relay as installer-managed and
+  read-only.
+
+#### Dashboard-managed Cloudflare R2 relay
+
+The token needs the account permission **Workers R2 Storage Write** for the
+account that owns the bucket. If managed DNS is also used, add **Zone Read**
+and **DNS Edit** for the zone. With a stored zone, the account ID comes from
+that zone. Without one, enter the account ID (32 hexadecimal characters). A
+token stored only for the relay leaves managed DNS off.
+
+Enabling the relay:
+
+1. Verifies the token and reads its token ID. User tokens are checked with
+   `/user/tokens/verify` and account-owned tokens with
+   `/accounts/{account_id}/tokens/verify`.
+2. Uses the bucket if it exists, or creates it. The default name is
+   `selfrun-relay-<16 hex characters>`, derived from the installation ID. You
+   can enter another bucket name.
+3. Sets the bucket's object lifecycle with the Cloudflare REST API
+   (`PUT /accounts/{account_id}/r2/buckets/{bucket}/lifecycle`). This adds or
+   replaces the rule `selfrun-image-relay-expiry` for the relay prefix (default
+   `selfrun-relay/`). The rule deletes objects and aborts multipart uploads
+   after `Registry:Relay:ObjectMaxAge`, rounded up to whole days (at least one
+   day). Other rules on the bucket are kept. The sweeper still removes objects
+   at the exact configured age.
+4. Probes the bucket with S3 credentials derived from the token, following
+   [Cloudflare's R2 token guidance](https://developers.cloudflare.com/r2/api/tokens/#get-s3-api-credentials-from-an-api-token).
+   The access key ID is the token ID. The secret access key is the lowercase
+   hexadecimal SHA-256 of the token. The endpoint is
+   `https://<account-id>.r2.cloudflarestorage.com` and the region is `auto`.
+
+The token stays in OpenBao. The database stores only non-secret relay settings:
+enabled state, account ID, bucket, prefix, token ID, validation status and time,
+and revision. The derived keys are computed in memory by API and worker when
+they are used. They are never stored, logged or returned. Replacing the token in
+either section revalidates the relay. A token that would break an enabled relay
+is rejected. Disabling the relay stops relay plans and discovery immediately.
+In-flight imports and the sweeper keep using the last settings while the token
+is still stored. Disabling does not delete the bucket. See the
+[image relay API](api.md#cloudflare-image-relay).
+
+#### Installer-configured relay
 
 For Cloudflare R2:
 
@@ -243,6 +296,7 @@ For Cloudflare R2:
 
 `partSizeBytes` defaults to 32 MiB (minimum 5 MiB), `urlLifetime` defaults to
 30 minutes (maximum two hours), and `objectMaxAge` defaults to one day. The
+dashboard-managed relay uses the same defaults. The
 installer imports the two credential files into the root-protected secrets
 directory and configures API and worker to read them as files. Do not copy
 credential values into installer arguments, `images.env`, environment values,
@@ -252,9 +306,8 @@ For a health check, `GET /health` confirms that the API is ready, but does not
 by itself test R2. Check the authenticated
 `GET /api/environments/{appId}/image-build-target` response: the relay is
 available only when its `transports` list includes `relay`. The control plane
-probes the configured bucket at startup and during health checks; startup
-continues if the relay is unavailable, and an unavailable relay is not
-advertised.
+probes the bucket when it resolves the relay for discovery and planning, and
+does not advertise an unavailable relay.
 
 ### SSH host-key trust
 
@@ -606,6 +659,12 @@ with the [managed DNS API](api.md#managed-dns-credential) or with the host
 import command below. The token is kept in OpenBao and the database records
 only its reference, the zone and validation status. API and worker read it
 when they change DNS, so a rotation needs no restart.
+
+The same stored token can also serve the
+[Cloudflare image relay](#dashboard-managed-cloudflare-r2-relay). When the
+relay is enabled, saving only a zone ID reuses the stored token. Removing
+managed DNS clears the zone and keeps the token for the relay. Rotating the
+token also revalidates the relay.
 
 `Cloudflare:ApiToken`, `Cloudflare:ApiTokenFile`, `CLOUDFLARE_API_TOKEN` and
 `CLOUDFLARE_ZONE_ID` (including the mounted `cloudflare-api-token` file and

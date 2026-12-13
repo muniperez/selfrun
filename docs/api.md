@@ -87,6 +87,60 @@ those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
 
+## Cloudflare image relay
+
+The dashboard-managed Cloudflare R2 image relay uses the stored
+[managed DNS](#managed-dns-credential) Cloudflare token. The same owner
+organization, permission and scope rules apply. Reads need `ReadProviders`;
+changes need `ManageProviders`. A token stored only for the relay has an empty
+zone. Managed DNS stays off (`configured: false`, `cloudflareTokenStored:
+true`) until a zone is saved. `PUT /api/instance/managed-dns` with an empty
+`apiToken` and the current `revision` reuses the stored token. While the relay
+is enabled, `DELETE /api/instance/managed-dns` clears the zone but keeps the
+token. For a relay-only token, it returns `409 cloudflare_token_in_use`. A new
+token in the managed DNS PUT also revalidates the relay. A relay failure returns
+its relay error code and stores nothing.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /api/instance/image-relay` | Returns `{ source, enabled, effective, registryEnabled, cloudflareTokenStored, cloudflareZoneConfigured, accountId, bucket, prefix, defaultBucket, validationStatus, validationError, lastValidatedAt, revision, credentialRevision, objectMaxAgeSeconds, endpoint, ownerOrganizationId }`. `source` is `installer`, `cloudflare` or `none`. An installer-configured relay is reported read-only, with its endpoint and bucket. PUT, validate and DELETE return the same shape. |
+| `PUT /api/instance/image-relay` | Body: `{ accountId?, bucket?, apiToken?, revision?, credentialRevision? }`. `revision` is required once settings exist. A new `apiToken` replaces the shared token and requires the current managed DNS `credentialRevision`. Without a token, the stored token is used. The service verifies the token, resolves the account from the zone or from `accountId`, creates or adopts the bucket, applies the lifecycle rule and probes S3 with the derived keys before saving. |
+| `POST /api/instance/image-relay/validate` | Revalidates the enabled relay and records the result. Returns `404 image_relay_not_enabled` when the relay is off. |
+| `DELETE /api/instance/image-relay?revision=` | Disables the relay and keeps its settings and the token. Discovery and new relay plans stop immediately. |
+
+Error codes:
+
+- `400`:
+  - `cloudflare_token_invalid`
+  - `cloudflare_token_inactive`
+  - `cloudflare_zone_unreadable`
+  - `cloudflare_account_required`
+  - `cloudflare_account_invalid`
+  - `cloudflare_account_mismatch`
+  - `cloudflare_r2_permission_missing`
+  - `cloudflare_r2_bucket_invalid`
+  - `cloudflare_r2_bucket_unavailable`
+  - `cloudflare_r2_lifecycle_failed`
+  - `cloudflare_r2_storage_probe_failed`
+  - `cloudflare_token_required`
+- `409`:
+  - `revision_conflict`
+  - `image_relay_externally_managed` (`Registry:Relay:Enabled` is set)
+  - `image_relay_registry_disabled`
+- `503`:
+  - `managed_dns_validation_unavailable` (Cloudflare is unreachable)
+  - `cloudflare_credentials_unavailable` (OpenBao is unavailable)
+
+Audit events:
+
+- `image_relay.enabled`
+- `image_relay.enabled_bucket_created`
+- `image_relay.validated`
+- `image_relay.disabled`
+
+Responses, logs and audit details never include the token or the derived S3
+keys.
+
 ## Resource search
 
 Authenticated `GET /api/search?organizationId={id}&q={name}&limit=20` searches

@@ -81,7 +81,16 @@ before the operator switched to source builds.
 
 ## Configuration
 
-Instance operators configure the relay in the release environment. Store secrets
+Operators can enable a Cloudflare R2 relay in the dashboard. It uses the
+stored Cloudflare API token: the access key ID is the token ID, and the secret
+is the SHA-256 of the token. Selfrun creates or adopts the bucket and applies a
+lifecycle rule. API and worker resolve the settings each time they use the
+relay, so no restart is needed. See
+[self-hosting](../self-hosting.md#dashboard-managed-cloudflare-r2-relay).
+Installer settings, described below, take precedence when
+`Registry__Relay__Enabled` is set.
+
+Instance operators can also configure the relay in the release environment. Store secrets
 as root-protected files under `SELFRUN_SECRETS_DIR`, following existing
 self-hosting conventions. Never put them in `images.env`, command-line arguments
 or dashboard configuration.
@@ -98,10 +107,9 @@ or dashboard configuration.
 | `Registry__Relay__UrlLifetime` | Presigned URL lifetime. Default: 30 minutes. Maximum: 2 hours. |
 | `Registry__Relay__ObjectMaxAge` | Age after which the sweeper deletes objects. Default: 24 hours. |
 
-At startup, and in instance health, the control plane probes the relay by
-writing, reading and deleting a canary object under the prefix. If the probe
-fails, the relay is reported unavailable and the API does not advertise it.
-Startup continues.
+When it resolves the relay for discovery and planning, the control plane probes
+it by writing, reading and deleting a canary object under the prefix. If the probe
+fails, the API does not advertise the relay.
 
 Operator documentation must cover the following:
 

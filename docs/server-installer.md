@@ -181,6 +181,18 @@ then deletes the copy and stops mounting it. Encrypted pre-upgrade backups keep
 the copy for rollback. If no copy exists, maintenance reads the configured
 operator file instead; that file is never deleted.
 
+## Optional image-upload relay
+
+The installer does not configure a Cloudflare relay. After installation, an
+operator can enable the
+[Cloudflare image relay](self-hosting.md#dashboard-managed-cloudflare-r2-relay)
+in the dashboard. It uses the stored Cloudflare token, which also needs
+**Account / Workers R2 Storage / Edit**. The advanced `registryRelay` installer
+settings configure any S3-compatible store with protected key files; see
+[installer-configured relay](self-hosting.md#installer-configured-relay). When
+they are set, they take precedence, and the dashboard shows the relay as
+installer-managed and read-only.
+
 ## Automatic sequence
 
 Repeat the template with `install` in place of `preflight`. Under the persistent
