@@ -165,11 +165,12 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
         await Client.DeleteObjectAsync(_options.Relay.Bucket, key, cancellationToken);
     }
 
-    public async IAsyncEnumerable<string> ListObjectsByPrefixAsync(
+    public async IAsyncEnumerable<ImageRelayListedObject> ListObjectsByPrefixAsync(
         string prefix,
         [EnumeratorCancellation] CancellationToken cancellationToken
     )
     {
+        ValidatePrefix(prefix);
         string? continuationToken = null;
         do
         {
@@ -184,7 +185,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
             );
             foreach (var item in response.S3Objects)
             {
-                yield return item.Key;
+                yield return new ImageRelayListedObject(item.Key, Utc(item.LastModified));
             }
             continuationToken =
                 response.IsTruncated == true ? response.NextContinuationToken : null;
@@ -194,9 +195,9 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
     public async Task DeleteObjectsByPrefixAsync(string prefix, CancellationToken cancellationToken)
     {
         var batch = new List<KeyVersion>(1000);
-        await foreach (var key in ListObjectsByPrefixAsync(prefix, cancellationToken))
+        await foreach (var item in ListObjectsByPrefixAsync(prefix, cancellationToken))
         {
-            batch.Add(new KeyVersion { Key = key });
+            batch.Add(new KeyVersion { Key = item.Key });
             if (batch.Count == 1000)
             {
                 await DeleteBatchAsync(batch, cancellationToken);
@@ -207,6 +208,77 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
         {
             await DeleteBatchAsync(batch, cancellationToken);
         }
+    }
+
+    public async IAsyncEnumerable<ImageRelayMultipartUpload> ListMultipartUploadsByPrefixAsync(
+        string prefix,
+        [EnumeratorCancellation] CancellationToken cancellationToken
+    )
+    {
+        ValidatePrefix(prefix);
+        string? keyMarker = null;
+        string? uploadIdMarker = null;
+        do
+        {
+            var response = await Client.ListMultipartUploadsAsync(
+                new ListMultipartUploadsRequest
+                {
+                    BucketName = _options.Relay.Bucket,
+                    Prefix = prefix,
+                    KeyMarker = keyMarker,
+                    UploadIdMarker = uploadIdMarker,
+                },
+                cancellationToken
+            );
+            foreach (var upload in response.MultipartUploads)
+            {
+                yield return new ImageRelayMultipartUpload(
+                    upload.Key,
+                    upload.UploadId,
+                    Utc(upload.Initiated)
+                );
+            }
+
+            if (response.IsTruncated == true)
+            {
+                var nextKeyMarker = response.NextKeyMarker;
+                var nextUploadIdMarker = response.NextUploadIdMarker;
+                if (
+                    nextKeyMarker is null && nextUploadIdMarker is null
+                    || nextKeyMarker == keyMarker && nextUploadIdMarker == uploadIdMarker
+                )
+                {
+                    throw new InvalidOperationException(
+                        "Relay multipart listing returned no next-page marker."
+                    );
+                }
+                keyMarker = nextKeyMarker;
+                uploadIdMarker = nextUploadIdMarker;
+            }
+            else
+            {
+                keyMarker = null;
+                uploadIdMarker = null;
+            }
+        } while (keyMarker is not null || uploadIdMarker is not null);
+    }
+
+    public async Task<int> AbortMultipartUploadsByPrefixAsync(
+        string prefix,
+        DateTimeOffset initiatedBefore,
+        CancellationToken cancellationToken
+    )
+    {
+        var aborted = 0;
+        await foreach (var upload in ListMultipartUploadsByPrefixAsync(prefix, cancellationToken))
+        {
+            if (upload.InitiatedAt is { } initiatedAt && initiatedAt <= initiatedBefore)
+            {
+                await AbortMultipartUploadAsync(upload.Key, upload.UploadId, cancellationToken);
+                aborted++;
+            }
+        }
+        return aborted;
     }
 
     public async Task<ImageRelayStorageProbeResult> ProbeAsync(CancellationToken cancellationToken)
@@ -288,11 +360,22 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
 
     private async Task DeleteBatchAsync(List<KeyVersion> keys, CancellationToken cancellationToken)
     {
-        await Client.DeleteObjectsAsync(
+        var response = await Client.DeleteObjectsAsync(
             new DeleteObjectsRequest { BucketName = _options.Relay.Bucket, Objects = keys },
             cancellationToken
         );
+        if (response.DeleteErrors.Count != 0)
+        {
+            throw new InvalidOperationException("One or more relay objects failed to delete.");
+        }
     }
+
+    private static DateTimeOffset? Utc(DateTime? timestamp) =>
+        timestamp is null ? null
+        : timestamp.Value.Kind == DateTimeKind.Utc ? new DateTimeOffset(timestamp.Value)
+        : timestamp.Value.Kind == DateTimeKind.Local
+            ? new DateTimeOffset(timestamp.Value.ToUniversalTime())
+        : new DateTimeOffset(DateTime.SpecifyKind(timestamp.Value, DateTimeKind.Utc));
 
     private void ValidatePresignInputs(string key, TimeSpan lifetime)
     {
@@ -300,6 +383,7 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
         {
             throw new ArgumentException("A bucket-relative object key is required.", nameof(key));
         }
+
         if (
             lifetime <= TimeSpan.Zero
             || lifetime > _options.Relay.UrlLifetime
@@ -309,6 +393,23 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
             throw new ArgumentOutOfRangeException(
                 nameof(lifetime),
                 "Presigned URL lifetime exceeds the configured limit."
+            );
+        }
+    }
+
+    private static void ValidatePrefix(string prefix)
+    {
+        if (
+            string.IsNullOrWhiteSpace(prefix)
+            || prefix.StartsWith('/')
+            || prefix.Contains('\\')
+            || prefix.Any(char.IsControl)
+            || prefix.Split('/').Any(segment => segment == "..")
+        )
+        {
+            throw new ArgumentException(
+                "Relay storage prefix must be bucket-relative and non-empty.",
+                nameof(prefix)
             );
         }
     }

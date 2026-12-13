@@ -20,6 +20,11 @@ public static class ImagePublicationTransports
 
 public sealed record ImageBuildTarget(string Version, string Platform);
 
+public sealed record ImageBuildTargetResponse(
+    string Version,
+    string Platform,
+    IReadOnlyList<string> Transports);
+
 public sealed record CreateImagePublicationRequest(
     string ServiceName,
     string InputSha256,
