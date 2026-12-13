@@ -421,17 +421,24 @@ def _install_runner_docker(state):
 
 
 def _wait_for_empty_relay_bucket(state, command):
+    last_listing = ""
     for attempt in range(60):
         result = seed_deploy._target_root(state, command, timeout=300)
         if result.returncode:
             raise StepFailed("could not verify relay bucket cleanup")
-        if not result.output.strip():
+        last_listing = result.output.strip()
+        if not last_listing:
             return attempt * 2
         time.sleep(2)
     worker_diagnostics = _worker_relay_diagnostics(state)
     api_diagnostics = _api_error_diagnostics(state)
+    listing_path = os.path.join(state.context.run_dir, "relay-bucket-listing.txt")
+    with open(listing_path, "w", encoding="utf-8") as listing:
+        listing.write(last_listing + "\n")
+    os.chmod(listing_path, stat.S_IRUSR | stat.S_IWUSR)
     raise StepFailed(
         "relay objects remained in the MinIO bucket after cleanup polling; "
+        "listing captured in the ignored run artifact; "
         "worker diagnostics: {}; API diagnostics: {}".format(
             " | ".join(worker_diagnostics) if worker_diagnostics else "none",
             " | ".join(api_diagnostics) if api_diagnostics else "none"))
