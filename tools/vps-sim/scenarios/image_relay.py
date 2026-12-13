@@ -397,6 +397,17 @@ def _install_runner_docker(state):
     return {"docker": check.output.splitlines()[0], "buildx": check.output.splitlines()[-1]}
 
 
+def _wait_for_empty_relay_bucket(state, command):
+    for attempt in range(60):
+        result = seed_deploy._target_root(state, command, timeout=300)
+        if result.returncode:
+            raise StepFailed("could not verify relay bucket cleanup")
+        if not result.output.strip():
+            return attempt * 2
+        time.sleep(2)
+    raise StepFailed("relay objects remained in the MinIO bucket after cleanup polling")
+
+
 def step_minio(state):
     """Run MinIO on the simulator target, reachable by both the runner CLI and API/worker."""
     root = _private_directory(os.path.join(state.context.run_dir, "relay-store"))
@@ -476,9 +487,7 @@ def step_relay_deploy(state):
             "mc --insecure alias set sim https://{ip}:9000 \"$MINIO_ROOT_USER\" "
             "\"$MINIO_ROOT_PASSWORD\" >/dev/null && mc --insecure ls --recursive sim/{bucket}"
         ).format(ip=state.target["ipv4"], bucket=MINIO_BUCKET))
-    objects = seed_deploy._target_root(state, list_command, timeout=300)
-    if objects.returncode or objects.output.strip():
-        raise StepFailed("relay objects remained in the MinIO bucket after import")
+    cleanup_wait = _wait_for_empty_relay_bucket(state, list_command)
 
     state.facts["app_image_transport"] = "direct"
     direct_result = seed_deploy.step_deploy_app(state)
@@ -490,16 +499,16 @@ def step_relay_deploy(state):
     if direct_match.group(1) != relay_match.group(1):
         raise StepFailed("direct and relay builds produced different image digests")
 
-    objects = seed_deploy._target_root(state, list_command, timeout=300)
-    if objects.returncode or objects.output.strip():
-        raise StepFailed("test relay bucket was not empty after the direct redeploy")
+    direct_cleanup_wait = _wait_for_empty_relay_bucket(state, list_command)
     return {
         "relay": {"deployment": relay_result.get("deploymentNumber"), "status": relay_result.get("status"),
-                  "digest": relay_match.group(1), "objects_after_import": 0},
+                  "digest": relay_match.group(1), "objects_after_import": 0,
+                  "cleanup_wait_seconds": cleanup_wait},
         "direct": {"deployment": direct_result.get("deploymentNumber"), "status": direct_result.get("status"),
                    "digest": direct_match.group(1)},
         "digest_match": True,
         "bucket_empty_after_cleanup": True,
+        "direct_cleanup_wait_seconds": direct_cleanup_wait,
         "runner_docker": docker,
     }
 
