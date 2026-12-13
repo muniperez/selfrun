@@ -63,6 +63,14 @@ def seed(db):
         "plan": "P0V0", "database": "None", "ssh_revision": 0, "deletion_status": "queued",
         "deletion_next_attempt_at": NOW, "created_at": NOW, "updated_at": NOW,
     })
+    if "image_publications" in available:
+        insert(db, "image_publications", {
+            "id": "synthetic-image-publication", "organization_id": "synthetic-org", "app_id": "synthetic-app",
+            "service_name": "api", "idempotency_key": "synthetic-image-publication",
+            "repository": "synthetic-org/synthetic-app/api", "candidate_tag": "synthetic-image-publication",
+            "target_version": "a" * 64, "platform": "linux/amd64", "input_sha256": "b" * 64,
+            "status": "Pending", "revision": 0, "created_at": NOW, "updated_at": NOW, "expires_at": NOW,
+        })
     insert(db, "provider_accounts", {
         "id": "synthetic-provider", "organization_id": "synthetic-org", "name": "Synthetic provider",
         "provider_type": "Hetzner", "enabled": 1, "credential_store_provider": "fixture",
@@ -130,6 +138,15 @@ def assert_preserved(db, before, require_restore):
         indexes = [new_columns.index(RENAMED.get((table, column), column)) for column in old_columns]
         rows = sorted([tuple(row[index] for index in indexes) for row in new_rows], key=repr)
         assert rows == old_rows, f"Rows changed in {table}"
+    if "image_publications" in before and any(
+        row[before["image_publications"][0].index("id")] == "synthetic-image-publication"
+        for row in before["image_publications"][1]
+    ):
+        assert "transport" in columns(db, "image_publications")
+        assert db.execute(
+            'SELECT transport FROM image_publications WHERE id = ?',
+            ("synthetic-image-publication",),
+        ).fetchone() == ("direct",), "Existing image publication did not default to direct transport"
     assert not db.execute("PRAGMA foreign_key_check").fetchall()
     if require_restore:
         assert {

@@ -146,6 +146,7 @@ internal static class SqliteHistoricalUpgrade
                 ["minicloud_user_id"], cancellationToken);
             await RecreateIndexesAsync(connection, transaction, target, table, cancellationToken);
         }
+        await AddImagePublicationTransportAsync(connection, transaction, reference, target, cancellationToken);
     }
 
     internal static async Task AddEnvironmentPowerAsync(SqliteConnection connection, SqliteTransaction transaction,
