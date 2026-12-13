@@ -418,8 +418,12 @@ public static class ServerProviderIdentityStatuses
     public const string Verified = "verified";
     public const string Mismatch = "mismatch";
     public const string AdoptionUnsupported = "adoption_unsupported";
+    // The registered server carries Minicloud's provider identity, so Minicloud provisioned it with its
+    // runtime layout (SSH user, app directories, Compose projects). Selfrun has no in-place layout
+    // migration, so the environment must be reprovisioned; saving a sleep policy does not clear this.
+    public const string MinicloudRuntime = "minicloud_runtime";
 
-    public static bool BlocksSleep(string? status) => status is Mismatch or AdoptionUnsupported;
+    public static bool BlocksSleep(string? status) => status is Mismatch or AdoptionUnsupported or MinicloudRuntime;
 }
 
 public sealed class Domain

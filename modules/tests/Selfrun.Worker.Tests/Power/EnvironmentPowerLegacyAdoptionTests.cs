@@ -8,43 +8,63 @@ namespace Selfrun.Worker.Tests.Power;
 public sealed partial class EnvironmentPowerProcessorTests
 {
     [Fact]
-    public async Task LegacyMinicloudServerIsAdoptedBeforeQuiesceAndSleepsThenWakes()
+    public async Task MinicloudServerIsRefusedAtPreflightWithoutChangingServicesOrServer()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         await UseLegacyIdentityAsync(fixture);
+        var legacyName = fixture.Provider.StoredName;
 
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
         var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed, operation.Status);
-        Assert.Equal(EnvironmentPowerStates.Asleep,
-            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
-        Assert.Equal(fixture.Provider.ServerName, fixture.Provider.StoredName);
-        Assert.Equal(fixture.Provider.SelfrunLabels, fixture.Provider.StoredLabels);
-        Assert.Equal(1, fixture.Events.Count(x => x == "update_identity"));
-        AssertBefore(fixture.Events, "update_identity", "quiesce");
-        AssertBefore(fixture.Events, "quiesce", "power_off");
-        Assert.Equal(ServerProviderIdentityStatuses.Verified,
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("environment_runtime_layout_unsupported", operation.ErrorCode);
+        Assert.Contains("Reprovision", operation.ErrorMessage);
+        Assert.Null(operation.NextAttemptAt);
+        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
+        Assert.Equal(EnvironmentPowerStates.Awake, settings.PowerState);
+        Assert.Equal("environment_runtime_layout_unsupported", settings.LastErrorCode);
+        Assert.Equal(ServerProviderIdentityStatuses.MinicloudRuntime,
             (await fixture.Db.ServerInstances.SingleAsync()).ProviderIdentityStatus);
-        var audits = await fixture.Db.AuditEvents.Where(x => x.Action.StartsWith("environment.server_adopt"))
-            .Select(x => new { x.Action, x.Details }).ToListAsync();
-        Assert.Single(audits, x => x.Action == "environment.server_adoption_requested");
-        var adopted = Assert.Single(audits, x => x.Action == "environment.server_adopted");
-        Assert.Contains(await LegacyNameAsync(fixture), adopted.Details);
-        Assert.Contains("provider-server", adopted.Details);
-        Assert.Equal(fixture.Provider.ServerName,
-            (await fixture.Db.EnvironmentSnapshots.SingleAsync(x => x.Id == operation.Id)).ServerName);
+        Assert.Equal(legacyName, fixture.Provider.StoredName);
+        Assert.DoesNotContain("update_identity", fixture.Events);
+        Assert.DoesNotContain("quiesce", fixture.Events);
+        Assert.Empty(fixture.Ssh.Commands);
+        Assert.False(await fixture.Db.AuditEvents.AnyAsync(x => x.Action.StartsWith("environment.server_adopt")));
 
-        await EnqueueWakeAsync(fixture);
-        Assert.True(await CreateWakeProcessor(fixture).ProcessNextAsync(default));
+        // The recorded layout refuses later sleeps before any provider call.
+        var calls = fixture.Provider.ProviderCalls;
+        await AddSleepOperationAsync(fixture, "next-sleep");
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "wake-operation")).Status);
+        Assert.Equal("environment_runtime_layout_unsupported",
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "next-sleep")).ErrorCode);
+        Assert.Equal(calls, fixture.Provider.ProviderCalls);
+        Assert.Empty(fixture.Ssh.Commands);
+    }
+
+    [Fact]
+    public async Task ServerRenamedByEarlierAdoptionIsRefusedWithoutProviderCalls()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        var server = await fixture.Db.ServerInstances.SingleAsync();
+        server.ProviderIdentityStatus = ServerProviderIdentityStatuses.MinicloudRuntime;
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("environment_runtime_layout_unsupported", operation.ErrorCode);
         Assert.Equal(EnvironmentPowerStates.Awake,
             (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
-        Assert.Equal(1, fixture.Events.Count(x => x == "update_identity"));
+        Assert.Equal(ServerProviderIdentityStatuses.MinicloudRuntime,
+            (await fixture.Db.ServerInstances.SingleAsync()).ProviderIdentityStatus);
+        Assert.Equal(0, fixture.Provider.ProviderCalls);
+        Assert.Empty(fixture.Events);
     }
 
     [Theory]
@@ -130,7 +150,7 @@ public sealed partial class EnvironmentPowerProcessorTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task HalfAppliedIdentityIsAdopted(bool selfrunName)
+    public async Task HalfAppliedIdentityIsRecognizedAsMinicloudRuntime(bool selfrunName)
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         await UseLegacyIdentityAsync(fixture);
@@ -142,42 +162,12 @@ public sealed partial class EnvironmentPowerProcessorTests
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
 
         fixture.Db.ChangeTracker.Clear();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync()).Status);
-        Assert.Equal(fixture.Provider.ServerName, fixture.Provider.StoredName);
-        Assert.Equal(fixture.Provider.SelfrunLabels, fixture.Provider.StoredLabels);
-    }
-
-    [Fact]
-    public async Task InterruptedAdoptionRetriesWithBackoffAndCompletesOnce()
-    {
-        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
-        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false, clock: clock);
-        await UseLegacyIdentityAsync(fixture);
-        fixture.Provider.FailAfterIdentityNameUpdate = true;
-
-        Assert.True(await fixture.Processor.ProcessNextAsync(default));
-
-        fixture.Db.ChangeTracker.Clear();
-        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
-        Assert.Equal("preflight", operation.Step);
-        Assert.Equal(clock.GetUtcNow() + EnvironmentPowerProcessor.RetryDelay(1), operation.NextAttemptAt);
-        Assert.Equal(EnvironmentPowerStates.Awake,
-            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
-        Assert.DoesNotContain("quiesce", fixture.Events);
-        Assert.False(await fixture.Processor.ProcessNextAsync(default));
-
-        clock.Advance(EnvironmentPowerProcessor.RetryDelay(1));
-        Assert.True(await fixture.Processor.ProcessNextAsync(default));
-
-        fixture.Db.ChangeTracker.Clear();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync()).Status);
-        Assert.Equal(fixture.Provider.SelfrunLabels, fixture.Provider.StoredLabels);
-        var actions = await fixture.Db.AuditEvents.Select(x => x.Action).ToListAsync();
-        Assert.Equal(2, actions.Count(x => x == "environment.server_adoption_requested"));
-        Assert.Equal(1, actions.Count(x => x == "environment.server_adopted"));
+        Assert.Equal("environment_runtime_layout_unsupported",
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync()).ErrorCode);
+        Assert.Equal(ServerProviderIdentityStatuses.MinicloudRuntime,
+            (await fixture.Db.ServerInstances.SingleAsync()).ProviderIdentityStatus);
+        Assert.DoesNotContain("update_identity", fixture.Events);
+        Assert.Empty(fixture.Ssh.Commands);
     }
 
     [Fact]
@@ -220,10 +210,96 @@ public sealed partial class EnvironmentPowerProcessorTests
     }
 
     [Fact]
-    public async Task StuckRollbackOfUnmutatedServerCompletesWithoutOwnershipThenNextSleepAdopts()
+    public async Task StuckRollbackOnMinicloudServerCompletesWithoutSshAndBlocksLaterSleep()
     {
         await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         await UseLegacyIdentityAsync(fixture);
+        await MakeStuckRollbackAsync(fixture);
+        var legacyName = fixture.Provider.StoredName;
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("environment_runtime_layout_unsupported", operation.ErrorCode);
+        Assert.Contains("before the environment services were changed", operation.ErrorMessage);
+        Assert.Null(operation.NextAttemptAt);
+        var settings = await fixture.Db.EnvironmentSleepSettings.SingleAsync();
+        Assert.Equal(EnvironmentPowerStates.Awake, settings.PowerState);
+        Assert.Equal("environment_runtime_layout_unsupported", settings.LastErrorCode);
+        Assert.Equal(ServerProviderIdentityStatuses.MinicloudRuntime,
+            (await fixture.Db.ServerInstances.SingleAsync()).ProviderIdentityStatus);
+        Assert.Equal(legacyName, fixture.Provider.StoredName);
+        Assert.DoesNotContain("update_identity", fixture.Events);
+        Assert.DoesNotContain("power_on", fixture.Events);
+        Assert.Empty(fixture.Ssh.Commands);
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+
+        await AddSleepOperationAsync(fixture, "next-sleep");
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        Assert.Equal("environment_runtime_layout_unsupported",
+            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "next-sleep")).ErrorCode);
+        Assert.Equal(EnvironmentPowerStates.Awake,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Empty(fixture.Ssh.Commands);
+    }
+
+    [Theory]
+    [InlineData("rollback")]
+    [InlineData("rollback_services")]
+    public async Task RollbackOnRecordedMinicloudServerLeavesServicesUntouched(string step)
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        await MakeStuckRollbackAsync(fixture, step);
+        var server = await fixture.Db.ServerInstances.SingleAsync();
+        server.ProviderIdentityStatus = ServerProviderIdentityStatuses.MinicloudRuntime;
+        await fixture.Db.SaveChangesAsync();
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("environment_runtime_layout_unsupported", operation.ErrorCode);
+        Assert.Null(operation.NextAttemptAt);
+        Assert.Equal(EnvironmentPowerStates.Awake,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.Empty(fixture.Ssh.Commands);
+        Assert.DoesNotContain("power_on", fixture.Events);
+        Assert.DoesNotContain("update_identity", fixture.Events);
+    }
+
+    [Fact]
+    public async Task RollbackOnPoweredOffMinicloudServerFailsForOperatorAttention()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
+        await MakeStuckRollbackAsync(fixture);
+        var server = await fixture.Db.ServerInstances.SingleAsync();
+        server.ProviderIdentityStatus = ServerProviderIdentityStatuses.MinicloudRuntime;
+        await fixture.Db.SaveChangesAsync();
+        fixture.Provider.ServerRunning = false;
+
+        Assert.True(await fixture.Processor.ProcessNextAsync(default));
+
+        fixture.Db.ChangeTracker.Clear();
+        var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
+        Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
+        Assert.Equal("environment_runtime_layout_unsupported", operation.ErrorCode);
+        Assert.Null(operation.NextAttemptAt);
+        Assert.Equal(EnvironmentPowerStates.SleepFailed,
+            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
+        Assert.DoesNotContain("power_on", fixture.Events);
+        Assert.Empty(fixture.Ssh.Commands);
+        Assert.False(await fixture.Processor.ProcessNextAsync(default));
+    }
+
+    [Fact]
+    public async Task StuckRollbackOnSelfrunServerStillRestartsServices()
+    {
+        await using var fixture = await CreateFixture(retainedAddress: false, priorSnapshot: false);
         await MakeStuckRollbackAsync(fixture);
 
         Assert.True(await fixture.Processor.ProcessNextAsync(default));
@@ -232,34 +308,10 @@ public sealed partial class EnvironmentPowerProcessorTests
         var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
         Assert.Equal(EnvironmentPowerOperationStatuses.Failed, operation.Status);
         Assert.Equal("environment_sleep_failed", operation.ErrorCode);
-        Assert.Null(operation.NextAttemptAt);
         Assert.Equal(EnvironmentPowerStates.Awake,
             (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
-        Assert.Equal(["start_services"], fixture.Events.Distinct());
-        Assert.Equal(1, fixture.Provider.ProviderCalls);
+        Assert.Contains("start_services", fixture.Events);
         Assert.Null((await fixture.Db.ServerInstances.SingleAsync()).ProviderIdentityStatus);
-
-        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
-        {
-            Id = "next-sleep",
-            OrganizationId = operation.OrganizationId,
-            EnvironmentId = operation.EnvironmentId,
-            Kind = "sleep",
-            Trigger = "manual_cli",
-            Status = EnvironmentPowerOperationStatuses.Queued,
-            CreatedAt = DateTimeOffset.UtcNow,
-            UpdatedAt = DateTimeOffset.UtcNow
-        });
-        await fixture.Db.SaveChangesAsync();
-
-        Assert.True(await fixture.Processor.ProcessNextAsync(default));
-
-        fixture.Db.ChangeTracker.Clear();
-        Assert.Equal(EnvironmentPowerOperationStatuses.Completed,
-            (await fixture.Db.EnvironmentPowerOperations.SingleAsync(x => x.Id == "next-sleep")).Status);
-        Assert.Equal(EnvironmentPowerStates.Asleep,
-            (await fixture.Db.EnvironmentSleepSettings.SingleAsync()).PowerState);
-        AssertBefore(fixture.Events, "update_identity", "quiesce");
     }
 
     [Fact]
@@ -366,10 +418,28 @@ public sealed partial class EnvironmentPowerProcessorTests
         };
     }
 
-    private static async Task MakeStuckRollbackAsync(Fixture fixture)
+    private static async Task AddSleepOperationAsync(Fixture fixture, string id)
+    {
+        var operation = await fixture.Db.EnvironmentPowerOperations.FirstAsync();
+        fixture.Db.EnvironmentPowerOperations.Add(new EnvironmentPowerOperation
+        {
+            Id = id,
+            OrganizationId = operation.OrganizationId,
+            EnvironmentId = operation.EnvironmentId,
+            Kind = "sleep",
+            Trigger = "manual_cli",
+            Status = EnvironmentPowerOperationStatuses.Queued,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await fixture.Db.SaveChangesAsync();
+    }
+
+    private static async Task MakeStuckRollbackAsync(Fixture fixture, string step = "rollback")
     {
         var operation = await fixture.Db.EnvironmentPowerOperations.SingleAsync();
-        operation.Step = "rollback";
+        operation.Step = step;
+
         operation.AttemptCount = 40;
         operation.ErrorCode = "environment_sleep_failed";
         operation.ErrorMessage = "Sleep failed and the worker is restoring service.";

@@ -855,13 +855,16 @@ public sealed class EnvironmentSleepPolicyService(
             return Eligibility.No("provider_disabled");
         if (await db.ManagedDatabaseServers.AnyAsync(x => x.RuntimeAppId == env.Id, ct))
             return Eligibility.No("managed_database_host");
+        var identityStatuses = await db.ServerInstances.AsNoTracking()
+            .Where(x => x.AppId == env.Id && x.OrganizationId == env.OrganizationId &&
+                x.Status != ServerInstance.RetiredStatus)
+            .Select(x => x.ProviderIdentityStatus)
+            .ToListAsync(ct);
+        // The runtime layout is permanent for the server, unlike the identity results a policy save re-checks.
+        if (identityStatuses.Contains(ServerProviderIdentityStatuses.MinicloudRuntime))
+            return Eligibility.No("environment_runtime_layout_unsupported");
         if (checkServerIdentity)
         {
-            var identityStatuses = await db.ServerInstances.AsNoTracking()
-                .Where(x => x.AppId == env.Id && x.OrganizationId == env.OrganizationId &&
-                    x.Status != ServerInstance.RetiredStatus)
-                .Select(x => x.ProviderIdentityStatus)
-                .ToListAsync(ct);
             if (identityStatuses.Contains(ServerProviderIdentityStatuses.AdoptionUnsupported))
                 return Eligibility.No("provider_server_adoption_unsupported");
             if (identityStatuses.Contains(ServerProviderIdentityStatuses.Mismatch))
@@ -1040,6 +1043,8 @@ public sealed class EnvironmentSleepPolicyService(
             "The environment's provider server does not match its registered Selfrun or Minicloud identity. Correct the server name and labels, then change the sleep policy (for example with `selfrun environments update`) to re-check it.",
         "provider_server_adoption_unsupported" =>
             "The environment's provider server uses a pre-Selfrun identity that this provider cannot rename and relabel. Redeploy the environment to a Selfrun-managed server to use sleep.",
+        "environment_runtime_layout_unsupported" =>
+            "This environment's server was provisioned by Minicloud and keeps the Minicloud runtime layout, which Selfrun cannot stop and restart safely. Reprovision the environment on a Selfrun-managed server to use sleep.",
         "retained_address_unavailable" => "Reserve and assign the retained address before sleeping this environment.",
         "managed_dns_unavailable" => "Managed DNS is unavailable, so the environment cannot safely sleep.",
         "environment_server_unavailable" => "The environment has no active server to sleep.",

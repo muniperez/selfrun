@@ -220,6 +220,56 @@ public sealed class AppApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SleepEligibilityRefusesMinicloudRuntimeServerUntilReprovisioned()
+    {
+        var seed = await SeedAsync("org_sleep_minicloud", "app_sleep_minicloud", DateTimeOffset.UtcNow);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            var app = await db.Apps.SingleAsync(x => x.Id == seed.AppId);
+            await scope.ServiceProvider.GetRequiredService<ProviderCatalogService>()
+                .BindAsync(app, "p0", default);
+            db.ServerInstances.Add(new ServerInstance
+            {
+                Id = "sleep_minicloud_server",
+                OrganizationId = seed.OrganizationId,
+                AppId = seed.AppId,
+                Provider = "hetzner",
+                ProviderServerId = "server-minicloud",
+                IpAddress = "192.0.2.12",
+                Region = "nbg1",
+                Status = "active",
+                BootstrapStatus = "ready",
+                ProviderIdentityStatus = ServerProviderIdentityStatuses.MinicloudRuntime,
+                CreatedAt = DateTimeOffset.UtcNow,
+                UpdatedAt = DateTimeOffset.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.ApiKeyToken);
+        var url = $"/api/apps/{seed.ApplicationId}/environments/{seed.AppId}";
+        var blocked = (await client.GetFromJsonAsync<ApplicationEnvironmentResponse>(url))!;
+        Assert.False(blocked.Sleep!.PolicyEligible);
+        Assert.Contains("Reprovision", blocked.Sleep.PolicyIneligibleReason ?? string.Empty);
+        Assert.False(blocked.Sleep.ManualSleepReady);
+        Assert.Contains("Reprovision", blocked.Sleep.ManualSleepIneligibleReason ?? string.Empty);
+
+        // Unlike an ownership mismatch, a policy change cannot make the Minicloud layout sleepable.
+        var enable = await client.PatchAsync(url, JsonContent.Create(new
+        {
+            sleep = new { policy = new { enabled = true, revision = 0 } }
+        }));
+        Assert.False(enable.IsSuccessStatusCode);
+        Assert.Contains("Reprovision", await enable.Content.ReadAsStringAsync());
+        await using var verify = _factory.Services.CreateAsyncScope();
+        Assert.Equal(ServerProviderIdentityStatuses.MinicloudRuntime,
+            (await verify.ServiceProvider.GetRequiredService<SelfrunDbContext>().ServerInstances
+                .SingleAsync(x => x.AppId == seed.AppId)).ProviderIdentityStatus);
+    }
+
+    [Fact]
     public async Task SleepAddressModeIsRetainedForCustomDomainsAndDynamicEnableDoesNotReserve()
     {
         var seed = await SeedAsync("org_sleep_address", "app_sleep_address", DateTimeOffset.UtcNow);
