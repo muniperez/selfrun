@@ -126,7 +126,9 @@ internal static class SqliteHistoricalUpgrade
         IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
     {
         await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
-        await AddEnvironmentPowerAsync(connection, transaction, reference, target, cancellationToken);
+        // The server_instances rebuild below adds the provider identity columns with the host-key columns.
+        await AddEnvironmentPowerAsync(connection, transaction, reference, target, cancellationToken,
+            addServerIdentity: false);
         await RebuildAsync(connection, transaction, reference, target, "server_instances",
             new Dictionary<string, string>
             {
@@ -147,12 +149,14 @@ internal static class SqliteHistoricalUpgrade
     }
 
     internal static async Task AddEnvironmentPowerAsync(SqliteConnection connection, SqliteTransaction transaction,
-        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken,
+        bool addServerIdentity = true)
     {
         foreach (var entry in target.Where(entry => IsEnvironmentPowerTable(entry.TableName)).OrderBy(entry => entry.Type != "table"))
             await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
         await BackfillEnvironmentSleepSettingsAsync(connection, transaction, cancellationToken);
-        await AddServerIdentityAsync(connection, transaction, reference, target, cancellationToken);
+        if (addServerIdentity)
+            await AddServerIdentityAsync(connection, transaction, reference, target, cancellationToken);
         if (!(await ColumnsAsync(connection, transaction, "apps", cancellationToken))
             .Contains("deletion_next_attempt_at", StringComparer.Ordinal))
         {
