@@ -977,20 +977,10 @@ class UpgradeTests(unittest.TestCase):
     ZONE = "0123456789abcdef0123456789ABCDEF"
 
     def legacy_dns(self):
-        """Production-shaped legacy wiring: env plus a Compose file secret (API) and a bind (worker)."""
-        token = self.base / "cloudflare-api-token"
-        token.write_text(self.TOKEN + "\n")
-        token.chmod(0o600)
-        target = "/run/secrets/cloudflare-api-token"
+        """Inline legacy wiring: bound options on the API, worker environment fallbacks on the worker."""
         services = self.discovery["model"]["services"]
-        for name in ("control", "jobs"):
-            services[name]["environment"].update(Cloudflare__ZoneId=self.ZONE, Cloudflare__ApiTokenFile=target)
-        services["control"]["secrets"] = [{"source": "cloudflare-api-token", "target": target}]
-        services["jobs"]["volumes"].append({"type": "bind", "source": str(token), "target": target,
-                                           "read_only": True, "bind": {}})
-        self.discovery["model"]["secrets"] = {"cloudflare-api-token": {"name": "arbitrary_cloudflare-api-token",
-                                                                       "file": str(token)}}
-        return token
+        services["control"]["environment"].update(Cloudflare__ApiToken=self.TOKEN, Cloudflare__ZoneId=self.ZONE)
+        services["jobs"]["environment"].update(CLOUDFLARE_API_TOKEN=self.TOKEN, CLOUDFLARE_ZONE_ID=self.ZONE)
 
     def legacy_engine(self, phase="prepared"):
         engine = self.engine(phase)
@@ -1029,66 +1019,44 @@ class UpgradeTests(unittest.TestCase):
         return calls, fake
 
     def assert_token_absent(self, engine, *values):
+        """The inline token stays only in the root-only discovered model; nothing new records it."""
         for path in engine.directory.rglob("*"):
-            if path.is_file() and path.name not in ("previous.json", "candidate.json"):
+            if path.is_file() and path.name not in ("previous.json", "candidate.json", "operation.json"):
                 self.assertNotIn(self.TOKEN, path.read_text(errors="replace"), path.name)
-        for value in values:
+        record = upgrade.read(engine.record_path)
+        for value in ({key: item for key, item in record.items() if key != "discovery"}, *values):
+            if value is engine.record:
+                value = {key: item for key, item in value.items() if key != "discovery"}
             self.assertNotIn(self.TOKEN, json.dumps(value))
 
     def test_legacy_managed_dns_detection_strips_only_token_wiring(self):
-        token = self.legacy_dns()
+        self.legacy_dns()
         legacy, value = upgrade.legacy_managed_dns(self.discovery)
         self.assertEqual(self.TOKEN.encode(), value)
         self.assertEqual({"services": ["control", "jobs"], "zoneId": self.ZONE.lower(), "sources": [
-            {"service": "control", "kind": "file", "target": "/run/secrets/cloudflare-api-token",
-             "hostPath": str(token), "mountRemoved": True},
-            {"service": "jobs", "kind": "file", "target": "/run/secrets/cloudflare-api-token",
-             "hostPath": str(token), "mountRemoved": True}]}, legacy)
+            {"service": "control", "kind": "environment", "key": "Cloudflare__ApiToken"},
+            {"service": "jobs", "kind": "environment", "key": "CLOUDFLARE_API_TOKEN"}]}, legacy)
         self.assertNotIn(self.TOKEN, json.dumps(legacy))
         original = copy.deepcopy(self.discovery["model"])
         stripped = upgrade.without_legacy_managed_dns(self.discovery["model"], legacy)
         self.assertEqual(original, self.discovery["model"])
-        self.assertNotIn("secrets", stripped)
         for name in ("control", "jobs"):
             service = stripped["services"][name]
             self.assertEqual({"KEEP": "all$literal$bytes"}, service["environment"])
-            self.assertEqual([{"type": "bind", "source": str(self.data), "target": "/data"}], service["volumes"])
-            self.assertNotIn("secrets", service)
+            self.assertEqual(original["services"][name]["volumes"], service["volumes"])
         self.assertEqual(original["services"]["web"], stripped["services"]["web"])
         self.assertEqual(original["volumes"], stripped["volumes"])
 
         services = self.discovery["model"]["services"]
-        for name in ("control", "jobs"):
-            services[name]["environment"] = {"KEEP": "x", "CLOUDFLARE_API_TOKEN": self.TOKEN,
-                                             "CLOUDFLARE_ZONE_ID": self.ZONE}
-            services[name].pop("secrets", None)
-        legacy, value = upgrade.legacy_managed_dns(self.discovery)
-        self.assertEqual(self.TOKEN.encode(), value)
-        self.assertEqual("environment", legacy["sources"][0]["kind"])
-        self.assertNotIn(self.TOKEN, json.dumps(legacy))
-        stripped = upgrade.without_legacy_managed_dns(self.discovery["model"], legacy)
-        self.assertEqual({"KEEP": "x"}, stripped["services"]["jobs"]["environment"])
         services["jobs"]["environment"]["CLOUDFLARE_API_TOKEN"] = "different-token"
         with self.assertRaisesRegex(upgrade.Refused, "disagree"):
             upgrade.legacy_managed_dns(self.discovery)
         services["jobs"]["environment"] = {"KEEP": "x"}
-        del services["control"]["environment"]["CLOUDFLARE_ZONE_ID"]
+        del services["control"]["environment"]["Cloudflare__ZoneId"]
         with self.assertRaisesRegex(upgrade.Refused, "zone ID"):
             upgrade.legacy_managed_dns(self.discovery)
         services["control"]["environment"] = {"KEEP": "x"}
         self.assertEqual((None, None), upgrade.legacy_managed_dns(self.discovery))
-
-    def test_legacy_token_file_must_be_mapped_and_valid(self):
-        token = self.legacy_dns()
-        token.write_text("two\nlines\n")
-        with self.assertRaisesRegex(upgrade.Refused, "Values are not logged"):
-            upgrade.legacy_managed_dns(self.discovery)
-        token.write_text(self.TOKEN)
-        services = self.discovery["model"]["services"]
-        services["control"]["secrets"] = []
-        services["jobs"]["volumes"] = services["jobs"]["volumes"][:1]
-        with self.assertRaisesRegex(upgrade.Refused, "Cannot map"):
-            upgrade.legacy_managed_dns(self.discovery)
 
     def test_prepare_pins_a_wiring_free_model_but_keeps_legacy_candidate(self):
         self.legacy_dns()
@@ -1099,10 +1067,9 @@ class UpgradeTests(unittest.TestCase):
         candidate = upgrade.read(engine.directory / "candidate.json")
         final = upgrade.read(engine.directory / upgrade.MANAGED_DNS_MODEL)
         for model in (previous, candidate):
-            self.assertIn("Cloudflare__ApiTokenFile", model["services"]["control"]["environment"])
-            self.assertIn("cloudflare-api-token", model["secrets"])
-        self.assertNotIn("Cloudflare__ZoneId", final["services"]["jobs"]["environment"])
-        self.assertNotIn("secrets", final)
+            self.assertIn("Cloudflare__ApiToken", model["services"]["control"]["environment"])
+        self.assertNotIn("Cloudflare__ApiToken", final["services"]["control"]["environment"])
+        self.assertNotIn("CLOUDFLARE_ZONE_ID", final["services"]["jobs"]["environment"])
         self.assertEqual(candidate["services"]["control"]["image"], final["services"]["control"]["image"])
         self.assertEqual("false", final["services"]["control"]["environment"]["Database__RunMigrationsOnStartup"])
         self.assert_token_absent(engine, engine.record)
@@ -1130,9 +1097,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertLess(self.events.index("managed-dns import"), self.events.index(drop))
         engine.verify_live.assert_called_with(self.metadata["sourceRevision"], upgrade.MANAGED_DNS_MODEL)
         engine.authority.assert_called_with("release", upgrade.MANAGED_DNS_MODEL)
-        self.assertEqual({"result": "imported", "legacyWiring": "removed",
-                          "hostTokenFiles": [str(self.base / "cloudflare-api-token")]}, engine.record["managedDns"])
-        self.assertTrue((self.base / "cloudflare-api-token").exists())
+        self.assertEqual({"result": "imported", "legacyWiring": "removed"}, engine.record["managedDns"])
         self.assertEqual(upgrade.MANAGED_DNS_MODEL, engine.runtime_model())
         self.assert_token_absent(engine, result, engine.record)
 
@@ -1169,7 +1134,7 @@ class UpgradeTests(unittest.TestCase):
         self.assert_token_absent(engine, result, engine.record)
 
     def test_unverified_import_or_changed_token_source_keeps_legacy_wiring(self):
-        token = self.legacy_dns()
+        self.legacy_dns()
         engine = self.legacy_engine()
         calls, fake = self.host_dns(import_result=lambda command: subprocess.CompletedProcess(
             command, 0, json.dumps({"outcome": "configured", "status": {
@@ -1180,7 +1145,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual("managed_dns_unverified", engine.record["managedDns"]["code"])
 
         engine = self.legacy_engine()
-        token.write_text("")
+        del engine.record["discovery"]["model"]["services"]["jobs"]["environment"]["CLOUDFLARE_API_TOKEN"]
         calls, fake = self.host_dns()
         with mock.patch.object(upgrade, "run", return_value=b""), \
                 mock.patch.object(upgrade.subprocess, "run", side_effect=fake):

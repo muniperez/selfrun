@@ -67,13 +67,12 @@ manually start previous images against a migrated database.
 
 ## Legacy managed DNS configuration
 
-Older Compose stacks may give the API and worker the Cloudflare token
-through `Cloudflare__ApiTokenFile` with a bound token file or Compose secret,
-or inline as `Cloudflare__ApiToken` or `CLOUDFLARE_API_TOKEN`, with
-`Cloudflare__ZoneId` or `CLOUDFLARE_ZONE_ID`. These settings are
+Older Compose stacks may give the API and worker the Cloudflare token inline
+as `Cloudflare__ApiToken` or `CLOUDFLARE_API_TOKEN`, with `Cloudflare__ZoneId`
+or `CLOUDFLARE_ZONE_ID`. These settings are
 [deprecated](self-hosting.md#managed-dns-credential). Preparation refuses
-before downtime if they are inconsistent between API and worker, lack a valid
-zone ID, or point to a token file it cannot map to one protected host file.
+before downtime if they are inconsistent between API and worker or lack a
+valid zone ID.
 
 Preparation keeps that wiring in the candidate and also pins a second model
 without it. After migration and the candidate's public checks pass, while
@@ -82,17 +81,16 @@ writes are still fenced, activation runs the API host command
 
 - If a credential is already stored, it is kept, including one rotated
   through the API, and the token is not imported again.
-- Otherwise the runner reads the token from the host file or the discovered
-  environment value. It passes the token only on standard input to
+- Otherwise the runner reads the token from the discovered environment value.
+  It passes the token only on standard input to
   `managed-dns import --zone-id <zone> --stdin` in the candidate API.
   Activation continues only if the import reports a stored credential for
   that zone.
 
 Once stored, the API and worker are recreated from the model without token
-environment, bindings or secrets, and checked again. The operation record and
-output report only `imported` or `already_stored` and that the wiring was
-removed. The runner adds the token to no arguments, environment, records or
-logs. An inline value was already part of the discovered Compose model, which
+environment and checked again. The operation record and output report only
+`imported` or `already_stored` and that the wiring was removed. The runner
+adds the token to no arguments, environment, records or logs. An inline value was already part of the discovered Compose model, which
 the operation keeps root-only, as before. Later upgrades discover the stack
 from the model without the wiring.
 
@@ -102,10 +100,8 @@ legacy wiring. Its result reports `import_failed` with a code such as
 and store the token with `selfrun instance dns set`. The next upgrade
 then finds the stored credential and removes the wiring.
 
-The runner never deletes the host token file. After you verify managed DNS,
-remove it yourself. The previous model and pre-upgrade backup keep the
-original wiring, so a restore to the previous release still works while
-that file exists.
+The previous model and pre-upgrade backup keep the original wiring, so a
+restore to the previous release still works.
 
 ## Recovery
 
