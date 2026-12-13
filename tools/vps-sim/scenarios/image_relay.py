@@ -92,6 +92,29 @@ def _api_error_diagnostics(state):
     return lines[-20:]
 
 
+def _worker_relay_diagnostics(state):
+    try:
+        worker_ids = _target(
+            state,
+            "docker ps --filter label=com.docker.compose.project=selfrun "
+            "--filter label=com.docker.compose.service=worker --no-trunc --format '{{.ID}}'",
+        ).splitlines()
+        if len(worker_ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", worker_ids[0]):
+            return []
+        logs = _target(state, "docker logs --tail 100 {}".format(shlex.quote(worker_ids[0])), timeout=30)
+    except StepFailed:
+        return []
+    lines = []
+    for line in logs.splitlines():
+        if not re.search(r"(?i)relay|amazon|s3|exception|error|failed|denied", line):
+            continue
+        line = re.sub(r"(?i)(authorization|bearer|token|secret|password|credential|access.?key)\S*",
+                      "[REDACTED]", line)
+        line = re.sub(r"https?://\S+", "[URL]", line)
+        lines.append(line[:300])
+    return lines[-10:]
+
+
 def _openssl(state, args, *, cwd):
     result = state.host.run(["openssl", *args], env=state.context.env, cwd=cwd, timeout=60)
     if not result.ok:
@@ -405,7 +428,9 @@ def _wait_for_empty_relay_bucket(state, command):
         if not result.output.strip():
             return attempt * 2
         time.sleep(2)
-    raise StepFailed("relay objects remained in the MinIO bucket after cleanup polling")
+    diagnostics = _worker_relay_diagnostics(state)
+    raise StepFailed("relay objects remained in the MinIO bucket after cleanup polling; worker diagnostics: {}".format(
+        " | ".join(diagnostics) if diagnostics else "none"))
 
 
 def step_minio(state):
