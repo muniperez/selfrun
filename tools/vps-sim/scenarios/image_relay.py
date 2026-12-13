@@ -316,6 +316,7 @@ def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registr
       - registry-data:/var/lib/selfrun/registry
   worker:
     environment:
+      Logging__LogLevel__Default: Information
       Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
       Registry__BackendUrl: ${Registry__BackendUrl:?set local registry backend}
       Registry__StoragePath: /var/lib/selfrun/registry
