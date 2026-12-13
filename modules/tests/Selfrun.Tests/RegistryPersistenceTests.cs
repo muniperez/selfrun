@@ -82,6 +82,25 @@ public sealed class RegistryPersistenceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Importing_relay_publication_persists_status_and_transport()
+    {
+        var publication = Publication();
+        publication.Status = ImagePublicationStatus.Importing;
+        publication.Transport = ImagePublicationTransports.Relay;
+        await using (var seed = CreateContext())
+        {
+            seed.ImagePublications.Add(publication);
+            await seed.SaveChangesAsync();
+        }
+
+        await using var check = CreateContext();
+        var persisted = await check.ImagePublications.SingleAsync(x => x.Id == publication.Id);
+
+        Assert.Equal(ImagePublicationStatus.Importing, persisted.Status);
+        Assert.Equal(ImagePublicationTransports.Relay, persisted.Transport);
+    }
+
+    [Fact]
     public async Task Sessions_retain_accounting_after_revocation_and_reject_stale_updates()
     {
         var publication = Publication();

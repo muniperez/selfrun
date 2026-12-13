@@ -21,6 +21,10 @@ public static partial class ImagePublicationValidation
         {
             result.Add("serviceName", "Service name must be a lowercase repository segment of at most 128 characters.");
         }
+        if (!ImagePublicationTransports.IsSupported(request.Transport))
+        {
+            result.Add("transport", "Image transport must be direct or relay.");
+        }
         if (request.InputSha256 is null || !ShaPattern().IsMatch(request.InputSha256))
         {
             result.Add("inputSha256", "Input identity must be a lowercase SHA-256 hexadecimal value.");

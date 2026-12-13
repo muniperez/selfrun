@@ -15,6 +15,7 @@ public sealed class ImagePublication
     public string TargetVersion { get; set; } = default!;
     public string Platform { get; set; } = default!;
     public string InputSha256 { get; set; } = default!;
+    public string Transport { get; set; } = "direct";
     public ImagePublicationStatus Status { get; set; }
     public string? ManifestDigest { get; set; }
     public string? ManifestJson { get; set; }
@@ -35,7 +36,8 @@ public enum ImagePublicationStatus
     Ready,
     Failed,
     Canceled,
-    Expired
+    Expired,
+    Importing
 }
 
 public sealed class RegistrySession
