@@ -227,6 +227,7 @@ for service in api worker; do
   id=$(printf '%s\n' "$ids" | sed -n '1p')
   case "$id" in *[!0-9a-f]*) echo "invalid container id" >&2; exit 32;; esac
   [ "${#id}" = 64 ] || { echo "invalid container id length" >&2; exit 33; }
+  docker exec -u 0 "$id" mkdir -p /usr/local/share/ca-certificates
   docker cp "$minio_ca" "$id:/usr/local/share/ca-certificates/vps-sim-minio.crt" >/dev/null
   docker cp "$acme_ca" "$id:/usr/local/share/ca-certificates/vps-sim-acme.crt" >/dev/null
   docker exec -u 0 "$id" update-ca-certificates >/dev/null
