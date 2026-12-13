@@ -161,8 +161,9 @@ failure stops the installation with the backend error code (for example
 `managed_dns_invalid` when Cloudflare rejects the zone or token, or
 `managed_dns_validation_unavailable` when Cloudflare cannot be reached); fix the
 input and resume. After a successful import, `installation.json` records only
-`"managedDnsCredential": "stored"`. Later resumes and upgrades do not import
-again, so a token rotated through the API or dashboard is never overwritten.
+`"managedDnsCredential": "stored"`. Later resumes do not import again, and
+upgrades never read the token input, so a token rotated through the API or
+dashboard is never overwritten.
 
 Keep the original configuration and token file **path and contents** unchanged
 for staged commands and resume until the import succeeds. The installer never
@@ -171,15 +172,6 @@ stored. Encrypted coordinated backups include OpenBao, which holds the stored
 credential. This is not an in-place enable/disable workflow or live DNS
 qualification; rotate the stored credential through the
 [managed DNS API](api.md#managed-dns-credential).
-
-Installations from earlier bundles copied the token to
-`$root/secrets/cloudflare-api-token` and mounted it into API and worker with a
-`compose.cloudflare.yml` overlay. The first [upgrade](server-maintenance.md#upgrade)
-to a bundle without that overlay imports this installer-owned copy once over
-stdin after the upgraded services are ready, requires status `source: stored`,
-then deletes the copy and stops mounting it. Encrypted pre-upgrade backups keep
-the copy for rollback. If no copy exists, maintenance reads the configured
-operator file instead; that file is never deleted.
 
 ## Automatic sequence
 

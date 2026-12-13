@@ -305,10 +305,6 @@ def passkeys(config):
     return {"enabled": policy["enabled"], "rpDisplayName": display_name, "rpId": rp_id}
 
 
-# Releases before the stored managed DNS credential mounted the token through this overlay.
-# Only an installed legacy bundle that still ships it, with its installer-owned copy, selects it.
-CLOUDFLARE_FILE = "compose.cloudflare.yml"
-LEGACY_CLOUDFLARE_SECRET = "cloudflare-api-token"
 MANAGED_DNS_IMPORT_ERRORS = {
     "managed_dns_invalid": "Cloudflare rejected the token or zone, or the zone does not cover appDomain",
     "managed_dns_validation_unavailable": "Cloudflare validation was unavailable; retry",
@@ -565,7 +561,7 @@ class Installer:
         self.google_provider = google_provider(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.smtp_courier = smtp_courier(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.managed_dns = self.config.get("manageDnsRecords", False)
-        # Maintenance reads the operator input only if it still has to import it.
+        # Only install and resume import the operator token; maintenance never reads it.
         self.cloudflare_token = (None if args.command == "maintenance"
                                  else cloudflare_token(self.config, self.root, args.recovery_dir, args.assets_dir))
         self.manifest = read_json(args.assets_dir / "server-manifest.json")
@@ -631,7 +627,6 @@ class Installer:
                         and (recovery / "openbao-ca.key").is_file(),
                         "Established credential missing; restore it, never regenerate.")
                 self.validate_kratos_credentials()
-                self.validate_cloudflare_credentials()
                 request = read_json(self.root / "secrets/bootstrap/input/request.json")
                 require(request == {key: state[key] for key in ("installationId", "operationId")},
                         "Protected bootstrap input differs from the original operation.")
@@ -781,7 +776,6 @@ class Installer:
                if self.google_provider is not None else "")
             + "".join(key + "=" + value + "\n" for key, value in self.smtp_courier.items())).encode())
         self.validate_kratos_credentials()
-        self.validate_cloudflare_credentials()
         key = directory / "ssh/deploy-key"
         if not key.exists():
             require(not self.state["credentialsComplete"], "Established SSH key missing; restore it.")
@@ -861,8 +855,6 @@ class Installer:
             "SELFRUN_HOST_ID": self.host_id(),
             "SELFRUN_GOOGLE_OIDC_ENABLED": str(self.google_provider is not None).lower(),
         })
-        if self.legacy_cloudflare_overlay():
-            env["SELFRUN_CLOUDFLARE_ZONE_ID"] = self.config["cloudflare"]["zoneId"]
         if self.smtp_courier:
             env["SELFRUN_EMAIL_RECOVERY_ENABLED"] = "true"
         sessions = portal_sessions(self.config)
@@ -910,40 +902,16 @@ class Installer:
                 and all(kratos[key] == value for key, value in self.smtp_courier.items()),
                 "Incomplete/inconsistent Kratos credentials; preserve and reconcile.")
 
-    def legacy_cloudflare_secret(self):
-        """Installer-owned token copy of a pre-secret-store installation, or None."""
-        path = self.root / "secrets" / LEGACY_CLOUDFLARE_SECRET
-        if not path.exists() and not path.is_symlink():
-            return None
-        require(self.managed_dns, "Legacy Cloudflare credential exists without managed DNS; preserve and reconcile.")
-        protected(path)
-        require(path.stat().st_size <= 256 and re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", path.read_bytes()),
-                "Legacy Cloudflare credential is incomplete or unrecognized; preserve and reconcile. Values are not logged.")
-        return path
-
-    def legacy_cloudflare_overlay(self):
-        return self.legacy_cloudflare_secret() is not None and CLOUDFLARE_FILE in self.installed["files"]
-
-    def validate_cloudflare_credentials(self):
-        self.legacy_cloudflare_secret()
-
     def import_managed_dns(self):
         """Store the managed DNS token in OpenBao once, through the API container's host import command.
 
         The token is sent only on stdin: never in arguments, environment, Compose files or metadata. A
-        completed import is recorded so later upgrades never overwrite a credential rotated through the API.
+        completed import is recorded so a resume never overwrites a credential rotated through the API.
         """
         if not self.managed_dns:
             return None
-        legacy = self.legacy_cloudflare_secret()
         if self.state.get("managedDnsCredential") != "stored":
-            if legacy is not None:
-                token = legacy.read_bytes()
-            else:
-                if self.cloudflare_token is None:
-                    self.cloudflare_token = cloudflare_token(self.config, self.root, self.args.recovery_dir,
-                                                             self.args.assets_dir)
-                token = self.cloudflare_token
+            token = self.cloudflare_token
             zone = self.config["cloudflare"]["zoneId"].lower()
             command, env = self.compose_invocation("exec", "-T", "api", "dotnet", "Selfrun.Api.dll", "managed-dns",
                                                    "import", "--zone-id", zone, "--stdin")
@@ -960,10 +928,6 @@ class Installer:
             require(valid, "Managed DNS import did not report a stored credential for the configured zone; "
                            "the token was not mounted. Inspect the API service and resume.")
             self.save(managedDnsCredential="stored")
-        if legacy is not None and CLOUDFLARE_FILE not in self.installed["files"]:
-            # Encrypted pre-migration backups keep their copy; OpenBao now holds the credential.
-            legacy.unlink()
-            sync_directory(legacy.parent)
         return "stored"
 
     @staticmethod
@@ -986,7 +950,6 @@ class Installer:
         self.verify_installed_bundle()
         if self.state["credentialsComplete"]:
             self.validate_kratos_credentials()
-            self.validate_cloudflare_credentials()
         bundle = self.root / "bundle"
         env = self.environment()
         if root_token:
@@ -1000,8 +963,6 @@ class Installer:
             require(set(EMAIL_RECOVERY_FILES) <= self.installed["files"].keys(),
                     "Installed signed release does not support packaged email recovery.")
             command += ["-f", str(bundle / "compose.email-recovery.yml")]
-        if self.legacy_cloudflare_overlay():
-            command += ["-f", str(bundle / CLOUDFLARE_FILE)]
         return [*command, "--profile", "maintenance", *arguments], env
 
     def compose(self, *arguments, input=None, allowed=(0,), root_token=None):
