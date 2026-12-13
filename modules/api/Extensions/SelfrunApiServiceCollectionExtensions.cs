@@ -191,6 +191,7 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddHostedService<OpenBaoTokenRenewalService>();
         services.AddHostedService<ProviderCredentialCleanupWorker>();
         services.AddScoped<ManagedDnsCredentialService>();
+        services.AddScoped<ImageRelaySettingsService>();
         services.AddHostedService<Selfrun.Common.Providers.Dns.ManagedDnsLegacyConfigurationWarning>();
         services.AddSelfrunMaintenanceParticipant(configuration, "api");
         services.AddHostedService<MaintenanceParticipantRegistrationService>();

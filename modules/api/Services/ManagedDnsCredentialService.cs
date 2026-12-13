@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
+using Selfrun.Common.Providers.Cloudflare;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Services;
 
@@ -32,7 +33,8 @@ public sealed class ManagedDnsCredentialService(
     AuditEventService audit,
     IOptions<OpenBaoSecretStoreOptions> secretOptions,
     IOptions<ManagedDomainOptions> managedDomains,
-    IOptions<CloudflareOptions> cloudflare)
+    IOptions<CloudflareOptions> cloudflare,
+    CloudflareRelayProvisioner? relayProvisioner = null)
 {
     // Secret path segment used when the credential is imported before setup creates the owner organization.
     public const string InstallationOrganizationSegment = "installation";
@@ -76,18 +78,51 @@ public sealed class ManagedDnsCredentialService(
         var token = request.ApiToken?.Trim() ?? string.Empty;
         if (!CloudflareManagedDnsValidator.IsZoneId(zoneId))
             throw Invalid("The zone ID must be 32 hexadecimal characters.");
-        if (!CloudflareManagedDnsValidator.IsTokenShape(token))
-            throw Invalid("The API token must be a single line of letters, digits, '-' or '_'.");
 
         var existing = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct);
         if (existing is not null && request.Revision != existing.Revision)
             throw Stale();
-        if (skipIfUnchanged && existing is not null && existing.ZoneId == zoneId &&
-            FixedTimeEquals(await secrets.GetAsync(Reference(existing), ct), token))
+        // An empty token keeps the stored Cloudflare token, for example one first stored for the image relay.
+        var storedToken = existing is null ? null : await secrets.GetAsync(Reference(existing), ct);
+        if (token.Length == 0 && storedToken is not null)
+            token = storedToken;
+        else if (!CloudflareManagedDnsValidator.IsTokenShape(token))
+            throw Invalid("The API token must be a single line of letters, digits, '-' or '_'.");
+        var tokenChanged = storedToken is null || !FixedTimeEquals(storedToken, token);
+        if (skipIfUnchanged && existing is not null && existing.ZoneId == zoneId && !tokenChanged)
             return new(ToStatus(existing), Unchanged);
 
         var zoneName = await ValidateCandidateAsync(zoneId, token, ct);
+        var relay = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
+        CloudflareRelayTarget? relayTarget = null;
+        if (tokenChanged && relay is { Enabled: true })
+            relayTarget = await RevalidateRelayAsync(relay, token, zoneId, ct);
+
         var owner = await GetOwnerOrganizationIdAsync(ct);
+        var outcome = existing is null || existing.ZoneId.Length == 0 ? Configured : Rotated;
+        var now = clock.GetUtcNow();
+        var row = tokenChanged ? await StoreTokenAsync(existing, token, owner, ct) : existing!;
+        if (!tokenChanged)
+            row.Revision++;
+        if (relay is not null && relayTarget is not null)
+            ApplyRelayRevalidation(relay, relayTarget, row, actor, now);
+
+        row.ZoneId = zoneId;
+        row.ZoneName = zoneName;
+        row.ValidationStatus = ManagedDnsValidationStatuses.Valid;
+        row.LastValidatedAt = now;
+        row.UpdatedAt = now;
+        row.UpdatedBy = actor;
+        await SaveWithAuditAsync(owner, actor, outcome == Configured ? "managed_dns.configured" : "managed_dns.rotated", row, ct);
+        return new(ToStatus(row), outcome);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="token"/> as a new secret generation and points the (new or existing) credential row at it.
+    /// The superseded generation is deleted after <see cref="RotationCleanupDelay"/>. The caller saves the row.
+    /// </summary>
+    internal async Task<ManagedDnsCredential> StoreTokenAsync(ManagedDnsCredential? existing, string token, string? owner, CancellationToken ct)
+    {
         var pathOrganization = owner ?? InstallationOrganizationSegment;
         var generation = Guid.NewGuid().ToString("N");
         var path = OpenBaoSecretStore.IntegrationPathFor(secretOptions.Value.EnvironmentPrefix, pathOrganization,
@@ -102,8 +137,7 @@ public sealed class ManagedDnsCredentialService(
             CredentialGeneration = generation
         }, ct);
 
-        var outcome = existing is null ? Configured : Rotated;
-        var row = existing ?? new ManagedDnsCredential { CreatedAt = now };
+        var row = existing ?? new ManagedDnsCredential { CreatedAt = now, ZoneId = string.Empty };
         if (existing is not null)
         {
             var previous = Reference(existing);
@@ -119,23 +153,55 @@ public sealed class ManagedDnsCredentialService(
             db.ManagedDnsCredentials.Add(row);
         }
 
-        row.ZoneId = zoneId;
-        row.ZoneName = zoneName;
         row.CredentialStoreProvider = reference.Provider;
         row.CredentialPath = reference.Path;
         row.CredentialVersion = reference.Version;
         row.CredentialGeneration = generation;
-        row.ValidationStatus = ManagedDnsValidationStatuses.Valid;
-        row.LastValidatedAt = now;
-        row.UpdatedAt = now;
-        row.UpdatedBy = actor;
-        await SaveWithAuditAsync(owner, actor, outcome == Configured ? "managed_dns.configured" : "managed_dns.rotated", row, ct);
-        return new(ToStatus(row), outcome);
+        return row;
+    }
+
+    internal async Task<string> ReadTokenAsync(ManagedDnsCredential row, CancellationToken ct) =>
+        await secrets.GetAsync(Reference(row), ct);
+
+    private async Task<CloudflareRelayTarget> RevalidateRelayAsync(ImageRelaySetting relay, string token, string zoneId, CancellationToken ct)
+    {
+        if (relayProvisioner is null)
+            throw ValidationUnavailable();
+        try
+        {
+            return await relayProvisioner.ProvisionAsync(token, zoneId, relay.AccountId, relay.Bucket, relay.Prefix, ct);
+        }
+        catch (CloudflareRelayValidationException error)
+        {
+            // Rotating the shared token must not silently break the enabled image relay.
+            throw new ManagedDnsException(error.Code,
+                "The new token cannot be used for the enabled image relay: " + error.Message, StatusCodes.Status400BadRequest);
+        }
+        catch (CloudflareRelayUnavailableException)
+        {
+            throw ValidationUnavailable();
+        }
+    }
+
+    internal static void ApplyRelayRevalidation(
+        ImageRelaySetting relay, CloudflareRelayTarget target, ManagedDnsCredential credential, string actor, DateTimeOffset now)
+    {
+        relay.TokenId = target.TokenId;
+        relay.AccountId = target.AccountId;
+        relay.CredentialGeneration = credential.CredentialGeneration;
+        relay.ValidationStatus = ManagedDnsValidationStatuses.Valid;
+        relay.ValidationError = null;
+        relay.LastValidatedAt = now;
+        relay.UpdatedAt = now;
+        relay.UpdatedBy = actor;
+        relay.Revision++;
     }
 
     public async Task<ManagedDnsStatusResponse> ValidateAsync(string actor, CancellationToken ct)
     {
-        var row = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct) ?? throw NotConfigured();
+        var row = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct);
+        if (row is null || row.ZoneId.Length == 0)
+            throw NotConfigured();
         var token = await secrets.GetAsync(Reference(row), ct);
         string? failure = null;
         try
@@ -166,12 +232,30 @@ public sealed class ManagedDnsCredentialService(
     public async Task RemoveAsync(string actor, CancellationToken ct)
     {
         var row = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct) ?? throw NotConfigured();
-        if (await IsInUseAsync(ct))
+        if (row.ZoneId.Length > 0 && await IsInUseAsync(ct))
             throw new ManagedDnsException("managed_dns_in_use",
                 "Sleep-enabled environments with dynamic addresses depend on managed DNS. Disable sleep on them before removing the credential.",
                 StatusCodes.Status409Conflict);
 
         var owner = await GetOwnerOrganizationIdAsync(ct);
+        if (await db.ImageRelaySettings.AsNoTracking().AnyAsync(x => x.Enabled, ct))
+        {
+            // The enabled image relay still uses the shared token: turn managed DNS off and keep the token.
+            if (row.ZoneId.Length == 0)
+                throw new ManagedDnsException("cloudflare_token_in_use",
+                    "The image relay uses the stored Cloudflare token. Disable the image relay before removing the token.",
+                    StatusCodes.Status409Conflict);
+            row.ZoneId = string.Empty;
+            row.ZoneName = null;
+            row.ValidationStatus = ManagedDnsValidationStatuses.Unchecked;
+            row.LastValidatedAt = null;
+            row.UpdatedAt = clock.GetUtcNow();
+            row.UpdatedBy = actor;
+            row.Revision++;
+            await SaveWithAuditAsync(owner, actor, "managed_dns.removed", row, ct);
+            return;
+        }
+
         var reference = Reference(row);
         var now = clock.GetUtcNow();
         var intent = await db.ProviderCredentialCleanups.FirstOrDefaultAsync(x => x.Path == reference.Path, ct);
@@ -205,8 +289,11 @@ public sealed class ManagedDnsCredentialService(
             (x.SleepAfterMinutes != null || x.PowerState != EnvironmentPowerStates.Awake), ct);
 
     public static ManagedDnsStatusResponse ToStatus(ManagedDnsCredential row) =>
-        new(true, row.Provider, row.ZoneId, row.ZoneName, ManagedDnsSources.Stored, row.ValidationStatus,
-            row.LastValidatedAt, row.Revision);
+        row.ZoneId.Length == 0
+            // A token stored only for the image relay leaves managed DNS unconfigured.
+            ? new(false, row.Provider, null, null, ManagedDnsSources.None, null, null, row.Revision, CloudflareTokenStored: true)
+            : new(true, row.Provider, row.ZoneId, row.ZoneName, ManagedDnsSources.Stored, row.ValidationStatus,
+                row.LastValidatedAt, row.Revision, CloudflareTokenStored: true);
 
     private async Task<string> ValidateCandidateAsync(string zoneId, string token, CancellationToken ct)
     {
@@ -224,7 +311,7 @@ public sealed class ManagedDnsCredentialService(
         }
     }
 
-    private async Task SaveWithAuditAsync(string? owner, string actor, string action, ManagedDnsCredential row, CancellationToken ct)
+    internal async Task SaveWithAuditAsync(string? owner, string actor, string action, ManagedDnsCredential row, CancellationToken ct)
     {
         try
         {
@@ -266,13 +353,13 @@ public sealed class ManagedDnsCredentialService(
     private static ManagedDnsException Invalid(string reason) =>
         new("managed_dns_invalid", reason, StatusCodes.Status400BadRequest);
 
-    private static ManagedDnsException Stale() =>
+    internal static ManagedDnsException Stale() =>
         new("revision_conflict", "The managed DNS credential changed. Reload it before saving.", StatusCodes.Status409Conflict);
 
     private static ManagedDnsException NotConfigured() =>
         new("managed_dns_not_configured", "No managed DNS credential is stored.", StatusCodes.Status404NotFound);
 
-    private static ManagedDnsException ValidationUnavailable() =>
+    internal static ManagedDnsException ValidationUnavailable() =>
         new("managed_dns_validation_unavailable", "Cloudflare could not be reached to validate the credential. Retry later.",
             StatusCodes.Status503ServiceUnavailable);
 }
