@@ -96,17 +96,19 @@ changes need `ManageProviders`. A token stored only for the relay has an empty
 zone. Managed DNS stays off (`configured: false`, `cloudflareTokenStored:
 true`) until a zone is saved. `PUT /api/instance/managed-dns` with an empty
 `apiToken` and the current `revision` reuses the stored token. While the relay
-is enabled, `DELETE /api/instance/managed-dns` clears the zone but keeps the
+is in effect, `DELETE /api/instance/managed-dns` clears the zone but keeps the
 token. For a relay-only token, it returns `409 cloudflare_token_in_use`. A new
-token in the managed DNS PUT also revalidates the relay. A relay failure returns
+token in the managed DNS PUT also revalidates the relay in effect. An enabled
+relay that the installer relay overrides, or that a disabled registry leaves
+inactive, does not block these changes. A relay failure returns
 its relay error code and stores nothing.
 
 | Endpoint | Behavior |
 | --- | --- |
-| `GET /api/instance/image-relay` | Returns `{ source, enabled, effective, registryEnabled, cloudflareTokenStored, cloudflareZoneConfigured, accountId, bucket, prefix, defaultBucket, validationStatus, validationError, lastValidatedAt, revision, credentialRevision, objectMaxAgeSeconds, endpoint, ownerOrganizationId }`. `source` is `installer`, `cloudflare` or `none`. An installer-configured relay is reported read-only, with its endpoint and bucket. PUT, validate and DELETE return the same shape. |
+| `GET /api/instance/image-relay` | Returns `{ source, enabled, effective, registryEnabled, cloudflareTokenStored, cloudflareZoneConfigured, accountId, bucket, prefix, defaultBucket, validationStatus, validationError, lastValidatedAt, revision, credentialRevision, objectMaxAgeSeconds, endpoint, ownerOrganizationId }`. `source` is `installer`, `cloudflare` or `none`. `validationError` is the error code of the last failed validation. An installer-configured relay is reported read-only, with its endpoint and bucket. PUT, validate and DELETE return the same shape. |
 | `PUT /api/instance/image-relay` | Body: `{ accountId?, bucket?, apiToken?, revision?, credentialRevision? }`. `revision` is required once settings exist. A new `apiToken` replaces the shared token and requires the current managed DNS `credentialRevision`. Without a token, the stored token is used. The service verifies the token, resolves the account from the zone or from `accountId`, creates or adopts the bucket, applies the lifecycle rule and probes S3 with the derived keys before saving. |
 | `POST /api/instance/image-relay/validate` | Revalidates the enabled relay and records the result. Returns `404 image_relay_not_enabled` when the relay is off. |
-| `DELETE /api/instance/image-relay?revision=` | Disables the relay and keeps its settings and the token. Discovery and new relay plans stop immediately. |
+| `DELETE /api/instance/image-relay?revision=` | Disables the relay and keeps its settings and the token. Discovery and new relay plans stop immediately. Allowed while the installer relay is configured or the registry is disabled. Returns `404 image_relay_not_enabled` when the relay is off. |
 
 Error codes:
 
@@ -127,6 +129,8 @@ Error codes:
   - `revision_conflict`
   - `image_relay_externally_managed` (`Registry:Relay:Enabled` is set)
   - `image_relay_registry_disabled`
+  - `managed_dns_legacy_configuration` (managed DNS uses a token from server
+    configuration; store the managed DNS credential through the API first)
 - `503`:
   - `managed_dns_validation_unavailable` (Cloudflare is unreachable)
   - `cloudflare_credentials_unavailable` (OpenBao is unavailable)

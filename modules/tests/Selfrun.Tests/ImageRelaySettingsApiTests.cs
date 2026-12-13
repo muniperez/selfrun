@@ -43,10 +43,15 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
     {
         await _connection.OpenAsync();
         _factory = new RelayApiFactory(_connection);
-        _factory.CreateClient().Dispose();
-        await using var scope = _factory.Services.CreateAsyncScope();
+        _ownerToken = await SeedAsync(_factory, db => db.Database.EnsureCreatedAsync());
+    }
+
+    private static async Task<string> SeedAsync(RelayApiFactory factory, Func<SelfrunDbContext, Task> createSchema)
+    {
+        factory.CreateClient().Dispose();
+        await using var scope = factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-        await db.Database.EnsureCreatedAsync();
+        await createSchema(db);
         db.Organizations.Add(new Organization { Id = OwnerOrganizationId, Name = "Owner", Slug = "owner" });
         db.BootstrapRecords.Add(new BootstrapRecord
         {
@@ -60,7 +65,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
             KeyPrefix = token.Prefix, KeyHash = tokens.Hash(token.Token), ScopesJson = JsonSerializer.Serialize(ApiKeyScopes.All),
             CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
         await db.SaveChangesAsync();
-        _ownerToken = token.Token;
+        return token.Token;
     }
 
     public async Task DisposeAsync()
@@ -230,23 +235,142 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         Assert.Same(after.Storage, (await resolver.ResolveAsync(CancellationToken.None))!.Storage);
     }
 
-    [Fact]
-    public async Task InstallerRelayTakesPrecedenceAndIsReadOnly()
+    private static Dictionary<string, string?> InstallerRelayConfiguration()
     {
         var secrets = Path.Combine(AppContext.BaseDirectory, "relay-installer-secrets");
         Directory.CreateDirectory(secrets);
         File.WriteAllText(Path.Combine(secrets, "access-key-id"), "installer-key-id");
         File.WriteAllText(Path.Combine(secrets, "secret-access-key"), "installer-secret");
-        await using var installer = _factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) =>
-            config.AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["Registry:Relay:Enabled"] = "true",
-                ["Registry:Relay:Endpoint"] = "https://s3.installer.example.test",
-                ["Registry:Relay:Region"] = "us-east-1",
-                ["Registry:Relay:Bucket"] = "installer-bucket",
-                ["Registry:Relay:AccessKeyIdFile"] = Path.Combine(secrets, "access-key-id"),
-                ["Registry:Relay:SecretAccessKeyFile"] = Path.Combine(secrets, "secret-access-key"),
-            })));
+        return new()
+        {
+            ["Registry:Relay:Enabled"] = "true",
+            ["Registry:Relay:Endpoint"] = "https://s3.installer.example.test",
+            ["Registry:Relay:Region"] = "us-east-1",
+            ["Registry:Relay:Bucket"] = "installer-bucket",
+            ["Registry:Relay:AccessKeyIdFile"] = Path.Combine(secrets, "access-key-id"),
+            ["Registry:Relay:SecretAccessKeyFile"] = Path.Combine(secrets, "secret-access-key"),
+        };
+    }
+
+    private WebApplicationFactory<Program> WithConfiguration(Dictionary<string, string?> values) =>
+        _factory.WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(values)));
+
+    private HttpClient ClientFor(WebApplicationFactory<Program> factory)
+    {
+        var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _ownerToken);
+        return client;
+    }
+
+    [Fact]
+    public async Task FailedValidationStoresTheStableCodeWithinTheColumnLimit()
+    {
+        using var client = Client();
+        await SuccessAsync<ManagedDnsStatusResponse>(await client.PutAsJsonAsync("/api/instance/managed-dns", new SetManagedDnsRequest(ZoneId, FirstToken, null)));
+        await SuccessAsync<ImageRelayStatusResponse>(await client.PutAsJsonAsync("/api/instance/image-relay", new SetImageRelayRequest(null, null, null, null, null)));
+        _factory.Cloudflare.NoR2[FirstToken] = true;
+
+        var response = await client.PostAsync("/api/instance/image-relay/validate", null);
+        var raw = await response.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var error = JsonSerializer.Deserialize<ErrorResponse>(raw, JsonSerializerOptions.Web)!.Error;
+        Assert.Equal(CloudflareRelayErrors.R2PermissionMissing, error.Code);
+        Assert.Contains("Workers R2 Storage Write", error.Message);
+
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        var row = await db.ImageRelaySettings.AsNoTracking().SingleAsync();
+        Assert.Equal((ManagedDnsValidationStatuses.Invalid, CloudflareRelayErrors.R2PermissionMissing), (row.ValidationStatus, row.ValidationError));
+        // SQLite ignores varchar limits; Postgres rejects longer values.
+        var limit = db.Model.FindEntityType(typeof(ImageRelaySetting))!.FindProperty(nameof(ImageRelaySetting.ValidationError))!.GetMaxLength();
+        Assert.True(row.ValidationError!.Length <= limit, $"{row.ValidationError.Length} > {limit}");
+        var status = await client.GetFromJsonAsync<ImageRelayStatusResponse>("/api/instance/image-relay");
+        Assert.Equal((false, CloudflareRelayErrors.R2PermissionMissing), (status!.Effective, status.ValidationError));
+    }
+
+    [Fact]
+    public async Task FailedValidationOnPostgresIsABadRequestNotARevisionConflict()
+    {
+        await ApplicationEnvironmentMigrationPostgresTests.WithPostgres(async options =>
+        {
+            var connectionString = options.FindExtension<Npgsql.EntityFrameworkCore.PostgreSQL.Infrastructure.Internal.NpgsqlOptionsExtension>()!.ConnectionString!;
+            await using var factory = new RelayApiFactory(null, connectionString);
+            var token = await SeedAsync(factory, db => db.Database.MigrateAsync());
+            using var client = factory.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            await SuccessAsync<ManagedDnsStatusResponse>(await client.PutAsJsonAsync("/api/instance/managed-dns", new SetManagedDnsRequest(ZoneId, FirstToken, null)));
+            await SuccessAsync<ImageRelayStatusResponse>(await client.PutAsJsonAsync("/api/instance/image-relay", new SetImageRelayRequest(null, null, null, null, null)));
+            factory.Cloudflare.NoR2[FirstToken] = true;
+
+            var response = await client.PostAsync("/api/instance/image-relay/validate", null);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var status = await client.GetFromJsonAsync<ImageRelayStatusResponse>("/api/instance/image-relay");
+            Assert.Equal((ManagedDnsValidationStatuses.Invalid, CloudflareRelayErrors.R2PermissionMissing),
+                (status!.ValidationStatus, status.ValidationError));
+            await ErrorAsync(await client.DeleteAsync($"/api/instance/image-relay?revision={status.Revision!.Value - 1}"), "revision_conflict");
+            await SuccessAsync<ImageRelayStatusResponse>(await client.DeleteAsync($"/api/instance/image-relay?revision={status.Revision}"));
+        });
+    }
+
+    [Fact]
+    public async Task EnablingIsRefusedWhileManagedDnsUsesConfigurationCredentials()
+    {
+        await using var legacy = WithConfiguration(new() { ["Cloudflare:ApiToken"] = "synthetic-relay-legacy", ["Cloudflare:ZoneId"] = ZoneId });
+        using var client = ClientFor(legacy);
+        await ErrorAsync(await client.PutAsJsonAsync("/api/instance/image-relay", new SetImageRelayRequest(OtherAccount, null, FirstToken, null, null)),
+            "managed_dns_legacy_configuration");
+        await ErrorAsync(await client.PutAsJsonAsync("/api/instance/image-relay", new SetImageRelayRequest(null, null, null, null, null)),
+            "managed_dns_legacy_configuration");
+        Assert.Empty(_factory.Secrets.Values);
+        Assert.DoesNotContain(_factory.Cloudflare.Requests, x => x.Path.Contains("/r2/"));
+        Assert.Equal(ManagedDnsSources.LegacyConfiguration,
+            (await client.GetFromJsonAsync<ManagedDnsStatusResponse>("/api/instance/managed-dns"))!.Source);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnInapplicableEnabledRelayDoesNotBlockManagedDnsAndCanBeDisabled(bool installer)
+    {
+        using (var client = Client())
+        {
+            await SuccessAsync<ManagedDnsStatusResponse>(await client.PutAsJsonAsync("/api/instance/managed-dns", new SetManagedDnsRequest(ZoneId, FirstToken, null)));
+            await SuccessAsync<ImageRelayStatusResponse>(await client.PutAsJsonAsync("/api/instance/image-relay", new SetImageRelayRequest(null, null, null, null, null)));
+        }
+        await using var changed = WithConfiguration(installer ? InstallerRelayConfiguration() : new() { ["Registry:Enabled"] = "false" });
+        using var other = ClientFor(changed);
+        var r2Calls = _factory.Cloudflare.Requests.Count(x => x.Path.Contains("/r2/"));
+
+        // A token without R2 access is accepted because the relay does not apply.
+        var dns = (await other.GetFromJsonAsync<ManagedDnsStatusResponse>("/api/instance/managed-dns"))!;
+        await SuccessAsync<ManagedDnsStatusResponse>(await other.PutAsJsonAsync("/api/instance/managed-dns", new SetManagedDnsRequest(ZoneId, NoR2Token, dns.Revision)));
+        Assert.Equal(r2Calls, _factory.Cloudflare.Requests.Count(x => x.Path.Contains("/r2/")));
+
+        long revision;
+        await using (var scope = _factory.Services.CreateAsyncScope())
+            revision = (await scope.ServiceProvider.GetRequiredService<SelfrunDbContext>().ImageRelaySettings.AsNoTracking().SingleAsync()).Revision;
+        var disabled = await SuccessAsync<ImageRelayStatusResponse>(await other.DeleteAsync($"/api/instance/image-relay?revision={revision}"));
+        Assert.Equal(revision + 1, disabled.Revision);
+        await using (var scope = _factory.Services.CreateAsyncScope())
+            Assert.False((await scope.ServiceProvider.GetRequiredService<SelfrunDbContext>().ImageRelaySettings.AsNoTracking().SingleAsync()).Enabled);
+    }
+
+    [Fact]
+    public async Task ManagedDnsCanBeRemovedWhenAnInstallerRelayOverridesTheDashboardRelay()
+    {
+        using (var client = Client())
+            await SuccessAsync<ImageRelayStatusResponse>(await client.PutAsJsonAsync("/api/instance/image-relay",
+                new SetImageRelayRequest(OtherAccount, null, FirstToken, null, null)));
+        await using var installer = WithConfiguration(InstallerRelayConfiguration());
+        using var other = ClientFor(installer);
+        Assert.Equal(HttpStatusCode.NoContent, (await other.DeleteAsync("/api/instance/managed-dns")).StatusCode);
+        Assert.Empty(_factory.Secrets.Values);
+    }
+
+    [Fact]
+    public async Task InstallerRelayTakesPrecedenceAndIsReadOnly()
+    {
+        await using var installer = WithConfiguration(InstallerRelayConfiguration());
         using var client = installer.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _ownerToken);
         var status = await client.GetFromJsonAsync<ImageRelayStatusResponse>("/api/instance/image-relay");
@@ -254,7 +378,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
             (status!.Source, status.Effective, status.Bucket, status.Endpoint));
         await ErrorAsync(await client.PutAsJsonAsync("/api/instance/image-relay", new SetImageRelayRequest(OtherAccount, null, FirstToken, null, null)),
             "image_relay_externally_managed");
-        await ErrorAsync(await client.DeleteAsync("/api/instance/image-relay?revision=1"), "image_relay_externally_managed");
+        await ErrorAsync(await client.DeleteAsync("/api/instance/image-relay?revision=1"), "image_relay_not_enabled");
         Assert.Empty(_factory.Secrets.Values);
         Assert.DoesNotContain(_factory.Cloudflare.Requests, x => x.Path.Contains("/r2/"));
         var resolved = await installer.Services.GetRequiredService<IImageRelayStorageSettingsProvider>().ResolveAsync(CancellationToken.None);
@@ -287,7 +411,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         Assert.Equal(code, JsonSerializer.Deserialize<ErrorResponse>(raw, JsonSerializerOptions.Web)!.Error.Code);
     }
 
-    private sealed class RelayApiFactory(SqliteConnection connection) : WebApplicationFactory<Program>
+    private sealed class RelayApiFactory(SqliteConnection? connection, string? postgres = null) : WebApplicationFactory<Program>
     {
         public FakeSecrets Secrets { get; } = new();
         public FakeCloudflare Cloudflare { get; } = new();
@@ -298,15 +422,16 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
             builder.UseEnvironment("Development");
             builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Database:Provider"] = "Sqlite", ["Database:RunMigrationsOnStartup"] = "false",
-                ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
+                ["Database:Provider"] = postgres is null ? "Sqlite" : "Postgres", ["Database:RunMigrationsOnStartup"] = "false",
+                ["ConnectionStrings:Selfrun"] = postgres ?? "Data Source=:memory:",
                 ["OpenBao:EnvironmentPrefix"] = "relay-tests",
                 ["ManagedDomains:Suffix"] = "apps.example.test",
                 ["Registry:Enabled"] = "true"
             }));
             builder.ConfigureTestServices(services =>
             {
-                services.UseSharedSqliteConnection(connection);
+                if (connection is not null)
+                    services.UseSharedSqliteConnection(connection);
                 services.RemoveAll<ISecretStore>(); services.AddSingleton<ISecretStore>(Secrets);
                 services.RemoveAll<IKratosSessionValidator>(); services.AddSingleton<IKratosSessionValidator>(new NoKratos());
                 services.RemoveAll<IImageRelayStorageFactory>(); services.AddSingleton<IImageRelayStorageFactory>(Storage);
@@ -361,6 +486,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
     {
         public ConcurrentQueue<(string Method, string Path, string? Authorization)> Requests { get; } = new();
         public ConcurrentQueue<JsonObject> Lifecycles { get; } = new();
+        public ConcurrentDictionary<string, bool> NoR2 { get; } = new() { [NoR2Token] = true };
         private readonly ConcurrentDictionary<string, bool> _buckets = new();
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -378,7 +504,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
                 return Json(HttpStatusCode.OK, new { success = true, result = Array.Empty<object>() });
             if (path.Contains("/r2/buckets", StringComparison.Ordinal))
             {
-                if (token == NoR2Token)
+                if (NoR2.ContainsKey(token))
                     return Json(HttpStatusCode.Forbidden, new { success = false, errors = new[] { new { code = 10000, message = "Authentication error" } } });
                 var segments = path[(path.IndexOf("/r2/buckets", StringComparison.Ordinal) + "/r2/buckets".Length)..].Trim('/').Split('/');
                 var account = path.Split('/')[path.Split('/').ToList().IndexOf("accounts") + 1];

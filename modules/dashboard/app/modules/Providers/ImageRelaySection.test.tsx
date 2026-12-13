@@ -81,3 +81,12 @@ it("requires an account without a zone and shows Cloudflare validation errors wi
   });
   expect(document.body.textContent).not.toContain("synthetic-token");
 });
+
+it("shows a readable message for the stored validation error code", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => jsonResponse({
+    ...enabled, effective: false, validationStatus: "invalid", validationError: "cloudflare_r2_permission_missing",
+  })));
+  render(<ImageRelaySection organizationId="owner-org" canManage />);
+  expect(await screen.findByText(/lacks the Workers R2 Storage Write permission/)).toBeInTheDocument();
+  expect(screen.queryByText("cloudflare_r2_permission_missing")).not.toBeInTheDocument();
+});
