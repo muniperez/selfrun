@@ -75,8 +75,11 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
     ip = state.target["ipv4"]
     command = (
         "set -eu; docker rm -f vps-sim-minio >/dev/null 2>&1 || true; "
+        "uid=$(docker run --pull=missing --rm --entrypoint /bin/sh {image} -c 'id -u'); "
+        "gid=$(docker run --pull=missing --rm --entrypoint /bin/sh {image} -c 'id -g'); "
         "docker run --pull=missing --rm --user 0:0 --volume {data}:/data "
-        "--entrypoint /bin/sh {image} -c 'chown -R nonroot. /data'; "
+        "--env MINIO_UID=\"$uid\" --env MINIO_GID=\"$gid\" "
+        "--entrypoint /bin/sh {image} -c 'chown -R \"$MINIO_UID:$MINIO_GID\" /data'; "
         "docker run --pull=missing --detach --name vps-sim-minio --restart=no "
         "--publish {ip}:9000:9000 --volume {certs}:/root/.minio/certs:ro "
         "--volume {data}:/data --env MINIO_ROOT_USER={access} "
