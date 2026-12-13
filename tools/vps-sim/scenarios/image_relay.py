@@ -19,6 +19,7 @@ MINIO_IMAGES = {
     "linux/amd64": "ghcr.io/disaster37/minio@sha256:8d88a9d762c5c823049ce013249b260203f7b9f1e2a07f2ecacff3203016257c",
     "linux/arm64": "ghcr.io/disaster37/minio@sha256:6a111dbf03f745a88ca6d95d2a7342175cff2b59340f7a94e66cb4e4796cc068",
 }
+REGISTRY_IMAGE = "registry:3.1.2@sha256:01cd312e67026f06f5d89c3e133a4a9adc7cb9eeb9b1194e0b2954dfd770efd2"
 MINIO_ROOT = "/var/lib/selfrun-vps-sim-relay"
 MINIO_CERTS = MINIO_ROOT + "/certs"
 MINIO_DATA = MINIO_ROOT + "/data"
@@ -181,6 +182,42 @@ def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key
     state.facts["minio_container_id"] = container_id[:12]
 
 
+def _start_registry(state, registry_cert):
+    data = MINIO_ROOT + "/registry-data"
+    cert = MINIO_ROOT + "/registry-signing.crt"
+    _write_target(state, cert, _read(registry_cert), "0644")
+    network = _target(
+        state,
+        "docker network ls --filter label=com.docker.compose.project=selfrun "
+        "--filter label=com.docker.compose.network=private --no-trunc --format '{{.Name}}'",
+    ).splitlines()
+    if len(network) != 1 or not re.fullmatch(r"[a-z0-9_-]+", network[0]):
+        raise StepFailed("could not identify the Selfrun private Compose network")
+    command = (
+        "set -eu; docker rm -f vps-sim-registry >/dev/null 2>&1 || true; "
+        "docker run --pull=missing --detach --name vps-sim-registry --restart=no --user 0:0 "
+        "--network {network} --network-alias registry "
+        "--volume {cert}:/auth/cert.pem:ro --volume {data}:/var/lib/registry "
+        "--env REGISTRY_LOG_LEVEL=warn --env REGISTRY_HTTP_ADDR=0.0.0.0:5000 "
+        "--env REGISTRY_HTTP_RELATIVEURLS=true --env REGISTRY_HTTP_SECRET={secret} "
+        "--env REGISTRY_STORAGE_DELETE_ENABLED=true --env REGISTRY_AUTH=token "
+        "--env REGISTRY_AUTH_TOKEN_REALM=http://api:8080/api/registry/token "
+        "--env REGISTRY_AUTH_TOKEN_SERVICE=selfrun-registry "
+        "--env REGISTRY_AUTH_TOKEN_ISSUER=selfrun-registry "
+        "--env REGISTRY_AUTH_TOKEN_ROOTCERTBUNDLE=/auth/cert.pem "
+        "--env OTEL_TRACES_EXPORTER=none {image}; "
+        "sleep 2; test \"$(docker inspect --format '{{{{.State.Status}}}}' vps-sim-registry)\" = running"
+    ).format(
+        network=shlex.quote(network[0]), cert=shlex.quote(cert), data=shlex.quote(data),
+        secret=shlex.quote(secrets.token_hex(32)), image=shlex.quote(REGISTRY_IMAGE))
+    _target(state, command, timeout=1200)
+    registry_image_id = _target(
+        state, "docker image inspect --format '{{{{.Id}}}}' {}".format(shlex.quote(REGISTRY_IMAGE)))
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", registry_image_id):
+        raise StepFailed("test registry did not report a verified local image ID")
+    state.facts["registry_image_id"] = registry_image_id
+
+
 def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registry_key):
     secret_dir = "/opt/selfrun/secrets"
     runtime = json.loads(_target(
@@ -227,6 +264,7 @@ def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registr
         "SELFRUN_REGISTRY_RELAY_URL_LIFETIME": RELAY_URL_LIFETIME,
         "SELFRUN_REGISTRY_RELAY_OBJECT_MAX_AGE": RELAY_OBJECT_MAX_AGE,
         "Registry__PublicUrl": runtime["apiUrl"],
+        "Registry__BackendUrl": "http://registry:5000",
     }
     lines = "\n".join("{}={}".format(key, value) for key, value in env_values.items()) + "\n"
     _target(state, "cat >> /opt/selfrun/bundle/images.env", input_bytes=lines.encode())
@@ -235,9 +273,11 @@ def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registr
   api:
     environment:
       Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
+      Registry__BackendUrl: ${Registry__BackendUrl:?set local registry backend}
   worker:
     environment:
       Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
+      Registry__BackendUrl: ${Registry__BackendUrl:?set local registry backend}
 """
     registry_url_overlay_path = MINIO_ROOT + "/compose.registry-url.yml"
     _write_target(state, registry_url_overlay_path, registry_url_overlay.encode(), "0600")
@@ -247,7 +287,7 @@ def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registr
                            if key in {"API_URL", "CONSOLE_URL", "API_HOSTNAME", "CONSOLE_HOSTNAME", "APP_DOMAIN",
                                       "MANAGE_DNS_RECORDS", "SELFRUN_SOURCE_URL", "SELFRUN_INSTALLATION_ID",
                                       "SELFRUN_SECRETS_DIR", "SELFRUN_HOST_ID", "SELFRUN_GOOGLE_OIDC_ENABLED",
-                                      "Registry__PublicUrl"})
+                                      "Registry__PublicUrl", "Registry__BackendUrl"})
     compose = (
         "env {runtime_env} docker compose --project-name selfrun --project-directory /opt/selfrun/bundle "
         "--env-file /opt/selfrun/bundle/images.env "
@@ -270,6 +310,7 @@ def _enable_relay(state, ca_path, access_key, secret_key, registry_cert, registr
     registry_key_target = MINIO_ROOT + "/registry-signing.key"
     _write_target(state, registry_cert_target, _read(registry_cert), "0644")
     _write_target(state, registry_key_target, _read(registry_key), "0600")
+    _start_registry(state, registry_cert)
     trust = r"""set -eu
 minio_ca=$1
 acme_ca=$2
@@ -381,6 +422,7 @@ def step_minio(state):
     }
     return {"store": "MinIO in the simulator target VM", "image": image,
             "image_id": state.facts.get("minio_image_id"),
+            "registry_image_id": state.facts.get("registry_image_id"),
             "container_id": state.facts.get("minio_container_id"),
             "endpoint": "https://{}:9000".format(ip), "bucket": MINIO_BUCKET, "ready": True}
 
