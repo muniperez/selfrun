@@ -166,6 +166,42 @@ internal static class SqliteHistoricalUpgrade
         }
     }
 
+    internal static async Task<bool> AddImagePublicationTransportAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target,
+        CancellationToken cancellationToken,
+        bool recreateIndexes = true)
+    {
+        const string table = "image_publications";
+        const string column = "transport";
+        var sourceColumns = await ColumnsAsync(connection, transaction, table, cancellationToken);
+        var targetColumns = await ColumnsAsync(reference, null, table, cancellationToken);
+        var sourceHasTransport = sourceColumns.Contains(column, StringComparer.Ordinal);
+        var targetHasTransport = targetColumns.Contains(column, StringComparer.Ordinal);
+        if (sourceHasTransport && !targetHasTransport)
+            throw new InvalidOperationException(
+                "SQLite image publication transport is newer than this API; refusing to downgrade existing data.");
+        if (!targetHasTransport || sourceHasTransport)
+            return false;
+        if (sourceColumns.Count == 0)
+            return false;
+
+        await RebuildAsync(
+            connection,
+            transaction,
+            reference,
+            target,
+            table,
+            new Dictionary<string, string> { [column] = "'direct'" },
+            [],
+            cancellationToken);
+        if (recreateIndexes)
+            await RecreateIndexesAsync(connection, transaction, target, table, cancellationToken);
+        return true;
+    }
+
     internal static async Task AddRetryAndRetainedAddressRecoveryAsync(
         SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
         IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
@@ -313,9 +349,12 @@ internal static class SqliteHistoricalUpgrade
         IReadOnlyList<SchemaObject> source, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
     {
         await EnsureForeignKeysAsync(connection, transaction, cancellationToken);
+        var imagePublicationTransportAdded = await AddImagePublicationTransportAsync(
+            connection, transaction, reference, target, cancellationToken, recreateIndexes: false);
         var changed = new[] { "users", "apps", "deployments", "server_instances" };
         foreach (var entry in source.Where(entry => entry.Type == "table" && !changed.Contains(entry.Name)))
-            if (!target.Contains(entry))
+            if (!target.Contains(entry) &&
+                !(imagePublicationTransportAdded && entry.Name == "image_publications"))
                 throw new InvalidOperationException("SQLite upgrade requires an explicit conversion for a changed table; changes rolled back.");
 
         foreach (var table in target.Where(entry => entry.Type == "table" && !source.Any(old => old.Name == entry.Name)))
@@ -377,7 +416,8 @@ internal static class SqliteHistoricalUpgrade
         foreach (var index in target.Where(entry => entry.Type == "index"))
         {
             // Rebuilt tables lost their indexes; unchanged tables retain their exact source indexes.
-            if (!source.Contains(index) || changed.Any(table => index.Sql!.Contains($"ON \"{table}\"", StringComparison.Ordinal)))
+            if (!source.Contains(index) || changed.Any(table => index.Sql!.Contains($"ON \"{table}\"", StringComparison.Ordinal)) ||
+                (imagePublicationTransportAdded && index.TableName == "image_publications"))
                 await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
         }
     }

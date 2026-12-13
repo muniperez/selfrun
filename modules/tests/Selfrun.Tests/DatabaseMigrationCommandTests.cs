@@ -175,6 +175,19 @@ public sealed class DatabaseMigrationCommandTests
         Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
     }
 
+    [Fact]
+    public async Task Sqlite_historical_upgrade_adds_direct_transport_to_existing_publications()
+    {
+        using var files = new SqliteFiles();
+        await files.CreatePreEnvironmentPowerSchemaAsync(seedPublication: true);
+
+        await files.InitializeAsync(startup: false);
+
+        await using var db = files.Context();
+        var publication = await db.ImagePublications.SingleAsync(x => x.Id == "legacy-image");
+        Assert.Equal("direct", publication.Transport);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -596,10 +609,32 @@ public sealed class DatabaseMigrationCommandTests
             }
         }
 
-        public async Task CreatePreEnvironmentPowerSchemaAsync()
+        public async Task CreatePreEnvironmentPowerSchemaAsync(bool seedPublication = false)
         {
             await CreatePreRetrySchemaAsync(history: false);
             await using var db = Context();
+            if (seedPublication)
+            {
+                var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+                db.ImagePublications.Add(new ImagePublication
+                {
+                    Id = "legacy-image",
+                    OrganizationId = "existing-organization",
+                    AppId = "existing-app",
+                    ServiceName = "api",
+                    IdempotencyKey = "legacy-idempotency-key",
+                    Repository = "org/existing/app/api",
+                    CandidateTag = "legacy-image",
+                    TargetVersion = new string('a', 64),
+                    Platform = "linux/amd64",
+                    InputSha256 = new string('b', 64),
+                    Status = ImagePublicationStatus.Pending,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                    ExpiresAt = now.AddHours(1)
+                });
+                await db.SaveChangesAsync();
+            }
             await db.Database.ExecuteSqlRawAsync("""
                 DROP TABLE environment_power_operations;
                 DROP TABLE environment_retained_addresses;
@@ -629,6 +664,7 @@ public sealed class DatabaseMigrationCommandTests
                 ALTER TABLE server_instances DROP COLUMN provider_identity_checked_at;
                 ALTER TABLE environment_power_operations DROP COLUMN next_attempt_at;
                 """);
+            await db.Database.ExecuteSqlRawAsync("""ALTER TABLE image_publications DROP COLUMN transport;""");
         }
 
         public async Task<string> RunApiMigrateCommandAsync(bool expectSuccess = true)
