@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amazon.S3;
 using Microsoft.Data.Sqlite;
@@ -36,6 +37,17 @@ public sealed class ImageRelayImportProcessorTests
         Assert.Empty(fixture.Storage.Objects);
         Assert.Empty(fixture.Storage.MultipartUploads);
         Assert.Contains(fixture.Image.ObjectPrefix, fixture.Storage.DeletedPrefixes);
+    }
+
+    [Fact]
+    public async Task Import_pushes_manifest_after_all_referenced_blobs_are_available()
+    {
+        await using var fixture = await ImportFixture.CreateAsync();
+
+        await fixture.Processor.ProcessNextAsync(default);
+
+        Assert.True(fixture.Repository.Completed);
+        Assert.True(fixture.Registry.ManifestPushSawAllReferencedBlobs);
     }
 
     [Fact]
@@ -651,6 +663,8 @@ public sealed class ImageRelayImportProcessorTests
         private int _failLayerResponse;
         private int _uploadNumber;
 
+        public bool ManifestPushSawAllReferencedBlobs { get; private set; }
+
         public string? FailDigestResponseAfterStore
         {
             set
@@ -708,6 +722,18 @@ public sealed class ImageRelayImportProcessorTests
                 {
                     return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
                 }
+                using var document = JsonDocument.Parse(bytes);
+                var config = document.RootElement.GetProperty("config");
+                var allBlobsAvailable = HasBlob(repository, config);
+                foreach (var layer in document.RootElement.GetProperty("layers").EnumerateArray())
+                {
+                    allBlobsAvailable &= HasBlob(repository, layer);
+                }
+                ManifestPushSawAllReferencedBlobs = allBlobsAvailable;
+                if (!allBlobsAvailable)
+                {
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
+                }
                 _manifests[(repository, digest)] = bytes;
                 var response = new HttpResponseMessage(System.Net.HttpStatusCode.Created);
                 response.Headers.TryAddWithoutValidation("Docker-Content-Digest", digest);
@@ -749,6 +775,15 @@ public sealed class ImageRelayImportProcessorTests
             }
 
             return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+        }
+
+        private bool HasBlob(string repository, JsonElement descriptor)
+        {
+            var digest = descriptor.GetProperty("digest").GetString();
+            var size = descriptor.GetProperty("size").GetInt64();
+            return digest is not null
+                && _blobs.TryGetValue((repository, digest), out var bytes)
+                && bytes.LongLength == size;
         }
 
         private static string RepositoryFromPath(string path, string marker)
