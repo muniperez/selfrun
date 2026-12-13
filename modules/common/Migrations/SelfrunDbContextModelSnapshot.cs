@@ -2458,6 +2458,13 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("target_version");
 
+                    b.Property<string>("Transport")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("direct")
+                        .HasColumnName("transport");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("updated_at");

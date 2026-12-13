@@ -1,0 +1,299 @@
+using Amazon;
+using Amazon.Runtime;
+using Amazon.S3;
+using Amazon.S3.Model;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Options;
+using Selfrun.Common.Contracts;
+using Selfrun.Common.Models;
+using Selfrun.Common.Registry;
+using Selfrun.Common.Validation;
+
+namespace Selfrun.Tests;
+
+public sealed class ImageRelayFoundationTests
+{
+    [Fact]
+    public void Publication_transport_defaults_to_direct_and_rejects_unknown_values()
+    {
+        var target = new ImageBuildTarget(new string('a', 64), "linux/amd64");
+        var request = new CreateImagePublicationRequest(
+            "api",
+            new string('b', 64),
+            target,
+            Guid.NewGuid().ToString("D")
+        );
+
+        Assert.Equal(ImagePublicationTransports.Direct, request.Transport);
+        Assert.True(ImagePublicationValidation.Validate(request).IsValid);
+        Assert.False(
+            ImagePublicationValidation.Validate(request with { Transport = "unknown" }).IsValid
+        );
+        Assert.True(ImagePublicationTransports.IsSupported(ImagePublicationTransports.Relay));
+    }
+
+    [Fact]
+    public void Importing_status_is_exposed_as_a_contract_string()
+    {
+        var response = ImagePublicationService.Response(
+            new ImagePublication
+            {
+                Id = "img_test",
+                AppId = "app_test",
+                ServiceName = "api",
+                Status = ImagePublicationStatus.Importing,
+                Repository = "org/org_test/app/app_test/service/api",
+                CandidateTag = "img_test",
+                TargetVersion = new string('a', 64),
+                Platform = "linux/amd64",
+                InputSha256 = new string('b', 64),
+                Transport = ImagePublicationTransports.Relay,
+                CreatedAt = DateTimeOffset.UtcNow,
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(1),
+            }
+        );
+
+        Assert.Equal("importing", response.Status);
+        Assert.Equal(ImagePublicationTransports.Relay, response.Transport);
+    }
+
+    [Fact]
+    public void Relay_url_contracts_redact_presigned_urls_from_string_output()
+    {
+        const string signedUrl =
+            "https://storage.example.test/object?X-Amz-Signature=synthetic-secret";
+        var plan = new ImageRelayPlanResponse(
+            "sha256:test",
+            10,
+            5,
+            DateTimeOffset.UtcNow,
+            [
+                new ImageRelayBlobPlan(
+                    "sha256:test",
+                    10,
+                    false,
+                    signedUrl,
+                    null,
+                    [new ImageRelayPartUrl(1, 10, signedUrl)]
+                ),
+            ]
+        );
+
+        Assert.DoesNotContain("synthetic-secret", plan.ToString());
+        Assert.DoesNotContain("synthetic-secret", plan.Blobs[0].ToString());
+        Assert.DoesNotContain("synthetic-secret", plan.Blobs[0].Parts[0].ToString());
+    }
+
+    [Fact]
+    public void Relay_options_require_https_unless_loopback_override_is_enabled()
+    {
+        var options = ValidRelayOptions("http://storage.example.test");
+        options.Relay.AllowInsecureLoopback = true;
+
+        var failures = new RegistryOptionsValidator().Validate(null, options).Failures ?? [];
+
+        Assert.Contains(failures, failure => failure.Contains("HTTPS", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Relay_cannot_be_enabled_when_registry_is_disabled()
+    {
+        var options = ValidRelayOptions("https://storage.example.test");
+        options.Enabled = false;
+
+        var failures = new RegistryOptionsValidator().Validate(null, options).Failures ?? [];
+
+        Assert.Contains(
+            failures,
+            failure => failure.Contains("Registry:Enabled", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public void Relay_options_allow_explicit_http_loopback_test_override()
+    {
+        var options = ValidRelayOptions("http://127.0.0.1:9000");
+        options.Relay.AllowInsecureLoopback = true;
+
+        var result = new RegistryOptionsValidator().Validate(null, options);
+
+        Assert.True(result.Succeeded, string.Join(" ", result.Failures ?? []));
+    }
+
+    [Fact]
+    public void Relay_options_bind_compose_environment_property_names()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Registry:Relay:Enabled"] = "true",
+                    ["Registry:Relay:AllowInsecureLoopback"] = "true",
+                    ["Registry:Relay:Endpoint"] = "http://127.0.0.1:9000",
+                    ["Registry:Relay:Region"] = "auto",
+                    ["Registry:Relay:Bucket"] = "relay-bucket",
+                    ["Registry:Relay:Prefix"] = "selfrun-relay/",
+                    ["Registry:Relay:AccessKeyIdFile"] = "access-key",
+                    ["Registry:Relay:SecretAccessKeyFile"] = "secret-key",
+                    ["Registry:Relay:PartSizeBytes"] = "5242880",
+                    ["Registry:Relay:UrlLifetime"] = "00:30:00",
+                    ["Registry:Relay:ObjectMaxAge"] = "1.00:00:00",
+                }
+            )
+            .Build();
+        var options = new RegistryOptions();
+        configuration.GetSection("Registry").Bind(options);
+
+        Assert.True(options.Relay.Enabled);
+        Assert.True(options.Relay.AllowInsecureLoopback);
+        Assert.Equal("http://127.0.0.1:9000", options.Relay.Endpoint);
+        Assert.Equal("auto", options.Relay.Region);
+        Assert.Equal("relay-bucket", options.Relay.Bucket);
+        Assert.Equal("selfrun-relay/", options.Relay.Prefix);
+        Assert.Equal("access-key", options.Relay.AccessKeyIdFile);
+        Assert.Equal("secret-key", options.Relay.SecretAccessKeyFile);
+        Assert.Equal(5L * 1024 * 1024, options.Relay.PartSizeBytes);
+        Assert.Equal(TimeSpan.FromMinutes(30), options.Relay.UrlLifetime);
+        Assert.Equal(TimeSpan.FromHours(24), options.Relay.ObjectMaxAge);
+    }
+
+    [Theory]
+    [InlineData(5L * 1024 * 1024 - 1, 1800)]
+    [InlineData(5L * 1024 * 1024, 7201)]
+    public void Relay_options_enforce_multipart_and_presign_limits(
+        long partSize,
+        int lifetimeSeconds
+    )
+    {
+        var options = ValidRelayOptions("https://storage.example.test");
+        options.Relay.PartSizeBytes = partSize;
+        options.Relay.UrlLifetime = TimeSpan.FromSeconds(lifetimeSeconds);
+
+        var failures = new RegistryOptionsValidator().Validate(null, options).Failures ?? [];
+
+        Assert.NotEmpty(failures);
+        Assert.Contains(
+            failures,
+            failure =>
+                failure.Contains("PartSizeBytes", StringComparison.Ordinal)
+                || failure.Contains("UrlLifetime", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    public void Presigned_urls_are_put_only_and_scoped_to_the_requested_key_or_part()
+    {
+        var client = Client();
+        using var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            client
+        );
+        const string key = "org/org_test/app/app_test/img_test/sha256/abc";
+        const string lifetime = "00:20:00";
+
+        var putUrl = new Uri(
+            storage.CreatePresignedPutUrl(
+                key,
+                "application/octet-stream",
+                123,
+                TimeSpan.Parse(lifetime)
+            )
+        );
+        var putQuery = Query(putUrl);
+        var getUrl = new Uri(
+            client.GetPreSignedURL(
+                new GetPreSignedUrlRequest
+                {
+                    BucketName = "relay-bucket",
+                    Key = key,
+                    Verb = HttpVerb.GET,
+                    Expires = DateTime.UtcNow.AddMinutes(20),
+                }
+            )
+        );
+        var partUrl = new Uri(
+            storage.CreatePresignedPartUrl(key, "upload-test", 3, 10, TimeSpan.FromMinutes(20))
+        );
+
+        Assert.Equal("/relay-bucket/" + key, putUrl.AbsolutePath);
+        Assert.Contains("content-length", putQuery["X-Amz-SignedHeaders"]);
+        Assert.NotEqual(putQuery["X-Amz-Signature"], Query(getUrl)["X-Amz-Signature"]);
+        Assert.Equal("/relay-bucket/" + key, partUrl.AbsolutePath);
+        Assert.Contains("partNumber=3", partUrl.Query, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("uploadId=upload-test", partUrl.Query, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("content-length", Query(partUrl)["X-Amz-SignedHeaders"]);
+    }
+
+    [Fact]
+    public async Task Failed_canary_probe_returns_unavailable_instead_of_throwing()
+    {
+        var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            FailingS3Client()
+        );
+
+        var result = await storage.ProbeAsync(CancellationToken.None);
+
+        Assert.False(result.Available);
+        Assert.Equal("relay_probe_failed", result.FailureCode);
+    }
+
+    [Fact]
+    public async Task Disabled_relay_probe_does_not_require_credentials_or_fail()
+    {
+        using var storage = new S3ImageRelayStorage(Options.Create(new RegistryOptions()));
+
+        var result = await storage.ProbeAsync(CancellationToken.None);
+
+        Assert.False(result.Available);
+        Assert.Equal("relay_disabled", result.FailureCode);
+    }
+
+    private static RegistryOptions ValidRelayOptions(string endpoint) =>
+        new()
+        {
+            Enabled = true,
+            Relay = new RegistryRelayOptions
+            {
+                Enabled = true,
+                Endpoint = endpoint,
+                Region = "auto",
+                Bucket = "relay-bucket",
+                Prefix = "selfrun-relay/",
+                AccessKeyIdFile = typeof(ImageRelayFoundationTests).Assembly.Location,
+                SecretAccessKeyFile = typeof(ImageRelayFoundationTests).Assembly.Location,
+            },
+        };
+
+    private static AmazonS3Client Client() =>
+        new(
+            new BasicAWSCredentials("test-access-key", "test-secret-key"),
+            new AmazonS3Config
+            {
+                ServiceURL = "https://storage.example.test",
+                AuthenticationRegion = "auto",
+                ForcePathStyle = true,
+            }
+        );
+
+    private static IAmazonS3 FailingS3Client() =>
+        System.Reflection.DispatchProxy.Create<IAmazonS3, FailingS3Proxy>();
+
+    private static Dictionary<string, string> Query(Uri uri) =>
+        uri
+            .Query.TrimStart('?')
+            .Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Select(pair => pair.Split('=', 2))
+            .ToDictionary(
+                pair => Uri.UnescapeDataString(pair[0]),
+                pair => pair.Length > 1 ? Uri.UnescapeDataString(pair[1]) : ""
+            );
+
+    public class FailingS3Proxy : System.Reflection.DispatchProxy
+    {
+        protected override object? Invoke(
+            System.Reflection.MethodInfo? targetMethod,
+            object?[]? args
+        ) => throw new AmazonS3Exception("Synthetic test failure.");
+    }
+}

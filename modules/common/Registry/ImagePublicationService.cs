@@ -66,7 +66,7 @@ public sealed class ImagePublicationService(
             var existing = await db.ImagePublications.SingleOrDefaultAsync(x => x.AppId == app.Id && x.IdempotencyKey == key, ct);
             if (existing is not null)
             {
-                if (existing.ServiceName != request.ServiceName || existing.InputSha256 != request.InputSha256 || existing.TargetVersion != request.Target.Version || existing.Platform != request.Target.Platform)
+                if (existing.ServiceName != request.ServiceName || existing.InputSha256 != request.InputSha256 || existing.TargetVersion != request.Target.Version || existing.Platform != request.Target.Platform || existing.Transport != request.Transport)
                 { throw Error(ImagePublicationErrors.Unsupported, "Idempotency key was already used for different image inputs."); }
                 return existing;
             }
@@ -244,7 +244,7 @@ public sealed class ImagePublicationService(
     }
 
     public static ImagePublicationResponse Response(ImagePublication x) => new(x.Id, x.AppId, x.ServiceName, x.Status.ToString().ToLowerInvariant(), x.Repository, x.CandidateTag,
-        new ImageBuildTarget(x.TargetVersion, x.Platform), x.InputSha256, x.ManifestDigest, x.SizeBytes, x.CreatedAt, x.ExpiresAt, x.FailureCode);
+        new ImageBuildTarget(x.TargetVersion, x.Platform), x.InputSha256, x.ManifestDigest, x.SizeBytes, x.CreatedAt, x.ExpiresAt, x.FailureCode, x.Transport);
 
     private static RegistryImageValidationException Error(string code, string message) => new(code, message);
 }

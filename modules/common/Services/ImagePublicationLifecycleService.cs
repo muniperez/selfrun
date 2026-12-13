@@ -13,6 +13,10 @@ public sealed class ImagePublicationLifecycleService(IIdGenerator ids, TimeProvi
         {
             throw new ArgumentException("Image publication request is invalid.");
         }
+        if (!ImagePublicationTransports.IsSupported(request.Transport))
+        {
+            throw new ArgumentException("Image publication transport is invalid.");
+        }
         if (request.Target != currentTarget)
         {
             throw new RegistryImageValidationException(ImagePublicationErrors.PlatformChanged, "Build target changed; resolve it again before building.");
@@ -35,6 +39,7 @@ public sealed class ImagePublicationLifecycleService(IIdGenerator ids, TimeProvi
             TargetVersion = currentTarget.Version,
             Platform = currentTarget.Platform,
             InputSha256 = request.InputSha256,
+            Transport = request.Transport,
             Status = ImagePublicationStatus.Pending,
             CreatedAt = now,
             UpdatedAt = now,

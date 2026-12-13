@@ -268,6 +268,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             entity.HasIndex(x => new { x.OrganizationId, x.AppId, x.ServiceName });
             entity.HasIndex(x => new { x.Status, x.ExpiresAt });
             entity.Property(x => x.Status).HasConversion<string>();
+            entity.Property(x => x.Transport).HasDefaultValue("direct");
             entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasOne(x => x.App).WithMany().HasForeignKey(x => x.AppId).OnDelete(DeleteBehavior.Restrict);
         });
