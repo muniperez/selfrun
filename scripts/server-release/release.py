@@ -26,7 +26,8 @@ COMPONENTS = ("api", "dashboard", "worker")
 DEPENDENCIES = {"postgres", "openbao", "kratos", "caddy"}
 REQUIRED_PAYLOAD = {
     "compose.yml", "configuration.schema.json", "configuration.example.json",
-    "install-server.sh", "maintenance.sh", "release-notes.md", "upgrade-prerequisites.md",
+    "compose.registry-relay.yml", "install-server.sh", "maintenance.sh",
+    "release-notes.md", "upgrade-prerequisites.md",
 }
 INPUT_FIELDS = {
     "schemaVersion", "serverVersion", "architectures", "dependencies",
