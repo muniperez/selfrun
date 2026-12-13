@@ -1,0 +1,306 @@
+# SPDX-License-Identifier: MPL-2.0
+"""`image-relay`: deploy a locally built image through a disposable MinIO relay store."""
+
+import hashlib
+import os
+import re
+import secrets
+import shlex
+import stat
+import time
+
+from . import seed_deploy
+from .framework import Scenario, Step, StepFailed
+from .runner_vm import WORKDIR
+
+NAME = "image-relay"
+MINIO_IMAGES = {
+    "linux/amd64": "ghcr.io/disaster37/minio@sha256:8d88a9d762c5c823049ce013249b260203f7b9f1e2a07f2ecacff3203016257c",
+    "linux/arm64": "ghcr.io/disaster37/minio@sha256:6a111dbf03f745a88ca6d95d2a7342175cff2b59340f7a94e66cb4e4796cc068",
+}
+MINIO_ROOT = "/var/lib/selfrun-vps-sim-relay"
+MINIO_CERTS = MINIO_ROOT + "/certs"
+MINIO_DATA = MINIO_ROOT + "/data"
+MINIO_BUCKET = "vps-sim-relay"
+RELAY_PREFIX = "vps-sim-relay/"
+RELAY_URL_LIFETIME = "00:30:00"
+RELAY_OBJECT_MAX_AGE = "01:00:00"
+
+
+def _target(state, command, *, input_bytes=None, timeout=300):
+    result = seed_deploy._target_root(state, command, input_bytes=input_bytes, timeout=timeout)
+    if result.returncode:
+        raise StepFailed("simulator target command failed (exit {}): {}".format(
+            result.returncode, result.output.strip().splitlines()[-1:] or ["no output"]))
+    return result.output.strip()
+
+
+def _private_directory(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _read(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def _openssl(state, args, *, cwd):
+    result = state.host.run(["openssl", *args], env=state.context.env, cwd=cwd, timeout=60)
+    if not result.ok:
+        raise StepFailed("could not create the disposable MinIO TLS identity")
+
+
+def _write_target(state, path, data, mode="0600"):
+    command = "umask 077; install -d -m 0700 {directory}; cat > {path}; chmod {mode} {path}".format(
+        directory=shlex.quote(os.path.dirname(path)), path=shlex.quote(path), mode=mode)
+    _target(state, command, input_bytes=data)
+
+
+def _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key, image):
+    for path, data, mode in (
+        (MINIO_CERTS + "/public.crt", _read(server_cert), "0644"),
+        (MINIO_CERTS + "/private.key", _read(server_key), "0600"),
+        (MINIO_CERTS + "/CAs/ca.crt", _read(ca_path), "0644"),
+    ):
+        _write_target(state, path, data, mode)
+
+    ip = state.target["ipv4"]
+    command = (
+        "set -eu; docker rm -f vps-sim-minio >/dev/null 2>&1 || true; "
+        "docker run --pull=missing --detach --name vps-sim-minio --restart=no "
+        "--publish {ip}:9000:9000 --volume {certs}:/root/.minio/certs:ro "
+        "--volume {data}:/data --env MINIO_ROOT_USER={access} "
+        "--env MINIO_ROOT_PASSWORD={secret} {image} server /data --address :9000"
+    ).format(ip=shlex.quote(ip), certs=shlex.quote(MINIO_CERTS), data=shlex.quote(MINIO_DATA),
+             access=shlex.quote(access_key), secret=shlex.quote(secret_key), image=shlex.quote(image))
+    container_id = _target(state, command, timeout=1200)
+    if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise StepFailed("MinIO did not report a full container ID")
+
+    client = (
+        "docker run --pull=missing --rm --network host --entrypoint /bin/sh "
+        "--env MINIO_ROOT_USER={access} --env MINIO_ROOT_PASSWORD={secret} {image} -c "
+        "{script}"
+    ).format(
+        access=shlex.quote(access_key), secret=shlex.quote(secret_key),
+        image=shlex.quote(image),
+        script=shlex.quote(
+            "set -eu; mc --insecure alias set sim https://{ip}:9000 "
+            "\"$MINIO_ROOT_USER\" \"$MINIO_ROOT_PASSWORD\"; "
+            "mc --insecure mb --ignore-existing sim/{bucket}; "
+            "mc --insecure ls --recursive sim/{bucket}"
+        ).format(ip=ip, bucket=MINIO_BUCKET))
+    _target(state, client, timeout=1200)
+
+    ca_data = _read(ca_path)
+    state.runner.upload(ca_data, WORKDIR + "/relay/minio-ca.crt", mode="0644")
+    state.runner.root(
+        "set -e; install -d -m 0755 /usr/local/share/ca-certificates; "
+        "install -m 0644 {source} /usr/local/share/ca-certificates/vps-sim-minio.crt; "
+        "update-ca-certificates >/dev/null".format(source=shlex.quote(WORKDIR + "/relay/minio-ca.crt")),
+        timeout=120)
+    probe = state.runner.sh(
+        "curl -fsS --max-time 10 --cacert {ca} https://{ip}:9000/minio/health/ready".format(
+            ca=shlex.quote(WORKDIR + "/relay/minio-ca.crt"), ip=shlex.quote(ip)),
+        timeout=30)
+    if probe.returncode or probe.output.strip():
+        raise StepFailed("MinIO did not become ready over the simulator network")
+    image_id = _target(state, "docker image inspect --format '{{.Id}}' {}".format(shlex.quote(image)))
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise StepFailed("MinIO image did not report a verified local image ID")
+    state.facts["minio_image_id"] = image_id.splitlines()[-1]
+    state.facts["minio_container_id"] = container_id[:12]
+
+
+def _enable_relay(state, ca_path, access_key, secret_key):
+    secret_dir = "/opt/selfrun/secrets"
+    for name, value in (
+        ("registry-relay-access-key-id", access_key),
+        ("registry-relay-secret-access-key", secret_key),
+    ):
+        _target(state, "umask 077; printf %s {} > {}/{}; chmod 0600 {}/{}".format(
+            shlex.quote(value), secret_dir, name, secret_dir, name))
+
+    env_values = {
+        "Registry__Enabled": "true",
+        "SELFRUN_REGISTRY_RELAY_ENDPOINT": "https://{}:9000".format(state.target["ipv4"]),
+        "SELFRUN_REGISTRY_RELAY_REGION": "us-east-1",
+        "SELFRUN_REGISTRY_RELAY_BUCKET": MINIO_BUCKET,
+        "SELFRUN_REGISTRY_RELAY_PREFIX": RELAY_PREFIX,
+        "SELFRUN_REGISTRY_RELAY_PART_SIZE_BYTES": str(5 * 1024 * 1024),
+        "SELFRUN_REGISTRY_RELAY_URL_LIFETIME": RELAY_URL_LIFETIME,
+        "SELFRUN_REGISTRY_RELAY_OBJECT_MAX_AGE": RELAY_OBJECT_MAX_AGE,
+    }
+    lines = "\n".join("{}={}".format(key, value) for key, value in env_values.items()) + "\n"
+    _target(state, "cat >> /opt/selfrun/bundle/images.env", input_bytes=lines.encode())
+    _target(state, "chmod 0600 /opt/selfrun/bundle/images.env")
+
+    compose = (
+        "docker compose --project-name selfrun --project-directory /opt/selfrun/bundle "
+        "--env-file /opt/selfrun/bundle/images.env "
+        "-f /opt/selfrun/bundle/compose.yml "
+        "-f /opt/selfrun/bundle/compose.registry-relay.yml up -d api worker"
+    )
+    _target(state, compose, timeout=600)
+
+    test_ca = state.dns.verify_root()
+    with open(test_ca["path"], "rb") as handle:
+        test_ca_data = handle.read()
+    if hashlib.sha256(test_ca_data).hexdigest() != test_ca["sha256"]:
+        raise StepFailed("test ACME root differs from the simulator's recorded SHA256")
+    minio_ca_target = MINIO_ROOT + "/minio-ca.crt"
+    acme_ca_target = MINIO_ROOT + "/acme-ca.crt"
+    _write_target(state, minio_ca_target, _read(ca_path), "0644")
+    _write_target(state, acme_ca_target, test_ca_data, "0644")
+    trust = r"""set -eu
+minio_ca=$1
+acme_ca=$2
+for service in api worker; do
+  ids=$(docker ps --filter label=com.docker.compose.project=selfrun \
+    --filter label=com.docker.compose.service="$service" --format '{{.ID}}')
+  [ "$(printf '%s\n' "$ids" | sed '/^$/d' | wc -l | tr -d ' ')" = 1 ] || {
+    echo "expected one running selfrun $service container" >&2; exit 31;
+  }
+  id=$(printf '%s\n' "$ids" | sed -n '1p')
+  case "$id" in *[!0-9a-f]*) echo "invalid container id" >&2; exit 32;; esac
+  [ "${#id}" = 64 ] || { echo "invalid container id length" >&2; exit 33; }
+  docker cp "$minio_ca" "$id:/usr/local/share/ca-certificates/vps-sim-minio.crt" >/dev/null
+  docker cp "$acme_ca" "$id:/usr/local/share/ca-certificates/vps-sim-acme.crt" >/dev/null
+  docker exec -u 0 "$id" update-ca-certificates >/dev/null
+  docker restart -t 30 "$id" >/dev/null
+done
+"""
+    _target(state, "sh -c {} sh {} {}".format(
+        shlex.quote(trust), shlex.quote(minio_ca_target), shlex.quote(acme_ca_target)), timeout=300)
+
+    # Startup runs the canary probe; this checks readiness without exposing any relay credentials.
+    for _ in range(60):
+        response = seed_deploy._https(state, "api." + seed_deploy.DOMAIN, "/api/instance")
+        if response["exit"] == 0 and response["http"] == "200":
+            return
+        time.sleep(2)
+    raise StepFailed("control plane did not recover after enabling the test relay")
+
+
+def _install_runner_docker(state):
+    state.runner.root(
+        "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; "
+        "apt-get install -y -qq --no-install-recommends docker.io docker-buildx ca-certificates; "
+        "systemctl enable --now docker; usermod -aG docker simops",
+        timeout=1200)
+    check = state.runner.sh("docker version --format '{{.Server.Os}}/{{.Server.Arch}}' && docker buildx version",
+                            timeout=60)
+    if check.returncode:
+        raise StepFailed("runner Docker daemon or Buildx is unavailable")
+    return {"docker": check.output.splitlines()[0], "buildx": check.output.splitlines()[-1]}
+
+
+def step_minio(state):
+    """Run MinIO on the simulator target, reachable by both the runner CLI and API/worker."""
+    root = _private_directory(os.path.join(state.context.run_dir, "relay-store"))
+    ca_key = os.path.join(root, "ca.key")
+    ca_path = os.path.join(root, "ca.crt")
+    server_key = os.path.join(root, "private.key")
+    server_csr = os.path.join(root, "server.csr")
+    server_cert = os.path.join(root, "public.crt")
+    extensions = os.path.join(root, "server.ext")
+    ip = state.target["ipv4"]
+    image = MINIO_IMAGES.get(state.guest.container_platform)
+    if image is None:
+        raise StepFailed("no digest-pinned MinIO image is available for this simulator architecture")
+
+    _openssl(state, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key,
+                     "-out", ca_path, "-days", "2", "-subj", "/CN=Selfrun VPS simulator MinIO CA",
+                     "-addext", "basicConstraints=critical,CA:TRUE",
+                     "-addext", "keyUsage=critical,keyCertSign,cRLSign"], cwd=root)
+    _openssl(state, ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", server_key,
+                     "-out", server_csr, "-subj", "/CN=" + ip], cwd=root)
+    with open(extensions, "w", encoding="ascii") as handle:
+        handle.write("subjectAltName=IP:{}\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n".format(ip))
+    os.chmod(extensions, stat.S_IRUSR | stat.S_IWUSR)
+    _openssl(state, ["x509", "-req", "-in", server_csr, "-CA", ca_path, "-CAkey", ca_key,
+                     "-CAcreateserial", "-out", server_cert, "-days", "2", "-sha256",
+                     "-extfile", extensions], cwd=root)
+    os.chmod(ca_key, stat.S_IRUSR | stat.S_IWUSR)
+    os.chmod(server_key, stat.S_IRUSR | stat.S_IWUSR)
+
+    access_key = "vpssim" + secrets.token_hex(8)
+    secret_key = secrets.token_urlsafe(32)
+    _start_minio(state, ca_path, server_cert, server_key, access_key, secret_key, image)
+    _enable_relay(state, ca_path, access_key, secret_key)
+    state.facts["relay_store"] = {
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "ca_path": ca_path,
+    }
+    return {"store": "MinIO in the simulator target VM", "image": image,
+            "image_id": state.facts.get("minio_image_id"),
+            "container_id": state.facts.get("minio_container_id"),
+            "endpoint": "https://{}:9000".format(ip), "bucket": MINIO_BUCKET, "ready": True}
+
+
+def step_relay_deploy(state):
+    """Deploy through relay, then direct, comparing the resulting registry digests."""
+    docker = _install_runner_docker(state)
+    state.facts["app_build_mode"] = "local"
+    state.facts["app_image_transport"] = "relay"
+    relay_result = seed_deploy.step_deploy_app(state)
+    relay_log = state.runner.sh("cat {}".format(shlex.quote(seed_deploy.APP_DEPLOY_LOG)), timeout=60)
+    relay_text = relay_log.output
+    relay_match = re.search(r"Image ready: (sha256:[0-9a-f]{64}) \(", relay_text)
+    if relay_log.returncode or "using relay transport" not in relay_text or not relay_match:
+        raise StepFailed("local deployment did not prove relay transport and report its image digest")
+
+    creds = state.facts["relay_store"]
+    list_command = (
+        "docker run --rm --network host --entrypoint /bin/sh "
+        "--env MINIO_ROOT_USER={access} --env MINIO_ROOT_PASSWORD={secret} {image} -c {script}"
+    ).format(
+        access=shlex.quote(creds["access_key"]), secret=shlex.quote(creds["secret_key"]),
+        image=shlex.quote(MINIO_IMAGES[state.guest.container_platform]),
+        script=shlex.quote(
+            "mc --insecure alias set sim https://{ip}:9000 \"$MINIO_ROOT_USER\" "
+            "\"$MINIO_ROOT_PASSWORD\" >/dev/null && mc --insecure ls --recursive sim/{bucket}"
+        ).format(ip=state.target["ipv4"], bucket=MINIO_BUCKET))
+    objects = seed_deploy._target_root(state, list_command, timeout=300)
+    if objects.returncode or objects.output.strip():
+        raise StepFailed("relay objects remained in the MinIO bucket after import")
+
+    state.facts["app_image_transport"] = "direct"
+    direct_result = seed_deploy.step_deploy_app(state)
+    direct_log = state.runner.sh("cat {}".format(shlex.quote(seed_deploy.APP_DEPLOY_LOG)), timeout=60)
+    direct_text = direct_log.output
+    direct_match = re.search(r"Image ready: (sha256:[0-9a-f]{64}) \(", direct_text)
+    if direct_log.returncode or "using direct transport" not in direct_text or not direct_match:
+        raise StepFailed("local deployment did not prove direct transport and report its image digest")
+    if direct_match.group(1) != relay_match.group(1):
+        raise StepFailed("direct and relay builds produced different image digests")
+
+    objects = seed_deploy._target_root(state, list_command, timeout=300)
+    if objects.returncode or objects.output.strip():
+        raise StepFailed("test relay bucket was not empty after the direct redeploy")
+    return {
+        "relay": {"deployment": relay_result.get("deploymentNumber"), "status": relay_result.get("status"),
+                  "digest": relay_match.group(1), "objects_after_import": 0},
+        "direct": {"deployment": direct_result.get("deploymentNumber"), "status": direct_result.get("status"),
+                   "digest": direct_match.group(1)},
+        "digest_match": True,
+        "bucket_empty_after_cleanup": True,
+        "runner_docker": docker,
+    }
+
+
+STEPS = [
+    *[step for step in seed_deploy.STEPS if step.name != "deploy-app"],
+    Step("relay-minio", step_minio, ("worker-test-ca-trust", "owner-bootstrap")),
+    Step("relay-and-direct-deploy", step_relay_deploy, ("relay-minio",)),
+]
+
+
+def build(**_options) -> Scenario:
+    return Scenario(NAME, list(STEPS), description=__doc__.strip().splitlines()[0])
+
+
+State = seed_deploy.SeedDeployState

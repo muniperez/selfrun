@@ -24,6 +24,7 @@ qualification.
 | Fresh VM lifecycle: raw cloud-init user data, first boot, reboot, stop/start, authenticated SSH, run isolation and cleanup | Available as an opt-in smoke ([LIMA.md](../tools/vps-sim/LIMA.md#smoke-and-cleanup)). |
 | Test DNS and Pebble ACME on the run network | Available as an opt-in check ([dns-acme](../tools/vps-sim/dns-acme/README.md#harness-seam-on-the-lima-network)). Experimental application-proxy test ACME passed in the combined runs below. |
 | Seed an exact local source revision and deploy a sample (ARM64 on Mac, x86-64 on Linux KVM) | Experimental `seed-deploy`, [#474](https://github.com/muniperez/selfrun/issues/474); its steps passed in the combined runs below, not yet established as reliable. |
+| Relay deploy against MinIO, direct redeploy and image-digest comparison | Experimental `image-relay`; MinIO and its synthetic TLS identity run only inside the disposable simulator target. Requires Docker/Buildx in the runner guest and pulls the architecture-specific digest-pinned MinIO mirror image. This does not qualify R2 or a provider. |
 | Redeploy and manual redispatch | Experimental `sleep-wake-lifecycle` passed these steps in the combined runs below ([#536](https://github.com/muniperez/selfrun/issues/536)); this is not automatic rollback. Standalone `redeploy-rollback` has not been live-validated. |
 | Migration, upgrade, backup and restore | Backup and restore: experimental `backup-restore` passed one live Mac run (`daef53` at `9837ba3`) with the [#546](https://github.com/muniperez/selfrun/issues/546) guest-operation guard and the [#547](https://github.com/muniperez/selfrun/issues/547) supervised emulator driving Lima. Upgrade and rollback: experimental `upgrade-rollback` passed one live Mac run (`b16493`, 506.9s). It upgraded `7d96888` to candidate `ed0347c` through local-source `maintenance upgrade`. It then rolled back with the previous release's restore of the pre-upgrade backup and `restore-confirm` ([#540](https://github.com/muniperez/selfrun/issues/540), [scenarios](../tools/vps-sim/scenarios/README.md#upgrade-rollback)). |
 | Sleep/wake with snapshots and retained IPs | Experimental `sleep-wake`, [#475](https://github.com/muniperez/selfrun/issues/475); its steps passed in the combined runs below. The emulator implements the needed subset of snapshots, power actions and retained IPv4; other operations remain unsupported ([API details](../tools/vps-sim/README.md#supported-api)). |
@@ -155,9 +156,15 @@ the same result as JSON. `up --isolation-only` creates only the run directory,
 its private `LIMA_HOME` and its manifest, and prints the run ID.
 
 Full `up` starts a foreground runner and test DNS/ACME; it requires
-`--runner-cli` with a Linux ARM64 simulator-enabled CLI. `run seed-deploy`
-and `run sleep-wake` create their own runs and build or accept a runner CLI:
-see the [scenario instructions](../tools/vps-sim/scenarios/README.md).
+`--runner-cli` with a Linux ARM64 simulator-enabled CLI. `run seed-deploy`,
+`run image-relay` and `run sleep-wake` create their own runs and build or accept
+a runner CLI: see the [scenario instructions](../tools/vps-sim/scenarios/README.md).
+`image-relay` enables the existing relay Compose overlay with run-scoped
+synthetic credentials, creates a TLS-enabled MinIO store on the simulator
+target, and performs local `relay` and `direct` deployments of the same app.
+It checks matching image digests and an empty bucket after import. It is an
+opt-in, experimental local-e2e scenario and does not qualify Cloudflare R2, a
+provider or staging.
 These are experimental, resource-intensive VM runs, not established reliable
 checks.
 `run smoke` (which requires `--run-id`), `shell` and `proxy` remain
