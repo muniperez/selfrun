@@ -57,6 +57,7 @@ public sealed class EnvironmentPowerProcessor(
     private const string Rollback = "rollback";
     // Rollback before any provider power-off; it only restarts services over SSH.
     private const string RollbackServices = "rollback_services";
+    private const string MinicloudRuntimeCode = "environment_runtime_layout_unsupported";
     private const int MaxPreflightAttempts = 5;
     private static readonly TimeSpan RetryBaseDelay = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan RetryMaxDelay = TimeSpan.FromMinutes(15);
@@ -1107,6 +1108,14 @@ public sealed class EnvironmentPowerProcessor(
         // Reading power state by the registered ID needs no name ownership; only power-on mutates the server.
         var provider = await providerClients.CreateAsync(operation.OrganizationId, accountId, ct);
         var status = await provider.GetServerStatusAsync(serverId, ct);
+        if (await IsMinicloudRuntimeAsync(operation, target, ct))
+        {
+            if (!status.IsRunning)
+                throw new EnvironmentPowerPermanentException(MinicloudRuntimeCode,
+                    "The Minicloud-era server is not running and Selfrun cannot restart its services. Start the server from the provider console, check the environment, then reprovision it on a Selfrun-managed server to use sleep.");
+            await CompleteUntouchedRollbackAsync(operation, ct);
+            return;
+        }
         if (!status.IsRunning)
         {
             var context = await LoadEnvironmentAsync(operation, ct);
@@ -1125,8 +1134,54 @@ public sealed class EnvironmentPowerProcessor(
     private async Task RollbackServicesAsync(ClaimedOperation operation, CancellationToken ct)
     {
         var target = await LoadRollbackTargetAsync(operation, ct);
+        if (await IsMinicloudRuntimeAsync(operation, target, ct))
+        {
+            await CompleteUntouchedRollbackAsync(operation, ct);
+            return;
+        }
         await StartServicesForRollbackAsync(operation, target, ct);
         await CompleteRollbackAsync(operation, ct);
+    }
+
+    // The Selfrun stop command connects as the Selfrun SSH user and targets the Selfrun app directory
+    // and Compose project, so it cannot have stopped services on a Minicloud-era server. Rollback then
+    // leaves the services alone instead of retrying a restart that can never authenticate.
+    private async Task<bool> IsMinicloudRuntimeAsync(
+        ClaimedOperation operation, RollbackTarget target, CancellationToken ct)
+    {
+        if (target.Server.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime)
+            return true;
+        if (target.Server.ProviderIdentityStatus is not null)
+            return false;
+
+        // Operations queued before the sleep preflight existed reach rollback without an identity check.
+        EnvironmentContext context;
+        try
+        {
+            context = await LoadEnvironmentAsync(operation, ct);
+        }
+        catch (EnvironmentPowerPermanentException)
+        {
+            return false;
+        }
+        if (context.Provider is not IVpsProviderServerIdentityClient identity)
+            return false;
+        var registeredId = Required(context.Server.ProviderServerId, "Server provider ID is missing.");
+        var server = await identity.GetServerAsync(registeredId, ct);
+        if (server is null || server.Id != registeredId ||
+            ClassifyServerIdentity(context, server) != ServerIdentityKind.Minicloud)
+            return false;
+        await RecordServerIdentityAsync(operation, context.Server.Id, ServerProviderIdentityStatuses.MinicloudRuntime, ct);
+        return true;
+    }
+
+    private async Task CompleteUntouchedRollbackAsync(ClaimedOperation operation, CancellationToken ct)
+    {
+        logger?.LogWarning(
+            "Sleep operation {OperationId} rolled back without restarting services because the server uses the Minicloud runtime layout.",
+            operation.Id);
+        await CompleteRollbackAsync(operation, ct,
+            (MinicloudRuntimeCode, "Sleep stopped before the environment services were changed. " + MinicloudRuntimeUnsupported().Message));
     }
 
     private async Task StartServicesForRollbackAsync(
@@ -1160,7 +1215,8 @@ public sealed class EnvironmentPowerProcessor(
         return new RollbackTarget(app, servers[0]);
     }
 
-    private async Task CompleteRollbackAsync(ClaimedOperation operation, CancellationToken ct)
+    private async Task CompleteRollbackAsync(
+        ClaimedOperation operation, CancellationToken ct, (string Code, string Message)? untouchedFailure = null)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         db.ChangeTracker.Clear();
@@ -1171,6 +1227,11 @@ public sealed class EnvironmentPowerProcessor(
             operationRow.ErrorCode == "environment_power_cancelled" ||
             operationRow.ErrorCode == "environment_sleep_cancelled";
         var now = clock.GetUtcNow();
+        if (!wasCancelled && untouchedFailure is { } failure)
+        {
+            operationRow.ErrorCode = failure.Code;
+            operationRow.ErrorMessage = failure.Message;
+        }
         settings.PowerState = EnvironmentPowerStates.Awake;
         settings.StateChangedAt = now;
         settings.LastErrorCode = wasCancelled ? null : operationRow.ErrorCode;
@@ -1550,6 +1611,8 @@ public sealed class EnvironmentPowerProcessor(
     private async Task EnsureProviderServerOwnedAsync(
         ClaimedOperation operation, EnvironmentContext context, CancellationToken ct)
     {
+        if (context.Server.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime)
+            throw MinicloudRuntimeUnsupported();
         await EnsureNoSharedServerRegistrationAsync(context.Server, ct);
         var registeredId = Required(context.Server.ProviderServerId, "Server provider ID is missing.");
         var found = await context.Provider.FindServerAsync(context.ServerName, ct);
@@ -1563,19 +1626,20 @@ public sealed class EnvironmentPowerProcessor(
             return;
         }
 
-        await AdoptLegacyServerAsync(operation, context, registeredId, ct);
+        await RejectUnlistedServerAsync(operation, context, registeredId, ct);
     }
 
-    // Moves a Minicloud-era server to the Selfrun identity. Adoption is bound to the registered
-    // provider ID read under the registered account, never to a name alone.
-    private async Task AdoptLegacyServerAsync(
+    // Classifies a registered server that is not listed under its Selfrun identity. A server with
+    // Minicloud's name or labels was provisioned by Minicloud with its runtime layout, which the
+    // Selfrun stop and start commands cannot manage, so sleep refuses it without changing the server.
+    private async Task RejectUnlistedServerAsync(
         ClaimedOperation operation, EnvironmentContext context, string registeredId, CancellationToken ct)
     {
         var identity = context.Provider as IVpsProviderServerIdentityClient;
         if (identity is null)
             await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.AdoptionUnsupported,
                 "provider_server_adoption_unsupported",
-                "The registered server does not have the Selfrun identity and this provider cannot rename and relabel servers.", ct);
+                "The registered server does not have the Selfrun identity and this provider cannot report its identity.", ct);
 
         var server = await identity!.GetServerAsync(registeredId, ct);
         if (server is null || server.Id != registeredId)
@@ -1583,44 +1647,40 @@ public sealed class EnvironmentPowerProcessor(
                 "provider_server_identity_mismatch",
                 "The environment's registered provider server was not found under its provider account.", ct);
 
+        switch (ClassifyServerIdentity(context, server!))
+        {
+            case ServerIdentityKind.Selfrun:
+                throw new InvalidOperationException("The provider has not listed the Selfrun server yet.");
+            case ServerIdentityKind.Minicloud:
+                await RecordServerIdentityAsync(operation, context.Server.Id, ServerProviderIdentityStatuses.MinicloudRuntime, ct);
+                throw MinicloudRuntimeUnsupported();
+            default:
+                await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.Mismatch,
+                    "provider_server_identity_mismatch",
+                    "The registered provider server's name and labels match neither the Selfrun nor the Minicloud identity for this environment.", ct);
+                break;
+        }
+    }
+
+    private static ServerIdentityKind ClassifyServerIdentity(EnvironmentContext context, ProviderServerInfo server)
+    {
         var evidence = OwnershipEvidence(context);
         var selfrunLabels = evidence.ToLabels();
+        var selfrunName = string.Equals(server.Name, context.ServerName, StringComparison.Ordinal);
+        var selfrunLabelsMatch = HasExactLabels(server.Labels, selfrunLabels);
+        if (selfrunName && selfrunLabelsMatch)
+            return ServerIdentityKind.Selfrun;
         var legacyName = ManagedServerName.LegacyMinicloudForApp(context.Organization.Slug, context.App.Slug);
-        var nameKnown = string.Equals(server!.Name, context.ServerName, StringComparison.Ordinal) ||
+        var nameKnown = selfrunName ||
             (legacyName is not null && string.Equals(server.Name, legacyName, StringComparison.Ordinal));
-        // A partially applied update may leave either half in the Selfrun form; each half must be exact.
-        var labelsKnown = HasExactLabels(server.Labels, selfrunLabels) ||
-            HasExactLabels(server.Labels, evidence.ToLegacyMinicloudLabels());
-        if (!nameKnown || !labelsKnown)
-            await RejectServerIdentityAsync(operation, context, ServerProviderIdentityStatuses.Mismatch,
-                "provider_server_identity_mismatch",
-                "The registered provider server's name and labels match neither the Selfrun nor the Minicloud identity for this environment.", ct);
-        if (string.Equals(server.Name, context.ServerName, StringComparison.Ordinal) &&
-            HasExactLabels(server.Labels, selfrunLabels))
-            throw new InvalidOperationException("The provider has not listed the renamed server yet.");
-
-        // Record intent before the provider update so a crash after it still produces a completed audit trail.
-        await AddOwnedAuditAsync(operation, "environment.server_adoption_requested", new
-        {
-            operationId = operation.Id,
-            provider = context.Server.Provider,
-            providerAccountId = context.Server.ProviderAccountId,
-            providerServerId = registeredId,
-            previousName = server.Name,
-            name = context.ServerName
-        }, ct);
-        var updated = await identity.UpdateServerIdentityAsync(registeredId, context.ServerName, selfrunLabels, ct);
-        if (updated.Id != registeredId || !IsOwnedServer(context, updated))
-            throw new InvalidOperationException("The provider did not confirm the Selfrun server identity.");
-        var listed = await context.Provider.FindServerAsync(context.ServerName, ct);
-        if (listed is null || listed.Id != registeredId || !IsOwnedServer(context, listed))
-            throw new InvalidOperationException("The provider has not listed the renamed server yet.");
-
-        await MarkServerIdentityVerifiedAsync(operation, context, ct);
-        logger?.LogInformation(
-            "Sleep operation {OperationId} adopted provider server {ProviderServerId} into the Selfrun identity.",
-            operation.Id, registeredId);
+        // An identity update applied by an earlier Selfrun version may leave either half in the Selfrun form.
+        var labelsKnown = selfrunLabelsMatch || HasExactLabels(server.Labels, evidence.ToLegacyMinicloudLabels());
+        return nameKnown && labelsKnown ? ServerIdentityKind.Minicloud : ServerIdentityKind.Unknown;
     }
+
+    private static EnvironmentPowerPermanentException MinicloudRuntimeUnsupported() =>
+        new(MinicloudRuntimeCode,
+            "The environment's server was provisioned by Minicloud and keeps the Minicloud runtime layout, which Selfrun cannot stop and restart safely. Reprovision the environment on a Selfrun-managed server to use sleep.");
 
     private async Task MarkServerIdentityVerifiedAsync(
         ClaimedOperation operation, EnvironmentContext context, CancellationToken ct)
@@ -1629,6 +1689,8 @@ public sealed class EnvironmentPowerProcessor(
         db.ChangeTracker.Clear();
         _ = await GetOwnedOperationForUpdateAsync(operation, ct);
         var row = await db.ServerInstances.SingleAsync(x => x.Id == context.Server.Id, ct);
+        if (row.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime)
+            throw MinicloudRuntimeUnsupported();
         if (row.ProviderIdentityStatus == ServerProviderIdentityStatuses.Verified)
             return;
         var now = clock.GetUtcNow();
@@ -1902,6 +1964,8 @@ public sealed class EnvironmentPowerProcessor(
         string Id, string OrganizationId, string EnvironmentId, string OwnerToken);
 
     private sealed record RollbackTarget(SelfrunApp App, ServerInstance Server);
+
+    private enum ServerIdentityKind { Selfrun, Minicloud, Unknown }
 
     private sealed record OperationState(string? Step, string Status, string Trigger, string? ErrorCode);
 

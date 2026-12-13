@@ -233,6 +233,7 @@ public sealed class EnvironmentIdleSweepTests : IAsyncLifetime
     [Theory]
     [InlineData(ServerProviderIdentityStatuses.Mismatch)]
     [InlineData(ServerProviderIdentityStatuses.AdoptionUnsupported)]
+    [InlineData(ServerProviderIdentityStatuses.MinicloudRuntime)]
     public async Task Sweep_SkipsServerThatCannotPassOwnershipChecks(string identityStatus)
     {
         var app = await SeedEnvironmentAsync(lastActivity: _clock.GetUtcNow().AddMinutes(-31));

@@ -171,10 +171,13 @@ or joins a deployment-triggered wake. The deployment remains queued until the
 restore, service-health check, and required managed-DNS propagation complete.
 Sleep eligibility reasons include `provider_server_identity_mismatch` (the
 registered provider server matches neither its Selfrun nor its Minicloud-era
-identity) and `provider_server_adoption_unsupported` (a Minicloud-era server on a
-provider that cannot rename and relabel servers). The worker records these at the
-first sleep attempt; saving an enabled or changed policy clears them for a
-re-check. Failed sleep operations report the same codes, and
+identity), `provider_server_adoption_unsupported` (a server without the Selfrun
+identity on a provider that cannot report it) and
+`environment_runtime_layout_unsupported` (a Minicloud-era server, which must be
+reprovisioned on a Selfrun-managed server to sleep). The worker records these at
+the first sleep attempt; saving an enabled or changed policy clears the first two
+for a re-check, and enabling a policy on a Minicloud-era server fails with
+`environment_runtime_layout_unsupported`. Failed sleep operations report the same codes, and
 `environment_server_registration_invalid` when the environment's server
 registration is inconsistent.
 Permanent restore failures fail the linked deployment with

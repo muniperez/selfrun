@@ -33,7 +33,8 @@ public sealed class EnvironmentIdleSweepProcessor(
                 !db.ServerInstances.Any(server => server.AppId == settings.EnvironmentId &&
                     server.Status != ServerInstance.RetiredStatus &&
                     (server.ProviderIdentityStatus == ServerProviderIdentityStatuses.Mismatch ||
-                     server.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported))
+                     server.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported ||
+                     server.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime))
             select new IdleCandidate(settings.EnvironmentId, settings.SleepAfterMinutes,
                 settings.HttpTrafficIsActivity, settings.LastActivityAt, settings.LastHttpRequestAt, settings.KeepAwakeUntil)
         ).ToListAsync(ct);
@@ -120,12 +121,13 @@ public sealed class EnvironmentIdleSweepProcessor(
         return queued;
     }
 
-    // The sleep worker recorded that the server cannot pass or be adopted into ownership verification.
+    // The sleep worker recorded that the server cannot pass ownership verification or uses the Minicloud runtime layout.
     private Task<bool> HasBlockedServerIdentityAsync(string environmentId, CancellationToken ct) =>
         db.ServerInstances.AnyAsync(server => server.AppId == environmentId &&
             server.Status != ServerInstance.RetiredStatus &&
             (server.ProviderIdentityStatus == ServerProviderIdentityStatuses.Mismatch ||
-             server.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported), ct);
+             server.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported ||
+             server.ProviderIdentityStatus == ServerProviderIdentityStatuses.MinicloudRuntime), ct);
 
     private async Task<bool> HasConflictingWorkAsync(string environmentId, CancellationToken ct)
     {
