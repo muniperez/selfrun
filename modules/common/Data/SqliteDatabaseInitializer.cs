@@ -22,6 +22,7 @@ public static class SqliteDatabaseInitializer
         await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(reference, null, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
+        var beforeServerIdentity = await ReadBeforeServerIdentitySchemaAsync(script, cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
         var historySchema = (await ReadSchemaAsync(reference, null, cancellationToken))
             .Single(entry => entry.Name == "__EFMigrationsHistory");
@@ -86,6 +87,13 @@ public static class SqliteDatabaseInitializer
                          SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
+                else if (actual.SequenceEqual(beforeServerIdentity))
+                {
+                    // Indexes are recreated after the rebuild together with the other upgrade paths.
+                    await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
+                    await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
+                        connection, transaction, reference, baseSchema, cancellationToken);
+                }
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
                     await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, baseSchema, cancellationToken);
                 else
@@ -94,7 +102,7 @@ public static class SqliteDatabaseInitializer
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
                         "immediately before environment power persistence; exact runtime schemas from coordinator bases " +
                         "85f1932, 14bee235, and f78e4bc and the tagged workspace-bearing release; and the Selfrun SQLite " +
-                        "schema based on source feb8073.");
+                        "schema based on source feb8073; and the schema immediately before legacy server adoption.");
             }
 
             if (!actual.SequenceEqual(expected))
@@ -170,7 +178,31 @@ public static class SqliteDatabaseInitializer
             """, cancellationToken);
         if (await HasColumnAsync(previous, "apps", "deletion_next_attempt_at", cancellationToken))
             await ExecuteAsync(previous, null, """ALTER TABLE "apps" DROP COLUMN "deletion_next_attempt_at";""", cancellationToken);
+        await DropServerIdentityColumnsAsync(previous, cancellationToken);
         return await ReadSchemaAsync(previous, null, cancellationToken);
+    }
+
+    // The schema immediately before legacy server adoption and power-operation backoff.
+    private static async Task<List<SchemaObject>> ReadBeforeServerIdentitySchemaAsync(
+        string currentSchemaScript, CancellationToken cancellationToken)
+    {
+        await using var previous = new SqliteConnection("Data Source=:memory:");
+        await previous.OpenAsync(cancellationToken);
+        await ExecuteAsync(previous, null, currentSchemaScript, cancellationToken);
+        await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(previous, null, cancellationToken);
+        await DropServerIdentityColumnsAsync(previous, cancellationToken);
+        if (await HasColumnAsync(previous, "environment_power_operations", "next_attempt_at", cancellationToken))
+            await ExecuteAsync(previous, null,
+                """ALTER TABLE "environment_power_operations" DROP COLUMN "next_attempt_at";""", cancellationToken);
+        return await ReadSchemaAsync(previous, null, cancellationToken);
+    }
+
+    private static async Task DropServerIdentityColumnsAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        foreach (var column in new[] { "provider_identity_status", "provider_identity_checked_at" })
+            if (await HasColumnAsync(connection, "server_instances", column, cancellationToken))
+                await ExecuteAsync(connection, null,
+                    $"""ALTER TABLE "server_instances" DROP COLUMN "{column}";""", cancellationToken);
     }
 
     private static async Task<bool> HasColumnAsync(

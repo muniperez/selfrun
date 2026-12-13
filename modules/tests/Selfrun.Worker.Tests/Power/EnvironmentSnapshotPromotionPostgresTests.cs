@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Npgsql;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
+using Selfrun.Worker.Power;
 
 namespace Selfrun.Worker.Tests.Power;
 
@@ -73,7 +74,11 @@ public sealed partial class EnvironmentPowerProcessorTests
                 await fixture.Db.SaveChangesAsync();
             }
             else if (failureMode == "failure")
+            {
                 Assert.Equal(EnvironmentPowerOperationStatuses.Queued, operation.Status);
+                Assert.NotNull(operation.NextAttemptAt);
+                clock.Offset += EnvironmentPowerProcessor.RetryDelay(operation.AttemptCount);
+            }
 
             Assert.True(await fixture.Processor.ProcessNextAsync(default));
             await AssertReplacementCompleted(fixture);

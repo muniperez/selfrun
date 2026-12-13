@@ -136,6 +136,21 @@ public sealed class EnvironmentSleepPolicyService(
             db.EnvironmentSleepSettings.Add(settings);
         }
 
+        if (plan.SleepAfterMinutes is not null)
+        {
+            var blockedServers = await db.ServerInstances
+                .Where(x => x.AppId == env.Id && x.OrganizationId == env.OrganizationId &&
+                    x.Status != ServerInstance.RetiredStatus &&
+                    (x.ProviderIdentityStatus == ServerProviderIdentityStatuses.Mismatch ||
+                     x.ProviderIdentityStatus == ServerProviderIdentityStatuses.AdoptionUnsupported))
+                .ToListAsync(ct);
+            foreach (var server in blockedServers)
+            {
+                server.ProviderIdentityStatus = null;
+                server.ProviderIdentityCheckedAt = null;
+            }
+        }
+
         settings.SleepAfterMinutes = plan.SleepAfterMinutes;
         settings.HttpTrafficIsActivity = plan.HttpTrafficIsActivity;
         settings.AddressMode = plan.AddressMode;
@@ -220,7 +235,9 @@ public sealed class EnvironmentSleepPolicyService(
 
         if (requestedMinutes is not null)
         {
-            var eligibility = await GetEligibilityAsync(env, addressMode, checkSleepReadiness: false, ct, proposedPlan);
+            // Saving an enabled policy requests a fresh identity check, so it does not use the recorded result.
+            var eligibility = await GetEligibilityAsync(env, addressMode, checkSleepReadiness: false, ct, proposedPlan,
+                checkServerIdentity: false);
             if (!eligibility.IsEligible)
                 throw new EnvironmentSleepException(eligibility.Reason!, EligibilityMessage(eligibility.Reason!));
         }
@@ -794,7 +811,8 @@ public sealed class EnvironmentSleepPolicyService(
         string addressMode,
         bool checkSleepReadiness,
         CancellationToken ct,
-        ProviderPlan? proposedPlan = null)
+        ProviderPlan? proposedPlan = null,
+        bool checkServerIdentity = true)
     {
         if (checkSleepReadiness)
         {
@@ -836,6 +854,18 @@ public sealed class EnvironmentSleepPolicyService(
             return Eligibility.No("provider_disabled");
         if (await db.ManagedDatabaseServers.AnyAsync(x => x.RuntimeAppId == env.Id, ct))
             return Eligibility.No("managed_database_host");
+        if (checkServerIdentity)
+        {
+            var identityStatuses = await db.ServerInstances.AsNoTracking()
+                .Where(x => x.AppId == env.Id && x.OrganizationId == env.OrganizationId &&
+                    x.Status != ServerInstance.RetiredStatus)
+                .Select(x => x.ProviderIdentityStatus)
+                .ToListAsync(ct);
+            if (identityStatuses.Contains(ServerProviderIdentityStatuses.AdoptionUnsupported))
+                return Eligibility.No("provider_server_adoption_unsupported");
+            if (identityStatuses.Contains(ServerProviderIdentityStatuses.Mismatch))
+                return Eligibility.No("provider_server_identity_mismatch");
+        }
 
         if (!checkSleepReadiness)
             return Eligibility.Yes;
@@ -1004,6 +1034,10 @@ public sealed class EnvironmentSleepPolicyService(
         "provider_snapshots_unsupported" => "The selected provider does not support snapshots.",
         "provider_not_qualified" => "The selected provider is not qualified for environment sleep.",
         "managed_database_host" => "This environment hosts a managed database and cannot sleep.",
+        "provider_server_identity_mismatch" =>
+            "The environment's provider server does not match its registered Selfrun or Minicloud identity. Correct the server name and labels, then change the sleep policy (for example with `selfrun environments update`) to re-check it.",
+        "provider_server_adoption_unsupported" =>
+            "The environment's provider server uses a pre-Selfrun identity that this provider cannot rename and relabel. Redeploy the environment to a Selfrun-managed server to use sleep.",
         "retained_address_unavailable" => "Reserve and assign the retained address before sleeping this environment.",
         "managed_dns_unavailable" => "Managed DNS is unavailable, so the environment cannot safely sleep.",
         "environment_server_unavailable" => "The environment has no active server to sleep.",
