@@ -31,7 +31,8 @@ public sealed class ImageRelaySettingsService(
         if (ImageRelayStorageSettingsProvider.InstallerSettings(options) is { } installer)
             return new(ImageRelaySettingSources.Installer, true, true, true, credential is not null,
                 credential is { ZoneId.Length: > 0 }, null, installer.Bucket, installer.Prefix, null,
-                null, null, null, null, credential?.Revision, maxAge, installer.Endpoint);
+                null, null, null, await db.ImageRelaySettings.AsNoTracking().Select(x => (long?)x.Revision).SingleOrDefaultAsync(ct),
+                credential?.Revision, maxAge, installer.Endpoint);
 
         var row = await db.ImageRelaySettings.AsNoTracking().SingleOrDefaultAsync(ct);
         var defaultBucket = await DefaultBucketAsync(ct);
@@ -61,6 +62,11 @@ public sealed class ImageRelaySettingsService(
         if (row is not null && request.Revision != row.Revision)
             throw Stale();
         var credential = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct);
+        // Storing a relay token here would replace the unsupported configuration-file DNS credential and turn DNS off.
+        if (credential is null && (await credentials.GetStatusAsync(ct)).Source == ManagedDnsSources.LegacyConfiguration)
+            throw new ManagedDnsException("managed_dns_legacy_configuration",
+                "Managed DNS uses a Cloudflare token from server configuration. Store the managed DNS credential in the dashboard or with managed-dns import first; the image relay then reuses it.",
+                StatusCodes.Status409Conflict);
         var newToken = request.ApiToken?.Trim();
         if (string.IsNullOrEmpty(newToken))
             newToken = null;
@@ -141,7 +147,8 @@ public sealed class ImageRelaySettingsService(
             code = error.Code;
             failure = error.Message;
             row.ValidationStatus = ManagedDnsValidationStatuses.Invalid;
-            row.ValidationError = error.Message;
+            // Only the stable code is stored; the message is returned to the caller.
+            row.ValidationError = error.Code;
             row.LastValidatedAt = now;
             row.UpdatedAt = now;
             row.UpdatedBy = actor;
@@ -164,7 +171,8 @@ public sealed class ImageRelaySettingsService(
     /// </summary>
     public async Task<ImageRelayStatusResponse> DisableAsync(long? revision, string actor, CancellationToken ct)
     {
-        RequireDashboardManaged();
+        // Disabling only clears the flag, so it is allowed even when the installer relay or a disabled registry
+        // makes the dashboard relay inapplicable.
         var row = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
         if (row is not { Enabled: true })
             throw NotEnabled();
@@ -234,11 +242,20 @@ public sealed class ImageRelaySettingsService(
                     revision = row.Revision
                 }), ct);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateConcurrencyException)
         {
             throw Stale();
         }
+        catch (DbUpdateException error) when (IsUniqueViolation(error))
+        {
+            // Two first enables raced to insert the singleton row.
+            throw Stale();
+        }
     }
+
+    private static bool IsUniqueViolation(DbUpdateException error) =>
+        error.InnerException is Npgsql.PostgresException { SqlState: "23505" }
+            or Microsoft.Data.Sqlite.SqliteException { SqliteExtendedErrorCode: 2067 or 1555 };
 
     private static ManagedDnsException Stale() =>
         new("revision_conflict", "The image relay settings changed. Reload them before saving.", StatusCodes.Status409Conflict);

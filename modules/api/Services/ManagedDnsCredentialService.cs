@@ -8,6 +8,7 @@ using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers.Cloudflare;
 using Selfrun.Common.Providers.Dns;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
 
 namespace Selfrun.Api.Services;
@@ -34,7 +35,8 @@ public sealed class ManagedDnsCredentialService(
     IOptions<OpenBaoSecretStoreOptions> secretOptions,
     IOptions<ManagedDomainOptions> managedDomains,
     IOptions<CloudflareOptions> cloudflare,
-    CloudflareRelayProvisioner? relayProvisioner = null)
+    CloudflareRelayProvisioner? relayProvisioner = null,
+    IOptions<RegistryOptions>? registry = null)
 {
     // Secret path segment used when the credential is imported before setup creates the owner organization.
     public const string InstallationOrganizationSegment = "installation";
@@ -95,7 +97,7 @@ public sealed class ManagedDnsCredentialService(
         var zoneName = await ValidateCandidateAsync(zoneId, token, ct);
         var relay = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
         CloudflareRelayTarget? relayTarget = null;
-        if (tokenChanged && relay is { Enabled: true })
+        if (tokenChanged && relay is not null && IsDashboardRelayActive(relay))
             relayTarget = await RevalidateRelayAsync(relay, token, zoneId, ct);
 
         var owner = await GetOwnerOrganizationIdAsync(ct);
@@ -162,6 +164,13 @@ public sealed class ManagedDnsCredentialService(
 
     internal async Task<string> ReadTokenAsync(ManagedDnsCredential row, CancellationToken ct) =>
         await secrets.GetAsync(Reference(row), ct);
+
+    /// <summary>
+    /// The dashboard relay uses the shared token only while it applies: the registry is enabled, no installer relay
+    /// takes precedence and the row is enabled. A stale enabled row must not block managed DNS changes.
+    /// </summary>
+    internal bool IsDashboardRelayActive(ImageRelaySetting relay) =>
+        relay.Enabled && registry?.Value is { Enabled: true } options && !options.Relay.Enabled;
 
     private async Task<CloudflareRelayTarget> RevalidateRelayAsync(ImageRelaySetting relay, string token, string zoneId, CancellationToken ct)
     {
@@ -238,7 +247,7 @@ public sealed class ManagedDnsCredentialService(
                 StatusCodes.Status409Conflict);
 
         var owner = await GetOwnerOrganizationIdAsync(ct);
-        if (await db.ImageRelaySettings.AsNoTracking().AnyAsync(x => x.Enabled, ct))
+        if (await db.ImageRelaySettings.AsNoTracking().SingleOrDefaultAsync(ct) is { } relay && IsDashboardRelayActive(relay))
         {
             // The enabled image relay still uses the shared token: turn managed DNS off and keep the token.
             if (row.ZoneId.Length == 0)
