@@ -90,6 +90,8 @@ public static class SqliteDatabaseInitializer
 
             if (!actual.SequenceEqual(expected))
             {
+                await SqliteHistoricalUpgrade.AddImagePublicationTransportAsync(
+                    connection, transaction, reference, baseSchema, cancellationToken);
                 await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(connection, transaction, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -148,6 +150,8 @@ public static class SqliteDatabaseInitializer
             DROP TABLE environment_sleep_settings;
             DROP TABLE environment_snapshots;
             """, cancellationToken);
+        if (await HasColumnAsync(previous, "image_publications", "transport", cancellationToken))
+            await ExecuteAsync(previous, null, """ALTER TABLE "image_publications" DROP COLUMN "transport";""", cancellationToken);
         if (await HasColumnAsync(previous, "apps", "deletion_next_attempt_at", cancellationToken))
             await ExecuteAsync(previous, null, """ALTER TABLE "apps" DROP COLUMN "deletion_next_attempt_at";""", cancellationToken);
         return await ReadSchemaAsync(previous, null, cancellationToken);
