@@ -193,6 +193,16 @@ def _enable_relay(state, ca_path, access_key, secret_key):
     lines = "\n".join("{}={}".format(key, value) for key, value in env_values.items()) + "\n"
     _target(state, "cat >> /opt/selfrun/bundle/images.env", input_bytes=lines.encode())
     _target(state, "chmod 0600 /opt/selfrun/bundle/images.env")
+    registry_url_overlay = """services:
+  api:
+    environment:
+      Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
+  worker:
+    environment:
+      Registry__PublicUrl: ${Registry__PublicUrl:?set local registry URL}
+"""
+    registry_url_overlay_path = MINIO_ROOT + "/compose.registry-url.yml"
+    _write_target(state, registry_url_overlay_path, registry_url_overlay.encode(), "0600")
 
     runtime_env = " ".join("{}={}".format(key, shlex.quote(value))
                            for key, value in env_values.items()
@@ -204,8 +214,9 @@ def _enable_relay(state, ca_path, access_key, secret_key):
         "env {runtime_env} docker compose --project-name selfrun --project-directory /opt/selfrun/bundle "
         "--env-file /opt/selfrun/bundle/images.env "
         "-f /opt/selfrun/bundle/compose.yml "
-        "-f /opt/selfrun/bundle/compose.registry-relay.yml up -d api worker"
-    ).format(runtime_env=runtime_env)
+        "-f /opt/selfrun/bundle/compose.registry-relay.yml "
+        "-f {registry_url_overlay} up -d api worker"
+    ).format(runtime_env=runtime_env, registry_url_overlay=shlex.quote(registry_url_overlay_path))
     _target(state, compose, timeout=600)
 
     test_ca = state.dns.verify_root()
