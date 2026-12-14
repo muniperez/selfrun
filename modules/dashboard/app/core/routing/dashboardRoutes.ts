@@ -66,6 +66,24 @@ export const dashboardRoutes = {
 
 export const navigationRoutes = Object.values(dashboardRoutes).filter((route) => route.nav?.group === "main");
 export const settingsRoutes = Object.values(dashboardRoutes).filter((route) => route.nav?.group === "settings");
+/** Pages shown as tabs of the sidebar's Settings entry. */
+export const settingsSectionRoutes: readonly DashboardRouteDefinition[] = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys];
+
+/**
+ * Top-level pages are reached directly from main navigation: sidebar entries,
+ * Settings section tabs and other static first-level paths. They have no parent page.
+ */
+export const topLevelRoutes = Object.values(dashboardRoutes).filter((route: DashboardRouteDefinition) =>
+  route.layout === "main" && (
+    route.nav !== undefined
+    || settingsSectionRoutes.includes(route)
+    || /^\/[^/:]+$/.test(route.path)
+  ));
+
+export function isTopLevelDashboardPath(pathname: string) {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return topLevelRoutes.some((route) => route.path === normalized);
+}
 
 export function buildDashboardPath(route: DashboardRouteDefinition, params: Record<string, string> = {}) {
   return Object.entries(params).reduce((path, [key, value]) => path.replace(`:${key}`, encodeURIComponent(value)), route.path);
