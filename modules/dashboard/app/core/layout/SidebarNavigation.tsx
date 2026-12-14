@@ -10,7 +10,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useAuth } from "../auth/AuthProvider";
-import { dashboardRoutes, navigationRoutes, settingsRoutes } from "../routing/dashboardRoutes";
+import { dashboardRoutes, navigationRoutes, settingsRoutes, settingsSectionRoutes } from "../routing/dashboardRoutes";
 import { SelfrunMark } from "./SelfrunMark";
 
 function getFallbackName(email?: string | null) {
@@ -40,7 +40,7 @@ export function SidebarNavigation({ onNavigate }: { onNavigate: () => void }) {
   const email = profile?.email;
   const userName = profile?.displayName || getFallbackName(email);
   const { pathname } = useLocation();
-  const settingsActive = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys]
+  const settingsActive = settingsSectionRoutes
     .some(route => pathname === route.path || pathname.startsWith(`${route.path}/`));
 
   return (

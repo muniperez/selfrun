@@ -80,6 +80,7 @@ it("keeps the settings landing in the shared navigation row at the account URL",
   const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
   expect(breadcrumb.querySelector('[aria-current="page"]')).toHaveTextContent("Settings");
   expect(breadcrumb.querySelector("a")).toBeNull();
-  expect(screen.getByRole("button", { name: "Back (no parent page)" })).toBeDisabled();
+  expect(screen.queryByText("Back")).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /^Back to / })).not.toBeInTheDocument();
   expect(screen.getByText("Account form")).toBeVisible();
 });
