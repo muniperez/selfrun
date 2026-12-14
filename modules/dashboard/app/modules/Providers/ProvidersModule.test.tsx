@@ -797,3 +797,13 @@ it("renders experimental provider types with scope fields when advertised by the
   expect(within(dialog).getByLabelText("AWS account ID (optional)")).toBeInTheDocument();
 });
 
+
+it("keeps the Cloudflare connection out of Provider accounts", async () => {
+  const fetcher = vi.fn(async () => new Response("{}", { status: 404 }));
+  vi.stubGlobal("fetch", fetcher);
+  mount("/plans/accounts");
+  await screen.findByText("Hetzner primary");
+  expect(screen.queryByRole("heading", { name: "Managed DNS" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "Cloudflare image relay" })).not.toBeInTheDocument();
+  expect(fetcher.mock.calls.map(call => String((call as unknown[])[0]))).not.toContainEqual(expect.stringContaining("/api/instance/"));
+});

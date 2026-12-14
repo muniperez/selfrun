@@ -210,8 +210,8 @@ enabled.
 There are two ways to turn it on:
 
 - **Dashboard (Cloudflare R2, recommended):** an owner or admin of the
-  installation owner organization enables **Cloudflare image relay** on the
-  **Provider accounts** page, or connects Cloudflare in the optional step after
+  installation owner organization enables **Cloudflare image relay** in
+  **Settings** → **Cloudflare**, or connects Cloudflare in the optional step after
   setup. It uses the same stored Cloudflare API token as
   [managed DNS](#managed-dns-credential). No restart is needed.
 - **Installer (any S3-compatible store):** the advanced `registryRelay`
@@ -655,8 +655,9 @@ in the [maintenance guide](server-maintenance.md) rather than directly.
 ### Managed DNS credential
 
 Managed application DNS uses one Cloudflare zone ID and API token. Store them
-with the [managed DNS API](api.md#managed-dns-credential) or with the host
-import command below. The token is kept in OpenBao and the database records
+in the dashboard under **Settings** → **Cloudflare**, with the
+[managed DNS API](api.md#managed-dns-credential) or with the host import command
+below. The token is kept in OpenBao and the database records
 only its reference, the zone and validation status. API and worker read it
 when they change DNS, so a rotation needs no restart.
 

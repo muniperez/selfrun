@@ -1,4 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
+import { dashboardRoutes } from "@/core/routing/dashboardRoutes";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -73,7 +75,7 @@ export function CloudflareConnectStep({ organizationId, onDone }: { organization
 
   if (done) {
     return <Card className="mb-6"><CardContent className="grid gap-3 p-6">
-      <p role="status">{done} Change it later on the Provider accounts page.</p>
+      <p role="status">{done} Change it later in <Link className="underline" to={dashboardRoutes.cloudflareSettings.path}>Settings → Cloudflare</Link>.</p>
       <div><Button onClick={onDone}>Continue</Button></div>
     </CardContent></Card>;
   }
