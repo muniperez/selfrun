@@ -240,6 +240,9 @@ Saving the token checks it with Cloudflare and discovers what it can use:
 - Accounts from `GET /accounts`, plus the accounts of readable zones. A token
   that has R2 access in an account makes the relay available. If Cloudflare
   lists no account for an account API token, the page asks for its account ID.
+  When Cloudflare refuses R2, the page shows its reason. R2 must be enabled on
+  the account (**R2 Object Storage** in the Cloudflare dashboard); otherwise
+  Cloudflare returns code 10042 even when the token has the permission.
 - Zones from `GET /zones`. A zone that is the app domain or one of its parents,
   with readable DNS records, makes managed DNS available. An empty or refused
   zone list is not an error; managed DNS then shows which permission to add.

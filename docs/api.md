@@ -99,7 +99,7 @@ full status:
 {
   "ownerOrganizationId": "org_…",
   "token": { "stored": true, "source": "stored", "status": "connected", "checkedAt": "…", "revision": 3 },
-  "accounts": [{ "id": "…", "name": "…", "r2Available": true }],
+  "accounts": [{ "id": "…", "name": "…", "r2Available": true, "r2Reason": "available", "r2ErrorCode": null, "r2ErrorMessage": null }],
   "zones": [{ "id": "…", "name": "example.com", "coversManagedDomain": true, "dnsAvailable": true }],
   "managedDomainSuffix": "apps.example.com",
   "dns": { "enabled": true, "source": "stored", "zoneId": "…", "zoneName": "example.com", "validationStatus": "valid", "lastValidatedAt": "…" },
@@ -109,7 +109,11 @@ full status:
 
 `token.status` is `connected`, `invalid`, `account_required` or `unreachable`.
 Accounts and zones come from Cloudflare discovery, cached for ten minutes per
-token generation. `relay.source` is `installer`, `cloudflare` or `none`; an
+token generation. `r2Reason` is `available`, `r2_not_enabled` (Cloudflare code
+10042: the account has no R2 subscription), `permission_missing`,
+`account_not_found`, `unavailable` (Cloudflare failed or was unreachable) or
+`refused`; `r2ErrorCode` and `r2ErrorMessage` are Cloudflare's, when it sent
+them. `relay.source` is `installer`, `cloudflare` or `none`; an
 installer relay is read-only. `relay.validationError` is the error code of the
 last failed validation.
 
@@ -136,6 +140,7 @@ Error codes:
   - `cloudflare_account_invalid`
   - `cloudflare_zone_required`
   - `cloudflare_r2_permission_missing`
+  - `cloudflare_r2_not_enabled`
   - `cloudflare_r2_bucket_invalid`
   - `cloudflare_r2_bucket_unavailable`
   - `cloudflare_r2_lifecycle_failed`
