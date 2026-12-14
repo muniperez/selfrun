@@ -9,7 +9,7 @@ import {
   submitAccountFlow, submitPasskeyLogin, submitPasskeyRegistration, submitPasskeyRemoval,
   type BrowserFlow, type FlowKind, type FlowNode
 } from "../../api/accountApi";
-import { accountErrorMessage } from "../../api/apiClient";
+import { accountDetailsInvalidMessage, accountErrorMessage } from "../../api/apiClient";
 import {
   classifyPasskeyError, createPasskeyCredential, getPasskeyAssertion, isPasskeySupported
 } from "../../api/webauthn";
@@ -500,6 +500,9 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
     </label>
   ) : null;
   const reauthNodes = reauthFlow?.ui.nodes.filter(supportedNode) ?? [];
+  const flowHasError = flow?.ui.messages.some(message => message.type === "error") === true;
+  // One form-level alert: a mapped API error or provider notice already covers upstream flow errors.
+  const formAlert = error ?? notice ?? (flowHasError ? accountDetailsInvalidMessage : null);
   const reauthPasskey = passkeyEnabled && browserPasskeySupported && Boolean(reauthFlow?.ui.passkey?.loginOptions);
 
   return (
@@ -517,8 +520,7 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
         {busy && !flow ? <p role="status">Loading account form</p> : null}
         {complete ? <p role="status">{kind === "settings" ? "Password updated." : "Account verified."}</p> : null}
         {statusMessage && !complete ? <p role="status">{statusMessage}</p> : null}
-        {notice ? <p role="alert" className="text-sm text-destructive">{notice}</p> : null}
-        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+        {formAlert ? <p role="alert" className="text-sm text-destructive">{formAlert}</p> : null}
         {kind === "settings" && reauthRequired && !reauthFlow ? (
           <Button type="button" className="w-full" disabled={reauthBusy} onClick={startReauthentication}>
             {reauthBusy ? "Starting re-authentication..." : "Re-authenticate now"}
@@ -571,12 +573,8 @@ export function AccountFlowForm({ kind, returnTo = "/apps", flowId, notice }: {
         ) : null}
         {flow && !complete ? (
           <form ref={formRef} key={flow.id} className="space-y-4" onSubmit={submit}>
-            {flow.ui.messages.length > 0 ? (
-              flow.ui.messages.some(message => message.type === "error") ? (
-                <p role="alert" className="text-sm text-destructive">Check your account details and try again.</p>
-              ) : (
-                <p role="status">Review your account details to continue.</p>
-              )
+            {flow.ui.messages.length > 0 && !flowHasError ? (
+              <p role="status">Review your account details to continue.</p>
             ) : null}
             {nodes.map((node, index) => {
               const id = `account-${index}`;
