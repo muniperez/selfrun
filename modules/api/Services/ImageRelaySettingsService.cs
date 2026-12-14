@@ -23,94 +23,51 @@ public sealed class ImageRelaySettingsService(
     AuditEventService audit,
     TimeProvider clock)
 {
-    public async Task<ImageRelayStatusResponse> GetStatusAsync(CancellationToken ct)
+    public async Task<CloudflareRelayState> GetStatusAsync(CancellationToken ct)
     {
         var options = registry.Value;
-        var credential = await db.ManagedDnsCredentials.AsNoTracking().SingleOrDefaultAsync(ct);
-        var maxAge = (long)options.Relay.ObjectMaxAge.TotalSeconds;
-        if (ImageRelayStorageSettingsProvider.InstallerSettings(options) is { } installer)
-            return new(ImageRelaySettingSources.Installer, true, true, true, credential is not null,
-                credential is { ZoneId.Length: > 0 }, null, installer.Bucket, installer.Prefix, null,
-                null, null, null, await db.ImageRelaySettings.AsNoTracking().Select(x => (long?)x.Revision).SingleOrDefaultAsync(ct),
-                credential?.Revision, maxAge, installer.Endpoint);
-
         var row = await db.ImageRelaySettings.AsNoTracking().SingleOrDefaultAsync(ct);
-        var defaultBucket = await DefaultBucketAsync(ct);
+        if (ImageRelayStorageSettingsProvider.InstallerSettings(options) is { } installer)
+            return new(ImageRelaySettingSources.Installer, true, true, true, null, installer.Bucket, null, null, null,
+                row?.Revision, installer.Endpoint);
+
+        var credential = await db.ManagedDnsCredentials.AsNoTracking().SingleOrDefaultAsync(ct);
         return new(
             row is { Enabled: true } ? ImageRelaySettingSources.Cloudflare : ImageRelaySettingSources.None,
             row?.Enabled ?? false,
             options.Enabled && row is not null && ImageRelayStorageSettingsProvider.IsEffective(row, credential),
             options.Enabled,
-            credential is not null,
-            credential is { ZoneId.Length: > 0 },
-            row?.AccountId,
-            row?.Bucket,
-            row?.Prefix ?? options.Relay.Prefix,
-            defaultBucket,
+            row is { AccountId.Length: > 0 } ? row.AccountId : null,
+            row is { Bucket.Length: > 0 } ? row.Bucket : null,
             row?.ValidationStatus,
             row?.ValidationError,
             row?.LastValidatedAt,
             row?.Revision,
-            credential?.Revision,
-            maxAge);
+            row is { Enabled: true, AccountId.Length: > 0 } ? CloudflareR2Credentials.Endpoint(row.AccountId) : null);
     }
 
-    public async Task<ImageRelayStatusResponse> EnableAsync(SetImageRelayRequest request, string actor, CancellationToken ct)
+    /// <summary>
+    /// Enables the relay with the stored token. The account is <paramref name="accountId"/> when given, otherwise
+    /// the only discovered account that allows R2. The bucket name is derived from the installation ID.
+    /// </summary>
+    public async Task EnableAsync(string? accountId, long? revision, IReadOnlyList<string> r2AccountIds, string actor, CancellationToken ct)
     {
         RequireDashboardManaged();
         var row = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
-        if (row is not null && request.Revision != row.Revision)
+        if (row is not null && revision != row.Revision)
             throw Stale();
-        var credential = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct);
-        // Storing a relay token here would replace the unsupported configuration-file DNS credential and turn DNS off.
-        if (credential is null && (await credentials.GetStatusAsync(ct)).Source == ManagedDnsSources.LegacyConfiguration)
-            throw new ManagedDnsException("managed_dns_legacy_configuration",
-                "Managed DNS uses a Cloudflare token from server configuration. Store the managed DNS credential in the dashboard or with managed-dns import first; the image relay then reuses it.",
-                StatusCodes.Status409Conflict);
-        var newToken = request.ApiToken?.Trim();
-        if (string.IsNullOrEmpty(newToken))
-            newToken = null;
-        if (newToken is not null)
-        {
-            if (!CloudflareManagedDnsValidator.IsTokenShape(newToken))
-                throw new ManagedDnsException("image_relay_invalid",
-                    "The API token must be a single line of letters, digits, '-' or '_'.", StatusCodes.Status400BadRequest);
-            if (credential is not null && request.CredentialRevision != credential.Revision)
-                throw ManagedDnsCredentialService.Stale();
-        }
-        else if (credential is null)
-        {
-            throw new ManagedDnsException("cloudflare_token_required",
-                "Enter a Cloudflare API token with Workers R2 Storage Write permission.", StatusCodes.Status400BadRequest);
-        }
+        var credential = await db.ManagedDnsCredentials.SingleOrDefaultAsync(ct)
+            ?? throw new ManagedDnsException("cloudflare_token_required",
+                "Save a Cloudflare API token with Account → Workers R2 Storage → Edit first.", StatusCodes.Status409Conflict);
+        var account = SelectAccount(accountId, row, r2AccountIds);
+        var bucket = row is { Bucket.Length: > 0 } ? row.Bucket : await DefaultBucketAsync(ct)
+            ?? throw new ManagedDnsException(CloudflareRelayErrors.BucketInvalid,
+                "The installation has no ID to derive the relay bucket name from.", StatusCodes.Status409Conflict);
+        var prefix = row is { Prefix.Length: > 0 } ? row.Prefix : registry.Value.Relay.Prefix;
+        var token = await credentials.ReadTokenAsync(credential, ct);
+        var target = await ProvisionAsync(token, account, bucket, prefix, ct);
 
-        var token = newToken ?? await credentials.ReadTokenAsync(credential!, ct);
-        var zoneId = credential is { ZoneId.Length: > 0 } ? credential.ZoneId : null;
-        var bucket = string.IsNullOrWhiteSpace(request.Bucket)
-            ? row?.Bucket ?? await DefaultBucketAsync(ct)
-            : request.Bucket.Trim().ToLowerInvariant();
-        if (bucket is null)
-            throw new ManagedDnsException(CloudflareRelayErrors.BucketInvalid,
-                "Enter a bucket name; the installation has no ID to derive one from.", StatusCodes.Status400BadRequest);
-        var prefix = row?.Prefix ?? registry.Value.Relay.Prefix;
-        var accountId = string.IsNullOrWhiteSpace(request.AccountId) ? zoneId is null ? row?.AccountId : null : request.AccountId;
-        var target = await ProvisionAsync(token, zoneId, accountId, bucket, prefix, ct);
-
-        var owner = await credentials.GetOwnerOrganizationIdAsync(ct);
         var now = clock.GetUtcNow();
-        if (newToken is not null && zoneId is not null)
-        {
-            // The token is shared: replacing it also revalidates managed DNS and saves the new credential.
-            await credentials.SetAsync(new SetManagedDnsRequest(zoneId, newToken, credential!.Revision), actor, skipIfUnchanged: true, ct);
-            credential = await db.ManagedDnsCredentials.SingleAsync(ct);
-            row = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
-        }
-        else if (newToken is not null)
-        {
-            credential = await credentials.StoreTokenAsync(credential, newToken, owner, ct);
-            credential.UpdatedAt = now;
-            credential.UpdatedBy = actor;
-        }
         if (row is null)
         {
             row = new ImageRelaySetting { CreatedAt = now, Revision = 0 };
@@ -120,11 +77,72 @@ public sealed class ImageRelaySettingsService(
         row.Bucket = target.Bucket;
         row.Prefix = target.Prefix;
         ManagedDnsCredentialService.ApplyRelayRevalidation(row, target, credential, actor, now);
-        await SaveAsync(owner, actor, target.BucketCreated ? "image_relay.enabled_bucket_created" : "image_relay.enabled", row, ct);
-        return await GetStatusAsync(ct);
+        await SaveAsync(await credentials.GetOwnerOrganizationIdAsync(ct), actor,
+            target.BucketCreated ? "image_relay.enabled_bucket_created" : "image_relay.enabled", row, ct);
     }
 
-    public async Task<ImageRelayStatusResponse> ValidateAsync(string actor, CancellationToken ct)
+    /// <summary>
+    /// Remembers the account of an account API token that Cloudflare does not list, so later discovery can verify
+    /// it. The relay stays as it is; an enabled relay cannot move to another account.
+    /// </summary>
+    public async Task RememberAccountAsync(string accountId, string actor, CancellationToken ct)
+    {
+        var row = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
+        if (row is { AccountId: var current } && current == accountId)
+            return;
+        if (row is { Enabled: true })
+            throw new ManagedDnsException(CloudflareRelayErrors.AccountInvalid,
+                "The image relay uses another Cloudflare account. Turn the image relay off before switching accounts.",
+                StatusCodes.Status409Conflict);
+        var now = clock.GetUtcNow();
+        if (row is null)
+        {
+            row = new ImageRelaySetting
+            {
+                CreatedAt = now,
+                Bucket = string.Empty,
+                Prefix = registry.Value.Relay.Prefix
+            };
+            db.ImageRelaySettings.Add(row);
+        }
+        else
+        {
+            row.Revision++;
+            // The old token ID belonged to the other account's endpoint.
+            row.TokenId = null;
+            row.CredentialGeneration = null;
+        }
+        row.AccountId = accountId;
+        row.UpdatedAt = now;
+        row.UpdatedBy = actor;
+        await SaveAsync(await credentials.GetOwnerOrganizationIdAsync(ct), actor, "image_relay.account_selected", row, ct);
+    }
+
+    private static string SelectAccount(string? requested, ImageRelaySetting? row, IReadOnlyList<string> r2AccountIds)
+    {
+        var account = requested?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(account))
+        {
+            if (!CloudflareR2Credentials.IsAccountId(account))
+                throw new ManagedDnsException(CloudflareRelayErrors.AccountInvalid,
+                    "The Cloudflare account ID must be 32 hexadecimal characters.", StatusCodes.Status400BadRequest);
+            return account;
+        }
+        if (row is { AccountId.Length: > 0 } && r2AccountIds.Contains(row.AccountId))
+            return row.AccountId;
+        return r2AccountIds.Count switch
+        {
+            1 => r2AccountIds[0],
+            0 => throw new ManagedDnsException(CloudflareRelayErrors.R2PermissionMissing,
+                "The Cloudflare API token cannot use R2. Add the permission Account → Workers R2 Storage → Edit.",
+                StatusCodes.Status400BadRequest),
+            _ => throw new ManagedDnsException(CloudflareRelayErrors.AccountRequired,
+                "The token can use R2 in several Cloudflare accounts. Choose the account for the image relay.",
+                StatusCodes.Status400BadRequest)
+        };
+    }
+
+    public async Task ValidateAsync(string actor, CancellationToken ct)
     {
         RequireDashboardManaged();
         var row = await db.ImageRelaySettings.SingleOrDefaultAsync(ct);
@@ -138,8 +156,7 @@ public sealed class ImageRelaySettingsService(
         string? code = null;
         try
         {
-            var target = await provisioner.ProvisionAsync(token, credential.ZoneId.Length > 0 ? credential.ZoneId : null,
-                credential.ZoneId.Length > 0 ? null : row.AccountId, row.Bucket, row.Prefix, ct);
+            var target = await provisioner.ProvisionAsync(token, row.AccountId, row.Bucket, row.Prefix, ct);
             ManagedDnsCredentialService.ApplyRelayRevalidation(row, target, credential, actor, now);
         }
         catch (CloudflareRelayValidationException error)
@@ -162,14 +179,13 @@ public sealed class ImageRelaySettingsService(
         await SaveAsync(await credentials.GetOwnerOrganizationIdAsync(ct), actor, "image_relay.validated", row, ct);
         if (failure is not null)
             throw new ManagedDnsException(code!, failure, StatusCodes.Status400BadRequest);
-        return await GetStatusAsync(ct);
     }
 
     /// <summary>
     /// Stops new relay uploads immediately. The settings and token stay so in-flight imports finish and the sweeper
     /// can remove leftover objects; the bucket lifecycle rule expires anything left behind.
     /// </summary>
-    public async Task<ImageRelayStatusResponse> DisableAsync(long? revision, string actor, CancellationToken ct)
+    public async Task DisableAsync(long? revision, string actor, CancellationToken ct)
     {
         // Disabling only clears the flag, so it is allowed even when the installer relay or a disabled registry
         // makes the dashboard relay inapplicable.
@@ -184,15 +200,14 @@ public sealed class ImageRelaySettingsService(
         row.UpdatedBy = actor;
         row.Revision++;
         await SaveAsync(await credentials.GetOwnerOrganizationIdAsync(ct), actor, "image_relay.disabled", row, ct);
-        return await GetStatusAsync(ct);
     }
 
     private async Task<CloudflareRelayTarget> ProvisionAsync(
-        string token, string? zoneId, string? accountId, string bucket, string prefix, CancellationToken ct)
+        string token, string accountId, string bucket, string prefix, CancellationToken ct)
     {
         try
         {
-            return await provisioner.ProvisionAsync(token, zoneId, accountId, bucket, prefix, ct);
+            return await provisioner.ProvisionAsync(token, accountId, bucket, prefix, ct);
         }
         catch (CloudflareRelayValidationException error)
         {

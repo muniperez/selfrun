@@ -113,6 +113,7 @@ public static class ProviderServiceCollectionExtensions
         services.AddHttpClient<CloudflareManagedDnsValidator>(client => client.Timeout = TimeSpan.FromSeconds(15));
         services.AddHttpClient<Cloudflare.CloudflareR2RelayClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
         services.TryAddScoped<Cloudflare.CloudflareRelayProvisioner>();
+        services.TryAddScoped<Cloudflare.CloudflareTokenDiscovery>();
 
         // Resolver delegate
         services.AddScoped<VpsProviderClientResolver>(sp => provider => provider switch

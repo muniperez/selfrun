@@ -23,8 +23,8 @@ public sealed class CloudflareR2RelayClientTests
         });
         var client = Client(handler);
 
-        Assert.Equal("account-token-id", await client.VerifyTokenAsync("synthetic", Account, default));
-        var error = await Assert.ThrowsAsync<CloudflareRelayValidationException>(() => client.VerifyTokenAsync("synthetic", null, default));
+        Assert.Equal("account-token-id", await client.VerifyTokenAsync("synthetic", [Account], default));
+        var error = await Assert.ThrowsAsync<CloudflareRelayValidationException>(() => client.VerifyTokenAsync("synthetic", [], default));
         Assert.Equal(CloudflareRelayErrors.TokenInvalid, error.Code);
         Assert.DoesNotContain("synthetic", error.Message);
     }
