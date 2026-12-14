@@ -35,11 +35,13 @@ export function apiUrl(path: string) {
   return target.href;
 }
 
+export const accountDetailsInvalidMessage = "Check your details and try again.";
+
 export function accountErrorMessage(error: unknown) {
   if (error instanceof ApiError) {
     switch (error.code) {
       case "auth_flow_expired": return "This form expired. Restart to try again.";
-      case "auth_flow_invalid": return "Check your details and try again.";
+      case "auth_flow_invalid": return accountDetailsInvalidMessage;
       case "auth_password_rejected": return "The password was rejected. Choose a different password and try again.";
       case "session_refresh_required": return "Confirm your identity before updating account settings. Your Selfrun session may still be active.";
       case "unauthenticated": return "Sign in was rejected or your session expired.";
