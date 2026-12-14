@@ -2,6 +2,18 @@ import { apiRequest } from "./apiClient";
 
 export type CloudflareTokenStatus = "connected" | "invalid" | "account_required" | "unreachable";
 
+export type CloudflareR2Reason =
+  | "available" | "r2_not_enabled" | "permission_missing" | "account_not_found" | "unavailable" | "refused";
+
+export type CloudflareAccount = {
+  id: string;
+  name: string;
+  r2Available: boolean;
+  r2Reason: CloudflareR2Reason;
+  r2ErrorCode: number | null;
+  r2ErrorMessage: string | null;
+};
+
 export type CloudflareConnection = {
   ownerOrganizationId: string | null;
   token: {
@@ -11,7 +23,7 @@ export type CloudflareConnection = {
     checkedAt: string | null;
     revision: number | null;
   };
-  accounts: { id: string; name: string; r2Available: boolean }[];
+  accounts: CloudflareAccount[];
   zones: { id: string; name: string; coversManagedDomain: boolean; dnsAvailable: boolean }[];
   managedDomainSuffix: string;
   dns: {

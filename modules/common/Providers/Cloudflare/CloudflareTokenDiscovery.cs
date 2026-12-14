@@ -7,7 +7,10 @@ public static class CloudflareDiscoveryStatuses
     public const string AccountRequired = "account_required";
 }
 
-public sealed record CloudflareDiscoveredAccount(string Id, string Name, bool R2Available);
+public sealed record CloudflareDiscoveredAccount(string Id, string Name, CloudflareR2Access R2)
+{
+    public bool R2Available => R2.Available;
+}
 
 public sealed record CloudflareDiscoveredZone(string Id, string Name, string? AccountId, bool CoversManagedDomain, bool DnsAvailable);
 
@@ -61,7 +64,7 @@ public sealed class CloudflareTokenDiscovery(CloudflareR2RelayClient cloudflare)
 
         var discoveredAccounts = new List<CloudflareDiscoveredAccount>();
         foreach (var (id, name) in candidates.Take(MaxProbes))
-            discoveredAccounts.Add(new(id, name, await cloudflare.CanUseR2Async(token, id, ct)));
+            discoveredAccounts.Add(new(id, name, await cloudflare.ProbeR2Async(token, id, ct)));
 
         var suffix = managedSuffix.Trim().TrimEnd('.').ToLowerInvariant();
         var discoveredZones = new List<CloudflareDiscoveredZone>();

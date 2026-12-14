@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCsrfToken } from "../../api/apiClient";
 import { jsonResponse } from "../../test/accountFixtures";
 import { accountId, cloudflareStatus, connected, zoneId } from "../../test/cloudflareFixtures";
-import { CloudflareConnection, accountTokenTemplateUrl, userTokenTemplateUrl } from "./CloudflareConnection";
+import type { CloudflareAccount } from "../../api/cloudflareApi";
+import { CloudflareConnection, accountTokenTemplateUrl, r2OverviewUrl, userTokenTemplateUrl } from "./CloudflareConnection";
 
 function routed(responses: Record<string, unknown[]>) {
   return vi.fn().mockImplementation(async (url: string, init: RequestInit = {}) => {
@@ -129,6 +130,27 @@ describe("CloudflareConnection", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Manage DNS records in Cloudflare" }));
     await screen.findByText("Managed DNS is on.");
     expect(bodies(fetcher, "PUT")[0].body.zoneId).toBe(zoneId);
+  });
+
+  it.each<[Partial<CloudflareAccount>, RegExp]>([
+    [{ r2Reason: "r2_not_enabled", r2ErrorCode: 10042, r2ErrorMessage: "Please enable R2 through the Cloudflare Dashboard." },
+      /R2 isn't enabled on account Example account\. Enable R2 in the Cloudflare dashboard \(R2 Object Storage\), then click Check now\./],
+    [{ r2Reason: "permission_missing", r2ErrorCode: 10000, r2ErrorMessage: "Authentication error" },
+      /Not available — add Account → Workers R2 Storage → Edit to the token\./],
+    [{ r2Reason: "unavailable", r2ErrorCode: null, r2ErrorMessage: null }, /Cloudflare could not be reached to check R2\. Click Check now/],
+    [{ r2Reason: "refused", r2ErrorCode: 12345, r2ErrorMessage: "Something new" }, /Cloudflare refused R2 access \(code 12345: Something new\)\./],
+  ])("explains Cloudflare's R2 refusal %#", async (account, text) => {
+    const status = connected({ dns: true });
+    status.accounts = [{ ...status.accounts[0], ...account }];
+    vi.stubGlobal("fetch", routed({ "GET /api/instance/cloudflare": [status] }));
+    render(<CloudflareConnection organizationId="org-1" canManage />);
+    const relaySection = (await screen.findByRole("heading", { name: "Image upload relay" })).parentElement!;
+    expect(relaySection).toHaveTextContent(text);
+    expect(within(relaySection).getByRole("switch")).toBeDisabled();
+    if (account.r2Reason === "r2_not_enabled") {
+      expect(within(relaySection).getByRole("link", { name: "R2 Object Storage" })).toHaveAttribute("href", r2OverviewUrl);
+      expect(relaySection).not.toHaveTextContent("Workers R2 Storage");
+    }
   });
 
   it("shows an installer-configured relay as read-only", async () => {

@@ -96,7 +96,7 @@ export function installMockTransport() {
   let cloudflare = {
     ownerOrganizationId: "org_fixture_01",
     token: { stored: true, source: "stored", status: "connected", checkedAt: NOW, revision: 1 },
-    accounts: [{ id: "fedcba9876543210fedcba9876543210", name: "Example account", r2Available: true }],
+    accounts: [{ id: "fedcba9876543210fedcba9876543210", name: "Example account", r2Available: true, r2Reason: "available", r2ErrorCode: null, r2ErrorMessage: null }],
     zones: [{ id: "0123456789abcdef0123456789abcdef", name: "example.com", coversManagedDomain: true, dnsAvailable: true }],
     managedDomainSuffix: "apps.example.com",
     dns: { enabled: true, source: "stored", zoneId: "0123456789abcdef0123456789abcdef", zoneName: "example.com", validationStatus: "valid", lastValidatedAt: NOW },

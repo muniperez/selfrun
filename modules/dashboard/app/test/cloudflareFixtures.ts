@@ -24,7 +24,9 @@ export function connected(features: { r2?: boolean; dns?: boolean }, ownerOrgani
   return {
     ...base,
     token: { stored: true, source: "stored", status: "connected", checkedAt: "2026-12-01T10:00:00Z", revision: 1 },
-    accounts: [{ id: accountId, name: "Example account", r2Available: features.r2 ?? false }],
+    accounts: [features.r2
+      ? { id: accountId, name: "Example account", r2Available: true, r2Reason: "available", r2ErrorCode: null, r2ErrorMessage: null }
+      : { id: accountId, name: "Example account", r2Available: false, r2Reason: "permission_missing", r2ErrorCode: 10000, r2ErrorMessage: "Authentication error" }],
     zones: features.dns ? [{ id: zoneId, name: "example.com", coversManagedDomain: true, dnsAvailable: true }] : [],
   };
 }

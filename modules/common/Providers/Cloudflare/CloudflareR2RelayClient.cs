@@ -5,6 +5,8 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Providers.Dns;
 
@@ -18,6 +20,7 @@ public static class CloudflareRelayErrors
     public const string AccountRequired = "cloudflare_account_required";
     public const string BucketInvalid = "cloudflare_r2_bucket_invalid";
     public const string R2PermissionMissing = "cloudflare_r2_permission_missing";
+    public const string R2NotEnabled = "cloudflare_r2_not_enabled";
     public const string BucketUnavailable = "cloudflare_r2_bucket_unavailable";
     public const string LifecycleFailed = "cloudflare_r2_lifecycle_failed";
     public const string StorageProbeFailed = "cloudflare_r2_storage_probe_failed";
@@ -30,8 +33,36 @@ public sealed class CloudflareRelayValidationException(string code, string messa
 }
 
 /// <summary>Cloudflare could not be reached, so the relay configuration could not be validated.</summary>
-public sealed class CloudflareRelayUnavailableException(Exception? inner = null)
-    : Exception("Cloudflare could not be reached to validate the image relay.", inner);
+public sealed class CloudflareRelayUnavailableException(Exception? inner = null, HttpStatusCode? status = null)
+    : Exception("Cloudflare could not be reached to validate the image relay.", inner)
+{
+    public HttpStatusCode? Status { get; } = status;
+}
+
+/// <summary>Why a token can or cannot use R2 in an account. Values are stable API contract strings.</summary>
+public static class CloudflareR2AccessReasons
+{
+    public const string Available = "available";
+    /// <summary>The account has no R2 subscription (Cloudflare code 10042, NotEntitled).</summary>
+    public const string NotEnabled = "r2_not_enabled";
+    /// <summary>Cloudflare reported an authentication or authorization error for R2.</summary>
+    public const string PermissionMissing = "permission_missing";
+    public const string AccountNotFound = "account_not_found";
+    /// <summary>Cloudflare was unreachable, rate limited or failed; try again.</summary>
+    public const string Unavailable = "unavailable";
+    /// <summary>Any other refusal; the Cloudflare code and message are reported.</summary>
+    public const string Refused = "refused";
+}
+
+/// <summary>An R2 probe result. The Cloudflare code and message come from Cloudflare's error envelope, never the token.</summary>
+public sealed record CloudflareR2Access(string Reason, int? CloudflareCode = null, string? CloudflareMessage = null)
+{
+    public static readonly CloudflareR2Access Granted = new(CloudflareR2AccessReasons.Available);
+    public bool Available => Reason == CloudflareR2AccessReasons.Available;
+}
+
+/// <summary>The first entry of Cloudflare's <c>errors</c> array.</summary>
+public sealed record CloudflareApiError(int? Code, string? Message);
 
 public sealed record CloudflareAccountRef(string Id, string Name);
 
@@ -45,11 +76,14 @@ public sealed class CloudflareR2RelayClient
 {
     public const string LifecycleRuleId = "selfrun-image-relay-expiry";
     private static readonly TimeSpan MinimumLifecycleAge = TimeSpan.FromDays(1);
+    private const int MaxMessageLength = 200;
     private readonly HttpClient _httpClient;
+    private readonly ILogger<CloudflareR2RelayClient> _logger;
 
-    public CloudflareR2RelayClient(HttpClient httpClient, IOptions<CloudflareOptions> options)
+    public CloudflareR2RelayClient(HttpClient httpClient, IOptions<CloudflareOptions> options, ILogger<CloudflareR2RelayClient>? logger = null)
     {
         _httpClient = httpClient;
+        _logger = logger ?? NullLogger<CloudflareR2RelayClient>.Instance;
         if (_httpClient.BaseAddress is null && !string.IsNullOrWhiteSpace(options.Value.BaseUrl))
             _httpClient.BaseAddress = new Uri(options.Value.BaseUrl.TrimEnd('/') + "/");
     }
@@ -102,9 +136,46 @@ public sealed class CloudflareR2RelayClient
             .ToList();
     }, ct);
 
-    /// <summary>True when the token can use R2 in the account.</summary>
-    public Task<bool> CanUseR2Async(string token, string accountId, CancellationToken ct) => GuardAsync(async () =>
-        (await SendAsync<JsonElement>(token, HttpMethod.Get, $"accounts/{accountId}/r2/buckets?per_page=1", null, ct)).Ok, ct);
+    /// <summary>
+    /// Lists one bucket to learn whether the token can use R2 in the account and, if not, why. Transient failures
+    /// are reported as <see cref="CloudflareR2AccessReasons.Unavailable"/> instead of failing discovery.
+    /// </summary>
+    public async Task<CloudflareR2Access> ProbeR2Async(string token, string accountId, CancellationToken ct)
+    {
+        try
+        {
+            var probe = await GuardAsync(() => SendAsync<JsonElement>(token, HttpMethod.Get, $"accounts/{accountId}/r2/buckets?per_page=1", null, ct), ct);
+            if (probe.Ok)
+                return CloudflareR2Access.Granted;
+            var access = ClassifyR2Error(probe.Status, probe.Error);
+            _logger.LogWarning("Cloudflare refused the R2 probe for account {AccountId}: HTTP {HttpStatus}, Cloudflare code {CloudflareCode}, reason {Reason}.",
+                accountId, (int)probe.Status, probe.Error?.Code, access.Reason);
+            return access;
+        }
+        catch (CloudflareRelayUnavailableException error)
+        {
+            _logger.LogWarning("Cloudflare R2 probe for account {AccountId} was unavailable: HTTP {HttpStatus}.",
+                accountId, error.Status is { } status ? (int)status : null);
+            return new(CloudflareR2AccessReasons.Unavailable);
+        }
+    }
+
+    /// <summary>
+    /// Maps a refused R2 call to a reason. Codes follow https://developers.cloudflare.com/r2/api/error-codes/ and the
+    /// generic API codes 10000 (authentication error), 9109 (unauthorized) and 7003 (unknown object identifier).
+    /// </summary>
+    public static CloudflareR2Access ClassifyR2Error(HttpStatusCode status, CloudflareApiError? error)
+    {
+        var code = error?.Code;
+        var message = error?.Message;
+        if (code == 10042 || message?.Contains("enable R2", StringComparison.OrdinalIgnoreCase) == true)
+            return new(CloudflareR2AccessReasons.NotEnabled, code, message);
+        if (code is 10000 or 9109 or 10002 or 10003 || code is null && status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            return new(CloudflareR2AccessReasons.PermissionMissing, code, message);
+        if (code == 7003 || code is null && status == HttpStatusCode.NotFound)
+            return new(CloudflareR2AccessReasons.AccountNotFound, code, message);
+        return new(CloudflareR2AccessReasons.Refused, code, message);
+    }
 
     /// <summary>True when the token can list DNS records in the zone.</summary>
     public Task<bool> CanReadDnsAsync(string token, string zoneId, CancellationToken ct) => GuardAsync(async () =>
@@ -116,7 +187,7 @@ public sealed class CloudflareR2RelayClient
         var existing = await SendAsync<JsonElement>(token, HttpMethod.Get, $"accounts/{accountId}/r2/buckets/{bucket}", null, ct);
         if (existing.Ok)
             return false;
-        RequirePermission(existing.Status, accountId);
+        RequirePermission(existing.Status, existing.Error, accountId);
         if (existing.Status != HttpStatusCode.NotFound)
             throw BucketUnavailable(bucket);
 
@@ -124,7 +195,7 @@ public sealed class CloudflareR2RelayClient
             new JsonObject { ["name"] = bucket }, ct);
         if (created.Ok)
             return true;
-        RequirePermission(created.Status, accountId);
+        RequirePermission(created.Status, created.Error, accountId);
         throw BucketUnavailable(bucket);
     }, ct);
 
@@ -139,7 +210,7 @@ public sealed class CloudflareR2RelayClient
             var current = await SendAsync<LifecycleResult>(token, HttpMethod.Get, path, null, ct);
             if (!current.Ok)
             {
-                RequirePermission(current.Status, accountId);
+                RequirePermission(current.Status, current.Error, accountId);
                 if (current.Status != HttpStatusCode.NotFound)
                     throw LifecycleFailed();
             }
@@ -169,7 +240,7 @@ public sealed class CloudflareR2RelayClient
             var updated = await SendAsync<JsonElement>(token, HttpMethod.Put, path, new JsonObject { ["rules"] = rules }, ct);
             if (updated.Ok)
                 return true;
-            RequirePermission(updated.Status, accountId);
+            RequirePermission(updated.Status, updated.Error, accountId);
             throw LifecycleFailed();
         }, ct);
 
@@ -181,11 +252,23 @@ public sealed class CloudflareR2RelayClient
         return age < MinimumLifecycleAge ? MinimumLifecycleAge : age;
     }
 
-    private static void RequirePermission(HttpStatusCode status, string accountId)
+    private void RequirePermission(HttpStatusCode status, CloudflareApiError? error, string accountId)
     {
+        var access = ClassifyR2Error(status, error);
+        if (access.Reason == CloudflareR2AccessReasons.NotEnabled)
+        {
+            _logger.LogWarning("Cloudflare reports R2 is not enabled for account {AccountId}: HTTP {HttpStatus}, Cloudflare code {CloudflareCode}.",
+                accountId, (int)status, error?.Code);
+            throw new CloudflareRelayValidationException(CloudflareRelayErrors.R2NotEnabled,
+                $"R2 is not enabled on Cloudflare account {accountId}. Enable R2 Object Storage in the Cloudflare dashboard, then try again.");
+        }
         if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            _logger.LogWarning("Cloudflare refused R2 access for account {AccountId}: HTTP {HttpStatus}, Cloudflare code {CloudflareCode}.",
+                accountId, (int)status, error?.Code);
             throw new CloudflareRelayValidationException(CloudflareRelayErrors.R2PermissionMissing,
                 $"The Cloudflare API token cannot manage R2 in account {accountId}. Add the permission Account → Workers R2 Storage → Edit for this account.");
+        }
     }
 
     private static CloudflareRelayValidationException BucketUnavailable(string bucket) =>
@@ -204,7 +287,7 @@ public sealed class CloudflareR2RelayClient
         catch (OperationCanceledException error) when (!ct.IsCancellationRequested) { throw new CloudflareRelayUnavailableException(error); }
     }
 
-    private async Task<(bool Ok, HttpStatusCode Status, T? Result)> SendAsync<T>(
+    private async Task<(bool Ok, HttpStatusCode Status, T? Result, CloudflareApiError? Error)> SendAsync<T>(
         string token, HttpMethod method, string path, JsonNode? body, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(method, path);
@@ -213,24 +296,56 @@ public sealed class CloudflareR2RelayClient
             request.Content = JsonContent.Create(body);
         using var response = await _httpClient.SendAsync(request, ct);
         if (response.StatusCode is HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
-            throw new CloudflareRelayUnavailableException();
+            throw new CloudflareRelayUnavailableException(status: response.StatusCode);
         if (!response.IsSuccessStatusCode)
-            return (false, response.StatusCode, default);
+            return (false, response.StatusCode, default, await ReadErrorAsync(response, ct));
         try
         {
             var envelope = await response.Content.ReadFromJsonAsync<Envelope<T>>(ct);
-            return envelope?.Success == true ? (true, response.StatusCode, envelope.Result) : (false, response.StatusCode, default);
+            return envelope?.Success == true
+                ? (true, response.StatusCode, envelope.Result, null)
+                : (false, response.StatusCode, default, FirstError(envelope?.Errors));
         }
         catch (JsonException)
         {
-            return (false, response.StatusCode, default);
+            return (false, response.StatusCode, default, null);
         }
+    }
+
+    private static async Task<CloudflareApiError?> ReadErrorAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            return FirstError((await response.Content.ReadFromJsonAsync<Envelope<JsonElement>>(ct))?.Errors);
+        }
+        catch (Exception error) when (error is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Keeps one line of Cloudflare's message, bounded, for display and logs.</summary>
+    private static CloudflareApiError? FirstError(List<ErrorResult>? errors)
+    {
+        if (errors is not [var first, ..])
+            return null;
+        var message = first.Message is null ? null : string.Join(' ', first.Message.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)).Trim();
+        if (message?.Length > MaxMessageLength)
+            message = message[..MaxMessageLength];
+        return new(first.Code, string.IsNullOrEmpty(message) ? null : message);
     }
 
     private sealed class Envelope<T>
     {
         [JsonPropertyName("success")] public bool Success { get; set; }
         [JsonPropertyName("result")] public T? Result { get; set; }
+        [JsonPropertyName("errors")] public List<ErrorResult>? Errors { get; set; }
+    }
+
+    private sealed class ErrorResult
+    {
+        [JsonPropertyName("code")] public int? Code { get; set; }
+        [JsonPropertyName("message")] public string? Message { get; set; }
     }
 
     private sealed class TokenVerifyResult

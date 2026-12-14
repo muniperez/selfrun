@@ -60,7 +60,12 @@ public sealed record CloudflareTokenState(
     DateTimeOffset? CheckedAt,
     long? Revision);
 
-public sealed record CloudflareAccountState(string Id, string Name, bool R2Available);
+/// <summary>
+/// <paramref name="R2Reason"/> is <c>available</c>, <c>r2_not_enabled</c>, <c>permission_missing</c>,
+/// <c>account_not_found</c>, <c>unavailable</c> or <c>refused</c>. The code and message are Cloudflare's, when it sent one.
+/// </summary>
+public sealed record CloudflareAccountState(
+    string Id, string Name, bool R2Available, string R2Reason, int? R2ErrorCode = null, string? R2ErrorMessage = null);
 
 public sealed record CloudflareZoneState(string Id, string Name, bool CoversManagedDomain, bool DnsAvailable);
 

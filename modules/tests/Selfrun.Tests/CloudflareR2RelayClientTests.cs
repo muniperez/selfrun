@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Providers.Cloudflare;
 using Selfrun.Common.Providers.Dns;
@@ -62,6 +63,35 @@ public sealed class CloudflareR2RelayClientTests
 
         var down = Client(new Handler(_ => Json(HttpStatusCode.ServiceUnavailable, new { success = false })));
         await Assert.ThrowsAsync<CloudflareRelayUnavailableException>(() => down.EnsureBucketAsync("synthetic", Account, "bucket", default));
+    }
+
+    [Fact]
+    public async Task R2ProbeLogsTheCloudflareCodeAndStatusButNotTheToken()
+    {
+        var logger = new ListLogger();
+        var client = new CloudflareR2RelayClient(
+            new HttpClient(new Handler(_ => Json(HttpStatusCode.Forbidden,
+                new { success = false, errors = new[] { new { code = 10042, message = "Please enable R2 through the Cloudflare Dashboard." } } })))
+            { BaseAddress = new Uri("https://cloudflare.invalid/client/v4/") },
+            Options.Create(new CloudflareOptions()), logger);
+
+        var access = await client.ProbeR2Async("cfut_synthetic-secret", Account, default);
+
+        Assert.Equal(new CloudflareR2Access(CloudflareR2AccessReasons.NotEnabled, 10042, "Please enable R2 through the Cloudflare Dashboard."), access);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Warning, entry.Level);
+        Assert.Contains("HTTP 403", entry.Message);
+        Assert.Contains("10042", entry.Message);
+        Assert.DoesNotContain("synthetic-secret", entry.Message);
+    }
+
+    private sealed class ListLogger : ILogger<CloudflareR2RelayClient>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Entries.Add((logLevel, formatter(state, exception)));
     }
 
     private static CloudflareR2RelayClient Client(HttpMessageHandler handler) =>

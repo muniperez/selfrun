@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   checkCloudflare, getCloudflare, removeCloudflareToken, saveCloudflareToken, setCloudflareDns, setCloudflareRelay,
-  type CloudflareConnection as Connection,
+  type CloudflareAccount, type CloudflareConnection as Connection,
 } from "@/api/cloudflareApi";
 import { ApiError } from "@/models/controlPlane";
 
@@ -21,6 +21,7 @@ export const userTokenTemplateUrl =
   `https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=${templatePermissions}&accountId=*&zoneId=all&name=Selfrun`;
 
 export const r2Permission = "Account → Workers R2 Storage → Edit";
+export const r2OverviewUrl = "https://dash.cloudflare.com/?to=/:account/r2/overview";
 export const zonePermissions = "Zone → Zone → Read and Zone → DNS → Edit";
 
 const selectClass = "h-10 w-full rounded-md border bg-background px-3 text-sm";
@@ -30,6 +31,7 @@ const validationMessages: Record<string, string> = {
   cloudflare_token_inactive: "The stored Cloudflare API token is not active.",
   cloudflare_account_invalid: "The Cloudflare account is invalid.",
   cloudflare_r2_permission_missing: `The token is missing ${r2Permission}.`,
+  cloudflare_r2_not_enabled: "R2 isn't enabled on the Cloudflare account.",
   cloudflare_r2_bucket_invalid: "The relay bucket name is invalid.",
   cloudflare_r2_bucket_unavailable: "The R2 bucket could not be created or used.",
   cloudflare_r2_lifecycle_failed: "Cloudflare rejected the bucket lifecycle rule.",
@@ -90,6 +92,33 @@ const tokenStatusText: Record<string, string> = {
   account_required: "Cloudflare did not list the token's account.",
   unreachable: "Cloudflare could not be reached. Showing what is stored.",
 };
+
+/** Explains, from Cloudflare's reported reason, why the token cannot use R2 in an account. */
+function R2Reason({ account, named }: { account: CloudflareAccount; named: boolean }) {
+  const where = named ? ` (${account.name})` : "";
+  switch (account.r2Reason) {
+    case "r2_not_enabled":
+      return <>R2 isn't enabled on account {account.name}. Enable R2 in the Cloudflare dashboard{" "}
+        (<a className="underline" href={r2OverviewUrl} target="_blank" rel="noreferrer">R2 Object Storage</a>), then click Check now.</>;
+    case "permission_missing":
+      return <>Not available{where} — add {r2Permission} to the token.</>;
+    case "account_not_found":
+      return <>Cloudflare could not find account {account.name} for R2.</>;
+    case "unavailable":
+      return <>Cloudflare could not be reached to check R2{where}. Click Check now to retry.</>;
+    default: {
+      const detail = [account.r2ErrorCode !== null ? `code ${account.r2ErrorCode}` : null, account.r2ErrorMessage].filter(Boolean).join(": ");
+      return <>Cloudflare refused R2 access{where}{detail ? ` (${detail})` : ""}.</>;
+    }
+  }
+}
+
+function R2Unavailable({ accounts }: { accounts: CloudflareAccount[] }) {
+  if (accounts.length === 0) return <>Not available — add {r2Permission} to the token.</>;
+  if (accounts.length === 1) return <R2Reason account={accounts[0]} named={false} />;
+  return <ul className="list-disc pl-5">{accounts.map(account =>
+    <li key={account.id}><R2Reason account={account} named /></li>)}</ul>;
+}
 
 function dnsAvailability(status: Connection) {
   const covering = status.zones.filter(zone => zone.coversManagedDomain);
@@ -269,13 +298,13 @@ export function CloudflareConnection({ organizationId, canManage, header, footer
                 onChange={value => void run(
                   () => setCloudflareRelay(value, value && r2Accounts.length > 1 ? relayAccount || r2Accounts[0].id : null, relay.revision),
                   value ? "Image upload relay is on." : "Image upload relay is off.")} />
-              <p className="text-sm text-muted-foreground">
+              <div className="text-sm text-muted-foreground">
                 {!tokenStored ? "Save a token first."
                   : relay.enabled && relay.bucket ? `Using R2 bucket ${relay.bucket}.`
                   : r2Available ? "R2 available."
-                  : discovered ? `Not available — add ${r2Permission} to the token.`
+                  : discovered ? <R2Unavailable accounts={current.accounts} />
                   : "R2 availability is unknown until Cloudflare can check the token."}
-              </p>
+              </div>
               {relayValidationFailed && (
                 <p className="text-sm text-destructive">
                   Last check failed: {validationMessages[relay.validationError!] ?? "Cloudflare rejected the relay settings."}
