@@ -1915,6 +1915,15 @@ class Engine:
         need(current.get("sourceRevision") == previous["sourceRevision"]
              and current.get("sourceArchiveSha256") == self.record["discovery"]["previousSourceSha256"],
              "Restored installation source identity differs.")
+        if "registry" not in previous.get("dependencies", {}):
+            # The restored release predates the bundled registry. Remove its stopped container (not
+            # its data, which stays in the artifacts volume) so a later upgrade sees no foreign participant.
+            orphans = [item["Id"] for item in containers()
+                       if (item["Config"].get("Labels") or {}).get("com.docker.compose.project") == "selfrun"
+                       and item["Config"]["Labels"].get("com.docker.compose.service") == "registry"
+                       and not item["State"].get("Running")]
+            if orphans:
+                run(["docker", "rm", *orphans])
         self.save("restored_fenced", restoredRevision=previous["sourceRevision"], restoreResult=result)
         return self.response()
 

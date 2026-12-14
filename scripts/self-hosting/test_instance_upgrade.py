@@ -1658,6 +1658,26 @@ class UpgradeTests(unittest.TestCase):
                     engine.seed_participants(current)
                 inventory[0]["Config"]["Labels"][label] = original
 
+    def test_seed_restore_to_release_without_registry_removes_only_its_stopped_container(self):
+        engine, _, _, inventory = self.seed_runtime_fixture()
+        d = engine.record["discovery"]
+        d["previousSourceSha256"] = "f" * 64
+        d["installed"].update(installationId=str(uuid.uuid4()),
+                              dependencies={"postgres": "postgres@sha256:" + "1" * 64})
+        upgrade.INSTALLATION.write_text(json.dumps({
+            "sourceRevision": d["installed"]["sourceRevision"], "sourceArchiveSha256": "f" * 64}))
+        archive = self.base / "backup"
+        archive.mkdir(mode=0o700)
+        engine.record["seedBackup"] = {"backupId": "b", "archive": str(archive)}
+        engine.seed_journal = mock.Mock(return_value={})
+        registry = {"Id": "registry-container", "State": {"Running": False}, "Config": {"Labels": {
+            "com.docker.compose.project": "selfrun", "com.docker.compose.service": "registry"}}}
+        with mock.patch.object(upgrade, "json_run", return_value={"state": "restored_fenced"}), \
+                mock.patch.object(upgrade, "containers", return_value=[*inventory, registry]), \
+                mock.patch.object(upgrade, "run") as run:
+            self.assertEqual("restored_fenced", engine.seed_restore()["state"])
+        run.assert_called_once_with(["docker", "rm", "registry-container"])
+
     def test_seed_retained_dependencies_require_the_exact_verified_prior_participant(self):
         engine, current, result, inventory = self.seed_runtime_fixture()
         dependency_image = "sha256:" + "6" * 64

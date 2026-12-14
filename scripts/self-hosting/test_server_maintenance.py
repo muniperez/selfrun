@@ -442,6 +442,9 @@ class FakeInstaller:
     def service_readiness(self, *, allow_legacy_dashboard=False):
         self.test.events.append(("service_readiness",))
 
+    def registry_credentials(self):
+        self.test.events.append(("registry_credentials",))
+
     def import_managed_dns(self):
         self.test.events.append(("import_managed_dns",))
 
@@ -546,6 +549,13 @@ class CoordinatedMaintenanceTests(CoordinatedFixture):
         self.assertEqual(("backup_verified", result["backupId"]), (verified["state"], verified["backupId"]))
         status = self.run_operation("status")
         self.assertEqual("maintenance_idle", status["state"])
+
+    def test_backup_pauses_the_bundled_registry_around_volume_capture(self):
+        self.runtime.installed = {**self.old_manifest, "dependencies": {
+            **self.old_manifest["dependencies"], "registry": "docker.io/library/registry@sha256:" + "3" * 64}}
+        self.assertEqual("backup_saved", self.run_operation("backup")["state"])
+        self.assertEqual([("compose", "pause", "openbao"), ("compose", "unpause", "openbao"),
+                          ("compose", "pause", "registry"), ("compose", "unpause", "registry")], self.events)
 
     def test_backup_that_never_drains_releases_and_publishes_nothing(self):
         self.authority.drain = ["not_drained"] * 1000
@@ -656,7 +666,7 @@ class CoordinatedMaintenanceTests(CoordinatedFixture):
         self.assertEqual("open", self.authority.state)
         expected = [("pull", "server-v0.2.0"), ("compose", "pause", "openbao"),
                          ("compose", "stop", "worker", "api", "dashboard", "kratos"), ("extract", "server-v0.2.0"),
-                         ("unseal",), ("compose", "run", "--rm", "-T", "api-migrate"),
+                         ("registry_credentials",), ("unseal",), ("compose", "run", "--rm", "-T", "api-migrate"),
                          ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "api", "worker"),
                          ("compose", "up", "-d", "--wait", "--wait-timeout", "180", "caddy"),
                          ("service_readiness",), ("import_managed_dns",)]
