@@ -142,7 +142,8 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `APP_DOMAIN` | The managed application domain suffix. |
 | `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. Explicit installer opt-in requires the [protected Cloudflare configuration](server-installer.md#optional-managed-application-dns). |
 | `SELFRUN_CLOUDFLARE_ZONE_ID` | Deprecated fallback used only by legacy installations that still mount a token file; see [managed DNS credential](#managed-dns-credential). The installer now imports the token into OpenBao instead. Never put a token in the environment. |
-| `Registry__Enabled`, `Registry__Relay__*` | Set only when `registryRelay.enabled` is explicitly selected. Relay settings are shared by API and worker; access-key and secret-key values are mounted from protected files. |
+| `Registry__*` | Set by the bundle for the [private image registry](#private-image-registry); not operator inputs. `Registry__PublicUrl` is `API_URL`. |
+| `Registry__Relay__*` | Set only when `registryRelay.enabled` is explicitly selected. Relay settings are shared by API and worker; access-key and secret-key values are mounted from protected files. |
 | `SELFRUN_SOURCE_URL` | Optional. The public source link shown in the dashboard. |
 | `SELFRUN_GOOGLE_OIDC_ENABLED` | Defaults to `false`; the installer derives it only from explicit `googleOidc.enabled`. Shared API/Kratos switch, not a qualification assertion. |
 | `SELFRUN_EMAIL_RECOVERY_ENABLED` | Unset by default; set to `true` only when the verified installer selects `compose.email-recovery.yml` for an explicit first-install `emailRecovery.enabled` opt-in. Basic password installs need no SMTP configuration. |
@@ -176,6 +177,12 @@ independent random values:
 - `cloudflare-api-token`: not needed. Earlier installers mounted this file into
   API and worker for managed DNS. Import it into the
   [stored managed DNS credential](#managed-dns-credential) instead.
+- `registry-signing.key`, `registry-signing.crt` and `registry-http-secret`:
+  the [private image registry](#private-image-registry) token-signing key pair
+  and backend HTTP secret. The installer creates them once, or the first
+  upgrade to a release that bundles the registry does, and never regenerates
+  them. Only the API and worker receive the private key; the registry receives
+  the certificate and HTTP secret.
 - `registry-relay-access-key-id` and `registry-relay-secret-access-key`: only
   for an explicitly enabled image-upload relay. Imported from the protected
   `registryRelay.accessKeyIdFile` and `registryRelay.secretAccessKeyFile`
@@ -196,9 +203,41 @@ independent random values:
 - `deploy-ssh-public-key`, plus `ssh/deploy-key` and an optional
   `ssh/host-pins` override file. See [SSH host-key trust](#ssh-host-key-trust).
 
+### Private image registry
+
+Every bundle installation runs a private OCI registry (`registry` service,
+pinned as the `registry` dependency in `server-release.json`). It is what
+`selfrun deploy --build-mode local` pushes to, and deployed applications pull
+their images from it by digest.
+
+- The registry has no published port. It listens on `registry:5000` on the
+  private Compose network, and only the API gateway reaches it.
+- Clients use the API hostname: the API serves `/v2/` and
+  `/api/registry/token`, and Caddy's existing API site already proxies every
+  path to the API. `Registry__PublicUrl` is `API_URL`, so image references look
+  like `api.cloud.example.com/<repository>@sha256:...`.
+- The registry accepts only tokens signed by the API with
+  `registry-signing.key` and verifies them with `registry-signing.crt`.
+- Data is stored under `registry/` in the existing `artifacts` volume
+  (`Registry__StoragePath=/var/lib/selfrun/artifacts/registry`). Coordinated
+  backups already capture that volume and pause the registry while copying
+  it, so restores bring back the images that deployments reference.
+
+**Disk impact.** The registry image itself is small (under 100 MB). Stored images use the
+`artifacts` volume on the Docker data disk. The API refuses image uploads
+when free space on that disk would fall below the larger of
+`Registry__MinFreeBytes` (default 10 GiB) or 15% of the disk. On a 75 GB disk
+that floor is about 11.3 GB, so a small VPS still installs (the installer
+needs 10 GiB free) and uploads stop before the disk fills. Registry data also
+adds to every coordinated backup's size. The backup destination must hold the
+encrypted copy, but backup only checks for 2 GiB free before it starts. The installer does not schedule registry garbage
+collection; plan disk for retained image versions.
+
 ### Optional image-upload relay
 
-The relay is disabled when `registryRelay` is omitted. When enabled, the CLI
+The relay is disabled when `registryRelay` is omitted. It needs no separate
+registry setting: it imports into the bundled
+[private image registry](#private-image-registry). When enabled, the CLI
 uploads local image blobs to an S3-compatible object store; the control plane
 downloads and verifies them before importing them into its private registry.
 Deployments continue to pull from that private registry. Image contents
