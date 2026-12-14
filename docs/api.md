@@ -368,7 +368,7 @@ Kratos is unavailable and has no valid cached result, authentication returns
 | `POST /api/account/session/renew` | Explicit activity renewal. Inside the renewal window (`renewAfter`), extends the idle expiry (and the upstream Kratos session) up to the absolute expiry; earlier calls return the session unchanged. Never rotates the cookie or CSRF token and never restores a revoked session. The extension commits only if the session is still the one this cookie authenticated; see [session renewal](#session-renewal). `401` if it ended meanwhile, `503 auth_unavailable` on a Kratos outage, `409 session_conflict` if it kept changing concurrently (retry). |
 | `PUT /api/account/session/preference` | Body `{keepSignedIn}`. Stores the user's preference and applies it to the current session's limits and cookie persistence, under the same commit-time checks as renewal. `409 keep_signed_in_unavailable` when the operator disabled the option; `401` if the session ended meanwhile or the standard limits already end it. |
 | `POST /api/account/logout` | Revoke the browser session and Grafana access; clear authentication cookies without revoking API keys. |
-| `GET /api/account/flows/{kind}/browser` | Start `login`, `settings` or enabled `recovery`; `returnTo` must be a same-dashboard relative path. |
+| `GET /api/account/flows/{kind}/browser` | Start `login`, `settings`, enabled `recovery`, or session-bound `reauthentication`; `returnTo` must be a same-dashboard relative path. |
 | `GET /api/account/flows/{kind}?id={uuid}` | Read an existing matching form. |
 | `POST /api/account/flows/{kind}?flow={uuid}[&keepSignedIn=true]` | Submit the form once; return a sanitized form or rotated browser-session metadata, never a session-cookie secret. |
 | `POST /api/account/flows/{kind}/oidc?flow={uuid}&returnTo={path}[&keepSignedIn=true]` | Optional Google only (`login` or `settings` link). Body `{csrf_token, provider:"google"}`; returns `{provider, redirectUrl}` for explicit top-level navigation. |
@@ -385,9 +385,22 @@ For password and passkey changes, a successful settings submission rotates the
 current browser session and revokes older browser and Grafana sessions. If the
 password is rejected (`400 auth_password_rejected`), choose a different password
 and retry the form. For `410 auth_flow_expired`, start a new settings form. For
-`403 session_refresh_required`, re-authenticate in place through a fresh `login`
-flow (or log out and sign in again) and start a new settings form; the API does
-not expose Kratos redirects or resume the previous submission.
+`403 session_refresh_required`, explicitly confirm identity through the
+session-bound `reauthentication` flow (or log out and sign in again), then start
+a new settings form. This also applies when Kratos rejects its browser cookie
+while the independently validated Selfrun session remains active: the remembered
+Selfrun cookie can survive a browser restart that discards Kratos's session
+cookie. Settings start/read, submission and provider-link requests all return
+this actionable error for an upstream `401`; an invalid local session still
+returns `401 unauthenticated`. The API does not expose Kratos redirects or
+resume the previous submission. Identity confirmation requires the initiating
+local session and user, rotates the local cookie and CSRF token, and preserves
+the current keep-signed-in choice. Re-enter and explicitly submit any change.
+
+In the dashboard, **Settings** is at the bottom of the main sidebar above the
+user information. Its account page links to **GitHub** and **API Keys** for the
+selected workspace; existing `/settings/github` and `/settings/api-keys` deep
+links and role-based permissions are unchanged.
 
 ### Session renewal
 
@@ -528,5 +541,7 @@ options; default `true` in the packaged self-hosting Compose bundle via
   passkey settings change (`403 session_refresh_required`), the API preserves
   the existing browser session and does not expose Kratos redirects. The
   dashboard offers an explicit in-place re-authentication flow
-  (`GET /api/account/flows/login/browser`, which requests `refresh=true` with
-  the active session) supporting either passkey or password confirmation.
+  (`GET /api/account/flows/reauthentication/browser`, which requests an upstream
+  login with `refresh=true`, bound to the active local session) supporting
+  either passkey or password confirmation. A successful confirmation opens a
+  fresh settings form; it never replays enrollment or removal.

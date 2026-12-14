@@ -68,7 +68,7 @@ it("offers to reload the dashboard when a page chunk fails to load", async () =>
   expect(await screen.findByRole("button", { name: "Reload page" })).toBeVisible();
 });
 
-it("keeps account settings in the shared navigation row without inventing a settings landing", async () => {
+it("keeps the settings landing in the shared navigation row at the account URL", async () => {
   const router = createMemoryRouter(routes, { initialEntries: ["/settings/account"] });
   render(
     <AuthContext.Provider value={authFixture()}>
@@ -76,10 +76,9 @@ it("keeps account settings in the shared navigation row without inventing a sett
     </AuthContext.Provider>
   );
   expect(await screen.findByText("Active sessions")).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Account settings" })).toBeVisible();
+  expect(screen.getByRole("heading", { name: /^Settings$/ })).toBeVisible();
   const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
-  expect(breadcrumb).toHaveTextContent("Settings/Account");
-  expect(breadcrumb.querySelector('[aria-current="page"]')).toHaveTextContent("Account");
+  expect(breadcrumb.querySelector('[aria-current="page"]')).toHaveTextContent("Settings");
   expect(breadcrumb.querySelector("a")).toBeNull();
   expect(screen.getByRole("button", { name: "Back (no parent page)" })).toBeDisabled();
   expect(screen.getByText("Account form")).toBeVisible();

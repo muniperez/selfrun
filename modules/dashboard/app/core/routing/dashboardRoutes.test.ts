@@ -19,6 +19,6 @@ describe("dashboardRoutes", () => {
     const allRoutes = Object.values(dashboardRoutes);
     expect(allRoutes.some((route) => route.path.includes("workspace"))).toBe(false);
     expect(allRoutes.some((route) => /workspace|dev environment/i.test(`${route.key} ${route.name} ${route.nav?.label ?? ""}`))).toBe(false);
-    expect(settingsRoutes.map((route) => route.key)).toEqual(["github", "apiKeys", "teamSettings"]);
+    expect(settingsRoutes.map((route) => route.key)).toEqual(["teamSettings"]);
   });
 });
