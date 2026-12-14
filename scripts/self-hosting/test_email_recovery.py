@@ -289,7 +289,7 @@ class EmailRecoveryTests(unittest.TestCase):
         payload["compose.yml"] = (fixtures.BUNDLE / "compose.yml").read_bytes()
         payload["images.env"] = b""
         images = {name: f"example.test/{name}@sha256:" + "a" * 64 for name in ("api", "dashboard", "worker")}
-        dependencies = {name: f"example.test/{name}@sha256:" + "b" * 64 for name in ("postgres", "openbao", "kratos", "caddy")}
+        dependencies = {name: f"example.test/{name}@sha256:" + "b" * 64 for name in ("postgres", "openbao", "kratos", "caddy", "registry")}
         self.manifest = self._write_release(self.assets, tag="server-v0.1.0", payload=payload,
                                             images=images, dependencies=dependencies)
 

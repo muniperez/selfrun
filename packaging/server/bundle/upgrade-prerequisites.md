@@ -19,8 +19,13 @@ Before upgrading, the operator must have:
 - A protected age recipients file and identity file. The upgrade takes a full
   pre-upgrade backup and authenticates it before stopping any service.
 - At least 2 GiB free at the backup destination, plus space for the new images.
+  Backups include the private image registry's data in the `artifacts` volume.
 - A maintenance window. Writes stay fenced from drain until the new release
   reports healthy.
+
+Upgrading to the first release that bundles the private image registry needs
+no extra step. The upgrade creates the registry credentials once and starts the
+`registry` service with its data in the existing `artifacts` volume.
 
 The upgrade never downgrades images. If it fails after migrations start,
 writes stay fenced. Either re-run the same upgrade to resume, or restore the

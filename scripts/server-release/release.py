@@ -23,7 +23,7 @@ WORKFLOW = ".github/workflows/server-release.yml"
 ISSUER = "https://token.actions.githubusercontent.com"
 ARCHITECTURES = ["linux/amd64", "linux/arm64"]
 COMPONENTS = ("api", "dashboard", "worker")
-DEPENDENCIES = {"postgres", "openbao", "kratos", "caddy"}
+DEPENDENCIES = {"postgres", "openbao", "kratos", "caddy", "registry"}
 REQUIRED_PAYLOAD = {
     "compose.yml", "configuration.schema.json", "configuration.example.json",
     "compose.registry-relay.yml", "install-server.sh", "maintenance.sh",
@@ -131,7 +131,7 @@ def validate_core(value, tag, source=None):
             "applicationMigration must name an exact EF migration.")
     dependencies = value.get("dependencies")
     require(isinstance(dependencies, dict) and set(dependencies) == DEPENDENCIES,
-            "Pin postgres, openbao, kratos and caddy dependencies.")
+            "Pin postgres, openbao, kratos, caddy and registry dependencies.")
     require(all(matches(IMAGE, ref) for ref in dependencies.values()), "Dependencies must use immutable sha256 digests.")
     validate_compatibility(value.get("cliCompatibility"))
 

@@ -395,7 +395,7 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(release, "run", return_value="") as commands:
             release.verify_images(manifest, TAG, True, self.root / ".local/artifacts")
         pulls = [call for call in commands.call_args_list if call.args[0][:2] == ["docker", "pull"]]
-        self.assertEqual(14, len(pulls))
+        self.assertEqual(16, len(pulls))
         for call in pulls:
             self.assertIn(call.args[0][3], release.ARCHITECTURES)
             self.assertIn("anonymous-pull-", call.kwargs["env"]["DOCKER_CONFIG"])

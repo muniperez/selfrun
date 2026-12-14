@@ -190,9 +190,19 @@ installer-managed and read-only.
 Repeat the template with `install` in place of `preflight`. Under the persistent
 installation-wide lock, it verifies/pulls, durably records original
 `installationId`/`operationId` and exact release metadata, extracts only verified
-files, generates independent protected credentials and deployment SSH keys,
-then calls the existing Compose database initializer and API/Kratos migrations.
+files, generates independent protected credentials, deployment SSH keys and
+the private image registry's token-signing key pair and HTTP secret, then calls the existing Compose database initializer and API/Kratos migrations.
 It starts Kratos before shared bootstrap operations.
+
+Every installation includes the private image registry used by
+`selfrun deploy --build-mode local` and the optional image-upload relay. It is
+a standard `registry` service with no published port, reached only by the API
+on the private network; clients push through the API hostname (`/v2/`). Its
+data lives in the existing `artifacts` volume and is included in coordinated
+backups. Readiness requires it to be running and healthy. See
+[private image registry](self-hosting.md#private-image-registry) for routing
+and disk impact. A resumed install creates any missing registry credential
+until they are first complete, then refuses to regenerate a missing one.
 
 OpenBao is initialized only once. Its original recovery response (three
 unseal shares, threshold two, and root token), separate root-token file and

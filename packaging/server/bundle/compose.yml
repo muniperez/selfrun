@@ -19,6 +19,13 @@ x-shared-environment: &shared-environment
   OpenBao__CaCertificateFile: /run/secrets/openbao-ca.crt
   Secrets__EncryptionKeyFile: /run/secrets/secret-encryption-key
   DeploymentArtifacts__RootPath: /var/lib/selfrun/artifacts
+  # The private image registry is standard: clients reach it only through the API gateway (/v2/).
+  Registry__Enabled: "true"
+  Registry__PublicUrl: ${API_URL:?set API_URL}
+  Registry__BackendUrl: http://registry:5000
+  Registry__StoragePath: /var/lib/selfrun/artifacts/registry
+  Registry__CertificatePath: /run/secrets/registry-signing.crt
+  Registry__KeyPath: /run/secrets/registry-signing.key
   # Host-local maintenance identity (<root>/host-id); empty until maintenance creates it.
   Maintenance__HostId: ${SELFRUN_HOST_ID:-}
 
@@ -226,6 +233,54 @@ services:
       start_period: 20s
     networks: [private]
 
+  # Private OCI registry backend. No published port: only the API gateway reaches it.
+  # Data lives in the artifacts volume, so coordinated backups and restores include it.
+  registry:
+    image: ${SELFRUN_REGISTRY_IMAGE:?set SELFRUN_REGISTRY_IMAGE}
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        set -eu;
+        mkdir -p "$$REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY";
+        REGISTRY_HTTP_SECRET="$$(cat /run/secrets/registry-http-secret)";
+        export REGISTRY_HTTP_SECRET;
+        exec registry serve /etc/distribution/config.yml
+    environment:
+      REGISTRY_LOG_LEVEL: warn
+      REGISTRY_LOG_ACCESSLOG_DISABLED: "true"
+      REGISTRY_HTTP_ADDR: 0.0.0.0:5000
+      REGISTRY_HTTP_DEBUG_ADDR: 127.0.0.1:5001
+      REGISTRY_HTTP_RELATIVEURLS: "true"
+      REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /var/lib/selfrun/artifacts/registry
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_AUTH: token
+      REGISTRY_AUTH_TOKEN_REALM: http://api:8080/api/registry/token
+      REGISTRY_AUTH_TOKEN_SERVICE: selfrun-registry
+      REGISTRY_AUTH_TOKEN_ISSUER: selfrun-registry
+      REGISTRY_AUTH_TOKEN_ROOTCERTBUNDLE: /run/secrets/registry-signing.crt
+      OTEL_TRACES_EXPORTER: none
+    secrets:
+      - registry-signing.crt
+      - registry-http-secret
+    volumes:
+      - artifacts:/var/lib/selfrun/artifacts
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=16m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks: [private]
+
   api-migrate:
     image: ${SELFRUN_API_IMAGE:?set SELFRUN_API_IMAGE}
     restart: "no"
@@ -282,6 +337,8 @@ services:
       - app-db-password
       - secret-encryption-key
       - openbao-ca.crt
+      - registry-signing.crt
+      - registry-signing.key
     volumes:
       - ./server-release.json:/etc/selfrun/server-release.json:ro
       - openbao-agent-token:/run/selfrun-openbao:ro
@@ -292,6 +349,8 @@ services:
       openbao-agent:
         condition: service_healthy
       kratos:
+        condition: service_healthy
+      registry:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
@@ -322,6 +381,8 @@ services:
       - secret-encryption-key
       - deploy-ssh-public-key
       - openbao-ca.crt
+      - registry-signing.crt
+      - registry-signing.key
     volumes:
       - openbao-agent-token:/run/selfrun-openbao:ro
       - artifacts:/var/lib/selfrun/artifacts
@@ -384,6 +445,12 @@ secrets:
     file: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/openbao-ca.crt
   deploy-ssh-public-key:
     file: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/deploy-ssh-public-key
+  registry-signing.crt:
+    file: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/registry-signing.crt
+  registry-signing.key:
+    file: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/registry-signing.key
+  registry-http-secret:
+    file: ${SELFRUN_SECRETS_DIR:?set SELFRUN_SECRETS_DIR}/registry-http-secret
 
 volumes:
   postgres:

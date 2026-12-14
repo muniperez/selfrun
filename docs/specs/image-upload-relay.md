@@ -97,7 +97,7 @@ or dashboard configuration.
 
 | Setting | Meaning |
 | --- | --- |
-| `Registry__Relay__Enabled` | Enables the relay. Requires `Registry__Enabled`. |
+| `Registry__Relay__Enabled` | Enables the relay. Requires `Registry__Enabled`, which the installer bundle always sets because it ships the private registry. |
 | `Registry__Relay__Endpoint` | S3 endpoint, for example `https://<account-id>.r2.cloudflarestorage.com`. HTTPS only, except an explicit loopback test override. |
 | `Registry__Relay__Region` | Signing region. R2 uses `auto`. |
 | `Registry__Relay__Bucket` | Private bucket used only for the relay. |
@@ -110,6 +110,11 @@ or dashboard configuration.
 When it resolves the relay for discovery and planning, the control plane probes
 it by writing, reading and deleting a canary object under the prefix. If the probe
 fails, the API does not advertise the relay.
+
+Every installer bundle ships the private registry (`registry` service on the
+private network, data in the `artifacts` volume) and enables it on API and
+worker, so `compose.registry-relay.yml` adds only the `Registry__Relay__*`
+settings and their two secret files.
 
 Operator documentation must cover the following:
 

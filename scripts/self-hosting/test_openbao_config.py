@@ -33,7 +33,7 @@ class OpenBaoConfigurationTests(unittest.TestCase):
                 "SELFRUN_INSTALLATION_ID": "synthetic-persistent-installation",
                 "SELFRUN_SECRETS_DIR": str(fixture),
             }
-            for component in ("API", "DASHBOARD", "WORKER", "POSTGRES", "OPENBAO", "KRATOS", "CADDY"):
+            for component in ("API", "DASHBOARD", "WORKER", "POSTGRES", "OPENBAO", "KRATOS", "CADDY", "REGISTRY"):
                 env[f"SELFRUN_{component}_IMAGE"] = f"example.test/{component.lower()}@sha256:{'a' * 64}"
             models = []
             for compose in (ROOT / "compose.self-host.yml", BUNDLE / "compose.yml"):

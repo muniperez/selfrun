@@ -55,6 +55,13 @@ discovers and records the existing stack rather than creating a second one.
 Service names, data bindings and external routing are not inferred from a
 particular hosted instance name.
 
+Upgrading a seeded installation to a release that bundles the private image
+registry adds it automatically: maintenance creates the registry credentials
+once and starts the `registry` service with its data in the existing
+`artifacts` volume. No manual step or new volume is needed. A recognized
+pre-installer Compose installation cannot take that dependency change; its
+upgrade refuses before build or downtime until a transition is qualified.
+
 Preparation happens before live services are stopped. Activation refuses to
 migrate until its pre-upgrade backup has completed. After activation, the CLI
 checks the public API's exact source revision. Backups and previous artifacts
