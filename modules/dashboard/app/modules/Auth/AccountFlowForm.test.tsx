@@ -54,6 +54,39 @@ describe("account browser forms", () => {
     expect(document.body.textContent).not.toContain("synthetic-password");
   });
 
+  it("shows exactly one alert when a failed sign-in reloads a flow with upstream errors", async () => {
+    const rejected = browserFlow();
+    rejected.ui.messages = [{ id: 4000006, text: "The provided credentials are invalid.", type: "error" }];
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ flow: browserFlow(), session: null }))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "auth_flow_invalid", message: "invalid" } }, 400))
+      .mockResolvedValueOnce(jsonResponse({ flow: rejected, session: null }));
+    vi.stubGlobal("fetch", fetcher);
+    mount();
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "operator@example.test" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "synthetic-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled());
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/^Check your details and try again\.$/);
+    expect(document.body.textContent).not.toContain("credentials are invalid");
+  });
+
+  it("shows one alert for a provider notice on a re-read flow with upstream errors", async () => {
+    const failed = browserFlow();
+    failed.ui.messages = [{ id: 4000001, text: "Upstream provider failure.", type: "error" }];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ flow: failed, session: null })));
+    const auth = authFixture({ capabilities: accountCapabilities });
+    render(<AuthContext.Provider value={auth}><MemoryRouter>
+      <AccountFlowForm kind="login" flowId={failed.id} notice="Google sign-in did not complete. Try again or use your password." />
+    </MemoryRouter></AuthContext.Provider>);
+    expect(await screen.findByLabelText("Email")).toBeInTheDocument();
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent("Google sign-in did not complete");
+  });
+
   it("requests a fresh sign-in form when the initial flow has expired", async () => {
     const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ error: { code: "auth_flow_expired", message: "Expired" } }, 410))
       .mockResolvedValueOnce(jsonResponse({ flow: browserFlow(), session: null }));
@@ -171,7 +204,8 @@ describe("account browser forms", () => {
     });
     fireEvent.change(screen.getByLabelText("Recovery code"), { target: { value: "000000" } });
     fireEvent.click(screen.getByRole("button", { name: "Continue recovery" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Check your account details");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Check your details and try again.");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(screen.getByLabelText("Recovery code")).toHaveValue("");
     expect(auth.refreshSession).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("Recovery code"), { target: { value: "123456" } });
@@ -583,6 +617,7 @@ describe("passkey sign-in and settings", () => {
     stubWebAuthn(vi.fn(), vi.fn().mockResolvedValueOnce(mockAssertionCredential()));
     const fresh = passkeyLoginFlow("22222222-3333-4444-8555-666666666666");
     fresh.ui.nodes[0].value = "fresh-csrf";
+    fresh.ui.messages = [{ id: 4000006, text: "Upstream passkey rejection.", type: "error" }];
     const fetcher = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ flow: passkeyLoginFlow(), session: null }))
       .mockResolvedValueOnce(jsonResponse({ error: { code: "auth_flow_invalid", message: "invalid" } }, 400))
@@ -594,6 +629,8 @@ describe("passkey sign-in and settings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Sign in with a passkey" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("That passkey could not sign you in");
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled());
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
 
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "operator@example.test" } });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "synthetic-password" } });
