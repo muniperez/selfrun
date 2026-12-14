@@ -580,6 +580,37 @@ class InstallerTests(unittest.TestCase):
             subject.credentials()
         self.assertFalse(missing.exists())
 
+    def test_registry_credentials_are_created_once_and_never_regenerated(self):
+        subject = self.subject()
+        subject.initialize_state()
+        subject.extract()
+        subject.credentials()
+        directory = self.args.root / "secrets"
+        original = {name: (directory / name).read_bytes() for name in installer.REGISTRY_CREDENTIALS}
+        self.assertTrue(subject.state["registryCredentialsComplete"])
+        subject.registry_credentials()
+        self.assertEqual(original, {name: (directory / name).read_bytes() for name in installer.REGISTRY_CREDENTIALS})
+        (directory / "registry-signing.key").unlink()
+        with self.assertRaisesRegex(installer.InstallError, "never regenerate"):
+            subject.registry_credentials()
+        self.assertFalse((directory / "registry-signing.key").exists())
+
+    def test_upgrade_adds_registry_credentials_to_an_installation_without_them(self):
+        subject = self.subject()
+        subject.initialize_state()
+        subject.extract()
+        subject.credentials()
+        directory = self.args.root / "secrets"
+        for name in installer.REGISTRY_CREDENTIALS:
+            (directory / name).unlink()
+        subject.save(registryCredentialsComplete=None)
+        subject.registry_credentials()
+        self.assertTrue(all((directory / name).stat().st_size for name in installer.REGISTRY_CREDENTIALS))
+        (directory / "registry-signing.key").unlink()
+        subject.save(registryCredentialsComplete=None)
+        with self.assertRaisesRegex(installer.InstallError, "without its private key"):
+            subject.registry_credentials()
+
     def test_installer_and_manual_steps_use_identical_initialization_and_bootstrap(self):
         self.args.command = "prepare"
         subject = self.subject()
@@ -729,6 +760,23 @@ class InstallerTests(unittest.TestCase):
         subject.compose.return_value = json.dumps(services).encode()
         with self.assertRaisesRegex(installer.InstallError, "openbao-agent is not healthy"):
             subject.service_readiness()
+
+    def test_readiness_requires_the_bundled_registry_only_when_the_release_pins_it(self):
+        subject = self.subject()
+        services = [{"Service": name, "State": "running", "Health": "healthy"}
+                    for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "worker", "caddy")]
+        services.append({"Service": "dashboard", "State": "exited", "ExitCode": 0})
+        subject.compose = mock.Mock(side_effect=lambda *args: json.dumps(services).encode())
+        subject.service_readiness()
+        subject.installed = {**subject.installed, "dependencies": {
+            **subject.installed["dependencies"], "registry": "example.test/registry@sha256:" + "b" * 64}}
+        with self.assertRaisesRegex(installer.InstallError, "registry is not running"):
+            subject.service_readiness()
+        services.append({"Service": "registry", "State": "running", "Health": "starting"})
+        with self.assertRaisesRegex(installer.InstallError, "registry is not healthy"):
+            subject.service_readiness()
+        services[-1]["Health"] = "healthy"
+        subject.service_readiness()
 
     def test_readiness_requires_a_completed_dashboard_publisher(self):
         subject = self.subject()
@@ -1136,7 +1184,7 @@ class ManagedDnsTests(unittest.TestCase):
         self.manifest["images"] = {name: f"example.test/{name}@sha256:" + "a" * 64
                                    for name in ("api", "dashboard", "worker")}
         self.manifest["dependencies"] = {name: f"example.test/{name}@sha256:" + "b" * 64
-                                         for name in ("postgres", "openbao", "kratos", "caddy")}
+                                         for name in ("postgres", "openbao", "kratos", "caddy", "registry")}
         self.package()
         _, token = self.enable()
         managed, _, _ = self.install()
@@ -1305,7 +1353,7 @@ class RegistryRelayTests(unittest.TestCase):
         }
         self.manifest["dependencies"] = {
             name: f"example.test/{name}@sha256:" + "b" * 64
-            for name in ("postgres", "openbao", "kratos", "caddy")
+            for name in ("postgres", "openbao", "kratos", "caddy", "registry")
         }
         access_value, secret_value = self.enable()
         subject = self.subject()
@@ -1323,9 +1371,14 @@ class RegistryRelayTests(unittest.TestCase):
                              service["environment"]["Registry__Relay__AccessKeyIdFile"])
             self.assertEqual("/run/secrets/registry-relay-secret-access-key",
                              service["environment"]["Registry__Relay__SecretAccessKeyFile"])
+            self.assertEqual("http://registry:5000", service["environment"]["Registry__BackendUrl"])
             sources = [entry["source"] for entry in service["secrets"]]
             self.assertIn("registry-relay-access-key-id", sources)
             self.assertIn("registry-relay-secret-access-key", sources)
+            self.assertIn("registry-signing.key", sources)
+        registry = rendered["services"]["registry"]
+        self.assertNotIn("ports", registry)
+        self.assertNotIn("registry-signing.key", [entry["source"] for entry in registry["secrets"]])
         for service_name, service in rendered["services"].items():
             if service_name not in ("api", "worker"):
                 self.assertNotIn("registry-relay-access-key-id",

@@ -6,7 +6,8 @@
     "postgres": "docker.io/postgres@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139",
     "openbao": "docker.io/openbao/openbao@sha256:62f582f85e405ef00d48f678c19863d096a2bc0c05e0e5a9bbccd676a1c7316c",
     "kratos": "docker.io/oryd/kratos@sha256:fe2428f103a6240c064b6ea77d3088610865c55fcebccb30355857eccdc25b4b",
-    "caddy": "docker.io/caddy@sha256:25a0097607868fb05a89a5ab9fea2f2ea4cecdc89d887d7dcee8c778a21b9e1f"
+    "caddy": "docker.io/caddy@sha256:25a0097607868fb05a89a5ab9fea2f2ea4cecdc89d887d7dcee8c778a21b9e1f",
+    "registry": "docker.io/library/registry@sha256:01cd312e67026f06f5d89c3e133a4a9adc7cb9eeb9b1194e0b2954dfd770efd2"
   },
   "applicationMigration": "20261213163806_AddImagePublicationRelayPlans",
   "identitySchemaVersion": 1,

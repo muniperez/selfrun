@@ -321,6 +321,8 @@ MANAGED_DNS_IMPORT_ERRORS = {
 
 
 REGISTRY_RELAY_FILE = "compose.registry-relay.yml"
+# Installer-owned private registry credentials: token-signing key/certificate and backend HTTP secret.
+REGISTRY_CREDENTIALS = ("registry-signing.key", "registry-signing.crt", "registry-http-secret")
 
 
 def duration_seconds(value, label):
@@ -563,7 +565,7 @@ class Host:
     def resources(self, root, docker_root, manifest, *, reserved_memory_bytes=0):
         # Encoded operational floors, NOT a measured supported hardware claim.
         memory = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
-        require(memory + reserved_memory_bytes >= 2 * 1024**3, "Guard: at least 2 GiB physical RAM before starting seven images.")
+        require(memory + reserved_memory_bytes >= 2 * 1024**3, "Guard: at least 2 GiB physical RAM before starting eight images.")
         require((os.cpu_count() or 0) >= 2, "Guard: at least two logical CPUs before parallel dependency startup.")
         ancestor = root
         while not ancestor.exists():
@@ -744,6 +746,8 @@ class Installer:
                 )
                 if self.registry_relay is not None:
                     required += ("registry-relay-access-key-id", "registry-relay-secret-access-key")
+                if state.get("registryCredentialsComplete") is True:
+                    required += REGISTRY_CREDENTIALS
                 require(all((self.root / "secrets" / name).is_file() for name in required)
                         and (recovery / "openbao-ca.key").is_file(),
                         "Established credential missing; restore it, never regenerate.")
@@ -920,6 +924,7 @@ class Installer:
             exclusive(pins, b"")
         protected(pins)
         self.certificates(directory)
+        self.registry_credentials()
         request = directory / "bootstrap/input/request.json"
         data = (json.dumps({key: self.state[key] for key in ("installationId", "operationId")}) + "\n").encode()
         if request.exists():
@@ -953,6 +958,40 @@ class Installer:
             require(run(["openssl", "pkey", "-in", str(key), "-pubout"])
                     == run(["openssl", "x509", "-in", str(certificate), "-pubkey", "-noout"]),
                     "Existing OpenBao certificate/private key mismatch; preserve and reconcile.")
+
+    def registry_credentials(self):
+        """Create the registry credentials once; an established installation or upgrade never replaces them.
+
+        Installations from releases without a bundled registry gain them during upgrade, so this
+        is tracked separately from credentialsComplete.
+        """
+        directory = self.root / "secrets"
+        key, certificate, http_secret = (directory / name for name in REGISTRY_CREDENTIALS)
+        established = self.state.get("registryCredentialsComplete") is True
+        require(established or key.exists() or not certificate.exists(),
+                "Registry signing certificate exists without its private key; refusing replacement.")
+
+        def ensure(path, producer):
+            if path.exists():
+                protected(path)
+                require(path.stat().st_size > 0, "Incomplete registry credential file; preserve and reconcile it.")
+            else:
+                require(not established, "Established registry credential missing; restore it, never regenerate.")
+                exclusive(path, producer())
+
+        ensure(key, lambda: run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072"]))
+        ensure(certificate, lambda: run([
+            "openssl", "req", "-new", "-x509", "-key", str(key), "-days", "3650", "-subj", "/CN=selfrun-registry",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,digitalSignature"]))
+        ensure(http_secret, lambda: secrets.token_urlsafe(48).encode())
+        require(re.fullmatch(r"[A-Za-z0-9_-]{64}", http_secret.read_text()),
+                "Incomplete/unrecognized registry HTTP secret; restore its original value.")
+        require(run(["openssl", "pkey", "-in", str(key), "-pubout"])
+                == run(["openssl", "x509", "-in", str(certificate), "-pubkey", "-noout"]),
+                "Existing registry signing certificate/private key mismatch; preserve and reconcile.")
+        if not established:
+            self.save(registryCredentialsComplete=True)
 
     def docker_environment(self):
         # Do not inherit Docker contexts, Compose overrides, registry credentials or secret env.
@@ -1262,7 +1301,11 @@ class Installer:
         values = json.loads(output) if output.startswith("[") else [json.loads(line) for line in output.splitlines()]
         require(isinstance(values, list), "Unexpected Compose readiness response.")
         services = {value["Service"]: value for value in values}
-        for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
+        required = ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy")
+        # Releases before the bundled registry (for example an upgrade rollback target) have no registry service.
+        if "registry" in self.installed["dependencies"]:
+            required += ("registry",)
+        for name in required:
             service = services.get(name)
             if name == "dashboard":
                 completed = (service and service.get("State") == "exited"
