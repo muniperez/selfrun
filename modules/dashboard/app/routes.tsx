@@ -24,6 +24,7 @@ const ProviderAccountsModule = lazy(() => import("./modules/Providers/ProvidersM
 const ProvidersModule = lazy(() => import("./modules/Providers/ProvidersModule").then(m => ({ default: m.ProvidersModule })));
 const GitHubCallbackModule = lazy(() => import("./modules/Settings/GitHubSettingsModule").then(m => ({ default: m.GitHubCallbackModule })));
 const GitHubSettingsModule = lazy(() => import("./modules/Settings/GitHubSettingsModule").then(m => ({ default: m.GitHubSettingsModule })));
+const CloudflareSettingsModule = lazy(() => import("./modules/Settings/CloudflareSettingsModule").then(m => ({ default: m.CloudflareSettingsModule })));
 const TeamSettingsModule = lazy(() => import("./modules/Settings/TeamSettingsModule").then(m => ({ default: m.TeamSettingsModule })));
 const ProviderPlanGuide = lazy(() => import("./modules/Setup/ProviderPlanGuide").then(m => ({ default: m.ProviderPlanGuide })));
 const SetupModule = lazy(() => import("./modules/Setup/SetupModule").then(m => ({ default: m.SetupModule })));
@@ -82,7 +83,8 @@ const pages: RouteObject[] = [
       { path: "/settings/api-keys", element: withPageLoading(<ApiKeysModule />) },
       { path: "/settings/account", element: withPageLoading(<SettingsModule />) },
       { path: "/settings/team", element: withPageLoading(<TeamSettingsModule />) },
-      { path: "/settings/github", element: withPageLoading(<GitHubSettingsModule />) }
+      { path: "/settings/github", element: withPageLoading(<GitHubSettingsModule />) },
+      { path: "/settings/cloudflare", element: withPageLoading(<CloudflareSettingsModule />) }
     ]
   },
   { path: "*", element: <Navigate to="/apps" replace /> }

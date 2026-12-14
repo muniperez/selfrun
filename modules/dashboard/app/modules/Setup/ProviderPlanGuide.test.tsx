@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { ProviderPlanGuide } from "./ProviderPlanGuide";
 import { AuthContext } from "../../core/auth/AuthProvider";
 import { authFixture } from "../../test/accountFixtures";
+import { cloudflareStatus } from "../../test/cloudflareFixtures";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -55,9 +56,7 @@ describe("provider and plan guidance", () => {
   it("shows the optional Cloudflare step only when requested after setup", async () => {
     const fetcher = vi.fn().mockImplementation((url: string) => {
       const path = new URL(url).pathname;
-      const body = path === "/api/instance/managed-dns"
-        ? { ownerOrganizationId: "org-1", configured: false, provider: "cloudflare", source: "none", revision: null }
-        : path === "/api/instance/image-relay" ? { ownerOrganizationId: "org-1", source: "none", registryEnabled: true } : [];
+      const body = path === "/api/instance/cloudflare" ? cloudflareStatus() : [];
       return Promise.resolve(new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } }));
     });
     vi.stubGlobal("fetch", fetcher);

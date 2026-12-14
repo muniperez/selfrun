@@ -206,35 +206,57 @@ enabled.
 There are two ways to turn it on:
 
 - **Dashboard (Cloudflare R2, recommended):** an owner or admin of the
-  installation owner organization enables **Cloudflare image relay** on the
-  **Provider accounts** page, or connects Cloudflare in the optional step after
-  setup. It uses the same stored Cloudflare API token as
-  [managed DNS](#managed-dns-credential). No restart is needed.
+  installation owner organization saves a Cloudflare API token in
+  **Settings** → **Cloudflare** and switches on **Upload images through
+  Cloudflare R2**. The optional **Connect Cloudflare** step after setup shows
+  the same form. No restart is needed. See
+  [Cloudflare connection](#cloudflare-connection).
 - **Installer (any S3-compatible store):** the advanced `registryRelay`
   installer settings below. When `registryRelay.enabled` is set, it takes
-  precedence and the dashboard shows the relay as installer-managed and
-  read-only.
+  precedence and the dashboard shows the relay as **Configured by the server
+  installer**, read-only.
+
+#### Cloudflare connection
+
+One stored Cloudflare API token serves the image upload relay and
+[managed DNS](#managed-dns-credential). Create a Cloudflare API token with:
+
+- **Account → Workers R2 Storage → Edit** — for the image upload relay
+- **Zone → Zone → Read** and **Zone → DNS → Edit** (for your app domain's
+  zone) — for managed DNS
+
+Account API tokens (`cfat_…`) and user API tokens (`cfut_…`) both work.
+Include only the permissions for the features you want. The settings page links
+to Cloudflare's
+[token templates](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/)
+with these permissions pre-selected.
+
+Saving the token checks it with Cloudflare and discovers what it can use:
+
+- Accounts from `GET /accounts`, plus the accounts of readable zones. A token
+  that has R2 access in an account makes the relay available. If Cloudflare
+  lists no account for an account API token, the page asks for its account ID.
+- Zones from `GET /zones`. A zone that is the app domain or one of its parents,
+  with readable DNS records, makes managed DNS available. An empty or refused
+  zone list is not an error; managed DNS then shows which permission to add.
+- The token ID, from `/user/tokens/verify` for user tokens or
+  `/accounts/{account_id}/tokens/verify` for account tokens.
+
+Managed DNS is a switch with a zone selection from the discovered zones. The
+image relay is a switch; Selfrun chooses the bucket and lifecycle.
 
 #### Dashboard-managed Cloudflare R2 relay
 
-The token needs the account permission **Workers R2 Storage Write** for the
-account that owns the bucket. If managed DNS is also used, add **Zone Read**
-and **DNS Edit** for the zone. With a stored zone, the account ID comes from
-that zone. Without one, enter the account ID (32 hexadecimal characters). A
-token stored only for the relay leaves managed DNS off.
+Switching the relay on:
 
-Enabling the relay:
-
-1. Verifies the token and reads its token ID. User tokens are checked with
-   `/user/tokens/verify` and account-owned tokens with
-   `/accounts/{account_id}/tokens/verify`.
-2. Uses the bucket if it exists, or creates it. The default name is
-   `selfrun-relay-<16 hex characters>`, derived from the installation ID. You
-   can enter another bucket name.
+1. Selects the account with R2 access (or the one chosen in the page when
+   several have access) and verifies the token in that account.
+2. Uses the bucket if it exists, or creates it. The name is
+   `selfrun-relay-<16 hex characters>`, derived from the installation ID.
 3. Sets the bucket's object lifecycle with the Cloudflare REST API
    (`PUT /accounts/{account_id}/r2/buckets/{bucket}/lifecycle`). This adds or
-   replaces the rule `selfrun-image-relay-expiry` for the relay prefix (default
-   `selfrun-relay/`). The rule deletes objects and aborts multipart uploads
+   replaces the rule `selfrun-image-relay-expiry` for the relay prefix
+   (`selfrun-relay/`). The rule deletes objects and aborts multipart uploads
    after `Registry:Relay:ObjectMaxAge`, rounded up to whole days (at least one
    day). Other rules on the bucket are kept. The sweeper still removes objects
    at the exact configured age.
@@ -244,15 +266,15 @@ Enabling the relay:
    hexadecimal SHA-256 of the token. The endpoint is
    `https://<account-id>.r2.cloudflarestorage.com` and the region is `auto`.
 
-The token stays in OpenBao. The database stores only non-secret relay settings:
-enabled state, account ID, bucket, prefix, token ID, validation status and time,
-and revision. The derived keys are computed in memory by API and worker when
-they are used. They are never stored, logged or returned. Replacing the token in
-either section revalidates the relay. A token that would break an enabled relay
-is rejected. Disabling the relay stops relay plans and discovery immediately.
+The token stays in OpenBao. The database stores only non-secret settings:
+enabled state, account ID, bucket, prefix, token ID, validation status, error
+code and time, and revision. The derived keys are computed in memory by API and
+worker when they are used. They are never stored, logged or returned. Replacing
+the token revalidates the relay; a token that would break an enabled relay is
+rejected. Switching the relay off stops relay plans and discovery immediately.
 In-flight imports and the sweeper keep using the last settings while the token
-is still stored. Disabling does not delete the bucket. See the
-[image relay API](api.md#cloudflare-image-relay).
+is still stored. Removing the token switches both features off. Neither action
+deletes the bucket. See the [Cloudflare connection API](api.md#cloudflare-connection).
 
 #### Installer-configured relay
 
@@ -651,15 +673,17 @@ in the [maintenance guide](server-maintenance.md) rather than directly.
 ### Managed DNS credential
 
 Managed application DNS uses one Cloudflare zone ID and API token. Store them
-with the [managed DNS API](api.md#managed-dns-credential) or with the host
-import command below. The token is kept in OpenBao and the database records
+in the dashboard under **Settings** → **Cloudflare** (save the token, then
+switch on managed DNS and select the zone; see
+[Cloudflare connection](#cloudflare-connection)), with the
+[managed DNS API](api.md#managed-dns-credential) or with the host import command
+below. The token is kept in OpenBao and the database records
 only its reference, the zone and validation status. API and worker read it
 when they change DNS, so a rotation needs no restart.
 
 The same stored token can also serve the
-[Cloudflare image relay](#dashboard-managed-cloudflare-r2-relay). When the
-relay is enabled, saving only a zone ID reuses the stored token. Removing
-managed DNS clears the zone and keeps the token for the relay. Rotating the
+[Cloudflare image relay](#dashboard-managed-cloudflare-r2-relay). Switching
+managed DNS off clears the zone and keeps the token for the relay. Rotating the
 token also revalidates the relay.
 
 `Cloudflare:ApiToken`, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID` are

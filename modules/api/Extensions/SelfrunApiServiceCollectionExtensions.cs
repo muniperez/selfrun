@@ -192,6 +192,8 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddHostedService<ProviderCredentialCleanupWorker>();
         services.AddScoped<ManagedDnsCredentialService>();
         services.AddScoped<ImageRelaySettingsService>();
+        services.AddScoped<CloudflareConnectionService>();
+        services.AddMemoryCache();
         services.AddHostedService<Selfrun.Common.Providers.Dns.ManagedDnsLegacyConfigurationWarning>();
         services.AddSelfrunMaintenanceParticipant(configuration, "api");
         services.AddHostedService<MaintenanceParticipantRegistrationService>();

@@ -29,34 +29,74 @@ public static class ImageRelaySettingSources
     public const string None = "none";
 }
 
-/// <summary>Image relay status. Never includes the Cloudflare token or derived storage secrets.</summary>
-public sealed record ImageRelayStatusResponse(
+public static class CloudflareTokenStatuses
+{
+    public const string Connected = "connected";
+    public const string Invalid = "invalid";
+    // Cloudflare listed no account for the token and the user verify endpoint rejected it; an account API token
+    // (cfat_) then needs its account ID to be verified.
+    public const string AccountRequired = "account_required";
+    public const string Unreachable = "unreachable";
+}
+
+/// <summary>
+/// The shared Cloudflare connection used by managed DNS and the image relay. Never includes the token or
+/// derived storage secrets.
+/// </summary>
+public sealed record CloudflareConnectionResponse(
+    string? OwnerOrganizationId,
+    CloudflareTokenState Token,
+    IReadOnlyList<CloudflareAccountState> Accounts,
+    IReadOnlyList<CloudflareZoneState> Zones,
+    string ManagedDomainSuffix,
+    CloudflareDnsState Dns,
+    CloudflareRelayState Relay);
+
+/// <summary><paramref name="Source"/> is a <see cref="ManagedDnsSources"/> value.</summary>
+public sealed record CloudflareTokenState(
+    bool Stored,
+    string Source,
+    string? Status,
+    DateTimeOffset? CheckedAt,
+    long? Revision);
+
+public sealed record CloudflareAccountState(string Id, string Name, bool R2Available);
+
+public sealed record CloudflareZoneState(string Id, string Name, bool CoversManagedDomain, bool DnsAvailable);
+
+public sealed record CloudflareDnsState(
+    bool Enabled,
+    string Source,
+    string? ZoneId,
+    string? ZoneName,
+    string? ValidationStatus,
+    DateTimeOffset? LastValidatedAt);
+
+/// <summary><paramref name="Source"/> is an <see cref="ImageRelaySettingSources"/> value.</summary>
+public sealed record CloudflareRelayState(
     string Source,
     bool Enabled,
     bool Effective,
     bool RegistryEnabled,
-    bool CloudflareTokenStored,
-    bool CloudflareZoneConfigured,
     string? AccountId,
     string? Bucket,
-    string? Prefix,
-    string? DefaultBucket,
     string? ValidationStatus,
     string? ValidationError,
     DateTimeOffset? LastValidatedAt,
     long? Revision,
-    long? CredentialRevision,
-    long ObjectMaxAgeSeconds,
-    string? Endpoint = null,
-    string? OwnerOrganizationId = null);
+    string? Endpoint);
 
 /// <summary>
-/// Enables the Cloudflare R2 image relay. Without <paramref name="ApiToken"/>, the stored Cloudflare token is used.
-/// With it, the shared token is replaced, guarded by <paramref name="CredentialRevision"/>.
+/// Stores or replaces the shared token. <paramref name="AccountId"/> is needed only when Cloudflare cannot
+/// discover the account of an account API token.
 /// </summary>
-public sealed record SetImageRelayRequest(
-    string? AccountId,
-    string? Bucket,
-    string? ApiToken,
-    long? Revision,
-    long? CredentialRevision);
+public sealed record SetCloudflareTokenRequest(string ApiToken, string? AccountId, long? Revision);
+
+/// <summary>Turns managed DNS on for a discovered zone, or off. <paramref name="Revision"/> is the token revision.</summary>
+public sealed record SetCloudflareDnsRequest(bool Enabled, string? ZoneId, long? Revision);
+
+/// <summary>
+/// Turns the R2 image relay on or off. <paramref name="AccountId"/> is needed only when several discovered accounts
+/// allow R2. <paramref name="Revision"/> is the relay revision.
+/// </summary>
+public sealed record SetCloudflareRelayRequest(bool Enabled, string? AccountId, long? Revision);

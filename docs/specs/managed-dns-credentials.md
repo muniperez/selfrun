@@ -146,8 +146,8 @@ command-line argument. Update `docs/cli.md` and command help.
 
 ### Dashboard
 
-Organization settings for the installation owner organization gain a
-**Managed DNS** section: provider, zone, validation state and last check, with
+**Settings** → **Cloudflare** (`/settings/cloudflare`), shown only to the
+installation owner organization, has a **Managed DNS** section: provider, zone, validation state and last check, with
 **Set token** / **Rotate token** (write-only password field), **Validate** and
 **Remove**. Follow `DESIGN.md` and the existing provider-account credential UI.
 

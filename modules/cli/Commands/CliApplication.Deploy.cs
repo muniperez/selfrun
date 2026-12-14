@@ -259,7 +259,7 @@ public sealed partial class CliApplication
             : [];
         const string RelayUnavailableMessage =
             "image_relay_unavailable: this Selfrun instance does not advertise relay transport. Nothing was built or uploaded. " +
-            "An operator can enable the image upload relay in the dashboard on the Provider accounts page (Cloudflare image relay) or with the server installer. " +
+            "An operator can enable the image upload relay in the dashboard under Settings → Cloudflare or with the server installer. " +
             "Or retry with --image-transport direct.";
         var requestedRelay = selectedLocalServices.Any(x => x.Value.ImageTransport == ImageTransportModes.Relay);
         var localImageTransports = new Dictionary<string, string>(StringComparer.Ordinal);

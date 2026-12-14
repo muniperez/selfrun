@@ -40,7 +40,7 @@ export function SidebarNavigation({ onNavigate }: { onNavigate: () => void }) {
   const email = profile?.email;
   const userName = profile?.displayName || getFallbackName(email);
   const { pathname } = useLocation();
-  const settingsActive = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys]
+  const settingsActive = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys, dashboardRoutes.cloudflareSettings]
     .some(route => pathname === route.path || pathname.startsWith(`${route.path}/`));
 
   return (

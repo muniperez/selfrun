@@ -895,7 +895,7 @@ instance advertises it; otherwise it uses the existing direct registry push.
 Use `direct` to keep using the registry gateway or `relay` to require the
 relay. An explicit relay selection fails before Docker preflight or build if
 the instance does not advertise relay support. An operator can enable the
-relay in the dashboard, under **Provider accounts** → **Cloudflare image relay**,
+relay in the dashboard, under **Settings** → **Cloudflare**,
 or with the server installer. Discovery picks it up without CLI changes. On older instances that omit
 transport discovery, `auto` resolves to `direct`.
 

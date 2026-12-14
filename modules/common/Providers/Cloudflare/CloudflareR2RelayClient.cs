@@ -14,8 +14,6 @@ public static class CloudflareRelayErrors
 {
     public const string TokenInvalid = "cloudflare_token_invalid";
     public const string TokenInactive = "cloudflare_token_inactive";
-    public const string ZoneUnreadable = "cloudflare_zone_unreadable";
-    public const string AccountMismatch = "cloudflare_account_mismatch";
     public const string AccountInvalid = "cloudflare_account_invalid";
     public const string AccountRequired = "cloudflare_account_required";
     public const string BucketInvalid = "cloudflare_r2_bucket_invalid";
@@ -35,9 +33,13 @@ public sealed class CloudflareRelayValidationException(string code, string messa
 public sealed class CloudflareRelayUnavailableException(Exception? inner = null)
     : Exception("Cloudflare could not be reached to validate the image relay.", inner);
 
+public sealed record CloudflareAccountRef(string Id, string Name);
+
+public sealed record CloudflareZoneRef(string Id, string Name, string? AccountId, string? AccountName);
+
 /// <summary>
-/// Cloudflare REST calls for the dashboard-managed R2 image relay: token verification, bucket creation or
-/// adoption, and the object lifecycle rule that expires relay objects.
+/// Cloudflare REST calls for the shared Cloudflare connection: token verification, discovery of the accounts and
+/// zones a token can reach, R2 bucket creation or adoption, and the lifecycle rule that expires relay objects.
 /// </summary>
 public sealed class CloudflareR2RelayClient
 {
@@ -54,19 +56,22 @@ public sealed class CloudflareR2RelayClient
 
     /// <summary>
     /// Returns the token ID. User-owned tokens verify at <c>/user/tokens/verify</c>; account-owned tokens
-    /// only at <c>/accounts/{account_id}/tokens/verify</c>.
+    /// only at <c>/accounts/{account_id}/tokens/verify</c>, so each candidate account is tried in turn.
     /// </summary>
-    public async Task<string> VerifyTokenAsync(string token, string? accountId, CancellationToken ct)
+    public async Task<string> VerifyTokenAsync(string token, IEnumerable<string> accountIds, CancellationToken ct)
     {
         var result = await GuardAsync(async () =>
         {
             var user = await SendAsync<TokenVerifyResult>(token, HttpMethod.Get, "user/tokens/verify", null, ct);
             if (user.Ok && !string.IsNullOrWhiteSpace(user.Result?.Id))
                 return user.Result;
-            if (accountId is null)
-                return null;
-            var account = await SendAsync<TokenVerifyResult>(token, HttpMethod.Get, $"accounts/{accountId}/tokens/verify", null, ct);
-            return account.Ok && !string.IsNullOrWhiteSpace(account.Result?.Id) ? account.Result : null;
+            foreach (var accountId in accountIds.Where(CloudflareR2Credentials.IsAccountId).Distinct())
+            {
+                var account = await SendAsync<TokenVerifyResult>(token, HttpMethod.Get, $"accounts/{accountId}/tokens/verify", null, ct);
+                if (account.Ok && !string.IsNullOrWhiteSpace(account.Result?.Id))
+                    return account.Result;
+            }
+            return null;
         }, ct);
         if (result is null)
             throw new CloudflareRelayValidationException(CloudflareRelayErrors.TokenInvalid, "Cloudflare rejected the API token.");
@@ -75,16 +80,35 @@ public sealed class CloudflareR2RelayClient
         return result.Id!.Trim();
     }
 
-    /// <summary>Returns the account that owns the zone.</summary>
-    public async Task<string> GetZoneAccountIdAsync(string token, string zoneId, CancellationToken ct)
+    /// <summary>Accounts the token can see. Tokens without account permissions may see none.</summary>
+    public Task<IReadOnlyList<CloudflareAccountRef>> ListAccountsAsync(string token, CancellationToken ct) => GuardAsync(async () =>
     {
-        var zone = await GuardAsync(() => SendAsync<ZoneResult>(token, HttpMethod.Get, $"zones/{zoneId}", null, ct), ct);
-        var accountId = zone.Result?.Account?.Id?.Trim().ToLowerInvariant();
-        if (!zone.Ok || !CloudflareR2Credentials.IsAccountId(accountId))
-            throw new CloudflareRelayValidationException(CloudflareRelayErrors.ZoneUnreadable,
-                "The Cloudflare API token cannot read the zone, so its account could not be determined.");
-        return accountId!;
-    }
+        var accounts = await SendAsync<List<NamedResult>>(token, HttpMethod.Get, "accounts?per_page=50", null, ct);
+        return (IReadOnlyList<CloudflareAccountRef>)(accounts.Result ?? [])
+            .Select(x => (Id: x.Id?.Trim().ToLowerInvariant(), Name: x.Name?.Trim()))
+            .Where(x => CloudflareR2Credentials.IsAccountId(x.Id))
+            .Select(x => new CloudflareAccountRef(x.Id!, string.IsNullOrEmpty(x.Name) ? x.Id! : x.Name))
+            .ToList();
+    }, ct);
+
+    /// <summary>Zones the token can read, with their owning account.</summary>
+    public Task<IReadOnlyList<CloudflareZoneRef>> ListZonesAsync(string token, CancellationToken ct) => GuardAsync(async () =>
+    {
+        var zones = await SendAsync<List<ZoneResult>>(token, HttpMethod.Get, "zones?per_page=50", null, ct);
+        return (IReadOnlyList<CloudflareZoneRef>)(zones.Result ?? [])
+            .Where(x => !string.IsNullOrWhiteSpace(x.Id) && !string.IsNullOrWhiteSpace(x.Name))
+            .Select(x => new CloudflareZoneRef(x.Id!.Trim().ToLowerInvariant(), x.Name!.Trim().TrimEnd('.').ToLowerInvariant(),
+                x.Account?.Id?.Trim().ToLowerInvariant(), x.Account?.Name?.Trim()))
+            .ToList();
+    }, ct);
+
+    /// <summary>True when the token can use R2 in the account.</summary>
+    public Task<bool> CanUseR2Async(string token, string accountId, CancellationToken ct) => GuardAsync(async () =>
+        (await SendAsync<JsonElement>(token, HttpMethod.Get, $"accounts/{accountId}/r2/buckets?per_page=1", null, ct)).Ok, ct);
+
+    /// <summary>True when the token can list DNS records in the zone.</summary>
+    public Task<bool> CanReadDnsAsync(string token, string zoneId, CancellationToken ct) => GuardAsync(async () =>
+        (await SendAsync<JsonElement>(token, HttpMethod.Get, $"zones/{zoneId}/dns_records?per_page=1", null, ct)).Ok, ct);
 
     /// <summary>Uses the bucket when it exists and creates it otherwise. Returns true when it was created.</summary>
     public Task<bool> EnsureBucketAsync(string token, string accountId, string bucket, CancellationToken ct) => GuardAsync(async () =>
@@ -161,11 +185,11 @@ public sealed class CloudflareR2RelayClient
     {
         if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new CloudflareRelayValidationException(CloudflareRelayErrors.R2PermissionMissing,
-                $"The Cloudflare API token cannot manage R2 in account {accountId}. Grant it the account permission Workers R2 Storage Write (Edit) for this account.");
+                $"The Cloudflare API token cannot manage R2 in account {accountId}. Add the permission Account → Workers R2 Storage → Edit for this account.");
     }
 
     private static CloudflareRelayValidationException BucketUnavailable(string bucket) =>
-        new(CloudflareRelayErrors.BucketUnavailable, $"The R2 bucket {bucket} could not be created or used. Choose another bucket name.");
+        new(CloudflareRelayErrors.BucketUnavailable, $"The R2 bucket {bucket} could not be created or used.");
 
     private static CloudflareRelayValidationException LifecycleFailed() =>
         new(CloudflareRelayErrors.LifecycleFailed, "Cloudflare rejected the R2 object lifecycle rule for the relay bucket.");
@@ -217,12 +241,15 @@ public sealed class CloudflareR2RelayClient
 
     private sealed class ZoneResult
     {
-        [JsonPropertyName("account")] public ZoneAccount? Account { get; set; }
+        [JsonPropertyName("id")] public string? Id { get; set; }
+        [JsonPropertyName("name")] public string? Name { get; set; }
+        [JsonPropertyName("account")] public NamedResult? Account { get; set; }
     }
 
-    private sealed class ZoneAccount
+    private sealed class NamedResult
     {
         [JsonPropertyName("id")] public string? Id { get; set; }
+        [JsonPropertyName("name")] public string? Name { get; set; }
     }
 
     private sealed class LifecycleResult
