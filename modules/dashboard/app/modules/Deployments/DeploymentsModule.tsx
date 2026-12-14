@@ -1,6 +1,7 @@
 import { listApplications } from "@/api/applicationsApi";
 import { CopyButton } from "@/core/components/CopyButton";
 import { CollectionToolbar } from "@/core/components/CollectionToolbar";
+import { RefreshButton } from "@/core/components/RefreshButton";
 import {
   deploymentStatuses,
   options,
@@ -24,7 +25,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { RotateCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { refreshDeployment } from "../../api/deploymentsApi";
@@ -257,21 +257,11 @@ export function DeploymentsModule() {
                     </TableCell>
                     <TableCell data-label="Actions" className="text-right">
                       <div className="flex justify-end gap-2">
-                        <Button
-                          aria-label={`Refresh deployment ${deployment.number}`}
-                          disabled={refreshing}
-                          onClick={() => void refreshRow(deployment.organizationId, deployment.number)}
-                          size="icon"
-                          variant="outline"
-                        >
-                          <RotateCw
-                            className={
-                              refreshing
-                                ? "h-4 w-4 animate-spin"
-                                : "h-4 w-4"
-                            }
-                          />
-                        </Button>
+                        <RefreshButton
+                          label={`Refresh deployment ${deployment.number}`}
+                          loading={refreshing}
+                          onRefresh={() => refreshRow(deployment.organizationId, deployment.number)}
+                        />
                         <Button asChild size="sm" variant="outline">
                           <Link aria-label={`Open deployment ${deployment.number}`} to={href}>
                             Open

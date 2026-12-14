@@ -11,6 +11,7 @@ import { listApplications } from "../../api/applicationsApi";
 import type { ApplicationEnvironment } from "../../models/application";
 import { useAuth } from "../../core/auth/AuthProvider";
 import { PageScaffold } from "../../core/components/PageScaffold";
+import { RefreshButton } from "../../core/components/RefreshButton";
 import { usePlanCatalog, planDescription } from "../Providers/usePlanCatalog";
 import { BackupPolicyFields, defaultPolicy, selectClass } from "./BackupPolicyForm";
 export const errorMessage = (e: unknown) => e instanceof Error ? e.message : "The database request failed.";
@@ -40,7 +41,7 @@ export function DatabasesModule() {
     finally { if (!signal.aborted && current.current === organizationId) setLoading(false); }
   }, { intervalMs: 10_000, enabled: Boolean(organizationId), key: organizationId });
   const save = useCallback(async (action: () => Promise<unknown>) => { const org = organizationId; setBusy(true); setError(null); try { await action(); if (current.current === org) { setEditor(null); await refresh({ afterCurrent: true }); } } catch (e) { if (current.current === org) setError(errorMessage(e)); } finally { setBusy(false); } }, [organizationId, refresh]);
-  return <PageScaffold title="Databases" breadcrumbs={[{ label: "Databases" }]} actions={<><Button variant="outline" disabled={busy} onClick={() => void refresh()}>Refresh</Button>{canManage && <Button onClick={() => setEditor("database")}>Create database</Button>}</>}>
+  return <PageScaffold title="Databases" breadcrumbs={[{ label: "Databases" }]} actions={<><RefreshButton label="Refresh databases" disabled={busy} onRefresh={() => refresh()} />{canManage && <Button onClick={() => setEditor("database")}>Create database</Button>}</>}>
     <p className="text-sm text-muted-foreground">Manage application-hosted databases, shared servers and dedicated servers. Backups remain available in every placement.</p>
     {(error || planError) && <p role="alert" className="text-destructive">{error || planError}</p>}{loading && <p role="status">Loading databases…</p>}
     {!loading && !databases.length && <p>No managed databases yet.</p>}

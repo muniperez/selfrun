@@ -103,3 +103,31 @@ describe("environment picker power hints", () => {
     expect(screen.getByRole("option", { name: /Environment 0.*Asleep/ })).toBeInTheDocument();
   });
 });
+
+describe("environment header refresh", () => {
+  function renderHeader(refreshing: boolean, onRefresh = vi.fn()) {
+    const app = { ...application("demo", 1), name: "Munipages control" };
+    render(<MemoryRouter>
+      <EnvironmentScopeHeader application={app} environment={app.environments[0]} currentTab="overview"
+        loading={false} refreshing={refreshing} onSwitch={vi.fn()} onRefresh={onRefresh} />
+    </MemoryRouter>);
+    return screen.getByRole("button", { name: "Refresh Munipages control" });
+  }
+
+  it("renders an icon button with an accessible name and calls the handler", () => {
+    const onRefresh = vi.fn();
+    const button = renderHeader(false, onRefresh);
+    expect(button).toHaveTextContent("");
+    expect(button.querySelector("svg")).not.toHaveClass("animate-spin");
+    expect(screen.queryByText(/Refresh/)).not.toBeInTheDocument();
+    fireEvent.click(button);
+    expect(onRefresh).toHaveBeenCalledOnce();
+  });
+
+  it("spins and disables while refreshing", () => {
+    const button = renderHeader(true);
+    expect(button).toBeDisabled();
+    expect(button.querySelector("svg")).toHaveClass("animate-spin");
+    expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
+  });
+});
