@@ -48,7 +48,7 @@ public sealed class CloudflareConnectionService(
         return new(
             owner,
             tokenState,
-            result?.Accounts.Select(x => new CloudflareAccountState(x.Id, x.Name, x.R2Available)).ToList() ?? [],
+            result?.Accounts.Select(x => new CloudflareAccountState(x.Id, x.Name, x.R2Available, x.R2.Reason, x.R2.CloudflareCode, x.R2.CloudflareMessage)).ToList() ?? [],
             result?.Zones.Select(x => new CloudflareZoneState(x.Id, x.Name, x.CoversManagedDomain, x.DnsAvailable)).ToList() ?? [],
             managedDomains.Value.Suffix,
             new CloudflareDnsState(dns.Configured, dns.Source, dns.ZoneId, dns.ZoneName, dns.ValidationStatus, dns.LastValidatedAt),
@@ -121,9 +121,25 @@ public sealed class CloudflareConnectionService(
             if (found.Status == CloudflareTokenStatuses.Unreachable)
                 throw ManagedDnsCredentialService.ValidationUnavailable();
             r2Accounts = found.Result?.R2AccountIds ?? [];
+            if (r2Accounts.Count == 0 && string.IsNullOrWhiteSpace(request.AccountId) && found.Result?.Accounts is [var first, ..])
+                throw R2Unavailable(first);
         }
         await relay.EnableAsync(request.AccountId, request.Revision, r2Accounts, actor, ct);
     }
+
+    /// <summary>Explains why no discovered account can host the relay, using Cloudflare's reported reason.</summary>
+    private static ManagedDnsException R2Unavailable(CloudflareDiscoveredAccount account) => account.R2.Reason switch
+    {
+        CloudflareR2AccessReasons.NotEnabled => new(CloudflareRelayErrors.R2NotEnabled,
+            $"R2 is not enabled on Cloudflare account {account.Name}. Enable R2 Object Storage in the Cloudflare dashboard, then check again.",
+            StatusCodes.Status400BadRequest),
+        CloudflareR2AccessReasons.Unavailable => ManagedDnsCredentialService.ValidationUnavailable(),
+        CloudflareR2AccessReasons.PermissionMissing => new(CloudflareRelayErrors.R2PermissionMissing,
+            "The Cloudflare API token cannot use R2. Add the permission Account → Workers R2 Storage → Edit.", StatusCodes.Status400BadRequest),
+        _ => new(CloudflareRelayErrors.BucketUnavailable,
+            $"Cloudflare refused R2 access in account {account.Name} (code {account.R2.CloudflareCode?.ToString() ?? "none"}).",
+            StatusCodes.Status400BadRequest),
+    };
 
     /// <summary>Rediscovers the token's access and revalidates the features that are on, recording failures.</summary>
     public async Task CheckAsync(string actor, CancellationToken ct)

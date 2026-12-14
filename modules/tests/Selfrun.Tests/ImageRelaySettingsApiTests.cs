@@ -87,7 +87,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         var saved = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
             new SetCloudflareTokenRequest(FirstToken, null, null)));
         Assert.Equal((true, CloudflareTokenStatuses.Connected), (saved.Token.Stored, saved.Token.Status));
-        Assert.Equal([new CloudflareAccountState(ZoneAccount, "Zone account", true)], saved.Accounts);
+        Assert.Equal([new CloudflareAccountState(ZoneAccount, "Zone account", true, CloudflareR2AccessReasons.Available)], saved.Accounts);
         Assert.Equal([new CloudflareZoneState(ZoneId, "example.test", true, true)], saved.Zones);
         Assert.Equal((false, false), (saved.Dns.Enabled, saved.Relay.Enabled));
 
@@ -142,7 +142,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         var saved = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
             new SetCloudflareTokenRequest(ListedAccountToken, null, null)));
         Assert.Equal(CloudflareTokenStatuses.Connected, saved.Token.Status);
-        Assert.Equal([new CloudflareAccountState(OtherAccount, "R2 account", true)], saved.Accounts);
+        Assert.Equal([new CloudflareAccountState(OtherAccount, "R2 account", true, CloudflareR2AccessReasons.Available)], saved.Accounts);
         Assert.Empty(saved.Zones);
         Assert.Contains(_factory.Cloudflare.Requests, x => x.Path.EndsWith($"accounts/{OtherAccount}/tokens/verify"));
 
@@ -173,7 +173,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         var saved = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
             new SetCloudflareTokenRequest(UnlistedAccountToken, OtherAccount, null)));
         Assert.Equal(CloudflareTokenStatuses.Connected, saved.Token.Status);
-        Assert.Equal([new CloudflareAccountState(OtherAccount, OtherAccount, true)], saved.Accounts);
+        Assert.Equal([new CloudflareAccountState(OtherAccount, OtherAccount, true, CloudflareR2AccessReasons.Available)], saved.Accounts);
         Assert.Empty(saved.Zones);
         var relay = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/relay",
             new SetCloudflareRelayRequest(true, null, saved.Relay.Revision)));
@@ -191,7 +191,7 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         using var client = Client();
         var saved = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
             new SetCloudflareTokenRequest(NoR2Token, null, null)));
-        Assert.Equal([new CloudflareAccountState(ZoneAccount, "Zone account", false)], saved.Accounts);
+        Assert.Equal([new CloudflareAccountState(ZoneAccount, "Zone account", false, CloudflareR2AccessReasons.PermissionMissing, 10000, "Authentication error")], saved.Accounts);
         Assert.Equal([new CloudflareZoneState(ZoneId, "example.test", true, true)], saved.Zones);
         await ErrorAsync(await client.PutAsJsonAsync("/api/instance/cloudflare/relay", new SetCloudflareRelayRequest(true, null, null)),
             CloudflareRelayErrors.R2PermissionMissing);
@@ -339,6 +339,60 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         var checkedStatus = await SuccessAsync<CloudflareConnectionResponse>(await client.PostAsync("/api/instance/cloudflare/check", null));
         Assert.False(checkedStatus.Accounts.Single().R2Available);
         return checkedStatus.Relay;
+    }
+
+    public static TheoryData<int, int, string, string, string> R2Refusals => new()
+    {
+        { 403, 10042, "Please enable R2 through the Cloudflare Dashboard.", CloudflareR2AccessReasons.NotEnabled, CloudflareRelayErrors.R2NotEnabled },
+        { 403, 10000, "Authentication error", CloudflareR2AccessReasons.PermissionMissing, CloudflareRelayErrors.R2PermissionMissing },
+        { 404, 7003, "Could not route to /accounts/x/r2/buckets, perhaps your object identifier is invalid?", CloudflareR2AccessReasons.AccountNotFound, CloudflareRelayErrors.BucketUnavailable },
+        { 400, 12345, "Something new", CloudflareR2AccessReasons.Refused, CloudflareRelayErrors.BucketUnavailable },
+    };
+
+    [Theory, MemberData(nameof(R2Refusals))]
+    public async Task R2ProbeReportsCloudflareReason(int status, int code, string message, string reason, string enableError)
+    {
+        _factory.Cloudflare.R2Response[FirstToken] = () => new HttpResponseMessage((HttpStatusCode)status)
+        {
+            Content = JsonContent.Create(new { success = false, errors = new[] { new { code, message } } })
+        };
+        using var client = Client();
+        var saved = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
+            new SetCloudflareTokenRequest(FirstToken, null, null)));
+        Assert.Equal([new CloudflareAccountState(ZoneAccount, "Zone account", false, reason, code, message)], saved.Accounts);
+        await ErrorAsync(await client.PutAsJsonAsync("/api/instance/cloudflare/relay", new SetCloudflareRelayRequest(true, null, null)), enableError);
+        Assert.False((await GetAsync(client)).Relay.Enabled);
+    }
+
+    [Fact]
+    public async Task R2ProbeServerErrorIsTransientAndDoesNotFailDiscovery()
+    {
+        _factory.Cloudflare.R2Response[FirstToken] = () => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = JsonContent.Create(new { success = false, errors = new[] { new { code = 10043, message = "Service unavailable" } } })
+        };
+        using var client = Client();
+        var saved = await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
+            new SetCloudflareTokenRequest(FirstToken, null, null)));
+        Assert.Equal(CloudflareTokenStatuses.Connected, saved.Token.Status);
+        Assert.Equal([new CloudflareAccountState(ZoneAccount, "Zone account", false, CloudflareR2AccessReasons.Unavailable)], saved.Accounts);
+        Assert.True(saved.Zones.Single().DnsAvailable);
+        var response = await client.PutAsJsonAsync("/api/instance/cloudflare/relay", new SetCloudflareRelayRequest(true, null, null));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task EnablingWithAnExplicitAccountReportsR2NotEnabled()
+    {
+        using var client = Client();
+        await SuccessAsync<CloudflareConnectionResponse>(await client.PutAsJsonAsync("/api/instance/cloudflare/token",
+            new SetCloudflareTokenRequest(FirstToken, null, null)));
+        _factory.Cloudflare.R2Response[FirstToken] = () => new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = JsonContent.Create(new { success = false, errors = new[] { new { code = 10042, message = "Please enable R2 through the Cloudflare Dashboard." } } })
+        };
+        await ErrorAsync(await client.PutAsJsonAsync("/api/instance/cloudflare/relay", new SetCloudflareRelayRequest(true, ZoneAccount, null)),
+            CloudflareRelayErrors.R2NotEnabled);
     }
 
     [Fact]
@@ -565,6 +619,8 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
         public ConcurrentQueue<(string Method, string Path, string? Authorization)> Requests { get; } = new();
         public ConcurrentQueue<JsonObject> Lifecycles { get; } = new();
         public ConcurrentDictionary<string, bool> NoR2 { get; } = new() { [NoR2Token] = true };
+        /// <summary>Overrides every R2 response for a token, e.g. R2 not enabled on the account.</summary>
+        public ConcurrentDictionary<string, Func<HttpResponseMessage>> R2Response { get; } = new();
         private readonly ConcurrentDictionary<string, bool> _buckets = new();
 
         private static bool IsAccountToken(string token) => token.StartsWith("cfat_", StringComparison.Ordinal);
@@ -598,6 +654,8 @@ public sealed class ImageRelaySettingsApiTests : IAsyncLifetime
             if (path.Contains("/r2/buckets", StringComparison.Ordinal))
             {
                 var account = path.Split('/')[path.Split('/').ToList().IndexOf("accounts") + 1];
+                if (R2Response.TryGetValue(token, out var response))
+                    return response();
                 if (NoR2.ContainsKey(token) || account != (accountToken ? OtherAccount : ZoneAccount))
                     return Denied(HttpStatusCode.Forbidden, 10000);
                 var segments = path[(path.IndexOf("/r2/buckets", StringComparison.Ordinal) + "/r2/buckets".Length)..].Trim('/').Split('/');
