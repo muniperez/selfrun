@@ -271,6 +271,21 @@ public sealed class ImageRelayFoundationTests
     }
 
     [Fact]
+    public async Task Canary_probe_can_use_a_store_that_rejects_chunked_puts()
+    {
+        var client = ProbeS3Client();
+        using var storage = new S3ImageRelayStorage(
+            ValidRelayOptions("https://storage.example.test"),
+            (IAmazonS3)client
+        );
+
+        var result = await storage.ProbeAsync(CancellationToken.None);
+
+        Assert.True(result.Available, result.FailureCode);
+        Assert.Null(client.Canary);
+    }
+
+    [Fact]
     public async Task Canary_probe_logs_provider_and_cleanup_failures_without_sensitive_details()
     {
         const string privateDetail =
@@ -672,6 +687,7 @@ public sealed class ImageRelayFoundationTests
     {
         public Exception? GetFailure { get; set; }
         public Exception? DeleteFailure { get; set; }
+        public byte[]? Canary { get; private set; }
 
         protected override object? Invoke(
             System.Reflection.MethodInfo? targetMethod,
@@ -681,20 +697,31 @@ public sealed class ImageRelayFoundationTests
             switch (targetMethod?.Name)
             {
                 case "PutObjectAsync":
+                {
+                    var request = (PutObjectRequest)args![0]!;
+                    if (request.UseChunkEncoding)
+                    {
+                        throw new AmazonS3Exception("Chunked PUT is not implemented.");
+                    }
+                    using var bytes = new MemoryStream();
+                    request.InputStream.CopyTo(bytes);
+                    Canary = bytes.ToArray();
                     return Task.FromResult(new PutObjectResponse());
+                }
                 case "GetObjectAsync":
                     if (GetFailure is not null)
                     {
                         throw GetFailure;
                     }
                     return Task.FromResult(
-                        new GetObjectResponse { ResponseStream = new MemoryStream() }
+                        new GetObjectResponse { ResponseStream = new MemoryStream(Canary!) }
                     );
                 case "DeleteObjectAsync":
                     if (DeleteFailure is not null)
                     {
                         throw DeleteFailure;
                     }
+                    Canary = null;
                     return Task.FromResult(new DeleteObjectResponse());
                 case "Dispose":
                     return null;

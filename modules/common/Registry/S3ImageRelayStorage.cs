@@ -347,6 +347,8 @@ public sealed class S3ImageRelayStorage : IImageRelayStorage, IDisposable
                     ContentType = "text/plain",
                     InputStream = new MemoryStream(canary),
                     AutoCloseStream = true,
+                    // R2 rejects the SDK's chunked signing for this fixed-length PUT.
+                    UseChunkEncoding = false,
                 },
                 cancellationToken
             );
