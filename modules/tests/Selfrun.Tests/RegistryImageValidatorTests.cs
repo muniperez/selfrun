@@ -163,6 +163,49 @@ public sealed class RegistryImageValidatorTests
     }
 
     [Theory]
+    [InlineData(ImagePublicationTransports.Direct, false)]
+    [InlineData(ImagePublicationTransports.Relay, true)]
+    public void Lifecycle_allows_import_completion_only_for_relay_publications_in_importing_state(
+        string transport,
+        bool allowed
+    )
+    {
+        var now = DateTimeOffset.UtcNow;
+        var lifecycle = new ImagePublicationLifecycleService(
+            new IdGenerator(),
+            new TestClock(now)
+        );
+        var app = new SelfrunApp { Id = "app_test", OrganizationId = "org_test" };
+        var target = new ImageBuildTarget(new string('a', 64), "linux/amd64");
+        var request = new CreateImagePublicationRequest(
+            "api",
+            new string('b', 64),
+            target,
+            Guid.NewGuid().ToString("D"),
+            transport
+        );
+        var publication = lifecycle.Create(app, request, target);
+        publication.Status = ImagePublicationStatus.Importing;
+        Assert.Throws<InvalidOperationException>(() => lifecycle.BeginUpload(publication));
+        var (manifest, config) = Image();
+        var bytes = Bytes(manifest);
+        var digest = RegistryImageValidator.Digest(bytes);
+
+        if (!allowed)
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                lifecycle.Complete(publication, bytes, config, digest)
+            );
+            return;
+        }
+
+        var verified = lifecycle.Complete(publication, bytes, config, digest);
+
+        Assert.Equal(digest, verified.ManifestDigest);
+        Assert.Equal(ImagePublicationStatus.Ready, publication.Status);
+    }
+
+    [Theory]
     [InlineData(null, null, null, false)]
     [InlineData("example:1", null, null, true)]
     [InlineData(null, "art_1", null, true)]

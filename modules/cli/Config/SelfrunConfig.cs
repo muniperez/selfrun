@@ -2,6 +2,22 @@
 
 namespace Selfrun.Cli.Config;
 
+public static class ImageTransportModes
+{
+    public const string Auto = "auto";
+    public const string Direct = "direct";
+    public const string Relay = "relay";
+
+    public static bool IsSupported(string? value) => value is Auto or Direct or Relay;
+
+    public static bool IsRelayAdvertised(IReadOnlyCollection<string>? transports) =>
+        transports?.Contains(Relay, StringComparer.Ordinal) == true;
+
+    public static string Resolve(string requested, IReadOnlyCollection<string>? transports) =>
+        requested == Auto && IsRelayAdvertised(transports) ? Relay :
+        requested == Auto ? Direct : requested;
+}
+
 public sealed record SelfrunConfig(
     string App,
     string? Database,
@@ -28,7 +44,8 @@ public sealed record SelfrunServiceConfig(
     IReadOnlyDictionary<string, Selfrun.Common.Contracts.AssetMountRequest>? AssetMounts = null,
     string BuildMode = Selfrun.Common.Contracts.ServiceBuildModes.Local,
     string? BuildPlatform = null,
-    IReadOnlyDictionary<string, Selfrun.Common.Contracts.StorageMountRequest>? Storage = null);
+    IReadOnlyDictionary<string, Selfrun.Common.Contracts.StorageMountRequest>? Storage = null,
+    string ImageTransport = ImageTransportModes.Auto);
 
 public sealed record ConfigDiagnostic(string Field, string Message);
 

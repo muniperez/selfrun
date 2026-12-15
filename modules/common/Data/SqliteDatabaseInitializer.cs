@@ -68,26 +68,44 @@ public static class SqliteDatabaseInitializer
                 baseSchema = baseSchema.Where(entry => !IsManagedDnsObject(entry)).ToList();
                 beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsManagedDnsObject(entry)).ToList();
             }
+            // Schemas predating the image upload relay lack its tables and the publication transport column.
+            // They are recognized without them; the shared finalization below adds both.
+            var recognizedExpected = expected;
+            var recognizedBase = baseSchema;
+            var recognizedBeforeEnvironmentPower = beforeEnvironmentPower;
+            var recognizedBeforeServerIdentity = beforeServerIdentity;
+            if (IsBeforeImageRelay(actual))
+            {
+                var publications = beforeEnvironmentPower.Single(entry => entry.Type == "table" && entry.Name == ImagePublicationsTable);
+                List<SchemaObject> WithoutImageRelay(IEnumerable<SchemaObject> schema) => schema
+                    .Where(entry => !IsImageRelayObject(entry))
+                    .Select(entry => entry.Type == "table" && entry.Name == ImagePublicationsTable ? publications : entry)
+                    .ToList();
+                recognizedExpected = WithoutImageRelay(expected);
+                recognizedBase = WithoutImageRelay(baseSchema);
+                recognizedBeforeEnvironmentPower = WithoutImageRelay(beforeEnvironmentPower);
+                recognizedBeforeServerIdentity = WithoutImageRelay(beforeServerIdentity);
+            }
             if (actual.Count == 0)
             {
                 if (hasAppliedMigrations || workspace.Count > 0)
                     throw new InvalidOperationException("SQLite migration history or workspace tables have no matching schema; refusing to change existing data.");
                 await ExecuteAsync(connection, transaction, script, cancellationToken);
             }
-            else if (!actual.SequenceEqual(expected) && !actual.SequenceEqual(baseSchema))
+            else if (!actual.SequenceEqual(recognizedExpected) && !actual.SequenceEqual(recognizedBase))
             {
                 if (releasedRuntime)
                     await SqliteHistoricalUpgrade.UpgradeReleasedAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
-                else if (actual.SequenceEqual(baseSchema.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
-                    actual.SequenceEqual(beforeEnvironmentPower))
+                else if (actual.SequenceEqual(recognizedBase.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                    actual.SequenceEqual(recognizedBeforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
                          SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
-                else if (actual.SequenceEqual(beforeServerIdentity))
+                else if (actual.SequenceEqual(recognizedBeforeServerIdentity))
                 {
                     // Indexes are recreated after the rebuild together with the other upgrade paths.
                     await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
@@ -107,7 +125,14 @@ public static class SqliteDatabaseInitializer
 
             if (!actual.SequenceEqual(expected))
             {
-                await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(connection, transaction, cancellationToken);
+                await SqliteHistoricalUpgrade.AddImagePublicationTransportAsync(
+                    connection, transaction, reference, baseSchema, cancellationToken);
+                await SqliteHistoricalUpgrade.AddImagePublicationRelayTablesAsync(
+                    connection, transaction, baseSchema, cancellationToken);
+                // A schema recognized as current apart from the relay already has its performance indexes.
+                var current = await ReadSchemaAsync(connection, transaction, cancellationToken);
+                if (!expected.Except(baseSchema).All(current.Contains))
+                    await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(connection, transaction, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
                 upgraded.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
@@ -176,6 +201,8 @@ public static class SqliteDatabaseInitializer
             DROP TABLE environment_sleep_settings;
             DROP TABLE environment_snapshots;
             """, cancellationToken);
+        if (await HasColumnAsync(previous, "image_publications", "transport", cancellationToken))
+            await ExecuteAsync(previous, null, """ALTER TABLE "image_publications" DROP COLUMN "transport";""", cancellationToken);
         if (await HasColumnAsync(previous, "apps", "deletion_next_attempt_at", cancellationToken))
             await ExecuteAsync(previous, null, """ALTER TABLE "apps" DROP COLUMN "deletion_next_attempt_at";""", cancellationToken);
         await DropServerIdentityColumnsAsync(previous, cancellationToken);
@@ -220,7 +247,7 @@ public static class SqliteDatabaseInitializer
     private static string QuoteIdentifier(string value) =>
         $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
 
-    private static async Task<List<SchemaObject>> ReadSchemaAsync(
+    internal static async Task<List<SchemaObject>> ReadSchemaAsync(
         SqliteConnection connection, SqliteTransaction? transaction, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
@@ -238,6 +265,16 @@ public static class SqliteDatabaseInitializer
     }
 
     private static bool IsManagedDnsObject(SchemaObject entry) => entry.TableName == "managed_dns_credentials";
+
+    private const string ImagePublicationsTable = "image_publications";
+
+    private static bool IsImageRelayObject(SchemaObject entry) =>
+        entry.TableName is "image_publication_relay_plans" or "image_publication_relay_blobs";
+
+    private static bool IsBeforeImageRelay(IReadOnlyList<SchemaObject> schema) =>
+        !schema.Any(IsImageRelayObject) &&
+        schema.SingleOrDefault(entry => entry.Type == "table" && entry.Name == ImagePublicationsTable) is { Sql: { } sql } &&
+        !sql.Contains("\"transport\"", StringComparison.Ordinal);
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);
 }

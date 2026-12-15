@@ -873,8 +873,41 @@ buildJobs: 5
 
 The default is 2 and the supported range is 1 to 10. Use
 `selfrun deploy --build-jobs 3` to override the setting for one invocation.
-All selected local builds finish before any uploads start. The CLI stages
-images in the local Docker image store and uploads up to two at a time.
+All selected local builds finish before any uploads start. Direct-transport
+images are staged in the local Docker image store; relay images are exported to
+private OCI workspaces. The CLI uploads at most two images at a time, while
+relay parts share the configured `--upload-concurrency` limit.
+
+## Local image upload transport
+
+Local builds remain the default. Choose how each locally built image is
+published with `imageTransport` on a service in `selfrun.yml`:
+
+```yaml
+services:
+  web:
+    sourcePath: .
+    imageTransport: auto
+```
+
+The default `auto` uses the object-storage relay when the selected Selfrun
+instance advertises it; otherwise it uses the existing direct registry push.
+Use `direct` to keep using the registry gateway or `relay` to require the
+relay. An explicit relay selection fails before Docker preflight or build if
+the instance does not advertise relay support. On older instances that omit
+transport discovery, `auto` resolves to `direct`.
+
+Override the setting for a deployment with
+`selfrun deploy --image-transport auto|direct|relay`. Relay multipart uploads
+use eight concurrent parts by default; set
+`--upload-concurrency 1` through `32` to tune that per invocation. The CLI
+exports a target-platform OCI image layout, verifies its blob digests, uploads
+only missing layers to the instance's presigned object-store URLs, then waits
+for the control plane to import and verify the image before deployment.
+Presigned URLs and object-store credentials are not displayed or written to
+the build log. Server-side source builds remain an option through
+`buildMode: source` or `--build-mode source`; relay does not make VPS builds
+necessary.
 
 ## Publish versioned assets
 

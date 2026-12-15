@@ -25,6 +25,43 @@
         }
       }
     },
+    "registryRelay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "description": "Optional object-storage transport for local image uploads. Omit to preserve direct uploads.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "endpoint": { "type": "string", "format": "uri", "description": "HTTPS S3 endpoint; HTTP is allowed only for an explicitly enabled loopback test." },
+        "region": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$", "default": "auto" },
+        "bucket": { "type": "string", "minLength": 3, "maxLength": 63, "pattern": "^[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])?$" },
+        "prefix": { "type": "string", "maxLength": 1024, "pattern": "^[A-Za-z0-9._/-]*$", "default": "selfrun-relay/" },
+        "accessKeyIdFile": { "type": "string", "pattern": "^/", "description": "Absolute protected file path; credential value is never accepted in configuration." },
+        "secretAccessKeyFile": { "type": "string", "pattern": "^/", "description": "Absolute protected file path; credential value is never accepted in configuration." },
+        "partSizeBytes": { "type": "integer", "minimum": 5242880, "maximum": 5368709120, "default": 33554432 },
+        "urlLifetime": { "type": "string", "pattern": "^(?:[0-9]{1,8}\\.)?(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$", "default": "00:30:00" },
+        "objectMaxAge": { "type": "string", "pattern": "^(?:[0-9]{1,8}\\.)?(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$", "default": "1.00:00:00" },
+        "allowInsecureLoopback": { "type": "boolean", "default": false, "description": "Test-only HTTP loopback override; never enables a remote HTTP endpoint." }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "required": ["endpoint", "bucket", "accessKeyIdFile", "secretAccessKeyFile"] },
+      "else": {
+        "not": {
+          "anyOf": [
+            { "required": ["endpoint"] },
+            { "required": ["region"] },
+            { "required": ["bucket"] },
+            { "required": ["prefix"] },
+            { "required": ["accessKeyIdFile"] },
+            { "required": ["secretAccessKeyFile"] },
+            { "required": ["partSizeBytes"] },
+            { "required": ["urlLifetime"] },
+            { "required": ["objectMaxAge"] },
+            { "required": ["allowInsecureLoopback"] }
+          ]
+        }
+      }
+    },
     "emailRecovery": {
       "type": "object",
       "additionalProperties": false,

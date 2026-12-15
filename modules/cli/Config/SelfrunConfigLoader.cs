@@ -140,7 +140,8 @@ public static partial class SelfrunConfigLoader
                 GetEnvironment(serviceMapping, serviceName, "buildEnv", diagnostics),
                 ParseAssetMounts(serviceMapping, serviceName, diagnostics),
                 ParseBuildMode(serviceMapping, serviceName, diagnostics),
-                Storage: ParseStorage(serviceMapping, serviceName, diagnostics));
+                Storage: ParseStorage(serviceMapping, serviceName, diagnostics),
+                ImageTransport: ParseImageTransport(serviceMapping, serviceName, diagnostics));
         }
 
         return services;
@@ -155,6 +156,12 @@ public static partial class SelfrunConfigLoader
                 : Selfrun.Common.Contracts.ServiceBuildModes.Source;
         }
         return GetScalar(mapping, "buildMode", $"services.{serviceName}.buildMode", diagnostics) ?? string.Empty;
+    }
+
+    private static string ParseImageTransport(YamlMappingNode mapping, string serviceName, List<ConfigDiagnostic> diagnostics)
+    {
+        if (!TryGetNode(mapping, "imageTransport", out _)) { return ImageTransportModes.Auto; }
+        return GetScalar(mapping, "imageTransport", $"services.{serviceName}.imageTransport", diagnostics) ?? string.Empty;
     }
 
     private static IReadOnlyDictionary<string, string>? GetEnvironment(YamlMappingNode serviceMapping, string serviceName, string key, List<ConfigDiagnostic> diagnostics)

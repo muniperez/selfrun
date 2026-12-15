@@ -38,7 +38,7 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         return name;
     }
 
-    public async Task BuildAsync(string name, SelfrunServiceConfig service, ImageBuildTarget target, string localImage, CancellationToken ct)
+    public async Task BuildAsync(string name, SelfrunServiceConfig service, ImageBuildTargetResponse target, string localImage, CancellationToken ct)
     {
         var args = new List<string> { "buildx", "build", "--builder", builderName, "--platform", target.Platform,
             "--provenance=false", "--sbom=false", "--load", "--progress", "rawjson", "--tag", localImage, "--file", service.Dockerfile! };
@@ -57,10 +57,50 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         finally { progress.Flush(); }
     }
 
-    public async Task<ImagePublicationResponse> PublishAsync(string appId, string name, ServiceInputSnapshot snapshot, ImageBuildTarget target, string localImage, CancellationToken ct)
+    public async Task<OciImageLayout> BuildRelayAsync(string name, SelfrunServiceConfig service, ImageBuildTargetResponse target, string workspace, CancellationToken ct)
     {
-        var publication = await api.CreateImagePublicationAsync(appId, new CreateImagePublicationRequest(name,
-            ServiceChecksumCalculator.Compute(name, snapshot.Service, snapshot), target, Guid.NewGuid().ToString("D")), ct);
+        var archivePath = Path.Combine(workspace, "image.oci.tar");
+        var args = new List<string> { "buildx", "build", "--builder", builderName, "--platform", target.Platform,
+            "--provenance=false", "--sbom=false", "--output", $"type=oci,dest={archivePath}", "--progress", "rawjson",
+            "--tag", $"selfrun-export:{Guid.NewGuid():N}",
+            "--file", service.Dockerfile! };
+        foreach (var pair in service.BuildEnv ?? new Dictionary<string, string>())
+        {
+            args.Add("--build-arg");
+            args.Add(pair.Key + "=" + pair.Value);
+        }
+        args.Add(service.SourcePath!);
+
+        output.Activity(name, "Building OCI image");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(30));
+        var buildProgress = new DockerBuildProgress(line => output.Activity(name, line), line => output.Output(name, line), line => line);
+        try { await RunAsync(args, null, buildProgress.Process, timeout.Token); }
+        finally { buildProgress.Flush(); }
+
+        var layoutPath = Path.Combine(workspace, "layout");
+        Directory.CreateDirectory(layoutPath);
+        await OciImageLayout.ExtractAsync(archivePath, layoutPath, ct);
+        return await OciImageLayout.ReadAsync(layoutPath, target.Platform, ct);
+    }
+
+    public Task<ImagePublicationResponse> CreatePublicationAsync(
+        string appId,
+        string name,
+        ServiceInputSnapshot snapshot,
+        ImageBuildTargetResponse target,
+        string transport,
+        CancellationToken ct) =>
+        api.CreateImagePublicationAsync(appId, new CreateImagePublicationRequest(
+            name,
+            ServiceChecksumCalculator.Compute(name, snapshot.Service, snapshot),
+            new ImageBuildTarget(target.Version, target.Platform),
+            Guid.NewGuid().ToString("D"),
+            transport), ct);
+
+    public async Task<ImagePublicationResponse> PublishAsync(string appId, string name, ServiceInputSnapshot snapshot, ImageBuildTargetResponse target, string localImage, CancellationToken ct)
+    {
+        var publication = await CreatePublicationAsync(appId, name, snapshot, target, ImageTransportModes.Direct, ct);
         DirectoryInfo? directory = null;
         string? remoteImage = null;
         try
@@ -98,16 +138,47 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         catch
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); } catch { }
+            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); }
+            catch { output.Output(name, $"Warning: could not cancel image publication '{publication.Id}'; it will expire automatically."); }
             throw;
         }
         finally
         {
-            try { directory?.Delete(true); }
-            finally
+            if (directory is not null)
             {
-                if (remoteImage is not null) { await RemoveImagesAsync([remoteImage]); }
+                try { directory.Delete(true); }
+                catch { output.Output(name, $"Warning: could not remove private Docker credentials workspace '{directory.FullName}'; remove it manually."); }
             }
+            if (remoteImage is not null)
+            {
+                await RemoveImagesAsync([remoteImage],
+                    warning => output.Output(name, "Warning: " + warning));
+            }
+        }
+    }
+
+    public async Task<ImagePublicationResponse> PublishRelayAsync(
+        string appId,
+        string name,
+        ImagePublicationResponse publication,
+        OciImageLayout layout,
+        ImageRelayUploader uploader,
+        CancellationToken ct)
+    {
+        try
+        {
+            var ready = await uploader.PublishAsync(appId, publication.Id, layout,
+                (bytes, total) => output.UploadProgress(name, bytes, total),
+                activity => output.Activity(name, activity), ct);
+            output.Output(name, $"Image ready: {ready.ManifestDigest} ({ready.SizeBytes} bytes).");
+            return ready;
+        }
+        catch
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try { await api.CancelImagePublicationAsync(appId, publication.Id, cleanup.Token); }
+            catch { output.Output(name, $"Warning: could not cancel image publication '{publication.Id}'; it will expire automatically."); }
+            throw;
         }
     }
 
@@ -137,10 +208,13 @@ internal sealed class LocalImageBuilder(SelfrunApiClient api, LocalImageBuildRen
         if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(privateConfig, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
     }
 
-    public static async Task RemoveImagesAsync(IEnumerable<string> images)
+    public static async Task RemoveImagesAsync(IEnumerable<string> images, Action<string> warning)
     {
+        var imageList = images.Where(image => !string.IsNullOrWhiteSpace(image)).Distinct(StringComparer.Ordinal).ToArray();
+        if (imageList.Length == 0) { return; }
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        try { await RunAsync(["image", "rm", "--no-prune", .. images], null, null, cleanup.Token); } catch { }
+        try { await RunAsync(["image", "rm", "--no-prune", .. imageList], null, null, cleanup.Token); }
+        catch (Exception ex) { warning($"Could not remove temporary local Docker images: {ex.Message}"); }
     }
 
     private static async Task<string> RunAsync(IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? environment, Action<string>? output, CancellationToken ct)
