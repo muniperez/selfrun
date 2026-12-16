@@ -8,6 +8,14 @@ namespace Selfrun.Tests;
 public sealed class ServiceChecksumCalculatorTests
 {
     [Fact]
+    public void Declaring_workload_makes_default_deploy_detect_a_change()
+    {
+        var legacy = new SelfrunServiceConfig(null, null, "registry.example/web:test", 8080, true, "/", "/ready");
+        Assert.NotEqual(ServiceChecksumCalculator.Compute("web", legacy),
+            ServiceChecksumCalculator.Compute("web", legacy with { Workload = "stateless_http" }));
+    }
+
+    [Fact]
     public void Configuration_boundaries_and_effective_dockerfile_change_the_hash()
     {
         var image = new SelfrunServiceConfig(null, null, "example:1", 8080, true, "/", "/",

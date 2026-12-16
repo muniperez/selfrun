@@ -61,6 +61,38 @@ public sealed class CliEnvironmentDeploymentTests
     }
 
     [Fact]
+    public async Task Selected_services_preserve_explicit_workload_without_defaulting_others()
+    {
+        await using var fixture = await Fixture.CreateAsync(new Handler(true));
+        await File.AppendAllTextAsync(fixture.Config, """
+              api:
+                image: registry.example/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+                port: 8081
+                public: false
+                path: /
+                healthPath: /ready
+                workload: stateless_http
+              not-selected:
+                image: registry.example/other:test
+                port: 8082
+                public: false
+                path: /
+                healthPath: /ready
+                workload: stateless_http
+            """);
+
+        var exitCode = await fixture.Cli.RunAsync(
+            ["deploy", "api", "web", "--no-publish", "--environment", "staging", "--config", fixture.Config], default);
+
+        Assert.Equal(CliExitCodes.Success, exitCode);
+        var services = fixture.Handler.SubmittedServices.EnumerateArray().ToDictionary(row => row.GetProperty("name").GetString()!);
+        Assert.Equal(2, services.Count);
+        Assert.Equal("stateless_http", services["api"].GetProperty("workload").GetString());
+        Assert.StartsWith("registry.example/api@sha256:", services["api"].GetProperty("image").GetString());
+        Assert.False(services["web"].TryGetProperty("workload", out _));
+    }
+
+    [Fact]
     public async Task Deploy_reports_automatic_wake_for_a_sleeping_environment()
     {
         await using var fixture = await Fixture.CreateAsync(new Handler(false, sleepState: "asleep"));
@@ -136,6 +168,7 @@ public sealed class CliEnvironmentDeploymentTests
     private sealed class Handler(bool multiple, bool empty = false, string? sleepState = null, bool sleepSummaryNull = false) : HttpMessageHandler
     {
         public string? SubmittedApplication, SubmittedEnvironment, ServicesTarget;
+        public JsonElement SubmittedServices;
         public bool Created;
         public List<string> Requests { get; } = [];
         public List<string> SecretTargets { get; } = [];
@@ -222,6 +255,7 @@ public sealed class CliEnvironmentDeploymentTests
                 using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
                 SubmittedApplication = json.RootElement.GetProperty("applicationId").GetString();
                 SubmittedEnvironment = json.RootElement.GetProperty("environmentId").GetString();
+                SubmittedServices = json.RootElement.GetProperty("services").Clone();
                 Assert.Equal(SubmittedEnvironment, json.RootElement.GetProperty("appId").GetString());
                 response = new { id = "dep_env", number = "20261110.2", appId = SubmittedEnvironment, status = "queued" };
             }

@@ -1,4 +1,5 @@
 import { apiRequest } from "./apiClient";
+import type { ReleaseTarget } from "./regionalPlacementsApi";
 import type {
   DeploymentCancellationResponse,
   DeploymentEventResponse,
@@ -30,6 +31,10 @@ export function listDeployments(params: { organizationId: string; appId?: string
 
 export function getDeployment(ref: DeploymentRef, signal?: AbortSignal) {
   return apiRequest<DeploymentResponse>(deploymentPath(ref), { signal });
+}
+
+export function getReleaseTargets(ref: DeploymentRef, signal?: AbortSignal) {
+  return apiRequest<ReleaseTarget[]>(deploymentPath(ref, "/targets"), { signal });
 }
 
 export function dispatchDeployment(ref: DeploymentRef) {

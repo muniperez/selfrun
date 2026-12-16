@@ -11,6 +11,7 @@ public sealed partial class CliApplication
     {
         var watch = args.Contains("--watch", StringComparer.Ordinal) || args.Contains("-w", StringComparer.Ordinal);
         var diagnostics = args.Contains("--diagnostics", StringComparer.Ordinal);
+        var targets = args.Contains("--targets", StringComparer.Ordinal);
         var deploymentNumber = FirstPositional(args);
         if (deploymentNumber is not null)
         {
@@ -29,6 +30,7 @@ public sealed partial class CliApplication
                 deployment = await PollDeploymentAsync(organization.Id, deployment.Number, deployment.Status, cancellationToken);
                 _console.WriteLine();
                 PrintDeployment(deployment, diagnostics);
+                if (targets) await PrintReleaseTargetsAsync(organization.Id, deployment, cancellationToken);
                 return deployment.Status is "failed" or "canceled" ? CliExitCodes.DeploymentFailed : CliExitCodes.Success;
             }
 
@@ -36,6 +38,7 @@ public sealed partial class CliApplication
         }
 
         PrintDeployment(deployment, diagnostics);
+        if (targets) await PrintReleaseTargetsAsync(organization.Id, deployment, cancellationToken);
         return deployment.Status is "failed" or "canceled" ? CliExitCodes.DeploymentFailed : CliExitCodes.Success;
     }
 

@@ -313,6 +313,7 @@ public sealed partial class CliApplication
                 return CliExitCodes.Success;
 
             case "environments":
+            case "environments regions":
             case "environments sleep":
             case "environments wake":
                 _console.WriteLine("selfrun environments list [--config path]");
@@ -321,6 +322,7 @@ public sealed partial class CliApplication
                 _console.WriteLine("selfrun environments sleep <name> [--no-wait] [--config path]");
                 _console.WriteLine("selfrun environments wake <name> [--keep-awake <duration>] [--no-wait] [--config path]");
                 _console.WriteLine("selfrun environments rename <name> <new-name> [--config path]");
+                _console.WriteLine(RegionsUsage);
                 _console.WriteLine("SSH options select a personal key installed when the environment's VPS is first provisioned:");
                 _console.WriteLine("  --ssh-key <key-id>            Existing key from 'selfrun providers ssh-keys --plan <plan>' (providers:read)");
                 _console.WriteLine("  --ssh-public-key-file <path>  New OpenSSH public key (.pub) registered at provisioning (providers:write)");
@@ -372,7 +374,7 @@ public sealed partial class CliApplication
                 _console.WriteLine("Show deployment status and service URLs");
                 _console.WriteLine();
                 _console.WriteLine("Usage:");
-                _console.WriteLine("  selfrun status [deployment-number] [--watch] [--organization <id>] [--diagnostics]");
+                _console.WriteLine("  selfrun status [deployment-number] [--watch] [--organization <id>] [--diagnostics] [--targets]");
                 _console.WriteLine();
                 _console.WriteLine("Details:");
                 _console.WriteLine("  Deployment numbers look like 20261110.1 and are scoped to an organization.");
