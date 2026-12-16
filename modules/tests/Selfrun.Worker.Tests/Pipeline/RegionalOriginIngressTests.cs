@@ -3,8 +3,8 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Services;
-using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Pipeline.Regional;
+using Selfrun.Worker.Pipeline.Steps;
 
 namespace Selfrun.Worker.Tests.Pipeline;
 
@@ -36,6 +36,7 @@ public sealed class RegionalOriginIngressTests
     [Theory]
     [InlineData("deployment/redirect", "198.51.100.10", false)]
     [InlineData("revision-1", "0.0.0.0/0", false)]
+    [InlineData("revision-1", "203.0.113.10", false)]
     [InlineData("revision-1", "198.51.100.10", true)]
     public async Task Only_pinned_installation_owner_references_can_be_read(string generation, string probe, bool reads)
     {

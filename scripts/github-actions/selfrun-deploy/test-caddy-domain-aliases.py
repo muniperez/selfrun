@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 source = Path(__file__).with_name("remote-deploy.sh").read_text()
@@ -36,13 +37,26 @@ with tempfile.TemporaryDirectory(dir=artifacts) as directory:
     env = dict(os.environ, SERVICES_JSON=json.dumps([{"name": "web", "public": True, "hosts": [host], "host_port": 18082}]),
                CUSTOMER="org", APP_NAME="app", DOMAIN="", CADDY_NEXT=str(target),
                REGIONAL_ORIGINS_JSON=json.dumps({host: site}))
-    command = ["bash", "-c", "set -euo pipefail\n" + origin + "\n" + block]
+    command = ["bash", "-c", "set -euo pipefail\n" + origin + "\nrender() {\n" + block + "\n}\nrender"]
     subprocess.run(command, env=env, check=True)
     regional = target.read_text()
     assert f"tls /opt/selfrun/caddy/certs/app/{site['bundleId']}/tls.crt" in regional
     assert "@selfrun_edge remote_ip 192.0.2.0/24" in regional
     assert "remote_ip 198.51.100.10/32 2001:db8::10/128\n    path /ready" in regional
     assert "handle {\n    respond 403" in regional and "client_ip" not in regional
+    if "--real-caddy" in sys.argv:
+        fixture = Path(directory).resolve()
+        bundle = fixture / "certs" / "app" / site["bundleId"]
+        bundle.mkdir(parents=True)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-subj", f"/CN={host}", "-days", "1", "-keyout", bundle / "tls.key",
+                        "-out", bundle / "tls.crt"], check=True, capture_output=True)
+        caddyfile = fixture / "Caddyfile"
+        caddyfile.write_text(regional.replace("/opt/selfrun/caddy/certs/", "/fixture/certs/"))
+        image = json.loads((Path(__file__).resolve().parents[3] / "packaging/server/release.json").read_text())["dependencies"]["caddy"]
+        subprocess.run(["docker", "run", "--rm", "--network", "none", "--pull", "never",
+                        "-v", f"{fixture}:/fixture:ro", image, "caddy", "validate", "--config",
+                        "/fixture/Caddyfile", "--adapter", "caddyfile"], check=True)
     env["REGIONAL_ORIGINS_JSON"] = "{}"
     assert subprocess.run(command, env=env).returncode != 0
     assert "reverse_proxy" not in target.read_text()

@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Selfrun.Common.Data;
 using Selfrun.Common.Services;
+using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Worker.Ssh;
 
 namespace Selfrun.Worker.Pipeline.Regional;
@@ -55,7 +56,8 @@ internal sealed class RegionalOriginIngress(
         var direct = config.RolloutProbeAddresses.Select(value =>
         {
             if (!IPAddress.TryParse(value, out var address) || address.IsIPv4MappedToIPv6 ||
-                address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any) || value.Contains('%'))
+                address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any) || value.Contains('%') ||
+                edges.Any(network => IPNetwork.Parse(network).Contains(address)))
                 throw Invalid();
             return $"{address}/{(address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128)}";
         });
@@ -65,8 +67,8 @@ internal sealed class RegionalOriginIngress(
         var uploads = new List<SshDeploymentArtifactUpload>();
         foreach (var host in hosts)
         {
-            _ = RegionalOriginProbe.ReadinessUri(host.Hostname, host.ReadinessPath);
-            if (!domains.Value.Contains(host.Hostname) || !IsLiteralPath(host.ReadinessPath) ||
+            var uri = RegionalOriginProbe.ReadinessUri(host.Hostname, host.ReadinessPath);
+            if (!domains.Value.Contains(host.Hostname) || !IsLiteralPath(host.ReadinessPath) || uri.AbsolutePath != host.ReadinessPath ||
                 !config.Certificates.TryGetValue(host.Hostname, out var reference) ||
                 !ValidGeneration(reference.Generation) || reference.Version < 1 || sites.ContainsKey(host.Hostname))
                 throw Invalid();
