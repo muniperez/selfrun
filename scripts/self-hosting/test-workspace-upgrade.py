@@ -213,6 +213,15 @@ def rehearse(pg, legacy_api, target_api):
     legacy_history = pg.sql("upgraded", HISTORY).splitlines()
     before = pg.snapshot("upgraded")
     catalog = pg.catalog("upgraded")
+    assert ("deployment_services", "workload") not in catalog[1], "Legacy fixture already has the workload column"
+
+    def assert_workload_column(database):
+        column = pg.sql(database, """
+            SELECT data_type, is_nullable, column_default IS NULL
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'deployment_services' AND column_name = 'workload'
+            """)
+        assert column == "text|YES|t", f"Expected an additive, nullable workload column without a default in {database}: {column!r}"
 
     pg.migrate(target_api, "upgraded", command)
     upgraded_history = pg.sql("upgraded", HISTORY).splitlines()
@@ -221,6 +230,9 @@ def rehearse(pg, legacy_api, target_api):
         f"Upgrade must only append migrations newer than the installed release: {added}"
     assert upgraded_history and upgraded_history[-1] == latest, f"{target['migrationService']} did not apply {latest}"
     pg.assert_empty_tables("upgraded", target["expectedEmptyTables"])
+    assert_workload_column("upgraded")
+    assert pg.sql("upgraded", "SELECT workload IS NULL FROM deployment_services WHERE id = 'service_test'") == "t", \
+        "Historical deployment service must retain a NULL workload"
     pg.assert_preserved("upgraded", before, "Upgrade changed schema, rows, sequences or migration history",
                         catalog, added)
     after_upgrade = pg.snapshot("upgraded")
@@ -231,6 +243,7 @@ def rehearse(pg, legacy_api, target_api):
 
     pg.migrate(target_api, "fresh", command)
     pg.assert_empty_tables("fresh", target["expectedEmptyTables"])
+    assert_workload_column("fresh")
     before = pg.snapshot("fresh")
     pg.check_api_on_clone(target_api, "fresh")
     pg.migrate(target_api, "fresh", command)
