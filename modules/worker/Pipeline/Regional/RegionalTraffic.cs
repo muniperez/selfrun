@@ -20,7 +20,7 @@ internal interface IRegionalEdgeDrain
 internal sealed class RegionalTraffic(
     SelfrunDbContext db, DeploymentPreparationService preparations, ILoadBalancingProvider provider,
     IRegionalOriginProbe probe, IOptions<RegionalRoutingOptions> options, IOptions<ManagedDomainOptions> domains,
-    IRegionalEdgeDrain? edgeDrain = null, TimeProvider? clock = null) : IRegionalTraffic
+    IRegionalOriginIngress ingress, IRegionalEdgeDrain? edgeDrain = null, TimeProvider? clock = null) : IRegionalTraffic
 {
     public async Task EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct)
     {
@@ -42,6 +42,7 @@ internal sealed class RegionalTraffic(
             throw Blocked("No current placement targets are available for regional routing.");
 
         var bindings = await ResolveBindingsAsync(fence, hosts, ct);
+        await ingress.PrepareAsync(hosts, ct);
         var existing = await ReadRowsAsync(fence, ct);
         if (existing.Any(row => !bindings.Any(binding => binding.Id == row.BindingId && binding.Hostname == row.Hostname)))
             throw Blocked("An existing regional hostname was removed or replaced without a verified cutover.");

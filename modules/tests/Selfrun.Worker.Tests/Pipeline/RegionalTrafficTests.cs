@@ -235,7 +235,13 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         new(db, new(db, new(new IdGenerator(), TimeProvider.System), TimeProvider.System), provider, probe ?? new(),
             Options.Create(new RegionalRoutingOptions { Policy = LoadBalancingSteeringPolicy.OrderedFailover,
                 OriginIngressQualified = true, Approval = new("zone", "account", true, true, true, true, true, 10, 10, 10, 100, 20, 60) }),
-            Options.Create(new ManagedDomainOptions { Suffix = "apps.example.test" }), drain ?? new());
+            Options.Create(new ManagedDomainOptions { Suffix = "apps.example.test" }), new Ingress(), drain ?? new());
+
+    private sealed class Ingress : IRegionalOriginIngress
+    {
+        public Task<RegionalOriginPackage> PrepareAsync(IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct) =>
+            Task.FromResult(new RegionalOriginPackage(new Dictionary<string, RegionalOriginRoute>(), []));
+    }
 
     private sealed class Probe : IRegionalOriginProbe
     {

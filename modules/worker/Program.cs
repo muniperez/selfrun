@@ -207,6 +207,8 @@ builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSectio
 builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<DnsSetupStep>();
 builder.Services.Configure<RegionalRoutingOptions>(builder.Configuration.GetSection(RegionalRoutingOptions.SectionName));
+builder.Services.Configure<RegionalOriginIngressOptions>(builder.Configuration.GetSection(RegionalOriginIngressOptions.SectionName));
+builder.Services.AddScoped<IRegionalOriginIngress, RegionalOriginIngress>();
 builder.Services.AddScoped<IRegionalOriginProbe, RegionalOriginProbe>();
 builder.Services.AddScoped<IRegionalTraffic, RegionalTraffic>();
 builder.Services.AddScoped<DomainDnsReconciler>();

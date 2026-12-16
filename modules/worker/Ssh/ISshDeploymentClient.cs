@@ -59,7 +59,8 @@ public sealed record SshDeploymentArtifactUpload(
     string ServiceName,
     string RemoteFileName,
     Func<CancellationToken, Task<Stream>> OpenStream,
-    long SizeBytes = 0);
+    long SizeBytes = 0,
+    bool Sensitive = false);
 
 /// <summary>
 /// Selected server registration and address for an SSH operation.

@@ -13,6 +13,7 @@ using Selfrun.Common.Services;
 using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Ssh;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Storage;
 
 namespace Selfrun.Worker.Pipeline.Steps;
@@ -121,8 +122,11 @@ public sealed partial class SshDeployStep : IPipelineStep
                 $"Runtime agent: action={agent.Action} reason={agent.Reason} uploads={agent.Uploads.Count} credentials={(agent.CreatesCredential ? 1 : 0)} preparation_ms={agentTimer.ElapsedMilliseconds}.",
                 cancellationToken, context.RegionalFence);
         }
-        var payloadJson = await BuildPayloadJsonAsync(context, deployment, retainedImageOwners, cancellationToken, agent);
+        var originIngress = await PrepareRegionalOriginAsync(context, deployment, cancellationToken);
+        var payloadJson = await BuildPayloadJsonAsync(context, deployment, retainedImageOwners, cancellationToken, agent, originIngress);
         var uploads = BuildArtifactUploads(deployment, retainedImageOwners);
+        if (originIngress is not null)
+            uploads.AddRange(originIngress.Uploads);
         uploads.Add(RuntimeHelperUpload("runtime-maintenance.py"));
         if (deployment.Services.Any(s => s.StorageJson is not null)) { uploads.Add(RuntimeHelperUpload("storage-volume.py")); }
         if (deployment.Services.Any(s => s.AssetMountsJson is not null)) { uploads.Add(AssetHelperUpload()); }
@@ -509,12 +513,25 @@ public sealed partial class SshDeployStep : IPipelineStep
             "remote-deploy.sh not found. Set Worker:Pipeline:RemoteDeployScriptPath.");
     }
 
+    private async Task<RegionalOriginPackage?> PrepareRegionalOriginAsync(PipelineStepContext context,
+        Deployment deployment, CancellationToken cancellationToken)
+    {
+        if (context.RegionalFence is null)
+            return null;
+        var hosts = deployment.Services.Where(s => s.Public).SelectMany(service =>
+            ResolveServiceHosts(context, service).Select(host => new RegionalServiceHost(service.Name, host,
+                string.IsNullOrWhiteSpace(service.HealthPath) ? "/health" : service.HealthPath))).ToArray();
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<IRegionalOriginIngress>().PrepareAsync(hosts, cancellationToken);
+    }
+
     private async Task<string> BuildPayloadJsonAsync(
         PipelineStepContext context,
         Deployment deployment,
         IReadOnlyDictionary<string, string> retainedImageOwners,
         CancellationToken cancellationToken,
-        RuntimeAgentPackage? agent = null)
+        RuntimeAgentPackage? agent = null,
+        RegionalOriginPackage? originIngress = null)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         string? postgresPassword = null;
@@ -624,6 +641,7 @@ public sealed partial class SshDeployStep : IPipelineStep
             managed_database_server = managedDatabaseServer,
             postgres_password = postgresPassword,
             postgres_password_update = postgresPassword is not null,
+            regional_origins = originIngress?.Sites,
             runtime_agent = agent is null ? null : new { config = agent.Configuration, token = agent.Token, action = agent.Action, reason = agent.Reason, verification = agent.Verification, final_verification = agent.FinalVerification },
             services,
             build_artifacts = buildArtifacts,

@@ -161,19 +161,28 @@ Caddy must already have a trusted certificate before admission; the legacy
 HTTP challenge does not establish certificates for a fresh, unpublished host.
 Managed renewal and restricted origin access must be qualified independently.
 
-The concrete ingress seam belongs between regional target resolution and
-`IRegionalTraffic.VerifyAndAdmitAsync`: prepare the Caddy TLS certificate and key
-before starting the target's HTTP service, then verify the live listener through
-`IRegionalOriginProbe`. Preflight the issuer and hostname authorization in
-`EnsureReadyAsync` before buying servers. Prefer public ACME DNS-01 issued by the
-control plane with the managed Cloudflare credential; only deliver the leaf
-chain and key to the VPS over the authenticated target connection. A bounded
-initial issuer may instead read a publicly trusted, hostname-valid certificate
-and key through an operator-provided secret reference. Renewal must replace
-the same material and reload Caddy without publishing direct A/AAAA/CNAME
-records. Neither insecure verification nor Cloudflare Origin CA is a substitute
-for this gate; the latter would need dedicated probe trust and provider
-qualification.
+The bounded worker ingress uses `Worker:RegionalOriginIngress:Certificates`
+keyed by exact managed hostname, each with a `Generation` and positive OpenBao
+KV `Version`. The store path is derived from the installation owner's
+organization: `env/<environment>/orgs/<installation-owner-org>/integrations/regional-origin-tls/credentials/<generation>`.
+The operator sets its string `value` to JSON with `certificatePem` (leaf and
+intermediates in order) and `privateKeyPem` (matching unencrypted PEM). Never put
+this material into worker configuration. Before purchase and again before SSH,
+the worker verifies the validity dates, DNS SAN, key match, and OS trust chain;
+it uploads the pair only via authenticated SFTP. Caddy validates and activates
+a new version without altering the old bundle first. Rotate before expiry by
+pinning a new version and rolling out; automatic issuance and pruning old
+bundles are not provided. Future automatic issuance can use public ACME DNS-01
+on the control plane without sending the managed DNS credential to a VPS.
+
+Set `CloudflareEdgeCidrs`, `CloudflareMonitorCidrs`, and
+`RolloutProbeAddresses` to the operator-verified source sets; probe addresses
+must be specific worker egress IPs. The regional Caddy site uses the TCP peer
+IP, not a forwarded header. Edge sources can reach the app; monitor and worker
+probe sources can reach only the configured readiness path. Other peers receive
+403. Legacy sites keep their ordinary Caddy configuration. Restriction is at
+the Caddy site and does not replace a firewall, origin authentication, or an
+independently qualified edge drain.
 
 The initial route refuses existing direct A, AAAA, or CNAME records. It does not
 delete, temporarily repoint, or assume that creating a disabled balancer can
