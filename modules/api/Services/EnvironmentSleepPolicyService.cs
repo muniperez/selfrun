@@ -823,6 +823,9 @@ public sealed class EnvironmentSleepPolicyService(
         ProviderPlan? proposedPlan = null,
         bool checkServerIdentity = true)
     {
+        if (await RegionalPlacementService.IsConfiguredAsync(db, env.Id, ct))
+            return Eligibility.No("regional_sleep_unsupported");
+
         if (checkSleepReadiness)
         {
             var powerState = await db.EnvironmentSleepSettings.AsNoTracking()
@@ -1041,6 +1044,7 @@ public sealed class EnvironmentSleepPolicyService(
 
     private static string EligibilityMessage(string reason) => reason switch
     {
+        "regional_sleep_unsupported" => "Regional environments do not support sleep.",
         "provider_plan_missing" => "Select a supported provider plan before enabling environment sleep.",
         "provider_disabled" => "Enable the environment's provider account before using environment sleep.",
         "provider_snapshots_unsupported" => "The selected provider does not support snapshots.",

@@ -162,6 +162,7 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddScoped<DeploymentLifecycleService>();
         services.AddScoped<DeploymentCancellationService>();
         services.AddScoped<DeploymentPreparationService>();
+        services.AddScoped<RegionalPlacementService>();
         services.AddScoped<AssetReleaseService>();
         services.AddScoped<DeploymentServiceSetService>();
         services.AddScoped<DeploymentArtifactStorageService>();

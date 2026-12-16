@@ -634,6 +634,11 @@ public sealed class ApplicationsController : ControllerBase
                 {
                     return EndpointResults.Conflict("app_deleting", "The environment or application is being deleted.");
                 }
+                if ((request.Plan is not null || request.SshAccess is not null ||
+                     (request.Database is not null && !request.Database.Equals("none", StringComparison.OrdinalIgnoreCase))) &&
+                    await RegionalPlacementService.IsConfiguredAsync(db, env.Id, cancellationToken))
+                    return EndpointResults.Conflict("regional_environment_incompatible",
+                        "Regional environments do not support single-host plans, custom provider SSH access, or colocated databases.");
 
                 var now = timeProvider.GetUtcNow();
                 var previousSshRevision = env.SshRevision;

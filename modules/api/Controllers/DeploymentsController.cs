@@ -145,6 +145,8 @@ public sealed class DeploymentsController : ControllerBase
             await db.Entry(appRecord).Reference(x => x.SelectedPlan).LoadAsync(cancellationToken);
             var currentApp = appRecord;
             if (currentApp.DeletionStatus is not null || await db.Applications.AnyAsync(x => x.Id == currentApp.ApplicationId && x.DeletionStatus != null, cancellationToken)) { return EndpointResults.Conflict("app_deleting", "The app is being deleted."); }
+            if (await RegionalPlacementService.IsConfiguredAsync(db, currentApp.Id, cancellationToken))
+                return EndpointResults.Conflict(RegionalPlacementService.DeploymentUnavailable, RegionalPlacementService.DeploymentUnavailableMessage);
             Deployment? preparation = null;
             if (request.PreparationId is not null)
             {
@@ -425,6 +427,8 @@ public sealed class DeploymentsController : ControllerBase
 
         async Task<IResult> DispatchCore()
         {
+            if (await RegionalPlacementService.IsConfiguredAsync(db, deployment.AppId, cancellationToken))
+                return EndpointResults.Conflict(RegionalPlacementService.DeploymentUnavailable, RegionalPlacementService.DeploymentUnavailableMessage);
             await DeploymentMutation.LockAsync(db, deployment.Id, cancellationToken);
             if (deployment.OwnershipToken is not null)
             { return EndpointResults.Conflict("deployment_active", "Deployment execution has not stopped yet."); }

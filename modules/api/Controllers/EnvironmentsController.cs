@@ -117,6 +117,8 @@ public sealed class EnvironmentsController : ControllerBase
                 var app = await db.Apps.Include(x => x.SelectedPlan).Include(x => x.Organization).SingleAsync(x => x.Id == appId, ct);
                 if (app.DeletionStatus is not null || await db.Applications.AnyAsync(x => x.Id == app.ApplicationId && x.DeletionStatus != null, ct))
                     return EndpointResults.Conflict("app_deleting", "The application or environment is being deleted.");
+                if (await RegionalPlacementService.IsConfiguredAsync(db, app.Id, ct))
+                    return EndpointResults.Conflict("regional_plan_managed", "Edit the regional placements rather than selecting a single-host plan.");
                 var previousAccountId = app.SelectedPlan?.ProviderAccountId;
                 await catalog.BindAsync(app, request.Plan, ct);
                 if (app.SshAccessMode != "none" &&

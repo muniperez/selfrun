@@ -38,6 +38,8 @@ public sealed class DeploymentPreparationsController : ControllerBase
             {
                 var app = await db.Apps.SingleAsync(x => x.Id == targetAppId, ct);
                 if (app.DeletionStatus is not null || await db.Applications.AnyAsync(x => x.Id == app.ApplicationId && x.DeletionStatus != null, ct)) { return EndpointResults.Conflict("app_deleting", "The app is being deleted."); }
+                if (await RegionalPlacementService.IsConfiguredAsync(db, app.Id, ct))
+                    return EndpointResults.Conflict(RegionalPlacementService.DeploymentUnavailable, RegionalPlacementService.DeploymentUnavailableMessage);
                 var id = "dep_" + key.ToString("N");
                 var existing = await db.Deployments.SingleOrDefaultAsync(x => x.Id == id, ct);
                 Deployment deployment;

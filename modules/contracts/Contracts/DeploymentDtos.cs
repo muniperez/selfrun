@@ -28,7 +28,8 @@ public sealed record DeploymentServiceRequest(
     string? Sha256 = null,
     IReadOnlyDictionary<string, AssetMountRequest>? AssetMounts = null,
     string? ImagePublicationId = null,
-    IReadOnlyDictionary<string, StorageMountRequest>? Storage = null);
+    IReadOnlyDictionary<string, StorageMountRequest>? Storage = null,
+    string? Workload = null);
 
 public sealed record DeploymentCreateResponse(
     string Id,
