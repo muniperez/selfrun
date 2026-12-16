@@ -349,7 +349,8 @@ public sealed partial class CliApplication
                     x.Value.Env,
                     x.Value.SecretEnv,
                     serviceArtifactIds.TryGetValue(x.Key, out var artifactId) ? artifactId : null,
-                    serviceHashes.GetValueOrDefault(x.Key), x.Value.AssetMounts, imagePublications.GetValueOrDefault(x.Key)?.Id, x.Value.Storage)).ToArray(),
+                    serviceHashes.GetValueOrDefault(x.Key), x.Value.AssetMounts, imagePublications.GetValueOrDefault(x.Key)?.Id, x.Value.Storage,
+                    Workload: x.Value.Workload)).ToArray(),
                 postgresPassword, preparation?.Id, selectedPlan, app.ApplicationId, app.Id);
 
             if (preparation is not null)

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+using System.Text.Json.Serialization;
+
 namespace Selfrun.Common.Contracts;
 
 public sealed record DeploymentCancellationResponse(string Id, string Number, bool CancellationRequested);
@@ -28,7 +30,8 @@ public sealed record DeploymentServiceRequest(
     string? Sha256 = null,
     IReadOnlyDictionary<string, AssetMountRequest>? AssetMounts = null,
     string? ImagePublicationId = null,
-    IReadOnlyDictionary<string, StorageMountRequest>? Storage = null);
+    IReadOnlyDictionary<string, StorageMountRequest>? Storage = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Workload = null);
 
 public sealed record DeploymentCreateResponse(
     string Id,

@@ -10,6 +10,40 @@ namespace Selfrun.Tests;
 public sealed class CliConfigTests
 {
     [Fact]
+    public void Stateless_http_workload_round_trips()
+    {
+        var result = SelfrunConfigLoader.Parse(WorkloadConfig("    workload: stateless_http"));
+
+        Assert.True(result.IsValid);
+        Assert.Equal("stateless_http", result.Config!.Services["api"].Workload);
+        var roundTrip = SelfrunConfigLoader.Parse(SelfrunConfigWriter.Write(result.Config).Split('\n'));
+        Assert.True(roundTrip.IsValid);
+        Assert.Equal("stateless_http", roundTrip.Config!.Services["api"].Workload);
+        Assert.Null(roundTrip.Config.Services["web"].Workload);
+    }
+
+    [Theory]
+    [InlineData("worker")]
+    [InlineData("STATELESS_HTTP")]
+    [InlineData("null")]
+    [InlineData("")]
+    [InlineData("[stateless_http]")]
+    public void Invalid_declared_workloads_report_the_service_field(string value)
+    {
+        var result = SelfrunConfigLoader.Parse(WorkloadConfig($"    workload: {value}"));
+
+        Assert.False(result.IsValid);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Field == "services.api.workload");
+    }
+
+    private static string[] WorkloadConfig(string declaration) =>
+    [
+        "app: demo", "appId: app_123", "services:",
+        "  web:", "    port: 8080", "    public: true", "    path: /", "    healthPath: /ready",
+        "  api:", "    port: 8080", "    public: false", "    path: /", "    healthPath: /ready", declaration
+    ];
+
+    [Fact]
     public void Parse_accepts_multi_service_config()
     {
         var result = SelfrunConfigLoader.Parse(

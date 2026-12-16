@@ -58,6 +58,10 @@ public static class SelfrunConfigValidator
             {
                 diagnostics.Add(new ConfigDiagnostic($"services.{name}.buildMode", "Build mode must be source or local."));
             }
+            if (service.Workload is not (null or "stateless_http"))
+            {
+                diagnostics.Add(new ConfigDiagnostic($"services.{name}.workload", "Workload must be stateless_http when specified."));
+            }
             ValidateSlug(diagnostics, name, $"services.{name}", "Service name must use lowercase letters, numbers, dashes, and underscores.");
 
             if (service.Port is null)

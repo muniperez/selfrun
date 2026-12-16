@@ -140,7 +140,10 @@ public static partial class SelfrunConfigLoader
                 GetEnvironment(serviceMapping, serviceName, "buildEnv", diagnostics),
                 ParseAssetMounts(serviceMapping, serviceName, diagnostics),
                 ParseBuildMode(serviceMapping, serviceName, diagnostics),
-                Storage: ParseStorage(serviceMapping, serviceName, diagnostics));
+                Storage: ParseStorage(serviceMapping, serviceName, diagnostics),
+                Workload: TryGetNode(serviceMapping, "workload", out var workload) && workload is YamlScalarNode { Value: null }
+                    ? string.Empty
+                    : GetScalar(serviceMapping, "workload", $"services.{serviceName}.workload", diagnostics));
         }
 
         return services;

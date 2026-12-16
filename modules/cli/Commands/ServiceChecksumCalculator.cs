@@ -35,6 +35,10 @@ internal static class ServiceChecksumCalculator
         };
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(configuration));
+        if (service.Workload is not null)
+        {
+            hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(new { service.Workload }));
+        }
         if (service.Storage is { Count: > 0 })
         { hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(new { storage = Ordered(service.Storage) })); }
         if (hasSource && service.BuildMode == Selfrun.Common.Contracts.ServiceBuildModes.Local)

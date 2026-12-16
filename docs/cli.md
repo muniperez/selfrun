@@ -514,6 +514,7 @@ selfrun deploy --pgpassword '<strong-password>'
 | `public` | Yes | Whether the service receives public HTTP traffic. The merged active app must have at least one public service. |
 | `path` | Yes | Public route path. First-pass service subdomains require `/`. For private services, still set `/`. |
 | `healthPath` | Yes | HTTP health check path. Must start with `/`. |
+| `workload` | No | `stateless_http` declares an HTTP service with no local state or singleton jobs. Required on every service, including private HTTP services, for regional deployment when enabled. Omit it for workloads that do not meet those requirements. |
 | `env` | No | String key/value environment variables for the service. |
 
 Service names must use lowercase letters, numbers, dashes, or underscores.
@@ -935,7 +936,12 @@ desired capacity. Unknown health is not a failed probe, and serving deployment
 IDs are reported per VPS, not per service.
 
 The planned v1 routing path requires registry-backed images for explicitly
-stateless HTTP services, a previously enabled Load Balancing subscription on
+stateless HTTP services. Set `workload: stateless_http` on every service,
+including private HTTP services; the declaration does not enable regional
+dispatch or make source artifacts eligible. With prebuilt images, use
+`--no-publish` and pin full registry image references by digest; a target set
+with different architectures needs a compatible multi-platform image.
+Routing also requires a previously enabled Load Balancing subscription on
 the instance-managed Cloudflare zone, separate VPS and Cloudflare spending
 approval, and no automatic temporary VPSs for rolling updates. Steering,
 capability checks and readiness path configuration are not available in the

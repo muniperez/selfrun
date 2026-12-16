@@ -105,6 +105,11 @@ public static class SelfrunConfigWriter
                 builder.AppendLine($"    image: {Escape(service.Image)}");
             }
 
+            if (service.Workload is not null)
+            {
+                builder.AppendLine($"    workload: {Escape(service.Workload)}");
+            }
+
             if (service.AssetMounts is { Count: > 0 })
             {
                 builder.AppendLine("    assetMounts:");
