@@ -3,9 +3,9 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Selfrun.Api.Auth;
+using Selfrun.Api.Services;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
-using Selfrun.Common.Models;
 using Selfrun.Common.Services;
 using static Selfrun.Api.Controllers.EndpointResults;
 
@@ -38,16 +38,9 @@ public sealed class RegionalPlacementsController(SelfrunDbContext db, ControlPla
             {
                 var app = await db.Apps.SingleAsync(x => x.Id == appId, ct);
                 // Only instance operators may opt an environment into the managed Cloudflare zone.
-                if (!await authorization.CanAccessOrganizationAsync(actor, app.OrganizationId, OrganizationAction.ManageProviders, ct) ||
-                    !await db.BootstrapRecords.AnyAsync(x => x.State == "ready" && x.OrganizationId == app.OrganizationId, ct))
+                if (!await RegionalDeploymentAdmission.CanOperateAsync(db, authorization, actor, app.OrganizationId, ct))
                     return EndpointResults.Forbidden();
-                var zone = await db.ManagedDnsCredentials.Where(x => x.Id == ManagedDnsCredential.SingletonId &&
-                        x.Provider == ManagedDnsCredential.CloudflareProvider && x.ValidationStatus == ManagedDnsValidationStatuses.Valid)
-                    .Select(x => x.ZoneName).SingleOrDefaultAsync(ct);
-                var suffix = domains.Value.Suffix;
-                if (!domains.Value.ManageDnsRecords || string.IsNullOrWhiteSpace(suffix) || zone is not null &&
-                    !suffix.Equals(zone, StringComparison.OrdinalIgnoreCase) && !suffix.EndsWith("." + zone, StringComparison.OrdinalIgnoreCase))
-                    zone = null;
+                var zone = await RegionalDeploymentAdmission.ReadManagedZoneAsync(db, domains.Value, ct);
                 return Results.Ok(await placements.ReplaceAsync(app, request, zone, ct));
             }, ct);
         }

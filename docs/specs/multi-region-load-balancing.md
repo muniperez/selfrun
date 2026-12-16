@@ -77,6 +77,22 @@ placements without changing the public URL.
 
 ## V1 boundaries
 
+The initial direct API admission is disabled by default. Only after regional-aware
+workers are deployed throughout the installation and regional traffic preflight is
+qualified, an installation operator may explicitly set
+`RegionalDeploymentAdmission__Enabled=true` on the API. Never enable this alongside
+legacy workers, which do not understand regional queue entries. This setting does
+not enable provider or Cloudflare capabilities and does not bypass worker preflight.
+
+For the initial release, the operator submits `POST /api/deployments` with the
+environment's current `placementRevision` (from `GET /api/environments/{appId}/placements`).
+The environment must have no prior releases, regional targets, active servers or
+domain bindings. Every service declares `workload: "stateless_http"` and supplies an
+immutable registry image digest compatible with each selected platform. Mixed
+architectures need a compatible OCI index. The API does not inspect the registry.
+Local build preparation, managed image publication references, manual redispatch,
+and subsequent releases remain unsupported in this admission slice.
+
 Start with stateless HTTP services and externally reachable shared dependencies.
 Reject incompatible configurations before provisioning: local SQLite, colocated
 databases, writable local volumes, singleton workers, scheduled sleep and
