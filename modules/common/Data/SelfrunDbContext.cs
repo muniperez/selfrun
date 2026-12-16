@@ -73,6 +73,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     {
         ConfigureGitHubApps(modelBuilder);
         ConfigureEnvironmentPower(modelBuilder, Database.IsNpgsql());
+        ConfigureRegionalPlacement(modelBuilder);
         modelBuilder.Entity<MaintenanceAuthorityRecord>(entity =>
         {
             entity.ToTable("maintenance_authority", table => table.HasCheckConstraint(

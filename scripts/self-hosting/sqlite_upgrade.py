@@ -146,6 +146,7 @@ def assert_preserved(db, before, require_restore):
         "allocation_intent_id", "last_error_code", "last_error_message",
     } <= set(columns(db, "environment_retained_addresses"))
     assert "deletion_next_attempt_at" in columns(db, "apps")
+    return after
 
 
 def clone(source, destination):
@@ -153,7 +154,8 @@ def clone(source, destination):
         source_db.backup(target_db)
 
 
-def rehearse(old_api, new_api, directory, old_key="ConnectionStrings__Selfrun", require_restore=False):
+def rehearse(old_api, new_api, directory, old_key="ConnectionStrings__Selfrun", require_restore=False, *,
+             expected_empty_tables=()):
     old_api, new_api = Path(old_api).resolve(strict=True), Path(new_api).resolve(strict=True)
     database = directory / "upgrade.db"
     migrate(old_api, database, old_key)
@@ -211,10 +213,17 @@ def rehearse(old_api, new_api, directory, old_key="ConnectionStrings__Selfrun", 
             assert snapshot(db) == active_before
         print(f"PASS: active workspace rejected without mutation (exit {code})", flush=True)
 
+    after_upgrade = None
     for attempt in (1, 2):
         code = migrate(new_api, database, "ConnectionStrings__Selfrun")
         with sqlite3.connect(database) as db:
-            assert_preserved(db, before, require_restore)
+            after = assert_preserved(db, before, require_restore)
+            for table in expected_empty_tables:
+                assert table in after and not after[table][1], f"Expected an empty SQLite table: {table}"
+            upgraded_state = (after, db.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall())
+            if after_upgrade is not None:
+                assert upgraded_state == after_upgrade, "SQLite replay mutated the upgraded schema or rows"
+            after_upgrade = upgraded_state
         print(f"PASS: SQLite production upgrade attempt {attempt} (exit {code}), data and foreign keys preserved",
               flush=True)
 
