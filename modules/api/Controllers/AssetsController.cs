@@ -32,6 +32,8 @@ public sealed class AssetsController : ControllerBase
             {
                 await db.Entry(app).ReloadAsync(ct);
                 if (app.DeletionStatus is not null) return EndpointResults.Conflict("app_deleting", "The app is being deleted.");
+                if (await RegionalPlacementService.IsConfiguredAsync(db, app.Id, ct))
+                    return EndpointResults.Conflict(RegionalPlacementService.DeploymentUnavailable, RegionalPlacementService.DeploymentUnavailableMessage);
                 if (await preparations.HasActiveAsync(app.Id, null, ct))
                     return EndpointResults.Conflict("deployment_active", "This app already has an active deployment or local build.");
                 var (release, deployment) = await releases.PublishAsync(app, request, ct);

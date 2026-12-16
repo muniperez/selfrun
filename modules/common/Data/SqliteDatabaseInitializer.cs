@@ -62,11 +62,15 @@ public static class SqliteDatabaseInitializer
             var fullExpected = expected;
             // Additive tables are created after recognizing the schema they were added to.
             var addManagedDns = actual.Count > 0 && !actual.Any(IsManagedDnsObject);
-            if (addManagedDns)
+            var addRegionalPlacement = actual.Count > 0 && !actual.Any(IsRegionalPlacementObject);
+            bool IsMissingAdditiveObject(SchemaObject entry) =>
+                (addManagedDns && IsManagedDnsObject(entry)) || (addRegionalPlacement && IsRegionalPlacementObject(entry));
+            if (addManagedDns || addRegionalPlacement)
             {
-                expected = expected.Where(entry => !IsManagedDnsObject(entry)).ToList();
-                baseSchema = baseSchema.Where(entry => !IsManagedDnsObject(entry)).ToList();
-                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsManagedDnsObject(entry)).ToList();
+                expected = expected.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
+                baseSchema = baseSchema.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
+                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
+                beforeServerIdentity = beforeServerIdentity.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
             }
             if (actual.Count == 0)
             {
@@ -115,9 +119,9 @@ public static class SqliteDatabaseInitializer
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
 
-            if (addManagedDns)
+            if (addManagedDns || addRegionalPlacement)
             {
-                foreach (var entry in fullExpected.Where(IsManagedDnsObject).OrderBy(entry => entry.Type != "table"))
+                foreach (var entry in fullExpected.Where(IsMissingAdditiveObject).OrderBy(entry => entry.Type != "table"))
                     await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -238,6 +242,9 @@ public static class SqliteDatabaseInitializer
     }
 
     private static bool IsManagedDnsObject(SchemaObject entry) => entry.TableName == "managed_dns_credentials";
+
+    private static bool IsRegionalPlacementObject(SchemaObject entry) => entry.TableName is
+        "environment_placement_configurations" or "environment_placements" or "environment_targets" or "deployment_targets";
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);
 }
