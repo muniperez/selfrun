@@ -11,6 +11,135 @@ namespace Selfrun.Tests;
 
 public sealed class CliEnvironmentDeploymentTests
 {
+    private const string PinnedRegionalConfig = """
+        app: demo
+        appId: application_demo
+        database: none
+        services:
+          web:
+            image: registry.example/web@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+            port: 8080
+            public: true
+            path: /
+            healthPath: /ready
+            workload: stateless_http
+          api:
+            image: registry.example/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+            port: 8081
+            public: false
+            path: /
+            healthPath: /ready
+            workload: stateless_http
+        """;
+
+    [Fact]
+    public async Task Regional_deploy_posts_only_the_explicit_revision_and_direct_images()
+    {
+        await using var fixture = await Fixture.CreateAsync(new Handler(true) { PlacementsRevision = 7 });
+        await File.WriteAllTextAsync(fixture.Config, PinnedRegionalConfig);
+
+        var exit = await fixture.Cli.RunAsync(["deploy", "--placement-revision=7", "--environment", "staging", "--config", fixture.Config], default);
+
+        Assert.Equal(CliExitCodes.Success, exit);
+        Assert.Equal(7, fixture.Handler.SubmittedPlacementRevision);
+        Assert.Equal("app_staging", fixture.Handler.SubmittedEnvironment);
+        Assert.Null(fixture.Handler.SubmittedPlan);
+        Assert.Null(fixture.Handler.SubmittedPreparation);
+        var services = fixture.Handler.SubmittedServices.EnumerateArray().ToArray();
+        Assert.Equal(new[] { "web", "api" }, services.Select(service => service.GetProperty("name").GetString()));
+        Assert.All(services, service =>
+        {
+            Assert.Equal("stateless_http", service.GetProperty("workload").GetString());
+            Assert.StartsWith($"registry.example/{service.GetProperty("name").GetString()}@sha256:", service.GetProperty("image").GetString());
+            Assert.Equal(JsonValueKind.Null, service.GetProperty("imagePublicationId").ValueKind);
+            Assert.Equal(JsonValueKind.Null, service.GetProperty("artifactId").ValueKind);
+        });
+        Assert.Contains("does not enable regional deployment or traffic routing", fixture.Console.Output);
+        Assert.DoesNotContain(fixture.Handler.Requests, path => path.Contains("/artifacts") || path.Contains("/preparations") || path.Contains("/image-publications") || path.EndsWith("/plan"));
+    }
+
+    [Theory]
+    [InlineData("stale")]
+    [InlineData("missing")]
+    [InlineData("gated")]
+    public async Task Regional_deploy_does_not_retry_or_fall_back_on_unavailable_admission(string failure)
+    {
+        await using var fixture = await Fixture.CreateAsync(new Handler(true)
+        {
+            PlacementsRevision = failure == "stale" ? 8 : 7,
+            PlacementLookupMissing = failure == "missing",
+            RegionalAdmissionGated = failure == "gated"
+        });
+        await File.WriteAllTextAsync(fixture.Config, PinnedRegionalConfig);
+
+        var exit = await fixture.Cli.RunAsync(["deploy", "--placement-revision", "7", "--environment", "staging", "--config", fixture.Config], default);
+
+        Assert.NotEqual(CliExitCodes.Success, exit);
+        if (failure == "gated")
+        {
+            Assert.Single(fixture.Handler.Requests, path => path == "/api/deployments");
+            Assert.Contains("regional_deployment_unavailable", fixture.Console.Output);
+        }
+        else
+        {
+            Assert.DoesNotContain("/api/deployments", fixture.Handler.Requests);
+            Assert.Contains("No deployment was submitted", fixture.Console.Output);
+        }
+    }
+
+    [Theory]
+    [InlineData("--placement-revision")]
+    [InlineData("--placement-revision=0")]
+    [InlineData("--placement-revision=-1")]
+    [InlineData("--placement-revision=1.5")]
+    [InlineData("--placement-revision=9223372036854775808")]
+    public async Task Malformed_revision_fails_before_api_requests(string option)
+    {
+        await using var fixture = await Fixture.CreateAsync(new Handler(true));
+
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Cli.RunAsync(["deploy", option], default));
+        Assert.Empty(fixture.Handler.Requests);
+        Assert.Contains("positive integer", fixture.Console.Output);
+    }
+
+    [Theory]
+    [InlineData("source", "does not support source builds")]
+    [InlineData("tag", "image: use a registry image reference")]
+    [InlineData("invalid-image", "image: use a registry image reference")]
+    [InlineData("workload", "declare stateless_http")]
+    [InlineData("database", "requires database: none")]
+    [InlineData("plan", "no single-server plan")]
+    [InlineData("dry-run", "--dry-run")]
+    [InlineData("build-mode", "--build-mode")]
+    [InlineData("duplicate", "Specify --placement-revision once")]
+    public async Task Regional_deploy_rejects_unsupported_inputs_before_network_requests(string scenario, string diagnostic)
+    {
+        await using var fixture = await Fixture.CreateAsync(new Handler(true));
+        var yaml = scenario switch
+        {
+            "source" => PinnedRegionalConfig + "\n    sourcePath: nonexistent\n",
+            "tag" => PinnedRegionalConfig.Replace("@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ":tag"),
+            "invalid-image" => PinnedRegionalConfig.Replace("registry.example/web", "https://registry.example/web"),
+            "workload" => PinnedRegionalConfig.Replace("    workload: stateless_http", ""),
+            "database" => PinnedRegionalConfig.Replace("database: none", "database: sqlite"),
+            "plan" => PinnedRegionalConfig + "\nplan: Small\n",
+            _ => PinnedRegionalConfig
+        };
+        await File.WriteAllTextAsync(fixture.Config, yaml);
+        string[] options = scenario switch
+        {
+            "dry-run" => ["--dry-run"],
+            "build-mode" => ["--build-mode", "local"],
+            "duplicate" => ["--placement-revision=8"],
+            _ => []
+        };
+
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Cli.RunAsync(
+            ["deploy", "--placement-revision", "7", "--config", fixture.Config, .. options], default));
+        Assert.Empty(fixture.Handler.Requests);
+        Assert.Contains(diagnostic, fixture.Console.Output);
+    }
+
     [Theory]
     [InlineData(false, null, "app_main", 0)]
     [InlineData(true, null, null, 2)]
@@ -30,8 +159,13 @@ public sealed class CliEnvironmentDeploymentTests
         Assert.Equal(target, fixture.Handler.SubmittedEnvironment);
         Assert.All(fixture.Handler.SecretTargets, id => Assert.Equal(target, id));
         if (target is null) Assert.Empty(fixture.Handler.SecretTargets);
-        else Assert.Equal("application_demo", fixture.Handler.SubmittedApplication);
+        else
+        {
+            Assert.Equal("application_demo", fixture.Handler.SubmittedApplication);
+            Assert.Null(fixture.Handler.SubmittedPlacementRevision);
+        }
         Assert.Contains("/api/apps/application_demo", fixture.Handler.Requests);
+        Assert.DoesNotContain(fixture.Handler.Requests, path => path.EndsWith("/placements"));
     }
 
     [Theory]
@@ -169,6 +303,11 @@ public sealed class CliEnvironmentDeploymentTests
     {
         public string? SubmittedApplication, SubmittedEnvironment, ServicesTarget;
         public JsonElement SubmittedServices;
+        public long? SubmittedPlacementRevision;
+        public string? SubmittedPlan, SubmittedPreparation;
+        public long PlacementsRevision { get; init; }
+        public bool PlacementLookupMissing { get; init; }
+        public bool RegionalAdmissionGated { get; init; }
         public bool Created;
         public List<string> Requests { get; } = [];
         public List<string> SecretTargets { get; } = [];
@@ -220,8 +359,14 @@ public sealed class CliEnvironmentDeploymentTests
                     }
                 };
             }
+            else if (path == "/api/environments/app_staging/placements")
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                if (PlacementLookupMissing) return new(HttpStatusCode.NotFound);
+                response = new { revision = PlacementsRevision, placements = new[] { new { name = "europe" } } };
+            }
             else if (path.StartsWith("/api/environments/"))
-                response = new { id = path.Split('/')[3], applicationId = "application_demo", organizationId = "org", name = "Environment", slug = "environment", plan = "p0", database = "sqlite", branches = Array.Empty<object>(), domains = Array.Empty<object>() };
+                response = new { id = path.Split('/')[3], applicationId = "application_demo", organizationId = "org", name = "Environment", slug = "environment", plan = "p0", planId = PlacementsRevision > 0 ? "plan_legacy" : null, database = PlacementsRevision > 0 ? "none" : "sqlite", branches = Array.Empty<object>(), domains = Array.Empty<object>() };
             else if (path == "/api/apps/application_demo/environments" && request.Method == HttpMethod.Post)
             {
                 Created = true;
@@ -256,7 +401,12 @@ public sealed class CliEnvironmentDeploymentTests
                 SubmittedApplication = json.RootElement.GetProperty("applicationId").GetString();
                 SubmittedEnvironment = json.RootElement.GetProperty("environmentId").GetString();
                 SubmittedServices = json.RootElement.GetProperty("services").Clone();
+                SubmittedPlacementRevision = json.RootElement.TryGetProperty("placementRevision", out var revision) ? revision.GetInt64() : null;
+                SubmittedPlan = json.RootElement.GetProperty("plan").GetString();
+                SubmittedPreparation = json.RootElement.GetProperty("preparationId").GetString();
                 Assert.Equal(SubmittedEnvironment, json.RootElement.GetProperty("appId").GetString());
+                if (RegionalAdmissionGated)
+                    return new(HttpStatusCode.Conflict) { Content = JsonContent.Create(new { error = new { code = "regional_deployment_unavailable", message = "Regional admission is disabled." } }) };
                 response = new { id = "dep_env", number = "20261110.2", appId = SubmittedEnvironment, status = "queued" };
             }
             else if (path.StartsWith("/api/deployments/20261110.2"))

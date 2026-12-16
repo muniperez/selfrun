@@ -290,6 +290,7 @@ public sealed partial class CliApplication
                 _console.WriteLine();
                 _console.WriteLine("Usage:");
                 _console.WriteLine("  selfrun deploy [service ...] [--all] [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--build-jobs N] [--no-publish]");
+                _console.WriteLine("  selfrun deploy --environment <name> --placement-revision <revision> [--config selfrun.yml]");
                 _console.WriteLine("  selfrun deploy cancel <deployment-number> [--organization <id>]");
                 _console.WriteLine("  selfrun deploy branch [--config selfrun.yml] [--database db] [--pgpassword password] [--build-mode source|local] [--build-jobs N] [--no-publish]");
                 _console.WriteLine();
@@ -310,6 +311,7 @@ public sealed partial class CliApplication
                 _console.WriteLine("  --pgpassword <pwd>      Postgres database password");
                 _console.WriteLine($"  --build-jobs N          Run 1 to {SelfrunConfigValidator.MaxDeploymentServices} local builds at once. Overrides buildJobs in selfrun.yml (default: {DefaultBuildJobs})");
                 _console.WriteLine("  --no-publish            Deploy pre-built images without building or publishing");
+                _console.WriteLine("  --placement-revision N  Pin a reviewed regional placement revision for a fresh release. Direct digest-pinned images only; the server may reject admission.");
                 return CliExitCodes.Success;
 
             case "environments":
