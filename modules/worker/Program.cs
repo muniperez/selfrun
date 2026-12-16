@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -9,6 +10,7 @@ using Selfrun.Common.Extensions;
 using Selfrun.Common.Services;
 using Selfrun.Worker;
 using Selfrun.Worker.Pipeline;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.DigitalOcean;
@@ -204,6 +206,11 @@ builder.Services.AddScoped<ResolveProvisionServerStep>();
 builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSection(ManagedDomainOptions.SectionName));
 builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<DnsSetupStep>();
+builder.Services.Configure<RegionalRoutingOptions>(builder.Configuration.GetSection(RegionalRoutingOptions.SectionName));
+builder.Services.Configure<RegionalOriginIngressOptions>(builder.Configuration.GetSection(RegionalOriginIngressOptions.SectionName));
+builder.Services.AddScoped<IRegionalOriginIngress, RegionalOriginIngress>();
+builder.Services.AddScoped<IRegionalOriginProbe, RegionalOriginProbe>();
+builder.Services.AddScoped<IRegionalTraffic, RegionalTraffic>();
 builder.Services.AddScoped<DomainDnsReconciler>();
 builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
@@ -240,6 +247,8 @@ builder.Services.AddScoped<HealthCheckFinalizeStep>(sp =>
 builder.Services.AddSingleton<ISshHostKeyPinSource, ServerHostKeyPinSource>();
 builder.Services.AddScoped<ISshDeploymentClient, SshDeploymentClient>();
 builder.Services.AddScoped<IDeploymentPipelineExecutor, DeploymentPipelineExecutor>();
+builder.Services.TryAddScoped<IRegionalTraffic>(_ => UnavailableRegionalTraffic.Instance);
+builder.Services.AddScoped<RegionalRolloutExecutor>();
 
 builder.Services.AddScoped<Selfrun.Worker.Deletion.AppDeletionProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Deletion.AppDeletionWorker>();

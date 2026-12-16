@@ -578,6 +578,39 @@ this import itself on install and migrates mounted legacy tokens on upgrade.
 [Instance upgrades](instance-upgrades.md#legacy-managed-dns-configuration) of
 pre-installer Compose stacks do the same.
 
+#### Cloudflare Load Balancing prerequisites
+
+The regional routing provider uses the same **stored** managed DNS credential
+and its single Cloudflare zone. In addition to the existing DNS permissions,
+scope the token to **Load Balancers Write**, **Zone Read**, and **Zone Settings
+Read** on that zone, and **Load Balancing: Monitors and Pools Write** on the
+zone's account. Account permissions are needed because Cloudflare shares pools
+and monitors across zones. Selfrun checks ownership before touching them; do
+not attach Selfrun-owned resources to other load balancers or edit their
+ownership descriptions.
+
+Confirm the subscription is already active, approve billable routing, and
+verify the actual account limits and token write grants in Cloudflare.
+Selfrun checks current usage, read access and monitor settings without creating
+test resources. A successful read does not prove write access or entitlement.
+Selfrun will not enable a subscription, buy capacity, or replace Dynamic
+steering with ordered failover. Dynamic needs the
+[All Regions monitor entitlement](https://developers.cloudflare.com/load-balancing/understand-basics/traffic-steering/steering-policies/dynamic-steering/).
+Ordered failover must be selected explicitly.
+
+Use Full (strict) or Strict (SSL-Only Origin Pull) on the managed zone.
+Verify the public edge certificate covers the service hostname, and prepare
+valid origin certificates and a direct HTTPS readiness path before cutover.
+Cloudflare's load balancer record can shadow existing DNS; Selfrun requires
+explicit identification of any existing address records intended for cutover
+and does not modify them through the balancing provider. Qualify cutover for
+an existing hostname separately; a successful provider write is not proof
+that public traffic switched cleanly. Removing an endpoint
+from rotation confirms configuration, not propagation to every edge or closure
+of existing connections. If all pools fail, Cloudflare may still send traffic
+to the configured fallback pool. Treat missing or conflicting health evidence
+as unknown, not as a failed probe or proof of spare capacity.
+
 ### OpenBao lifecycle
 
 OpenBao uses persistent file storage and TLS 1.3 on the private network. After

@@ -11,6 +11,13 @@
     "releaseDescriptor": "packaging/server/release.json",
     "migrationService": "api-migrate",
     "migrationCommand": "migrate",
+    "expectedEmptyTables": [
+      "deployment_targets",
+      "environment_placement_configurations",
+      "environment_placements",
+      "environment_targets",
+      "regional_hostname_routes"
+    ],
     "addedIndexesOnExistingTables": {
       "ix_runtime_status_snapshots_server_observed": "CREATE INDEX ix_runtime_status_snapshots_server_observed ON public.runtime_status_snapshots USING btree (runtime_server_id, observed_at DESC, id DESC)",
       "ix_runtime_status_snapshots_server_received": "CREATE INDEX ix_runtime_status_snapshots_server_received ON public.runtime_status_snapshots USING btree (runtime_server_id, received_at DESC, id DESC)"

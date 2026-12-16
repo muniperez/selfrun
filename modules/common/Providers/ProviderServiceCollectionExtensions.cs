@@ -10,6 +10,7 @@ using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.GoogleCloud;
 using Selfrun.Common.Providers.Hetzner;
 using Selfrun.Common.Providers.Linode;
+using Selfrun.Common.Providers.LoadBalancing;
 using Selfrun.Common.Providers.Ovhcloud;
 using Selfrun.Common.Providers.Scaleway;
 using Selfrun.Common.Providers.Vultr;
@@ -111,6 +112,13 @@ public static class ProviderServiceCollectionExtensions
         services.AddHttpClient<ICloudflareDnsClient, CloudflareDnsClient>()
             .AddHttpMessageHandler<ResilientHttpRetryHandler>();
         services.AddHttpClient<CloudflareManagedDnsValidator>(client => client.Timeout = TimeSpan.FromSeconds(15));
+        services.AddHttpClient<ILoadBalancingProvider, CloudflareLoadBalancingClient>(client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(15);
+                client.MaxResponseContentBufferSize = 4 * 1024 * 1024;
+            })
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+            .RemoveAllLoggers();
 
         // Resolver delegate
         services.AddScoped<VpsProviderClientResolver>(sp => provider => provider switch

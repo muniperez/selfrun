@@ -60,6 +60,7 @@ public sealed class DeploymentLifecycleService(IIdGenerator ids, TimeProvider ti
         Image = service.Image ?? string.Empty,
         ArtifactId = service.ArtifactId,
         ImagePublicationId = service.ImagePublicationId,
+        Workload = service.Workload,
         Sha256 = service.Sha256,
         StorageJson = service.Storage is { Count: > 0 } ? JsonSerializer.Serialize(service.Storage, JsonOptions) : null,
         AssetMountsJson = service.AssetMounts is { Count: > 0 } ? JsonSerializer.Serialize(service.AssetMounts, JsonOptions) : null,

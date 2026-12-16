@@ -24,6 +24,7 @@ import { useDeploymentScope } from "./useDeploymentScope";
 import { deploymentKey } from "./deploymentRoutes";
 import { DeploymentProgressPanel } from "./components/DeploymentProgressPanel";
 import { DeploymentServicesTable } from "./components/DeploymentServicesTable";
+import { DeploymentTargetsPanel } from "./components/DeploymentTargetsPanel";
 
 export function DeploymentDetailModule() {
   const scope = useDeploymentScope();
@@ -155,6 +156,7 @@ export function DeploymentDetailModule() {
             logs={logs}
             observedAt={snapshot!.observedAt}
           />
+          {scope.ref ? <DeploymentTargetsPanel key={scopeKey} {...scope.ref} observedAt={snapshot!.observedAt} /> : null}
         </TabsContent>
         <TabsContent value="services">
           <DeploymentServicesTable services={deployment.services} />

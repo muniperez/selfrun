@@ -68,6 +68,11 @@ public sealed class SshDeploymentClient : ISshDeploymentClient
         {
             throw trust.MismatchException();
         }
+        finally
+        {
+            foreach (var artifact in request.Artifacts.Where(x => x.Sensitive))
+                TryDeleteRemoteFile(request, trust, $"{request.RemoteDirectory.TrimEnd('/')}/{artifact.RemoteFileName}");
+        }
     }
 
     private async Task<SshDeploymentResult> ExecuteDeploymentCoreAsync(
@@ -354,7 +359,8 @@ public sealed class SshDeploymentClient : ISshDeploymentClient
                     await artifactSftp.UploadFileAsync(source, remoteArtifactPath, true, null, ct);
                     ct.ThrowIfCancellationRequested();
                     artifactSftp.ChangePermissions(remoteArtifactPath, PrivatePayloadFileMode);
-                    _logger?.LogInformation("SFTP uploaded artifact for service {Service} to {RemotePath}", artifact.ServiceName, remoteArtifactPath);
+                    if (!artifact.Sensitive)
+                        _logger?.LogInformation("SFTP uploaded artifact for service {Service} to {RemotePath}", artifact.ServiceName, remoteArtifactPath);
                 }
                 catch (Exception) when (ct.IsCancellationRequested)
                 {

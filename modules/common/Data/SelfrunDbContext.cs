@@ -72,7 +72,9 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         ConfigureGitHubApps(modelBuilder);
+        ConfigureRegionalRouting(modelBuilder);
         ConfigureEnvironmentPower(modelBuilder, Database.IsNpgsql());
+        ConfigureRegionalPlacement(modelBuilder);
         modelBuilder.Entity<MaintenanceAuthorityRecord>(entity =>
         {
             entity.ToTable("maintenance_authority", table => table.HasCheckConstraint(
@@ -526,6 +528,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
         modelBuilder.Entity<DeploymentService>(entity =>
         {
             entity.ToTable("deployment_services");
+            entity.Property(x => x.Workload).HasColumnName("workload");
             entity.HasIndex(x => new { x.DeploymentId, x.Name }).IsUnique();
             entity.Property(x => x.DeploymentId).HasColumnName("deployment_id");
             entity.Property(x => x.ArtifactId).HasColumnName("artifact_id");

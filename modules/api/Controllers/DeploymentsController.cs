@@ -103,7 +103,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost]
-    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] ManagedDomainDnsCleanupService dnsCleanup, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
+    public async Task<IResult> CreateDeployment([FromBody] CreateDeploymentRequest request, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] AssetReleaseService assetReleases, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] ManagedDomainDnsCleanupService dnsCleanup, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] ImagePublicationService imagePublications, [FromServices] AppServiceSecretService secrets, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, [FromServices] RegionalDeploymentAdmission regionalAdmission, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var ownershipError = await VerifyTargetOwnershipAsync(db, request.AppId, request.ApplicationId, request.EnvironmentId, cancellationToken);
@@ -132,19 +132,21 @@ public sealed class DeploymentsController : ControllerBase
         }
 
         var managed = request.Services.Any(x => !string.IsNullOrWhiteSpace(x.ImagePublicationId));
-        if (managed && !imagePublications.Enabled)
-        {
-            return EndpointResults.Problem(ImagePublicationErrors.Unavailable, "Managed image deployment is not available yet.", StatusCodes.Status503ServiceUnavailable);
-        }
-
         var placementTouched = false;
         async Task<IResult> CreateCore()
         {
-            if (managed) { await imagePublications.LockAsync(cancellationToken); }
             await db.Entry(appRecord).ReloadAsync(cancellationToken);
-            await db.Entry(appRecord).Reference(x => x.SelectedPlan).LoadAsync(cancellationToken);
             var currentApp = appRecord;
             if (currentApp.DeletionStatus is not null || await db.Applications.AnyAsync(x => x.Id == currentApp.ApplicationId && x.DeletionStatus != null, cancellationToken)) { return EndpointResults.Conflict("app_deleting", "The app is being deleted."); }
+            if (await RegionalPlacementService.IsConfiguredAsync(db, currentApp.Id, cancellationToken))
+                return new DeploymentCreated(await regionalAdmission.EnqueueAsync(currentApp, principal.ToActorIdentity(), request, cancellationToken), null);
+            if (request.PlacementRevision is not null ||
+                await db.EnvironmentTargets.AnyAsync(x => x.AppId == currentApp.Id, cancellationToken))
+                return EndpointResults.Conflict("revision_conflict", "Regional placements changed or are no longer configured.");
+            if (managed && !imagePublications.Enabled)
+                return EndpointResults.Problem(ImagePublicationErrors.Unavailable, "Managed image deployment is not available yet.", StatusCodes.Status503ServiceUnavailable);
+            if (managed) { await imagePublications.LockAsync(cancellationToken); }
+            await db.Entry(appRecord).Reference(x => x.SelectedPlan).LoadAsync(cancellationToken);
             Deployment? preparation = null;
             if (request.PreparationId is not null)
             {
@@ -304,6 +306,9 @@ public sealed class DeploymentsController : ControllerBase
                 StatusCodes.Status503ServiceUnavailable);
         }
         catch (DeploymentNumberExhaustedException) { return EndpointResults.DeploymentNumberExhausted(); }
+        catch (RegionalPlacementException ex) { return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode); }
+        catch (DomainBindingConflictException ex) { return EndpointResults.Conflict(ex.Code, ex.Message); }
+        catch (MissingAppServiceSecretException ex) { return EndpointResults.Problem("missing_service_secret", ex.Message, StatusCodes.Status400BadRequest); }
         catch (ProviderCatalogException ex)
         { return EndpointResults.Problem(ex.Code, ex.Message, StatusCodes.Status400BadRequest); }
         catch (EnvironmentSleepException ex)
@@ -418,13 +423,15 @@ public sealed class DeploymentsController : ControllerBase
         }
 
         var managed = deployment.Services.Any(x => x.ImagePublicationId is not null);
-        if (managed && !imagePublications.Enabled)
-        {
-            return EndpointResults.Problem(ImagePublicationErrors.Unavailable, "Managed image deployment is not available yet.", StatusCodes.Status503ServiceUnavailable);
-        }
 
         async Task<IResult> DispatchCore()
         {
+            if (await RegionalPlacementService.IsConfiguredAsync(db, deployment.AppId, cancellationToken) ||
+                await db.DeploymentTargets.AnyAsync(x => x.DeploymentId == deployment.Id, cancellationToken))
+                return EndpointResults.Conflict("regional_redispatch_unsupported", "Regional deployments cannot be redispatched until same-release retry is supported by the API.");
+            if (managed && !imagePublications.Enabled)
+                return EndpointResults.Problem(ImagePublicationErrors.Unavailable, "Managed image deployment is not available yet.", StatusCodes.Status503ServiceUnavailable);
+            await imagePublications.LockAsync(cancellationToken);
             await DeploymentMutation.LockAsync(db, deployment.Id, cancellationToken);
             if (deployment.OwnershipToken is not null)
             { return EndpointResults.Conflict("deployment_active", "Deployment execution has not stopped yet."); }
@@ -466,11 +473,7 @@ public sealed class DeploymentsController : ControllerBase
         try
         {
             return await ImagePublicationsController.Handle(() =>
-                preparations.LockedAsync(deployment.AppId, async () =>
-                {
-                    await imagePublications.LockAsync(cancellationToken);
-                    return await DispatchCore();
-                }, cancellationToken));
+                preparations.LockedAsync(deployment.AppId, DispatchCore, cancellationToken));
         }
         catch (ManagedDomainDnsCleanupException ex)
         {
