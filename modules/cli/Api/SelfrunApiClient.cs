@@ -99,6 +99,12 @@ public sealed class SelfrunApiClient
     public Task<ApplicationEnvironmentResponse> UpdateEnvironmentAsync(string applicationId, string environmentId, UpdateEnvironmentRequest request, CancellationToken ct) =>
         SendAsync<ApplicationEnvironmentResponse>(HttpMethod.Patch, $"/api/apps/{Uri.EscapeDataString(applicationId)}/environments/{Uri.EscapeDataString(environmentId)}", request, ct);
 
+    internal Task<PlacementConfiguration> GetPlacementsAsync(string environmentId, CancellationToken ct) =>
+        SendAsync<PlacementConfiguration>(HttpMethod.Get, $"/api/environments/{Uri.EscapeDataString(environmentId)}/placements", null, ct);
+
+    internal Task<PlacementConfiguration> ReplacePlacementsAsync(string environmentId, ReplacePlacements request, CancellationToken ct) =>
+        SendAsync<PlacementConfiguration>(HttpMethod.Put, $"/api/environments/{Uri.EscapeDataString(environmentId)}/placements", request, ct);
+
     internal Task<ApplicationEnvironmentSleepResponse> GetApplicationEnvironmentSleepAsync(string applicationId, string environmentId, CancellationToken ct) =>
         SendAsync<ApplicationEnvironmentSleepResponse>(HttpMethod.Get, $"/api/apps/{Uri.EscapeDataString(applicationId)}/environments/{Uri.EscapeDataString(environmentId)}", null, ct);
 
@@ -260,6 +266,9 @@ public sealed class SelfrunApiClient
 
     public Task<DeploymentResponse> GetDeploymentAsync(string organizationId, string deploymentNumber, CancellationToken cancellationToken) =>
         SendAsync<DeploymentResponse>(HttpMethod.Get, DeploymentPath(organizationId, deploymentNumber), null, cancellationToken);
+
+    internal Task<IReadOnlyList<ReleaseTarget>> GetReleaseTargetsAsync(string organizationId, string deploymentNumber, CancellationToken ct) =>
+        SendAsync<IReadOnlyList<ReleaseTarget>>(HttpMethod.Get, DeploymentPath(organizationId, deploymentNumber, "targets"), null, ct);
 
     public Task<DeploymentCancellationResponse> CancelDeploymentAsync(string organizationId, string deploymentNumber, CancellationToken cancellationToken) =>
         SendAsync<DeploymentCancellationResponse>(HttpMethod.Post, DeploymentPath(organizationId, deploymentNumber, "cancel"), null, cancellationToken);
