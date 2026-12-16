@@ -938,9 +938,30 @@ IDs are reported per VPS, not per service.
 The planned v1 routing path requires registry-backed images for explicitly
 stateless HTTP services. Set `workload: stateless_http` on every service,
 including private HTTP services; the declaration does not enable regional
-dispatch or make source artifacts eligible. With prebuilt images, use
-`--no-publish` and pin full registry image references by digest; a target set
-with different architectures needs a compatible multi-platform image.
+dispatch or make source artifacts eligible. For a fresh regional environment,
+review `selfrun environments regions production` and explicitly pin the
+placement revision shown there when submitting the first release:
+
+```sh
+selfrun deploy --environment production --placement-revision 7
+```
+
+Replace `7` with the revision you reviewed. The CLI will not select or update
+it for you. The flag submits the full service set with no build, artifact
+upload, build preparation, or managed image publication. Configure
+`database: none`, omit the single-server `plan`, and give each service a
+registry image pinned by digest (`registry.example/web@sha256:…`). A target
+set with different architectures needs a compatible multi-platform image.
+The environment must have no prior releases, servers, targets, or domain
+bindings. This command is not a dry run and does not enable the server’s
+default-off admission gate. When admission is enabled, it can queue a release
+subject to worker checks; an accepted request does not mean traffic is ready.
+If the revision changed, review the placements again before choosing a new
+revision. If the submission outcome is unclear, inspect deployment history
+before doing anything else. The CLI does not automatically retry or fall back
+to single-server mode. Redeploying or redispatching an admitted regional
+release and migrating an existing single-server environment are not supported.
+
 Routing also requires a previously enabled Load Balancing subscription on
 the instance-managed Cloudflare zone, separate VPS and Cloudflare spending
 approval, and no automatic temporary VPSs for rolling updates. Steering,
