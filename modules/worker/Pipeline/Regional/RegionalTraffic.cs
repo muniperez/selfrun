@@ -22,16 +22,29 @@ internal sealed class RegionalTraffic(
     IRegionalOriginProbe probe, IOptions<RegionalRoutingOptions> options, IOptions<ManagedDomainOptions> domains,
     IRegionalOriginIngress ingress, IRegionalEdgeDrain? edgeDrain = null, TimeProvider? clock = null) : IRegionalTraffic
 {
-    public async Task EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct)
+    // Only the worker scope that reserved the empty routes may continue this attempt.
+    private RegionalRolloutFence? _freshLaunch;
+
+    public async Task<bool> EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct,
+        Func<IReadOnlyList<DeploymentTarget>, CancellationToken, Task>? checkFreshProviderTargets = null)
     {
         var config = options.Value;
         if (!domains.Value.ManageDnsRecords || !config.OriginIngressQualified ||
-            config.Policy is not { } policy || !Enum.IsDefined(policy) || config.Approval is not { } approval || edgeDrain is null)
-            throw Blocked("Regional routing requires managed DNS, explicit steering and billing approval, qualified origin ingress, and a qualified edge drain.");
-        await edgeDrain.EnsureAvailableAsync(ct);
+            config.Policy is not { } policy || !Enum.IsDefined(policy) || config.Approval is not { } approval)
+            throw Blocked("Regional routing requires managed DNS, explicit steering and billing approval, and qualified origin ingress.");
+        if (edgeDrain is not null)
+            await edgeDrain.EnsureAvailableAsync(ct);
+        else if (!config.FreshStagingLaunch.Matches(fence) || checkFreshProviderTargets is null)
+            throw Blocked("Regional routing requires a qualified edge drain outside an explicitly scoped fresh staging launch.");
 
         await using var held = await LockAsync(fence, ct);
         await CheckFenceAsync(fence, ct);
+        var bindings = await ResolveBindingsAsync(fence, hosts, ct);
+        if (edgeDrain is null)
+        {
+            var freshTargets = await RequireFreshEnvironmentAsync(fence, bindings, ct);
+            await checkFreshProviderTargets!(freshTargets, ct);
+        }
         var placements = await db.DeploymentTargets.AsNoTracking()
             .Where(x => x.DeploymentId == fence.DeploymentId && x.AppId == fence.AppId &&
                 x.OrganizationId == fence.OrganizationId && x.PlacementRevision == fence.PlacementRevision)
@@ -41,7 +54,6 @@ internal sealed class RegionalTraffic(
         if (placements.Count == 0)
             throw Blocked("No current placement targets are available for regional routing.");
 
-        var bindings = await ResolveBindingsAsync(fence, hosts, ct);
         await ingress.PrepareAsync(hosts, ct);
         var existing = await ReadRowsAsync(fence, ct);
         if (existing.Any(row => !bindings.Any(binding => binding.Id == row.BindingId && binding.Hostname == row.Hostname)))
@@ -97,7 +109,13 @@ internal sealed class RegionalTraffic(
         await preparations.LockedAsync(fence.AppId, async () =>
         {
             await CheckFenceAsync(fence, ct);
-            await ResolveBindingsAsync(fence, hosts, ct);
+            var currentBindings = await ResolveBindingsAsync(fence, hosts, ct);
+            if (edgeDrain is null)
+            {
+                if (!currentBindings.Select(x => x.Id).SequenceEqual(bindings.Select(x => x.Id)))
+                    throw FreshEnvironmentRequired();
+                await RequireFreshEnvironmentAsync(fence, currentBindings, ct);
+            }
             foreach (var (row, route, isNew) in plans)
             {
                 if (isNew)
@@ -112,11 +130,15 @@ internal sealed class RegionalTraffic(
             }
             return true;
         }, ct);
+        if (edgeDrain is null)
+            _freshLaunch = fence;
+        return edgeDrain is null;
     }
 
     public async Task<IReadOnlyList<RegionalServingOrigin>> GetServingAsync(RegionalRolloutFence fence, CancellationToken ct)
     {
         await using var held = await LockAsync(fence, ct);
+        await RequireFreshLaunchOwnerAsync(fence, ct);
         var routes = await ReadCurrentRoutesAsync(fence, ct);
         var result = new List<RegionalServingOrigin>();
         foreach (var route in routes)
@@ -128,6 +150,7 @@ internal sealed class RegionalTraffic(
         IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct)
     {
         await using var held = await LockAsync(fence, ct);
+        await RequireFreshLaunchOwnerAsync(fence, ct);
         var routes = await ReadCurrentRoutesAsync(fence, ct);
         await ResolveBindingsAsync(fence, hosts, ct);
         if (routes.Count != hosts.Count || !routes.All(route => hosts.Any(h =>
@@ -222,6 +245,52 @@ internal sealed class RegionalTraffic(
             throw Blocked("The regional rollout no longer owns this environment generation.");
     }
 
+    private async Task<List<DeploymentTarget>> RequireFreshEnvironmentAsync(RegionalRolloutFence fence,
+        IReadOnlyList<Domain> bindings, CancellationToken ct)
+    {
+        await RequireSoleDeploymentAsync(fence, ct);
+        var bindingIds = bindings.Select(x => x.Id).ToArray();
+        if (!options.Value.FreshStagingLaunch.Matches(fence) ||
+            await db.RegionalHostnameRoutes.AsNoTracking().AnyAsync(x => x.AppId == fence.AppId, ct) ||
+            await db.ServerInstances.AsNoTracking().AnyAsync(x => x.AppId == fence.AppId, ct) ||
+            await db.RuntimeServers.AsNoTracking().AnyAsync(x => x.AppId == fence.AppId, ct) ||
+            await db.Deployments.AsNoTracking().AnyAsync(x => x.Id == fence.DeploymentId &&
+                (x.WebsiteUrl != null || x.ProviderCreationAttempted), ct) ||
+            await db.Domains.AsNoTracking().AnyAsync(x => x.AppId == fence.AppId &&
+                (!bindingIds.Contains(x.Id) || x.TargetIp != null || x.LastAppliedAt != null ||
+                 x.Status != DomainBindingService.StatusPendingApply || x.DnsStatus != DomainBindingService.DnsPending ||
+                 x.ApplyStatus != DomainBindingService.ApplyPending || x.SslStatus != DomainBindingService.SslPending), ct))
+            throw FreshEnvironmentRequired();
+
+        var targets = await db.EnvironmentTargets.AsNoTracking().Where(x => x.AppId == fence.AppId).ToListAsync(ct);
+        var snapshots = await db.DeploymentTargets.AsNoTracking().Where(x => x.AppId == fence.AppId ||
+            x.DeploymentId == fence.DeploymentId).ToListAsync(ct);
+        if (targets.Count == 0 || targets.Count != snapshots.Count ||
+            targets.Any(x => x.OrganizationId != fence.OrganizationId || !x.Desired || x.ServerInstanceId != null ||
+                x.ServingDeploymentId != null || x.Status != RegionalTargetStatuses.Pending || x.Health != RegionalTargetHealth.Unknown) ||
+            snapshots.Any(x => x.AppId != fence.AppId || x.OrganizationId != fence.OrganizationId ||
+                x.DeploymentId != fence.DeploymentId || x.PlacementRevision != fence.PlacementRevision ||
+                x.Status != RegionalTargetStatuses.Pending || x.FailureCode != null) ||
+            !targets.Select(x => (x.Id, x.PlacementId)).ToHashSet().SetEquals(snapshots.Select(x => (x.TargetId, x.PlacementId))))
+            throw FreshEnvironmentRequired();
+        return snapshots;
+    }
+
+    private async Task RequireFreshLaunchOwnerAsync(RegionalRolloutFence fence, CancellationToken ct)
+    {
+        if (edgeDrain is not null)
+            return;
+        if (_freshLaunch != fence || !options.Value.FreshStagingLaunch.Matches(fence))
+            throw FreshEnvironmentRequired();
+        await RequireSoleDeploymentAsync(fence, ct);
+    }
+
+    private async Task RequireSoleDeploymentAsync(RegionalRolloutFence fence, CancellationToken ct)
+    {
+        if (await db.Deployments.AsNoTracking().AnyAsync(x => x.AppId == fence.AppId && x.Id != fence.DeploymentId, ct))
+            throw FreshEnvironmentRequired();
+    }
+
     private async Task<List<Domain>> ResolveBindingsAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts,
         CancellationToken ct)
     {
@@ -276,6 +345,7 @@ internal sealed class RegionalTraffic(
         new(provider, row, async ct =>
         {
             await CheckFenceAsync(fence, ct);
+            await RequireFreshLaunchOwnerAsync(fence, ct);
             if (!await db.RegionalHostnameRoutes.AsNoTracking().AnyAsync(r => r.Hostname == row.Hostname &&
                     r.OwnerId == row.OwnerId && r.Generation == row.Generation && r.OwnershipToken == fence.OwnershipToken, ct) ||
                 !await db.Domains.AsNoTracking().AnyAsync(d => d.Id == row.BindingId && d.Hostname == row.Hostname &&
@@ -284,4 +354,6 @@ internal sealed class RegionalTraffic(
         }, ct => db.SaveChangesAsync(ct), clock ?? TimeProvider.System);
 
     private static LoadBalancingException Blocked(string message) => new(LoadBalancingError.Conflict, message);
+    private static LoadBalancingException FreshEnvironmentRequired() =>
+        Blocked("Fresh staging launch requires the sole deployment in a clean environment. A started attempt cannot be resumed without qualified edge drain.");
 }

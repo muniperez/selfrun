@@ -69,7 +69,11 @@ public sealed class RegionalRolloutExecutor
         if (hosts.Length == 0 || deployment.Services.Any(s => s.Public && !hosts.Any(x => x.ServiceName == s.Name)) ||
             hosts.Select(x => x.Hostname).Distinct(StringComparer.OrdinalIgnoreCase).Count() != hosts.Length)
             throw new PipelineStepException("regional_ingress_invalid", "Every public service needs a distinct supported hostname.");
-        await traffic.EnsureReadyAsync(fence, hosts, ct);
+        var freshOnly = await traffic.EnsureReadyAsync(fence, hosts, ct, async (targets, token) =>
+        {
+            foreach (var target in targets)
+                await _runtime.CheckFreshProviderTargetAsync(fence, target, token);
+        });
         var targets = await ReadTargetsAsync(fence, ct);
         var wanted = snapshots.Select(x => x.TargetId).ToHashSet(StringComparer.Ordinal);
         if (!wanted.SetEquals(targets.Where(x => x.Desired).Select(x => x.Id)))
@@ -101,7 +105,7 @@ public sealed class RegionalRolloutExecutor
                     await SetStatusAsync(fence, target.Id, RegionalTargetStatuses.Provisioning, ct);
 
                 var origin = CreateContext(context, deployment, fence, next.BuildPlatform);
-                await _runtime.ResolveAsync(origin, fence, next, ct);
+                await _runtime.ResolveAsync(origin, fence, next, freshOnly, ct);
                 await SetStatusAsync(fence, target.Id, RegionalTargetStatuses.Deploying, ct);
                 await _runtime.DeployAsync(origin, ct);
                 await SetStatusAsync(fence, target.Id, RegionalTargetStatuses.Verifying, ct);
