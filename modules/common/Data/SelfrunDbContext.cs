@@ -72,6 +72,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         ConfigureGitHubApps(modelBuilder);
+        ConfigureRegionalRouting(modelBuilder);
         ConfigureEnvironmentPower(modelBuilder, Database.IsNpgsql());
         ConfigureRegionalPlacement(modelBuilder);
         modelBuilder.Entity<MaintenanceAuthorityRecord>(entity =>

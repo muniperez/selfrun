@@ -229,6 +229,11 @@ public sealed class AppDeletionProcessor(
 
     public async Task DeleteInfrastructureAsync(SelfrunApp app, CancellationToken ct)
     {
+        var regionalRoutes = await db.RegionalHostnameRoutes.Where(x => x.AppId == app.Id)
+            .Select(x => x.Hostname).ToListAsync(ct);
+        if (regionalRoutes.Count != 0)
+            throw new OutstandingBillableResourcesException(regionalRoutes.Select(host => $"regional route {host}").ToArray());
+
         var servers = await db.ServerInstances.Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
         var runtimes = await db.RuntimeServers.Where(x => x.AppId == app.Id).ToListAsync(ct);
         var registrations = servers.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
@@ -279,7 +284,8 @@ public sealed class AppDeletionProcessor(
                     {
                         var currentBinding = await _dnsOwnership.FindCurrentOwnedBindingAsync(
                             domain.Id, app.Id, app.OrganizationId, domain.Hostname, ct);
-                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname) ||
+                            await db.RegionalHostnameRoutes.AnyAsync(route => route.Hostname == currentBinding.Hostname, ct))
                             throw new OutstandingBillableResourcesException([resource]);
                         await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, ct);
                     },

@@ -153,6 +153,8 @@ public sealed class DnsSetupStep : IPipelineStep
             if (binding is null ||
                 !deployment.Services.Any(x => x.Public && x.Name == binding.ServiceName))
                 return null;
+            if (await db.RegionalHostnameRoutes.AnyAsync(x => x.Hostname == hostname, cancellationToken))
+                return null;
 
             if (!string.IsNullOrWhiteSpace(context.ServerInstanceId) &&
                 !await db.ServerInstances.AnyAsync(x => x.Id == context.ServerInstanceId &&
@@ -209,6 +211,8 @@ public sealed class DnsSetupStep : IPipelineStep
                 cancellationToken);
             if (deployment is null || binding is null ||
                 !deployment.Services.Any(x => x.Public && x.Name == binding.ServiceName))
+                return false;
+            if (await db.RegionalHostnameRoutes.AnyAsync(x => x.Hostname == hostname, cancellationToken))
                 return false;
 
             if (!string.IsNullOrWhiteSpace(context.ServerInstanceId) &&
