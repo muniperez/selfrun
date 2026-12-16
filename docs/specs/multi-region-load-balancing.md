@@ -159,7 +159,7 @@ worker connects to each registered VPS over port 443 with the service hostname
 in both HTTP and TLS, rejects redirects, and verifies the certificate chain.
 Caddy must already have a trusted certificate before admission; the legacy
 HTTP challenge does not establish certificates for a fresh, unpublished host.
-Managed renewal and restricted origin access must be qualified independently.
+Operator rotation and restricted origin access must be qualified independently.
 
 The bounded worker ingress uses `Worker:RegionalOriginIngress:Certificates`
 keyed by exact managed hostname, each with a `Generation` and positive OpenBao
@@ -184,12 +184,31 @@ probe sources can reach only the configured readiness path. Other peers receive
 the Caddy site and does not replace a firewall, origin authentication, or an
 independently qualified edge drain.
 
-The initial route refuses existing direct A, AAAA, or CNAME records. It does not
-delete, temporarily repoint, or assume that creating a disabled balancer can
-atomically hand over an incumbent hostname. Provider health must confirm an
-origin before the worker adds its pool to the enabled balancer. Configuration
-acknowledgement for endpoint withdrawal is not edge convergence or connection
-drain. Deletion can clean up scoped, confirmed-unpublished resources; it will
-stop rather than remove a published route without a separately verified
-replacement. These gates remain in place until the relevant live-provider
-scenarios have been qualified.
+### Fresh-only activation
+
+Initial activation requires a new managed hostname with no incumbent direct
+A, AAAA, or CNAME record, no foreign load balancer, and no unmanaged incumbent
+server. Read-only provider preflight precedes provisioning. The worker rejects
+conflicts again at publication and leaves the existing route untouched. A
+trusted, authorized direct Caddy readiness probe and provider-confirmed pool
+and endpoint health must pass before the worker enables a proxied route.
+Creation of a disabled balancer is not a migration strategy. Published-route
+deletion or a return to direct DNS requires a separately verified replacement;
+only confirmed-unpublished, scoped resources can be deleted without one.
+
+### Edge drain proof
+
+`IRegionalEdgeDrain` must be qualified for the exact hostname, origin and
+provider configuration before dispatch. For a withdrawal, preserve another
+healthy origin and observe that **new requests no longer reach the withdrawn
+origin** while requests through the hostname still reach healthy replacements.
+Use endpoint-attributed observations from the edge locations or traffic paths
+covered by the qualified policy, with a positive control that detects traffic
+to the target before withdrawal. A successful provider API write/read-back,
+healthy responses from a single path, or elapsed time alone is not convergence.
+Only after convergence is observed may the adapter wait the qualified bounded
+connection-drain window. Return success only after both conditions; on
+unknown coverage, timeout, or loss of healthy replacement, stop without
+updating or retiring the origin. Retries must keep the intentional withdrawal
+and repeat the proof as needed. No such adapter is registered; regional dispatch
+remains disabled.
