@@ -725,7 +725,8 @@ public sealed class EnvironmentSleepPolicyService(
                                 domain.Id, env.Id, env.OrganizationId, domain.Hostname, ct);
                             if (currentBinding is null ||
                                 currentBinding.Status == DomainBindingService.StatusDisabled ||
-                                !_managedDomains.Contains(currentBinding.Hostname))
+                                !_managedDomains.Contains(currentBinding.Hostname) ||
+                                await db.RegionalHostnameRoutes.AnyAsync(route => route.Hostname == currentBinding.Hostname, ct))
                                 throw ReservationFailed("Managed DNS ownership changed before the retained address could be published.");
                             await dns.UpsertDnsRecordAsync(currentBinding.Hostname, current.Ipv4, ct);
                             await dns.WaitForPropagationAsync(currentBinding.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);

@@ -148,3 +148,67 @@ Regional API dispatch remains closed until the traffic implementation can
 preflight capability and trusted origin ingress, report per-host serving
 membership, and acknowledge direct readiness, admission, and drain. The
 regional worker resolves ingress names but does not publish legacy DNS records.
+
+## Routing qualification gates
+
+The worker can prepare routing only with an explicitly selected steering policy,
+operator-approved Cloudflare entitlements and quotas, qualified origin ingress,
+and a qualified edge-drain implementation. Configuration alone does not turn
+on regional dispatch. A healthy public response is not an origin probe: the
+worker connects to each registered VPS over port 443 with the service hostname
+in both HTTP and TLS, rejects redirects, and verifies the certificate chain.
+Caddy must already have a trusted certificate before admission; the legacy
+HTTP challenge does not establish certificates for a fresh, unpublished host.
+Operator rotation and restricted origin access must be qualified independently.
+
+The bounded worker ingress uses `Worker:RegionalOriginIngress:Certificates`
+keyed by exact managed hostname, each with a `Generation` and positive OpenBao
+KV `Version`. The store path is derived from the installation owner's
+organization: `env/<environment>/orgs/<installation-owner-org>/integrations/regional-origin-tls/credentials/<generation>`.
+The operator sets its string `value` to JSON with `certificatePem` (leaf and
+intermediates in order) and `privateKeyPem` (matching unencrypted PEM). Never put
+this material into worker configuration. Before purchase and again before SSH,
+the worker verifies the validity dates, DNS SAN, key match, and OS trust chain;
+it uploads the pair only via authenticated SFTP. Caddy validates and activates
+a new version without altering the old bundle first. Rotate before expiry by
+pinning a new version and rolling out; automatic issuance and pruning old
+bundles are not provided. Future automatic issuance can use public ACME DNS-01
+on the control plane without sending the managed DNS credential to a VPS.
+
+Set `CloudflareEdgeCidrs`, `CloudflareMonitorCidrs`, and
+`RolloutProbeAddresses` to the operator-verified source sets; probe addresses
+must be specific worker egress IPs. The regional Caddy site uses the TCP peer
+IP, not a forwarded header. Edge sources can reach the app; monitor and worker
+probe sources can reach only the configured readiness path. Other peers receive
+403. Legacy sites keep their ordinary Caddy configuration. Restriction is at
+the Caddy site and does not replace a firewall, origin authentication, or an
+independently qualified edge drain.
+
+### Fresh-only activation
+
+Initial activation requires a new managed hostname with no incumbent direct
+A, AAAA, or CNAME record, no foreign load balancer, and no unmanaged incumbent
+server. Read-only provider preflight precedes provisioning. The worker rejects
+conflicts again at publication and leaves the existing route untouched. A
+trusted, authorized direct Caddy readiness probe and provider-confirmed pool
+and endpoint health must pass before the worker enables a proxied route.
+Creation of a disabled balancer is not a migration strategy. Published-route
+deletion or a return to direct DNS requires a separately verified replacement;
+only confirmed-unpublished, scoped resources can be deleted without one.
+
+### Edge drain proof
+
+`IRegionalEdgeDrain` must be qualified for the exact hostname, origin and
+provider configuration before dispatch. For a withdrawal, preserve another
+healthy origin and observe that **new requests no longer reach the withdrawn
+origin** while requests through the hostname still reach healthy replacements.
+Use endpoint-attributed observations from the edge locations or traffic paths
+covered by the qualified policy, with a positive control that detects traffic
+to the target before withdrawal. A successful provider API write/read-back,
+healthy responses from a single path, or elapsed time alone is not convergence.
+Only after convergence is observed may the adapter wait the qualified bounded
+connection-drain window. Return success only after both conditions; on
+unknown coverage, timeout, or loss of healthy replacement, stop without
+updating or retiring the origin. Retries must keep the intentional withdrawal
+and repeat the proof as needed. No such adapter is registered; regional dispatch
+remains disabled.

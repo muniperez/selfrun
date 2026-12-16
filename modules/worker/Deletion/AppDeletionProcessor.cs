@@ -7,7 +7,9 @@ using Selfrun.Common.Services;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
+using Selfrun.Common.Providers.LoadBalancing;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Worker.Pipeline.Regional;
 using static Selfrun.Common.Providers.ProviderServiceCollectionExtensions;
 
 namespace Selfrun.Worker.Deletion;
@@ -16,7 +18,8 @@ public sealed class AppDeletionProcessor(
     SelfrunDbContext db, VpsProviderClientResolver providers,
     ICloudflareDnsClient dns, ILogger<AppDeletionProcessor> logger, IOptions<ManagedDomainOptions>? managedDomains = null,
     ProviderAccountClientFactory? accountClients = null, MaintenanceParticipant? maintenance = null,
-    TimeProvider? timeProvider = null, ManagedDomainDnsOwnershipService? dnsOwnership = null)
+    TimeProvider? timeProvider = null, ManagedDomainDnsOwnershipService? dnsOwnership = null,
+    ILoadBalancingProvider? regionalProvider = null)
 {
     private static readonly TimeSpan DeferredRetryDelay = TimeSpan.FromMinutes(1);
     private readonly ManagedDomainOptions _managedDomains = managedDomains?.Value ?? new();
@@ -229,6 +232,10 @@ public sealed class AppDeletionProcessor(
 
     public async Task DeleteInfrastructureAsync(SelfrunApp app, CancellationToken ct)
     {
+        var regionalRoutes = await db.RegionalHostnameRoutes.Where(x => x.AppId == app.Id).ToListAsync(ct);
+        if (regionalRoutes.Count > 0)
+            await DeleteStagedRoutesAsync(app, regionalRoutes, ct);
+
         var servers = await db.ServerInstances.Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
         var runtimes = await db.RuntimeServers.Where(x => x.AppId == app.Id).ToListAsync(ct);
         var registrations = servers.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
@@ -270,6 +277,8 @@ public sealed class AppDeletionProcessor(
         }
         foreach (var domain in domains)
         {
+            if (regionalRoutes.Any(route => route.Hostname == domain.Hostname))
+                continue; // Never delete address records by hostname for a regional route.
             if (domain.Kind == DomainBindingService.KindSelfrunSubdomain && _managedDomains.ManageDnsRecords)
             {
                 var resource = $"managed DNS record {domain.Hostname}";
@@ -279,7 +288,8 @@ public sealed class AppDeletionProcessor(
                     {
                         var currentBinding = await _dnsOwnership.FindCurrentOwnedBindingAsync(
                             domain.Id, app.Id, app.OrganizationId, domain.Hostname, ct);
-                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname))
+                        if (currentBinding is null || !_managedDomains.Contains(currentBinding.Hostname) ||
+                            await db.RegionalHostnameRoutes.AnyAsync(route => route.Hostname == currentBinding.Hostname, ct))
                             throw new OutstandingBillableResourcesException([resource]);
                         await dns.DeleteDnsRecordsAsync(currentBinding.Hostname, ct);
                     },
@@ -307,6 +317,35 @@ public sealed class AppDeletionProcessor(
         var outstandingAddresses = await DeleteOwnedRetainedAddressesAsync(app, ct);
         if (outstandingAddresses.Count > 0)
             throw new OutstandingBillableResourcesException(outstandingAddresses);
+    }
+
+    private async Task DeleteStagedRoutesAsync(SelfrunApp app, IReadOnlyList<RegionalHostnameRoute> rows, CancellationToken ct)
+    {
+        foreach (var row in rows)
+        {
+            try
+            {
+                if (regionalProvider is null || row.OrganizationId != app.OrganizationId ||
+                    !_managedDomains.Contains(row.Hostname) ||
+                    await _dnsOwnership.FindCurrentOwnedBindingAsync(row.BindingId, app.Id, app.OrganizationId, row.Hostname, ct) is null)
+                    throw new OutstandingBillableResourcesException([$"regional route {row.Hostname}"]);
+                _ = await StagedRegionalRouteCleanup.PrepareAsync(regionalProvider, row, ct);
+            }
+            catch (LoadBalancingException)
+            {
+                throw new OutstandingBillableResourcesException([$"regional route {row.Hostname}"]);
+            }
+        }
+        foreach (var row in rows)
+        {
+            if (!await RetryBillableCleanupAsync($"regional route {row.Hostname}", async () =>
+            {
+                var clean = await StagedRegionalRouteCleanup.PrepareAsync(regionalProvider!, row, ct);
+                await clean(ct);
+            }, ct, throwOnFailure: false))
+                throw new OutstandingBillableResourcesException([$"regional route {row.Hostname}"]);
+            db.RegionalHostnameRoutes.Remove(row);
+        }
     }
 
     private async Task<IReadOnlyList<string>> DeleteOwnedSnapshotsAsync(SelfrunApp app, CancellationToken ct)

@@ -22,6 +22,71 @@ namespace Selfrun.Common.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("Selfrun.Common.Data.RegionalHostnameRoute", b =>
+                {
+                    b.Property<string>("Hostname")
+                        .HasColumnType("text")
+                        .HasColumnName("hostname");
+
+                    b.Property<string>("AccountId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("account_id");
+
+                    b.Property<string>("AppId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("app_id");
+
+                    b.Property<string>("BindingId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("binding_id");
+
+                    b.Property<string>("DeploymentId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("deployment_id");
+
+                    b.Property<long>("Generation")
+                        .HasColumnType("bigint")
+                        .HasColumnName("generation");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("OwnershipToken")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("ownership_token");
+
+                    b.Property<long>("PlacementRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("placement_revision");
+
+                    b.Property<string>("StateJson")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("state_json");
+
+                    b.Property<string>("ZoneId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("zone_id");
+
+                    b.HasKey("Hostname");
+
+                    b.HasIndex("AppId");
+
+                    b.ToTable("regional_hostname_routes", (string)null);
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.ApiKey", b =>
                 {
                     b.Property<string>("Id")
