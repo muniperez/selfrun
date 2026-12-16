@@ -95,6 +95,13 @@ class Postgres:
             FROM information_schema.columns WHERE table_schema = 'public'""").splitlines()}
         return tables, columns
 
+    def assert_empty_tables(self, database, expected):
+        tables, _ = self.catalog(database)
+        assert set(expected) <= tables, f"Missing tables in {database}: {set(expected) - tables}"
+        for table in expected:
+            assert self.sql(database, f'SELECT count(*) FROM public."{table}"') == "0", \
+                f"Unexpected rows in {database}.{table}"
+
     def without_additions(self, database, catalog, added_migrations):
         # Remove new tables and columns, and only the explicitly expected
         # indexes on existing tables. The rest of the original dump must match.
@@ -212,22 +219,26 @@ def rehearse(pg, legacy_api, target_api):
     added = [migration for migration in upgraded_history if migration not in legacy_history]
     assert upgraded_history == legacy_history + added and all(m > legacy_history[-1] for m in added), \
         f"Upgrade must only append migrations newer than the installed release: {added}"
-    assert not added or added[-1] == latest, f"{target['migrationService']} did not apply {latest}"
+    assert upgraded_history and upgraded_history[-1] == latest, f"{target['migrationService']} did not apply {latest}"
+    pg.assert_empty_tables("upgraded", target["expectedEmptyTables"])
     pg.assert_preserved("upgraded", before, "Upgrade changed schema, rows, sequences or migration history",
                         catalog, added)
+    after_upgrade = pg.snapshot("upgraded")
     pg.check_api_on_clone(target_api, "upgraded")
     pg.migrate(target_api, "upgraded", command)
-    pg.assert_preserved("upgraded", before, "Upgrade replay changed schema, rows, sequences or migration history",
-                        catalog, added)
+    pg.assert_preserved("upgraded", after_upgrade, "Upgrade replay changed schema, rows, sequences or migration history")
     print("PASS: retired-workspace upgrade, API health and registration on a clone, replay and full database preservation")
 
     pg.migrate(target_api, "fresh", command)
+    pg.assert_empty_tables("fresh", target["expectedEmptyTables"])
     before = pg.snapshot("fresh")
     pg.check_api_on_clone(target_api, "fresh")
     pg.migrate(target_api, "fresh", command)
     pg.assert_preserved("fresh", before, "Fresh replay changed schema, rows, sequences or migration history")
     fresh_history = pg.sql("fresh", HISTORY).splitlines()
     assert fresh_history[-1] == latest, f"{target['migrationService']} did not apply {latest}"
+    assert added == [migration for migration in fresh_history if migration not in legacy_history], \
+        "In-place upgrade and fresh install applied different new migrations"
     assert pg.sql("fresh", """
         SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname ~ '^development_workspace')
             OR EXISTS (SELECT 1 FROM pg_proc WHERE proname ~ '^development_workspace')
@@ -280,7 +291,8 @@ def main():
             source.extractall(path / "legacy", filter="data")
         legacy_api = build_api(path / "legacy", path / "legacy-api", installed)
         target_api = build_api(ROOT, path / "target-api", MANIFEST["target"])
-        rehearse_sqlite(legacy_api, target_api, path, installed["connectionStringKey"])
+        rehearse_sqlite(legacy_api, target_api, path, installed["connectionStringKey"],
+                        expected_empty_tables=MANIFEST["target"]["expectedEmptyTables"])
         with Postgres(path, pg_bin) as pg:
             rehearse(pg, legacy_api, target_api)
 
