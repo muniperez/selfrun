@@ -11,6 +11,7 @@ using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Pipeline;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Ssh;
 using Selfrun.Worker.Storage;
 
@@ -117,7 +118,8 @@ public sealed partial class SshDeployStep : IPipelineStep
         if (agent is not null)
         {
             await RecordEventAsync(context.DeploymentId, EventLevel.Info,
-                $"Runtime agent: action={agent.Action} reason={agent.Reason} uploads={agent.Uploads.Count} credentials={(agent.CreatesCredential ? 1 : 0)} preparation_ms={agentTimer.ElapsedMilliseconds}.", cancellationToken);
+                $"Runtime agent: action={agent.Action} reason={agent.Reason} uploads={agent.Uploads.Count} credentials={(agent.CreatesCredential ? 1 : 0)} preparation_ms={agentTimer.ElapsedMilliseconds}.",
+                cancellationToken, context.RegionalFence);
         }
         var payloadJson = await BuildPayloadJsonAsync(context, deployment, retainedImageOwners, cancellationToken, agent);
         var uploads = BuildArtifactUploads(deployment, retainedImageOwners);
@@ -133,12 +135,14 @@ public sealed partial class SshDeployStep : IPipelineStep
             _scopeFactory, _timeProvider, context.DeploymentId, _options.LogBatchSize);
 
         await RecordEventAsync(context.DeploymentId, EventLevel.Info,
-            $"Transferring deployment payload to {context.ServerIp} ({uploads.Count} artifact(s)).",
-            cancellationToken);
+            $"Transferring deployment payload to {context.ServerIp} ({uploads.Count} artifact(s)).", cancellationToken, context.RegionalFence);
 
         SshDeploymentResult result;
         try
         {
+            if (context.RegionalFence is { } fence)
+                await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, token) =>
+                    await RegionalRolloutState.RequireCurrentAsync(db, fence, token), cancellationToken);
             result = await _sshClient.ExecuteDeploymentAsync(
                 new SshDeploymentRequest(
                     new SshTarget(context.ServerInstanceId ?? string.Empty, context.ServerIp),
@@ -189,7 +193,20 @@ public sealed partial class SshDeployStep : IPipelineStep
         }
 
         var observed = result.OutputLines.LastOrDefault(x => x.StartsWith("__SELFRUN_BUILD_PLATFORM__=", StringComparison.Ordinal))?.Split('=', 2).Last();
-        if (ImagePublicationValidation.IsPlatform(observed))
+        if (context.ExpectedBuildPlatform is not null && observed != context.ExpectedBuildPlatform)
+            throw new PipelineStepException("regional_image_platform", "The observed server platform does not match its regional target snapshot.");
+        if (context.RegionalFence is { } regional)
+        {
+            await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, token) =>
+            {
+                await RegionalRolloutState.RequireCurrentAsync(db, regional, token);
+                var server = await db.ServerInstances.SingleAsync(x => x.Id == context.ServerInstanceId &&
+                    x.AppId == context.AppId && x.OrganizationId == context.OrganizationId, token);
+                server.BuildPlatform = observed;
+                server.BuildPlatformObservedAt = _timeProvider.GetUtcNow();
+            }, cancellationToken);
+        }
+        else if (ImagePublicationValidation.IsPlatform(observed))
         {
             await using var observationScope = _scopeFactory.CreateAsyncScope();
             var observationDb = observationScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
@@ -759,14 +776,15 @@ public sealed partial class SshDeployStep : IPipelineStep
     }
 
     private Task RecordEventAsync(
-        string deploymentId, EventLevel level, string message, CancellationToken cancellationToken)
+        string deploymentId, EventLevel level, string message, CancellationToken cancellationToken, RegionalRolloutFence? fence = null)
     {
         var now = _timeProvider.GetUtcNow();
         return PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, ct) =>
         {
+            var deployment = fence is null
+                ? await db.Deployments.FirstOrDefaultAsync(d => d.Id == deploymentId, ct)
+                : await RegionalRolloutState.RequireCurrentAsync(db, fence, ct);
             PipelineDb.AddEvent(db, deploymentId, level, message, now);
-            var deployment = await db.Deployments
-                .FirstOrDefaultAsync(d => d.Id == deploymentId, ct);
             if (deployment is not null)
             {
                 PipelineDb.Touch(deployment, now);

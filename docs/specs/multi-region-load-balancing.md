@@ -110,3 +110,25 @@ balancer providers are not part of this release.
 - Require registry-backed images and resolve immutable digests before rollout.
 - Do not buy temporary surge servers automatically. Block an update that would
   deliberately exhaust healthy capacity; the operator can add capacity first.
+
+## Worker rollout contract
+
+The regional worker consumes a placement-revision snapshot and the full release
+service set. Images must already have immutable registry references. A managed
+publication covers one build platform; a mixed-architecture release needs an
+externally pinned image index compatible with all target platforms. The worker
+checks the actual guest architecture before admitting its origin.
+
+A scoped server reservation is recorded before sending a create request. If the
+outcome is ambiguous, retry can recover the exact tagged server but cannot issue
+another create until the outcome is resolved. Scale-in requires confirmed
+withdrawal and drain before deletion, and confirmed provider deletion before
+retirement. Readiness or withdrawal failure stops the rollout. Already admitted
+targets keep serving; a retry resumes unfinished targets. A rollback rolls the
+prior pinned release forward through the same capacity checks, not by publishing
+an old address or using the single-host rollback path.
+
+Regional API dispatch remains closed until the traffic implementation can
+preflight capability and trusted origin ingress, report per-host serving
+membership, and acknowledge direct readiness, admission, and drain. The
+regional worker resolves ingress names but does not publish legacy DNS records.
