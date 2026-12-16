@@ -140,7 +140,7 @@ public sealed class DeploymentsController : ControllerBase
         var placementTouched = false;
         async Task<IResult> CreateCore()
         {
-            if (managed) { await imagePublications.LockAsync(cancellationToken); }
+            if (imagePublications.Enabled) { await imagePublications.LockAsync(cancellationToken); }
             await db.Entry(appRecord).ReloadAsync(cancellationToken);
             await db.Entry(appRecord).Reference(x => x.SelectedPlan).LoadAsync(cancellationToken);
             var currentApp = appRecord;
@@ -189,6 +189,8 @@ public sealed class DeploymentsController : ControllerBase
             }
 
             var desiredServices = await serviceSets.BuildMergedServicesAsync(db, appRecord.Id, deployment.Services, cancellationToken);
+            if (!managed && imagePublications.Enabled && desiredServices.Any(x => x.ImagePublicationId != null))
+            { await imagePublications.CheckMaintenanceAsync(cancellationToken); }
             var desiredValidation = ControlPlaneValidation.ValidateMergedDeploymentServices(desiredServices, deployment.Database == DatabaseMode.Sqlite);
             if (!desiredValidation.IsValid)
             {
@@ -434,6 +436,8 @@ public sealed class DeploymentsController : ControllerBase
             { return EndpointResults.Conflict("preparation_not_submitted", "Start a new deployment to build and submit its services."); }
             if (managed) { await imagePublications.FinalizeDeploymentAsync(deployment.App, deployment, cancellationToken); }
             var desiredServices = await serviceSets.BuildMergedServicesAsync(db, deployment.AppId, deployment.Services, cancellationToken);
+            if (!managed && imagePublications.Enabled && desiredServices.Any(x => x.ImagePublicationId != null))
+            { await imagePublications.CheckMaintenanceAsync(cancellationToken); }
             IReadOnlyList<Domain> defaultBindings;
             try
             {
@@ -445,6 +449,8 @@ public sealed class DeploymentsController : ControllerBase
             }
 
             await catalog.ReserveAsync(deployment.App, deployment, cancellationToken);
+            if (imagePublications.Enabled)
+            { await DeploymentServiceSetService.PreserveSuccessfulServiceSetAsync(db, deployment, deployment.App.Slug, cancellationToken); }
             deploymentLifecycle.ResetForManualDispatch(deployment);
             deployment.Domain = defaultBindings.FirstOrDefault()?.Hostname;
             await sleepPolicy.EnsureWakeForDeploymentAsync(

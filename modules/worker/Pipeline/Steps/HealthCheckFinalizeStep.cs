@@ -8,6 +8,7 @@ using System.Text.Json;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
+using Selfrun.Common.Registry;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Pipeline;
 
@@ -224,11 +225,14 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
         }
     }
 
-    private Task MarkSucceededAsync(PipelineStepContext context, DateTimeOffset startedAt, TimeSpan elapsed, CancellationToken cancellationToken)
+    private async Task MarkSucceededAsync(PipelineStepContext context, DateTimeOffset startedAt, TimeSpan elapsed, CancellationToken cancellationToken)
     {
         var now = _timeProvider.GetUtcNow();
-        return PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, ct) =>
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var images = scope.ServiceProvider.GetService<ImagePublicationService>();
+        await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, ct) =>
         {
+            if (images?.Enabled == true) { await ImagePublicationService.LockAsync(db, ct); }
             var deployment = await DeploymentMutation.LockAsync(db, context.DeploymentId, ct);
             if (deployment is not null && deployment.OwnershipToken != context.OwnershipToken) { deployment = null; }
             if (deployment is null)
@@ -281,8 +285,15 @@ public sealed class HealthCheckFinalizeStep : IPipelineStep
             PipelineDb.AddEvent(db, deployment.Id, EventLevel.Info,
                 $"Deployment succeeded. Public URL: {websiteUrl}.", now);
 
-            await Task.CompletedTask;
         }, cancellationToken);
+
+        if (images?.Enabled != true) { return; }
+        try { await images.RetireAfterSuccessAsync(context.AppId, cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Image retention after deployment {DeploymentId} failed; scheduled maintenance will retry.", context.DeploymentId);
+        }
     }
 
     private sealed record HealthTarget(string Url);

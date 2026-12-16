@@ -7,8 +7,11 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.DependencyInjection;
 using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
+using Selfrun.Common.Registry;
+using Selfrun.Common.Services;
 using Selfrun.Worker.Pipeline;
 using Selfrun.Worker.Pipeline.Steps;
 
@@ -21,6 +24,59 @@ public sealed class HealthCheckFinalizeStepTests : IClassFixture<WorkerSqliteTes
     public HealthCheckFinalizeStepTests(WorkerSqliteTestHarness harness)
     {
         _harness = harness;
+    }
+
+    [Fact]
+    public async Task SuccessfulRolloutRetiresPreviousManagedImageWhenConfiguredToKeepOnlyCurrent()
+    {
+        var (org, app) = await _harness.SeedOrgAndAppAsync("health-retention");
+        var now = DateTimeOffset.UtcNow;
+        var target = new ImageBuildTarget(new string('a', 64), "linux/amd64");
+        var publicationLifecycle = new ImagePublicationLifecycleService(new IdGenerator(), TimeProvider.System);
+        var images = new List<ImagePublication>();
+        await using (var db = _harness.CreateDbContext())
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var image = publicationLifecycle.Create(app, new CreateImagePublicationRequest("api", new string('b', 64),
+                    target, Guid.NewGuid().ToString("D")), target);
+                image.Status = ImagePublicationStatus.Ready;
+                image.ManifestDigest = $"sha256:{i:x64}";
+                image.SizeBytes = 1;
+                images.Add(image);
+                db.ImagePublications.Add(image);
+                db.Deployments.Add(new Deployment
+                {
+                    Id = $"dep-health-retention-{i}", AppId = app.Id, OrganizationId = org.Id,
+                    Status = i == 0 ? DeploymentStatus.Succeeded : DeploymentStatus.Verifying,
+                    OwnershipToken = i == 1 ? "owner" : null, CreatedAt = now.AddMinutes(i - 2),
+                    CompletedAt = i == 0 ? now.AddMinutes(-1) : null,
+                    Services = [new DeploymentService { Id = $"svc-health-retention-{i}", Name = "api",
+                        ImagePublicationId = image.Id, Image = $"registry.example.invalid/{image.Repository}@{image.ManifestDigest}",
+                        Path = "/", HealthPath = "/", Port = 8080 }]
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+        var scopes = _harness.CreateScopeFactory(services =>
+        {
+            services.AddScoped<AuditEventService>();
+            services.AddSelfrunRegistry(x =>
+            {
+                x.Enabled = true;
+                x.PublicUrl = "https://registry.example.invalid";
+                x.PreviousImagesToKeep = 0;
+            }, _ => { });
+        });
+        var step = new HealthCheckFinalizeStep(scopes, new HttpClient(), new DeploymentPipelineOptions(), TimeProvider.System);
+        await step.ExecuteAsync(new PipelineStepContext
+        {
+            DeploymentId = "dep-health-retention-1", OrganizationId = org.Id, AppId = app.Id, OwnershipToken = "owner"
+        }, default);
+        await using var verify = _harness.CreateDbContext();
+        Assert.Equal(DeploymentStatus.Succeeded, (await verify.Deployments.FindAsync("dep-health-retention-1"))!.Status);
+        Assert.NotNull((await verify.ImagePublications.FindAsync(images[0].Id))!.RetiredAt);
+        Assert.Null((await verify.ImagePublications.FindAsync(images[1].Id))!.RetiredAt);
     }
 
     [Fact]

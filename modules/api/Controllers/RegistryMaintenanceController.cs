@@ -22,7 +22,11 @@ public sealed class RegistryMaintenanceController(IOptions<RegistryOptions> opti
         var expected = RegistryTokens.Hash(await System.IO.File.ReadAllTextAsync(options.Value.KeyPath, ct));
         if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(header), Encoding.ASCII.GetBytes(expected))) { return Results.Unauthorized(); }
         Response.Headers.CacheControl = "no-store";
-        if (request.Action == "begin") { return Results.Ok(new { ownerToken = await maintenance.BeginAsync(ct) }); }
+        if (request.Action == "begin")
+        {
+            var ownerToken = await maintenance.BeginAsync(ct);
+            return Results.Ok(new { ownerToken, deferred = ownerToken is null });
+        }
         if (request.OwnerToken is null) { return Results.BadRequest(); }
         return request.Action switch
         {

@@ -60,6 +60,7 @@ public sealed class DeploymentIntegrationTests
         Assert.Equal("passed", root.GetProperty("dockerPullAndHttp").GetString());
         Assert.Equal("passed", root.GetProperty("isolatedMetadataAndBlobRestore").GetString());
         Assert.Equal("passed", root.GetProperty("fencedGc").GetString());
+        Assert.Equal("new deployment admitted; current and rollback manifests available after GC", root.GetProperty("retentionAtPublicationCap").GetString());
         var pushes = root.GetProperty("pushes");
         Assert.True(pushes[1].GetProperty("uploadedBytes").GetInt64() < pushes[0].GetProperty("uploadedBytes").GetInt64());
     }

@@ -1045,6 +1045,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("github_run_url");
 
+                    b.Property<string>("LastSuccessfulServiceSetJson")
+                        .HasColumnType("text")
+                        .HasColumnName("last_successful_service_set_json");
+
                     b.Property<string>("Number")
                         .IsRequired()
                         .HasMaxLength(28)
