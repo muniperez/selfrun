@@ -16,11 +16,21 @@ namespace Selfrun.Worker.Pipeline.Steps;
 
 public sealed partial class ResolveProvisionServerStep
 {
-    internal async Task ResolveRegionalAsync(PipelineStepContext context, RegionalRolloutFence fence,
-        DeploymentTarget snapshot, CancellationToken ct)
+    internal async Task CheckFreshRegionalProviderTargetAsync(RegionalRolloutFence fence, DeploymentTarget snapshot, CancellationToken ct)
     {
-        if (!Enum.TryParse<CloudProvider>(snapshot.ProviderType, true, out var provider) || !Enum.IsDefined(provider))
-            throw RegionalProvisionError("The target has an invalid provider snapshot.");
+        var provider = RegionalProvider(snapshot);
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var client = await scope.ServiceProvider.GetRequiredService<ProviderAccountClientFactory>()
+            .CreateAsync(fence.OrganizationId, snapshot.ProviderAccountId, ct, allowDisabled: false);
+        if (client.Provider != provider ||
+            await client.FindServerAsync(RegionalServerName(fence, snapshot.TargetId), ct) is not null)
+            throw RegionalProvisionError("Fresh staging requires an empty provider target; refusing to adopt an existing server.");
+    }
+
+    internal async Task ResolveRegionalAsync(PipelineStepContext context, RegionalRolloutFence fence,
+        DeploymentTarget snapshot, CancellationToken ct, bool freshOnly = false)
+    {
+        var provider = RegionalProvider(snapshot);
         context.Provider = provider;
         context.PlanId = snapshot.PlanId;
         context.ProviderAccountId = snapshot.ProviderAccountId;
@@ -29,7 +39,7 @@ public sealed partial class ResolveProvisionServerStep
 
         var client = await ResolveClientAsync(context, provider, ct);
         var label = RegionalServerName(fence, snapshot.TargetId);
-        var stored = await WithRegionalReservationAsync(fence, snapshot, reserve: false, ct);
+        var stored = await WithRegionalReservationAsync(fence, snapshot, reserve: false, ct, freshOnly);
         var providerId = stored?.ProviderServerId;
         ProviderServerInfo server;
         if (providerId is not null)
@@ -57,7 +67,7 @@ public sealed partial class ResolveProvisionServerStep
                 if (string.IsNullOrWhiteSpace(_options.SshPublicKey))
                     throw RegionalProvisionError("The worker has no provisioning SSH public key.");
                 await EnsureAllocationEnabledAsync(context, ct);
-                await WithRegionalReservationAsync(fence, snapshot, reserve: true, ct);
+                await WithRegionalReservationAsync(fence, snapshot, reserve: true, ct, freshOnly);
                 try
                 {
                     server = await client.CreateServerAsync(new CreateServerRequest(label, snapshot.Sku, snapshot.Region,
@@ -106,13 +116,20 @@ public sealed partial class ResolveProvisionServerStep
         context.ServerIpv6 = server.Ipv6Address;
     }
 
+    private static CloudProvider RegionalProvider(DeploymentTarget snapshot) =>
+        Enum.TryParse<CloudProvider>(snapshot.ProviderType, true, out var provider) && Enum.IsDefined(provider)
+            ? provider : throw RegionalProvisionError("The target has an invalid provider snapshot.");
+
     private async Task<ServerInstance?> WithRegionalReservationAsync(RegionalRolloutFence fence,
-        DeploymentTarget snapshot, bool reserve, CancellationToken ct)
+        DeploymentTarget snapshot, bool reserve, CancellationToken ct, bool freshOnly)
     {
         ServerInstance? result = null;
         await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, token) =>
         {
             await RegionalRolloutState.RequireCurrentAsync(db, fence, token);
+            if (freshOnly && await db.Deployments.AsNoTracking().AnyAsync(x =>
+                    x.AppId == fence.AppId && x.Id != fence.DeploymentId, token))
+                throw RegionalProvisionError("Fresh staging requires the sole deployment in the environment.");
             var target = await RegionalRolloutState.Targets(db, fence).SingleAsync(x => x.Id == snapshot.TargetId &&
                 x.PlacementId == snapshot.PlacementId && x.Desired, token);
             var current = await RegionalRolloutState.Release(db, fence).SingleAsync(x => x.TargetId == target.Id, token);
@@ -122,7 +139,7 @@ public sealed partial class ResolveProvisionServerStep
                 throw RegionalProvisionError("The target provider reservation changed.");
             if (target.ServerInstanceId is not null)
             {
-                if (reserve || target.ServerInstanceId != target.Id)
+                if (freshOnly || reserve || target.ServerInstanceId != target.Id)
                     throw RegionalProvisionError("The target already has a server reservation; refusing a second allocation.");
                 result = await db.ServerInstances.AsNoTracking().SingleAsync(x => x.Id == target.Id &&
                     x.AppId == fence.AppId && x.OrganizationId == fence.OrganizationId, token);

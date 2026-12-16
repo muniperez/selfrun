@@ -186,6 +186,7 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
         await using var db = harness.CreateDbContext();
         var snapshot = await db.DeploymentTargets.AsNoTracking().SingleAsync(x => x.DeploymentId == context.DeploymentId);
 
+        await step.CheckFreshRegionalProviderTargetAsync(fence, snapshot, default);
         await Assert.ThrowsAsync<HttpRequestException>(() => step.ResolveRegionalAsync(context, fence, snapshot, default));
         var reserved = await db.ServerInstances.AsNoTracking().SingleAsync(x => x.Id == snapshot.TargetId);
         Assert.Null(reserved.ProviderServerId);
@@ -197,6 +198,10 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
 
         provider.Discovered = new ProviderServerInfo("server", provider.Request!.Name, "192.0.2.10", "running",
             Labels: provider.Request.Labels);
+        await Assert.ThrowsAsync<PipelineStepException>(() => step.CheckFreshRegionalProviderTargetAsync(Fence(retry, 1), snapshot, default));
+        await Assert.ThrowsAsync<PipelineStepException>(() => step.ResolveRegionalAsync(retry, Fence(retry, 1), snapshot, default, freshOnly: true));
+        Assert.Null((await db.ServerInstances.AsNoTracking().SingleAsync(x => x.Id == snapshot.TargetId)).ProviderServerId);
+        Assert.Equal(1, provider.Creations);
         await step.ResolveRegionalAsync(retry, Fence(retry, 1), snapshot, default);
         Assert.Equal("server", (await db.ServerInstances.AsNoTracking().SingleAsync(x => x.Id == snapshot.TargetId)).ProviderServerId);
         db.RuntimeServers.Add(new RuntimeServer { Id = "runtime-" + snapshot.TargetId, AppId = fence.AppId,
@@ -340,11 +345,12 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
         {
             foreach (var host in hosts) _serving[(slot, host)] = healthy;
         }
-        public Task EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct)
+        public Task<bool> EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct,
+            Func<IReadOnlyList<DeploymentTarget>, CancellationToken, Task>? checkFreshProviderTargets = null)
         {
             Preflight = true;
             Assert.All(hosts, host => Assert.Equal("/ready", host.ReadinessPath));
-            return Task.CompletedTask;
+            return Task.FromResult(false);
         }
         public Task<IReadOnlyList<RegionalServingOrigin>> GetServingAsync(RegionalRolloutFence fence, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<RegionalServingOrigin>>(_serving.Select(x =>
@@ -372,8 +378,11 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
     private sealed class FakeRuntime(WorkerSqliteTestHarness harness, FakeTraffic traffic) : IRegionalTargetRuntime
     {
         public Func<PipelineStepContext, Task>? OnDeploy { get; init; }
-        public async Task ResolveAsync(PipelineStepContext context, RegionalRolloutFence fence, DeploymentTarget target, CancellationToken ct)
+        public Task CheckFreshProviderTargetAsync(RegionalRolloutFence fence, DeploymentTarget target, CancellationToken ct) =>
+            throw new InvalidOperationException("This test does not opt into the fresh staging exception.");
+        public async Task ResolveAsync(PipelineStepContext context, RegionalRolloutFence fence, DeploymentTarget target, bool freshOnly, CancellationToken ct)
         {
+            Assert.False(freshOnly);
             Assert.True(traffic.Preflight);
             traffic.Operations.Add("resolve:" + Slot(target.TargetId));
             context.ServerInstanceId = target.TargetId;

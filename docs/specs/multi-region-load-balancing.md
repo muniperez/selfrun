@@ -144,7 +144,7 @@ targets keep serving; a retry resumes unfinished targets. A rollback rolls the
 prior pinned release forward through the same capacity checks, not by publishing
 an old address or using the single-host rollback path.
 
-Regional API dispatch remains closed until the traffic implementation can
+General regional dispatch remains closed until the traffic implementation can
 preflight capability and trusted origin ingress, report per-host serving
 membership, and acknowledge direct readiness, admission, and drain. The
 regional worker resolves ingress names but does not publish legacy DNS records.
@@ -152,9 +152,10 @@ regional worker resolves ingress names but does not publish legacy DNS records.
 ## Routing qualification gates
 
 The worker can prepare routing only with an explicitly selected steering policy,
-operator-approved Cloudflare entitlements and quotas, qualified origin ingress,
-and a qualified edge-drain implementation. Configuration alone does not turn
-on regional dispatch. A healthy public response is not an origin probe: the
+operator-approved Cloudflare entitlements and quotas, and qualified origin ingress.
+A qualified edge-drain implementation is also required, except for the scoped
+staging first launch below. Configuration alone does not turn on regional
+dispatch. A healthy public response is not an origin probe: the
 worker connects to each registered VPS over port 443 with the service hostname
 in both HTTP and TLS, rejects redirects, and verifies the certificate chain.
 Caddy must already have a trusted certificate before admission; the legacy
@@ -196,6 +197,54 @@ Creation of a disabled balancer is not a migration strategy. Published-route
 deletion or a return to direct DNS requires a separately verified replacement;
 only confirmed-unpublished, scoped resources can be deleted without one.
 
+#### Scoped staging first launch without an edge-drain adapter
+
+On a separately authorized disposable staging installation, operators may set
+these **worker** variables for one new application environment:
+
+```text
+Worker__RegionalRouting__FreshStagingLaunch__Enabled=true
+Worker__RegionalRouting__FreshStagingLaunch__OrganizationId=<organization-id>
+Worker__RegionalRouting__FreshStagingLaunch__EnvironmentId=<environment-app-id>
+```
+
+With the server bundle, pass these to the `worker` service in a staging Compose
+override; a value in the host's `.env` alone is not passed into the container.
+The exception defaults off and matches both IDs exactly, not names, slugs or
+patterns. Leave it off in production. Use regional-aware workers throughout
+the installation and separately approve API admission. Before staging, set up
+the exact managed Cloudflare zone and account with Strict TLS, approved
+steering, billing, permissions and quotas; qualify the origin certificates and
+source restrictions above; and select qualified VPS plans in the designated
+regions. Use a pinned stateless HTTP image and verify origin and public
+readiness independently.
+
+The fenced worker requires this to be the environment's sole deployment, with
+only new pending target snapshots and managed bindings, no saved regional
+route, no published state, and no reserved or registered VPS. Before any
+provider write it looks up every target in its scoped provider account and
+rejects incumbents or indeterminate inventory. It checks again when allocating
+and never adopts a server on this path. The normal Cloudflare and TLS checks
+still apply. The exception permits adding only the origins of this first
+release; it does not enable withdrawal, rolling updates, scale-in, rollback or
+removal of published routes.
+
+An uninterrupted worker attempt may admit multiple origins. A restart or
+reclaim after route reservation must stop even if the route was never
+published and the ownership token did not change. If an attempt stops, turn
+the exception off and preserve the deployment, route reservations and provider
+IDs. Reconcile the exact scoped Cloudflare resources and reserved VPS IDs or
+target labels against provider inventory before another run. Existing
+environment cleanup can remove only proven-owned, unpublished staged routes
+and verified owned servers; it refuses published, ambiguous or conflicting
+routing state and does not reconcile multiple server registrations. Escalate
+such cases for separately authorized operator recovery and verified safe cutover.
+Do not clear reservations to retry, adopt unknown
+resources, or delete live routes or their origins. After cleanup and inventory
+verification, use a new disposable environment and review its exact IDs before
+re-enabling. This procedure does not qualify the edge drain or replace
+independent staging validation.
+
 ### Edge drain proof
 
 `IRegionalEdgeDrain` must be qualified for the exact hostname, origin and
@@ -210,5 +259,5 @@ Only after convergence is observed may the adapter wait the qualified bounded
 connection-drain window. Return success only after both conditions; on
 unknown coverage, timeout, or loss of healthy replacement, stop without
 updating or retiring the origin. Retries must keep the intentional withdrawal
-and repeat the proof as needed. No such adapter is registered; regional dispatch
-remains disabled.
+and repeat the proof as needed. No such adapter is registered; outside the
+scoped staging first launch, regional dispatch remains disabled.
