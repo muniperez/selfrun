@@ -148,3 +148,39 @@ Regional API dispatch remains closed until the traffic implementation can
 preflight capability and trusted origin ingress, report per-host serving
 membership, and acknowledge direct readiness, admission, and drain. The
 regional worker resolves ingress names but does not publish legacy DNS records.
+
+## Routing qualification gates
+
+The worker can prepare routing only with an explicitly selected steering policy,
+operator-approved Cloudflare entitlements and quotas, qualified origin ingress,
+and a qualified edge-drain implementation. Configuration alone does not turn
+on regional dispatch. A healthy public response is not an origin probe: the
+worker connects to each registered VPS over port 443 with the service hostname
+in both HTTP and TLS, rejects redirects, and verifies the certificate chain.
+Caddy must already have a trusted certificate before admission; the legacy
+HTTP challenge does not establish certificates for a fresh, unpublished host.
+Managed renewal and restricted origin access must be qualified independently.
+
+The concrete ingress seam belongs between regional target resolution and
+`IRegionalTraffic.VerifyAndAdmitAsync`: prepare the Caddy TLS certificate and key
+before starting the target's HTTP service, then verify the live listener through
+`IRegionalOriginProbe`. Preflight the issuer and hostname authorization in
+`EnsureReadyAsync` before buying servers. Prefer public ACME DNS-01 issued by the
+control plane with the managed Cloudflare credential; only deliver the leaf
+chain and key to the VPS over the authenticated target connection. A bounded
+initial issuer may instead read a publicly trusted, hostname-valid certificate
+and key through an operator-provided secret reference. Renewal must replace
+the same material and reload Caddy without publishing direct A/AAAA/CNAME
+records. Neither insecure verification nor Cloudflare Origin CA is a substitute
+for this gate; the latter would need dedicated probe trust and provider
+qualification.
+
+The initial route refuses existing direct A, AAAA, or CNAME records. It does not
+delete, temporarily repoint, or assume that creating a disabled balancer can
+atomically hand over an incumbent hostname. Provider health must confirm an
+origin before the worker adds its pool to the enabled balancer. Configuration
+acknowledgement for endpoint withdrawal is not edge convergence or connection
+drain. Deletion can clean up scoped, confirmed-unpublished resources; it will
+stop rather than remove a published route without a separately verified
+replacement. These gates remain in place until the relevant live-provider
+scenarios have been qualified.

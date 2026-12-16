@@ -6,7 +6,7 @@ namespace Selfrun.Worker.Pipeline.Regional;
 
 internal sealed class RegionalRouteReconciler(
     ILoadBalancingProvider provider, RegionalHostnameRoute row, Func<CancellationToken, Task> checkFence,
-    Func<CancellationToken, Task> persist)
+    Func<CancellationToken, Task> persist, TimeProvider clock)
 {
     public RegionalRouteState State { get; } = JsonSerializer.Deserialize<RegionalRouteState>(row.StateJson)
         ?? throw new InvalidOperationException("Regional routing state is missing.");
@@ -91,23 +91,29 @@ internal sealed class RegionalRouteReconciler(
         }
     }
 
-    public async Task AdmitAsync(string placementId, string targetId, string address, CancellationToken ct)
+    public void VerifyEndpointAdmission(string placementId, string targetId, string address)
     {
         if (!State.DesiredPlacements.Any(p => p.Id == placementId))
             throw Conflict("The target placement is no longer desired.");
         if (State.Pools.Any(x => x.Key != placementId && x.Value.Endpoints.ContainsKey(targetId)))
             throw Conflict("The endpoint moved to another placement.");
+        if (State.Pools.TryGetValue(placementId, out var pool))
+        {
+            if (pool.Draining.Contains(targetId))
+                throw Conflict("An intentional regional drain has not been acknowledged.");
+            if (pool.Endpoints.TryGetValue(targetId, out var endpoint) && endpoint.Address != address)
+                throw Conflict("The address of the registered regional endpoint changed.");
+        }
+    }
 
+    public async Task PrepareEndpointAsync(string placementId, string targetId, string address, CancellationToken ct)
+    {
         if (State.MonitorId is null)
             await CreateAsync("monitor", async () => State.MonitorId =
                 (await provider.CreateMonitorAsync(Scope, State.Monitor, ct)).Id, ct);
 
         if (!State.Pools.TryGetValue(placementId, out var pool))
             State.Pools.Add(placementId, pool = new RegionalRoutePool());
-        if (pool.Draining.Contains(targetId))
-            throw Conflict("An intentional regional drain has not been acknowledged.");
-        if (pool.Endpoints.TryGetValue(targetId, out var endpoint) && endpoint.Address != address)
-            throw Conflict("The address of the registered regional endpoint changed.");
         if (!pool.Endpoints.ContainsKey(targetId))
         {
             var endpoints = new Dictionary<string, RegionalRouteEndpoint>(pool.Endpoints)
@@ -131,17 +137,38 @@ internal sealed class RegionalRouteReconciler(
             await UpdateEndpointsAsync(placementId, pool, new(pool.Endpoints) { [targetId] = new(address, true) }, ct);
         }
 
-        var health = await provider.GetPoolHealthAsync(Scope, pool.Id!, ct);
-        if (health.Health != LoadBalancingHealth.Healthy ||
-            health.Endpoints.GetValueOrDefault(targetId) != LoadBalancingHealth.Healthy)
-            throw new LoadBalancingException(LoadBalancingError.Unavailable,
-                "The regional endpoint is not healthy at the provider. Existing routing was not replaced.");
+    }
 
+    public async Task WaitForHealthyEndpointAsync(string placementId, string targetId, CancellationToken ct)
+    {
+        var poolId = State.Pools[placementId].Id!;
+        var maximumWait = TimeSpan.FromSeconds(Math.Clamp(
+            (long)State.Monitor.IntervalSeconds * State.Monitor.ConsecutiveUp + State.Monitor.TimeoutSeconds, 30, 180));
+        var started = clock.GetTimestamp();
+        do
+        {
+            await checkFence(ct);
+            var health = await provider.GetPoolHealthAsync(Scope, poolId, ct);
+            var endpoint = health.Endpoints.GetValueOrDefault(targetId);
+            if (health.Health == LoadBalancingHealth.Healthy && endpoint == LoadBalancingHealth.Healthy)
+                return;
+            if (endpoint is LoadBalancingHealth.Unhealthy or LoadBalancingHealth.Disabled ||
+                health.Health == LoadBalancingHealth.Unhealthy || clock.GetElapsedTime(started) >= maximumWait)
+                break;
+            await Task.Delay(TimeSpan.FromSeconds(10), clock, ct);
+        } while (true);
+        throw new LoadBalancingException(LoadBalancingError.Unavailable,
+            "The regional endpoint is not healthy at the provider. Existing routing was not replaced.");
+    }
+
+    public async Task PublishEndpointAsync(string placementId, CancellationToken ct)
+    {
+        var poolId = State.Pools[placementId].Id!;
         var ordered = State.DesiredPlacements.Select(p => State.Pools.GetValueOrDefault(p.Id)?.Id)
-            .OfType<string>().Where(id => id == pool.Id || State.PublishedPools.Contains(id, StringComparer.Ordinal))
+            .OfType<string>().Where(id => id == poolId || State.PublishedPools.Contains(id, StringComparer.Ordinal))
             .Concat(State.PublishedPools).Distinct(StringComparer.Ordinal).ToList();
         // Keep an established fallback until a specific healthy replacement is verified.
-        var fallback = State.FallbackPoolId ?? pool.Id!;
+        var fallback = State.FallbackPoolId ?? poolId;
 
         if (State.BalancerId is null)
         {
@@ -179,15 +206,16 @@ internal sealed class RegionalRouteReconciler(
             await SaveAsync(ct);
         if (pool.Endpoints[targetId].Enabled)
         {
-            if (pool.Id == State.FallbackPoolId && !pool.Endpoints.Any(x => x.Key != targetId && x.Value.Enabled))
+            if (State.PublishedPools.Contains(pool.Id) && !pool.Endpoints.Any(x => x.Key != targetId && x.Value.Enabled))
             {
                 var serving = await ServingAsync(ct);
-                var replacement = State.PublishedPools.FirstOrDefault(id => id != pool.Id &&
+                var pools = State.PublishedPools.Where(id => id != pool.Id).ToList();
+                var replacement = pools.FirstOrDefault(id =>
                     State.Pools.Values.Any(candidate => candidate.Id == id && candidate.Endpoints.Keys.Any(target =>
                         serving.Any(origin => origin.TargetId == target && origin.Healthy))));
                 if (replacement is null)
                     throw Conflict("No verified healthy fallback pool can replace the draining fallback.");
-                await PublishAsync(State.PublishedPools.Where(id => id != pool.Id).ToList(), replacement, ct);
+                await PublishAsync(pools, pool.Id == State.FallbackPoolId ? replacement : State.FallbackPoolId!, ct);
             }
             var placementId = State.Pools.Single(x => x.Value == pool).Key;
             var endpoints = new Dictionary<string, RegionalRouteEndpoint>(pool.Endpoints)
@@ -227,7 +255,16 @@ internal sealed class RegionalRouteReconciler(
         State.PendingPublication = new(pools, fallback);
         await SaveAsync(ct);
         await checkFence(ct);
-        await provider.UpdateBalancerAsync(Scope, State.BalancerId!, new(State.Policy, pools, fallback), ct);
+        try
+        {
+            await provider.UpdateBalancerAsync(Scope, State.BalancerId!, new(State.Policy, pools, fallback), ct);
+        }
+        catch (LoadBalancingException ex) when (DefinitelyRejected(ex.Error))
+        {
+            State.PendingPublication = null;
+            await SaveAsync(ct);
+            throw;
+        }
         State.Published = true;
         State.PublishedPools = pools;
         State.FallbackPoolId = fallback;
@@ -248,10 +285,19 @@ internal sealed class RegionalRouteReconciler(
         pool.PendingEndpoints = endpoints;
         await SaveAsync(ct);
         await checkFence(ct);
-        if (disableTarget is null)
-            await provider.UpdatePoolAsync(Scope, pool.Id!, PoolSpec(placementId, endpoints), ct);
-        else
-            await provider.SetEndpointEnabledAsync(Scope, pool.Id!, disableTarget, enabled: false, ct);
+        try
+        {
+            if (disableTarget is null)
+                await provider.UpdatePoolAsync(Scope, pool.Id!, PoolSpec(placementId, endpoints), ct);
+            else
+                await provider.SetEndpointEnabledAsync(Scope, pool.Id!, disableTarget, enabled: false, ct);
+        }
+        catch (LoadBalancingException ex) when (DefinitelyRejected(ex.Error))
+        {
+            pool.PendingEndpoints = null;
+            await SaveAsync(ct);
+            throw;
+        }
         pool.Endpoints = endpoints;
         pool.PendingEndpoints = null;
         await SaveAsync(ct);
@@ -266,8 +312,7 @@ internal sealed class RegionalRouteReconciler(
         {
             await create();
         }
-        catch (LoadBalancingException ex) when (ex.Error is LoadBalancingError.Configuration or LoadBalancingError.Conflict
-            or LoadBalancingError.Rejected or LoadBalancingError.PermissionDenied or LoadBalancingError.LimitExceeded)
+        catch (LoadBalancingException ex) when (DefinitelyRejected(ex.Error))
         {
             State.PendingCreate = null;
             if (marker.StartsWith("pool:", StringComparison.Ordinal))
@@ -278,6 +323,10 @@ internal sealed class RegionalRouteReconciler(
         State.PendingCreate = null;
         await SaveAsync(ct);
     }
+
+    private static bool DefinitelyRejected(LoadBalancingError error) => error is LoadBalancingError.Configuration
+        or LoadBalancingError.Conflict or LoadBalancingError.Rejected or LoadBalancingError.PermissionDenied
+        or LoadBalancingError.LimitExceeded or LoadBalancingError.CapabilityUnavailable or LoadBalancingError.RateLimited;
 
     private static LoadBalancingException Conflict(string message) => new(LoadBalancingError.Conflict, message);
 }

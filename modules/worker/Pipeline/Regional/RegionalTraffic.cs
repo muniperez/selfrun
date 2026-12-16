@@ -20,7 +20,7 @@ internal interface IRegionalEdgeDrain
 internal sealed class RegionalTraffic(
     SelfrunDbContext db, DeploymentPreparationService preparations, ILoadBalancingProvider provider,
     IRegionalOriginProbe probe, IOptions<RegionalRoutingOptions> options, IOptions<ManagedDomainOptions> domains,
-    IRegionalEdgeDrain? edgeDrain = null) : IRegionalTraffic
+    IRegionalEdgeDrain? edgeDrain = null, TimeProvider? clock = null) : IRegionalTraffic
 {
     public async Task EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct)
     {
@@ -139,6 +139,7 @@ internal sealed class RegionalTraffic(
                     where release.DeploymentId == fence.DeploymentId && release.PlacementRevision == fence.PlacementRevision &&
                         release.TargetId == origin.TargetId && release.PlacementId == origin.PlacementId &&
                         release.AppId == fence.AppId && release.OrganizationId == fence.OrganizationId &&
+                        release.Status == RegionalTargetStatuses.Verifying &&
                         target.AppId == fence.AppId && target.OrganizationId == fence.OrganizationId &&
                         target.PlacementId == origin.PlacementId && target.Desired &&
                         server.AppId == fence.AppId && server.OrganizationId == fence.OrganizationId &&
@@ -147,10 +148,22 @@ internal sealed class RegionalTraffic(
             throw Blocked("The exact address and placement are not registered to the current regional target.");
         foreach (var host in hosts)
             await probe.VerifyAsync(host.Hostname, host.ReadinessPath, address, ct);
+        var addBalancers = routes.Count(route => route.State.BalancerId is null);
+        var addMonitors = routes.Count(route => route.State.MonitorId is null);
+        var addPools = routes.Count(route => route.State.Pools.GetValueOrDefault(origin.PlacementId)?.Id is null);
+        var addEndpoints = routes.Count(route =>
+            route.State.Pools.GetValueOrDefault(origin.PlacementId)?.Endpoints.ContainsKey(origin.TargetId) != true);
         foreach (var route in routes)
-            await PreWriteAsync(route, ct);
+        {
+            route.VerifyEndpointAdmission(origin.PlacementId, origin.TargetId, address.ToString());
+            await PreWriteAsync(route, ct, addBalancers, addMonitors, addPools, addEndpoints);
+        }
         foreach (var route in routes)
-            await route.AdmitAsync(origin.PlacementId, origin.TargetId, address.ToString(), ct);
+            await route.PrepareEndpointAsync(origin.PlacementId, origin.TargetId, address.ToString(), ct);
+        foreach (var route in routes)
+            await route.WaitForHealthyEndpointAsync(origin.PlacementId, origin.TargetId, ct);
+        foreach (var route in routes)
+            await route.PublishEndpointAsync(origin.PlacementId, ct);
     }
 
     public async Task WithdrawAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct)
@@ -158,6 +171,9 @@ internal sealed class RegionalTraffic(
         var drain = edgeDrain ?? throw Blocked("Regional edge withdrawal is not qualified.");
         await using var held = await LockAsync(fence, ct);
         var routes = await ReadCurrentRoutesAsync(fence, ct);
+        if (!await db.EnvironmentTargets.AsNoTracking().AnyAsync(x => x.Id == targetId && x.AppId == fence.AppId &&
+                x.OrganizationId == fence.OrganizationId && x.Status == RegionalTargetStatuses.Draining, ct))
+            throw Blocked("The target is not in the current regional drain phase.");
         var affected = routes.Where(r => r.State.Published &&
             r.State.Pools.Values.Any(p => p.Endpoints.ContainsKey(targetId))).ToList();
         foreach (var route in affected)
@@ -175,15 +191,19 @@ internal sealed class RegionalTraffic(
         }
     }
 
-    private async Task PreWriteAsync(RegionalRouteReconciler route, CancellationToken ct)
+    private async Task PreWriteAsync(RegionalRouteReconciler route, CancellationToken ct,
+        int additionalBalancers = 0, int additionalMonitors = 0, int additionalPools = 0, int additionalEndpoints = 0)
     {
         var config = options.Value;
         if (!domains.Value.ManageDnsRecords || !config.OriginIngressQualified || config.Approval is not { } approval ||
             config.Policy != route.State.Policy)
             throw Blocked("Regional routing approval changed after preflight.");
-        var largest = route.State.DesiredPlacements.Select(x => x.Targets).DefaultIfEmpty(0).Max();
+        var largest = route.State.DesiredPlacements.Select(x => x.Targets)
+            .Concat(route.State.Pools.Values.Select(pool => pool.Endpoints.Count +
+                (additionalEndpoints > 0 ? 1 : 0))).DefaultIfEmpty(0).Max();
         await provider.PreflightAsync(route.Scope, new(approval, route.State.Policy, route.State.Monitor,
-            0, 0, 0, 0, largest, KnownDnsRecordIds: [], CheckRegions: route.State.CheckRegions), ct);
+            additionalBalancers, additionalMonitors, additionalPools, additionalEndpoints, largest,
+            KnownDnsRecordIds: [], CheckRegions: route.State.CheckRegions), ct);
     }
 
     private Task<IAsyncDisposable> LockAsync(RegionalRolloutFence fence, CancellationToken ct) =>
@@ -194,6 +214,7 @@ internal sealed class RegionalTraffic(
         if (string.IsNullOrWhiteSpace(fence.OwnershipToken) ||
             !await db.Deployments.AsNoTracking().AnyAsync(d => d.Id == fence.DeploymentId && d.AppId == fence.AppId &&
                 d.OrganizationId == fence.OrganizationId && d.OwnershipToken == fence.OwnershipToken &&
+                d.Status != DeploymentStatus.Succeeded && d.Status != DeploymentStatus.Failed && d.Status != DeploymentStatus.Canceled &&
                 d.CancellationRequestedAt == null && d.App.DeletionStatus == null, ct) ||
             !await db.EnvironmentPlacementConfigurations.AsNoTracking().AnyAsync(x => x.AppId == fence.AppId &&
                 x.OrganizationId == fence.OrganizationId && x.Revision == fence.PlacementRevision, ct))
@@ -203,8 +224,8 @@ internal sealed class RegionalTraffic(
     private async Task<List<Domain>> ResolveBindingsAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts,
         CancellationToken ct)
     {
-        if (hosts.Select(h => h.Hostname).Distinct(StringComparer.Ordinal).Count() != hosts.Count)
-            throw Blocked("Regional service hostnames are not unique.");
+        if (hosts.Count == 0 || hosts.Select(h => h.Hostname).Distinct(StringComparer.Ordinal).Count() != hosts.Count)
+            throw Blocked("Regional routing requires nonempty, unique public hostnames.");
         var result = new List<Domain>();
         foreach (var host in hosts)
         {
@@ -216,7 +237,8 @@ internal sealed class RegionalTraffic(
                 binding.Kind != DomainBindingService.KindSelfrunSubdomain ||
                 binding.Status == DomainBindingService.StatusDisabled || binding.ServiceName != host.ServiceName ||
                 !await db.DeploymentServices.AsNoTracking().AnyAsync(x => x.DeploymentId == fence.DeploymentId &&
-                    x.Name == host.ServiceName && x.Public && x.HealthPath == host.ReadinessPath, ct))
+                    x.Name == host.ServiceName && x.Public &&
+                    (x.HealthPath == host.ReadinessPath || (x.HealthPath.Trim() == "" && host.ReadinessPath == "/health")), ct))
                 throw Blocked("The regional hostname does not match a current managed public service.");
             result.Add(binding);
         }
@@ -250,7 +272,15 @@ internal sealed class RegionalTraffic(
     }
 
     private RegionalRouteReconciler ForRow(RegionalHostnameRoute row, RegionalRolloutFence fence) =>
-        new(provider, row, ct => CheckFenceAsync(fence, ct), ct => db.SaveChangesAsync(ct));
+        new(provider, row, async ct =>
+        {
+            await CheckFenceAsync(fence, ct);
+            if (!await db.RegionalHostnameRoutes.AsNoTracking().AnyAsync(r => r.Hostname == row.Hostname &&
+                    r.OwnerId == row.OwnerId && r.Generation == row.Generation && r.OwnershipToken == fence.OwnershipToken, ct) ||
+                !await db.Domains.AsNoTracking().AnyAsync(d => d.Id == row.BindingId && d.Hostname == row.Hostname &&
+                    d.AppId == row.AppId && d.OrganizationId == row.OrganizationId && d.Status != DomainBindingService.StatusDisabled, ct))
+                throw Blocked("The saved regional hostname changed before the provider write.");
+        }, ct => db.SaveChangesAsync(ct), clock ?? TimeProvider.System);
 
     private static LoadBalancingException Blocked(string message) => new(LoadBalancingError.Conflict, message);
 }

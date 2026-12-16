@@ -79,9 +79,12 @@ public static class SqliteDatabaseInitializer
             // Additive tables are created after recognizing the schema they were added to.
             var addManagedDns = actual.Count > 0 && !actual.Any(IsManagedDnsObject);
             var addRegionalPlacement = actual.Count > 0 && !actual.Any(IsRegionalPlacementObject);
+            var addRegionalRouting = actual.Count > 0 && !actual.Any(IsRegionalRoutingObject);
             bool IsMissingAdditiveObject(SchemaObject entry) =>
-                (addManagedDns && IsManagedDnsObject(entry)) || (addRegionalPlacement && IsRegionalPlacementObject(entry));
-            if (addManagedDns || addRegionalPlacement)
+                (addManagedDns && IsManagedDnsObject(entry)) ||
+                (addRegionalPlacement && IsRegionalPlacementObject(entry)) ||
+                (addRegionalRouting && IsRegionalRoutingObject(entry));
+            if (addManagedDns || addRegionalPlacement || addRegionalRouting)
             {
                 expected = expected.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
                 baseSchema = baseSchema.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
@@ -138,7 +141,7 @@ public static class SqliteDatabaseInitializer
             if (addWorkload)
                 await SqliteHistoricalUpgrade.AddDeploymentWorkloadAsync(connection, transaction, reference, fullExpected, cancellationToken);
 
-            if (addManagedDns || addRegionalPlacement || addWorkload)
+            if (addManagedDns || addRegionalPlacement || addRegionalRouting || addWorkload)
             {
                 foreach (var entry in fullExpected.Where(IsMissingAdditiveObject).OrderBy(entry => entry.Type != "table"))
                     await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
@@ -268,6 +271,8 @@ public static class SqliteDatabaseInitializer
 
     private static bool IsRegionalPlacementObject(SchemaObject entry) => entry.TableName is
         "environment_placement_configurations" or "environment_placements" or "environment_targets" or "deployment_targets";
+
+    private static bool IsRegionalRoutingObject(SchemaObject entry) => entry.TableName == "regional_hostname_routes";
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);
 }
