@@ -8,6 +8,7 @@ using Microsoft.Extensions.Options;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Worker.Pipeline;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
@@ -26,7 +27,7 @@ namespace Selfrun.Worker.Pipeline.Steps;
 /// The first Ed25519 SSH host key the server presents is pinned on its record (trust on first use).
 /// Failure codes: <c>provider_provision_failed</c>, <c>ssh_host_key_mismatch</c>.
 /// </summary>
-public sealed class ResolveProvisionServerStep : IPipelineStep
+public sealed partial class ResolveProvisionServerStep : IPipelineStep
 {
     public const string FailureCode = "provider_provision_failed";
     private static readonly TimeSpan HostKeyProbeTimeout = TimeSpan.FromSeconds(10);
@@ -258,7 +259,8 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
     /// address takes precedence and is enforced by the SSH client instead.
     /// </summary>
     private async Task TrustFirstHostKeyAsync(
-        PipelineStepContext context, string serverInstanceId, string ipAddress, DateTimeOffset deadline, CancellationToken cancellationToken)
+        PipelineStepContext context, string serverInstanceId, string ipAddress, DateTimeOffset deadline,
+        CancellationToken cancellationToken, RegionalRolloutFence? fence = null)
     {
         if (_options.SshReadyTimeout <= TimeSpan.Zero ||
             SshHostPins.Read(_sshOptions.HostKeyPinsFile, ipAddress).Count > 0)
@@ -286,7 +288,7 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
             if (observation is not null)
             {
                 await PersistHostKeyAsync(context, serverInstanceId,
-                    ServerHostKeyEnrollment.Fingerprint(observation.KeyBlob), cancellationToken);
+                    ServerHostKeyEnrollment.Fingerprint(observation.KeyBlob), cancellationToken, fence);
                 return;
             }
 
@@ -304,12 +306,16 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
     }
 
     private async Task PersistHostKeyAsync(
-        PipelineStepContext context, string serverInstanceId, string fingerprint, CancellationToken cancellationToken)
+        PipelineStepContext context, string serverInstanceId, string fingerprint, CancellationToken cancellationToken,
+        RegionalRolloutFence? fence)
     {
         var now = _timeProvider.GetUtcNow();
         await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, ct) =>
         {
-            var record = await db.ServerInstances.SingleAsync(s => s.Id == serverInstanceId, ct);
+            if (fence is not null)
+                await RegionalRolloutState.RequireCurrentAsync(db, fence, ct);
+            var record = await db.ServerInstances.SingleAsync(s => s.Id == serverInstanceId &&
+                s.AppId == context.AppId && s.OrganizationId == context.OrganizationId, ct);
             if (record.HostKeyFingerprint is not null && record.HostKeyFingerprint != fingerprint)
             {
                 throw new PipelineStepException(SshHostKeyTrustException.MismatchFailureCode,
@@ -682,14 +688,14 @@ public sealed class ResolveProvisionServerStep : IPipelineStep
     }
 
     internal static string BuildCloudInit(string orgSlug, string appSlug, string? sshPublicKey = null,
-        TestAcmeAuthority? testAcme = null)
+        TestAcmeAuthority? testAcme = null, string? targetHostname = null)
     {
         var lines = new List<string>
         {
             "#cloud-config",
             "package_update: true",
             "package_upgrade: false",
-            $"hostname: {ManagedServerName.ForHostname(orgSlug, appSlug)}",
+            $"hostname: {targetHostname ?? ManagedServerName.ForHostname(orgSlug, appSlug)}",
             "users:",
             "  - default",
             "  - name: selfrun",
