@@ -306,6 +306,7 @@ public sealed class DeploymentNumberCounter
 
 public sealed class DeploymentService
 {
+    public string? Workload { get; set; }
     public string? ImagePublicationId { get; set; }
     public ImagePublication? ImagePublication { get; set; }
     public string? ImageDigest { get; set; }

@@ -69,17 +69,24 @@ public sealed class RegionalPlacementTests
         await using var db = new SelfrunDbContext(new DbContextOptionsBuilder<SelfrunDbContext>().UseSqlite(connection).Options);
         await db.Database.EnsureCreatedAsync();
         var app = await SeedAsync(db);
-        db.Deployments.Add(Release(app, "dep_legacy"));
+        var legacy = Release(app, "dep_legacy");
+        legacy.Services.Add(new DeploymentService { Id = "svc_legacy", Name = "web", Image = "example/web:latest", Port = 80,
+            Public = true, Path = "/", HealthPath = "/" });
+        db.Deployments.Add(legacy);
         await db.SaveChangesAsync();
         await db.Database.ExecuteSqlRawAsync("""
             DROP TABLE deployment_targets;
             DROP TABLE environment_targets;
             DROP TABLE environment_placements;
             DROP TABLE environment_placement_configurations;
+            ALTER TABLE deployment_services DROP COLUMN workload;
             """);
+        db.ChangeTracker.Clear();
         await SqliteDatabaseInitializer.InitializeAsync(db);
         await SqliteDatabaseInitializer.InitializeAsync(db);
         Assert.Equal("dep_legacy", (await db.Deployments.SingleAsync()).Id);
+        var legacyService = await db.DeploymentServices.SingleAsync();
+        Assert.Equal(("svc_legacy", "example/web:latest", null), (legacyService.Id, legacyService.Image, legacyService.Workload));
         var service = Service(db);
         var config = await Preps(db).LockedAsync(app.Id, () => service.ReplaceAsync(app, TwoRegions, Zone, default), default);
         Assert.Equal(["linux/amd64", "linux/arm64"], config.Placements.Select(p => p.BuildPlatform));

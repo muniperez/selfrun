@@ -163,6 +163,8 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddScoped<DeploymentCancellationService>();
         services.AddScoped<DeploymentPreparationService>();
         services.AddScoped<RegionalPlacementService>();
+        services.AddScoped<RegionalDeploymentAdmission>();
+        services.Configure<RegionalDeploymentAdmissionOptions>(configuration.GetSection(RegionalDeploymentAdmissionOptions.SectionName));
         services.AddScoped<AssetReleaseService>();
         services.AddScoped<DeploymentServiceSetService>();
         services.AddScoped<DeploymentArtifactStorageService>();

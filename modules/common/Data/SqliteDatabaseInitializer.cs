@@ -60,6 +60,22 @@ public static class SqliteDatabaseInitializer
                 actual.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
             }
             var fullExpected = expected;
+            var addWorkload = actual.Any(IsDeploymentServiceTable) &&
+                !await HasColumnAsync(connection, "deployment_services", "workload", cancellationToken, transaction);
+            if (addWorkload)
+            {
+                await using var previous = new SqliteConnection("Data Source=:memory:");
+                await previous.OpenAsync(cancellationToken);
+                await ExecuteAsync(previous, null, fullExpected.Single(IsDeploymentServiceTable).Sql!, cancellationToken);
+                await ExecuteAsync(previous, null, """ALTER TABLE "deployment_services" DROP COLUMN "workload";""", cancellationToken);
+                var previousServiceTable = (await ReadSchemaAsync(previous, null, cancellationToken)).Single(IsDeploymentServiceTable);
+                List<SchemaObject> BeforeWorkload(List<SchemaObject> schema) =>
+                    schema.Select(entry => IsDeploymentServiceTable(entry) ? previousServiceTable : entry).ToList();
+                expected = BeforeWorkload(expected);
+                baseSchema = BeforeWorkload(baseSchema);
+                beforeEnvironmentPower = BeforeWorkload(beforeEnvironmentPower);
+                beforeServerIdentity = BeforeWorkload(beforeServerIdentity);
+            }
             // Additive tables are created after recognizing the schema they were added to.
             var addManagedDns = actual.Count > 0 && !actual.Any(IsManagedDnsObject);
             var addRegionalPlacement = actual.Count > 0 && !actual.Any(IsRegionalPlacementObject);
@@ -119,7 +135,10 @@ public static class SqliteDatabaseInitializer
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
 
-            if (addManagedDns || addRegionalPlacement)
+            if (addWorkload)
+                await SqliteHistoricalUpgrade.AddDeploymentWorkloadAsync(connection, transaction, reference, fullExpected, cancellationToken);
+
+            if (addManagedDns || addRegionalPlacement || addWorkload)
             {
                 foreach (var entry in fullExpected.Where(IsMissingAdditiveObject).OrderBy(entry => entry.Type != "table"))
                     await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
@@ -210,9 +229,10 @@ public static class SqliteDatabaseInitializer
     }
 
     private static async Task<bool> HasColumnAsync(
-        SqliteConnection connection, string table, string column, CancellationToken cancellationToken)
+        SqliteConnection connection, string table, string column, CancellationToken cancellationToken, SqliteTransaction? transaction = null)
     {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = $"PRAGMA table_info({QuoteIdentifier(table)})";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -242,6 +262,9 @@ public static class SqliteDatabaseInitializer
     }
 
     private static bool IsManagedDnsObject(SchemaObject entry) => entry.TableName == "managed_dns_credentials";
+
+    private static bool IsDeploymentServiceTable(SchemaObject entry) =>
+        entry.Type == "table" && entry.Name == "deployment_services";
 
     private static bool IsRegionalPlacementObject(SchemaObject entry) => entry.TableName is
         "environment_placement_configurations" or "environment_placements" or "environment_targets" or "deployment_targets";

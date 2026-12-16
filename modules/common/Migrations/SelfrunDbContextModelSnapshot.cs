@@ -1468,6 +1468,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("storage_json");
 
+                    b.Property<string>("Workload")
+                        .HasColumnType("text")
+                        .HasColumnName("workload");
+
                     b.HasKey("Id");
 
                     b.HasIndex("ArtifactId");

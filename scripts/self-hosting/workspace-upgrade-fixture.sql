@@ -30,6 +30,8 @@ VALUES ('secret_test', 'org_test', 'app_test', 'TEST', 'synthetic_ciphertext', n
 INSERT INTO deployments
     (id, organization_id, app_id, database, status, number, provider_account_id, created_at, updated_at)
 VALUES ('deploy_test', 'org_test', 'app_test', 'none', 'completed', '1', 'account_test', now(), now());
+INSERT INTO deployment_services (id, deployment_id, name, image, port, public, path, health_path)
+VALUES ('service_test', 'deploy_test', 'web', 'example.test/synthetic/web:legacy', 8080, true, '/', '/health');
 INSERT INTO registry_sessions
     (id, organization_id, app_id, deployment_id, subject_id, kind, credential_hash,
      reserved_bytes, charged_bytes, revision, created_at, expires_at)

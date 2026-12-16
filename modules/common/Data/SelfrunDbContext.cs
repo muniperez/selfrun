@@ -527,6 +527,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
         modelBuilder.Entity<DeploymentService>(entity =>
         {
             entity.ToTable("deployment_services");
+            entity.Property(x => x.Workload).HasColumnName("workload");
             entity.HasIndex(x => new { x.DeploymentId, x.Name }).IsUnique();
             entity.Property(x => x.DeploymentId).HasColumnName("deployment_id");
             entity.Property(x => x.ArtifactId).HasColumnName("artifact_id");

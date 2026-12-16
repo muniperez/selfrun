@@ -15,7 +15,9 @@ public sealed record CreateDeploymentRequest(
     string? PreparationId = null,
     string? Plan = null,
     string? ApplicationId = null,
-    string? EnvironmentId = null);
+    string? EnvironmentId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    long? PlacementRevision = null);
 
 public sealed record DeploymentServiceRequest(
     string Name,
