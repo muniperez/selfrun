@@ -1,0 +1,112 @@
+# Multi-region application hosting with Cloudflare Load Balancing
+
+Status: approved v1 scope, 2026-12-16. Implementation tracked by [#645](https://github.com/muniperez/selfrun/issues/645).
+No infrastructure purchases authorized.
+
+## Goal
+
+Deploy one application environment to multiple VPSs in one or more regions.
+Give each public HTTP service a stable hostname that keeps serving new requests
+when a VPS or region fails, provided another healthy pool has capacity and the
+application's dependencies remain available. Neither Selfrun nor a central
+proxy VPS should carry application traffic.
+
+## User experience
+
+Today an environment selects one plan, a deployment snapshots one provider
+region, and `DnsSetupStep` publishes a server IP. Keep that path unchanged by
+default. Add an opt-in **Regions and traffic** configuration per environment.
+
+For example, production could select a Hetzner Europe plan with two VPSs and
+a DigitalOcean US East plan with two VPSs. Staging could keep its single VPS.
+Each named placement has a plan and positive desired server count. The plan
+determines the actual provider account, location, size and architecture.
+Show those resolved values, capacity changes, removals and separate Cloudflare
+charges before confirmation. Never enable a paid subscription automatically.
+
+`selfrun deploy --environment production` still creates one release. Domains,
+service configuration and secrets belong to the environment, not the region.
+Show desired vs. ready servers, serving revision, rollout progress and failures
+by region, VPS and service in the dashboard and CLI. Distinguish unknown
+provider health from a failed probe. Support adding, resizing and removing
+placements without changing the public URL.
+
+## Routing and ownership
+
+- Start with proxied HTTPS [Cloudflare Load Balancing](https://developers.cloudflare.com/load-balancing/understand-basics/proxy-modes/)
+  on hostnames in an authorized Cloudflare zone. Ordinary proxied DNS is not
+  enough. Use the existing managed DNS integration and secret store conventions
+  (#600); do not assume DNS permissions include load balancing.
+- For each public service hostname, reconcile one load balancer, one pool per
+  placement and one endpoint per ready VPS serving that service. Cloudflare
+  selects both pool and endpoint. Keep Caddy on each VPS; no regional proxy
+  tier. Use equal endpoint weights initially.
+- Prefer [Dynamic steering](https://developers.cloudflare.com/load-balancing/understand-basics/traffic-steering/steering-policies/dynamic-steering/)
+  using measured probe latency, not a geographic guarantee. Configure explicit
+  failover order and fallback pool. Offer ordered failover when Dynamic is
+  unavailable; require explicit selection, never silently change policy.
+  Do not promise healthy routing when all pools fail, including fallback.
+- Preflight zone ownership, permissions, subscription capabilities, limits and
+  monitor settings before provisioning. Probe each endpoint directly over
+  HTTPS with the correct hostname, TLS verification and service readiness path.
+  Establish valid origin certificates before cutover, support renewal behind
+  the proxy and restrict direct access while allowing authorized health probes.
+- Persist scoped resource IDs and desired generations. Retry without duplicate
+  resources; stale jobs cannot republish removed endpoints. Never adopt or
+  delete unrelated records or pools. Coordinate DNS publishing, reconciliation
+  and deletion so no per-VPS job overwrites the shared hostname. Preserve the
+  working route on failed cutover; verify a replacement before disabling
+  balancing. Report incomplete cleanup and retry it.
+
+## Deployment and failure behavior
+
+1. Snapshot placements and create durable per-VPS deployment targets. Build
+   each service once per supported architecture and pin its image digest.
+   Reject unsupported build modes before making changes.
+2. Prepare new targets outside rotation. Verify readiness directly, then
+   admit traffic. During updates drain at most one VPS per region at a time,
+   wait for withdrawal and allow bounded connection draining. Never deliberately
+   drain the last healthy target for a service; block if capacity is insufficient.
+3. On failure stop the rollout, keep healthy targets serving and record partial
+   versions. Support retry or rollback to the prior release. Do not mark a
+   partial release successful. Drain before scale-in or deprovisioning.
+4. Cloudflare monitors continuously and routes around unhealthy endpoints and
+   pools without waiting for Selfrun. A single healthy endpoint keeps a pool
+   eligible. Existing connections may break. On recovery, reconcile actual
+   membership against desired state without undoing an intentional drain.
+
+## V1 boundaries
+
+Start with stateless HTTP services and externally reachable shared dependencies.
+Reject incompatible configurations before provisioning: local SQLite, colocated
+databases, writable local volumes, singleton workers, scheduled sleep and
+unsupported hostnames. Do not duplicate background jobs. Shared PostgreSQL,
+sessions and uploads remain application responsibilities. Database failover,
+data replication, autoscaling, arbitrary TCP, sticky sessions and alternative
+balancer providers are not part of this release.
+
+## Acceptance and evidence
+
+1. Existing single-server deploys, DNS, sleep and deletion work without a load
+   balancing subscription. Invalid or unauthorized changes leave live traffic
+   and billable resources unchanged.
+2. With two VPSs in one region, demonstrate both serving, one failing and
+   recovering, a rolling update, failed readiness, retry and safe scale-in.
+   Verify individual target revisions, not just the public URL.
+3. With two regions, remove one entire region from service while the Selfrun
+   control plane is offline. Observe new requests reaching the surviving pool
+   on the same hostname after monitor convergence. Record timings and recovery.
+4. Exercise retries, stale jobs, conflicting DNS, failed cutover, disable and
+   deletion. Verify only owned resources change and no paid orphans remain.
+5. Run affected unit, contract and dashboard checks with synthetic provider
+   responses and applicable [local scenarios](../local-e2e.md). Separately
+   qualify real Cloudflare routing, TLS and failover on explicitly authorized
+   infrastructure. Record revisions, probe settings, outcomes and cleanup.
+
+## V1 decisions
+
+- Support the instance-managed Cloudflare zone only. The installation owner
+  must already have enabled Load Balancing and approves billable configuration.
+- Require registry-backed images and resolve immutable digests before rollout.
+- Do not buy temporary surge servers automatically. Block an update that would
+  deliberately exhaust healthy capacity; the operator can add capacity first.
