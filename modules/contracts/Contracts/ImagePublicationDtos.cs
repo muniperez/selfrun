@@ -33,7 +33,8 @@ public sealed record ImagePublicationResponse(
     long? SizeBytes,
     DateTimeOffset CreatedAt,
     DateTimeOffset ExpiresAt,
-    string? FailureCode);
+    string? FailureCode,
+    DateTimeOffset? RetiredAt = null);
 
 public sealed record ImagePublicationCredentialsResponse(
     string Registry,

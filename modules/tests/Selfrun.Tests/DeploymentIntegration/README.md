@@ -55,6 +55,12 @@ host's own emulation. The JSON evidence records `platform`,
 `dockerServerArchitecture` and `platformOverride`. Only this smoke is
 platform-aware; other fixtures make no arm64 claim.
 
+The registry binds to loopback. If your Docker daemon requires an explicitly
+configured HTTP registry address, set `SELFRUN_REGISTRY_SMOKE_PORT` to the
+unused port already configured for that daemon. The smoke does not change daemon
+settings. Its registry data lives on a disposable Docker volume, with the normal
+storage reserve enforced.
+
 Run the normal backend test suite from the repository root; the deployment checks run automatically:
 
 ```sh

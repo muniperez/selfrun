@@ -6,79 +6,58 @@ namespace Selfrun.Common.Registry;
 
 public sealed class RegistryMaintenanceService(SelfrunDbContext db, ImagePublicationService publications, RegistryClient registry, TimeProvider clock)
 {
-    public Task<string> BeginAsync(CancellationToken ct) => publications.LockedAsync(async () =>
+    public Task<string?> BeginAsync(CancellationToken ct) => publications.LockedAsync(async () =>
     {
+        var now = clock.GetUtcNow();
+        var sessions = await publications.Retention.UnrevokedPushSessionsAsync(null, ct);
+        // An upload may be between pushing blobs and publishing its manifest. Offline GC
+        // cannot discover those blobs, so defer collection rather than revoking a live push.
+        if (sessions.Any(x => x.ExpiresAt > now))
+        {
+            await publications.Retention.RetireAsync(null, ct);
+            return null;
+        }
         var state = await db.RegistryMaintenanceStates.SingleOrDefaultAsync(x => x.Id == "registry", ct);
         if (state is null) { state = new RegistryMaintenanceState(); db.RegistryMaintenanceStates.Add(state); }
         state.WritesBlocked = true;
         state.OwnerToken ??= RegistryTokens.NewSecret();
         state.Revision++;
-        state.UpdatedAt = clock.GetUtcNow();
-        foreach (var session in await db.RegistrySessions.Where(x => x.Kind == RegistrySessionKind.Push && x.RevokedAt == null).ToListAsync(ct))
-        { session.RevokedAt = clock.GetUtcNow(); session.Revision++; }
+        state.UpdatedAt = now;
+        foreach (var session in sessions)
+        { session.RevokedAt = now; session.Revision++; }
         return state.OwnerToken;
     }, ct);
 
     public async Task<int> SweepAsync(string owner, CancellationToken ct)
     {
-        var retired = await publications.LockedAsync(async () =>
+        var (_, protectedManifests) = await publications.LockedAsync(async () =>
         {
             await RequireOwnerAsync(owner, ct);
-            var now = clock.GetUtcNow();
-            var successful = await db.DeploymentServices.AsNoTracking()
-                .Where(x => x.Deployment.Status == DeploymentStatus.Succeeded && x.Deployment.App.DeletionStatus == null)
-                .Select(x => new { x.ImagePublicationId, x.Name, x.Deployment.AppId, x.Deployment.CreatedAt, x.Deployment.Id }).ToListAsync(ct);
-            var keep = successful.GroupBy(x => new { x.AppId, x.Name }).SelectMany(g => g.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id, StringComparer.Ordinal).Take(1)
-                .Where(x => x.ImagePublicationId != null).Select(x => x.ImagePublicationId!)).ToHashSet(StringComparer.Ordinal);
-            var active = await db.DeploymentServices.AsNoTracking().Where(x => x.ImagePublicationId != null &&
-                (x.Deployment.Status == DeploymentStatus.Queued || x.Deployment.Status == DeploymentStatus.Dispatching || x.Deployment.Status == DeploymentStatus.Provisioning || x.Deployment.Status == DeploymentStatus.Deploying || x.Deployment.Status == DeploymentStatus.Verifying))
-                .Select(x => x.ImagePublicationId!).ToListAsync(ct);
-            keep.UnionWith(active);
-            var referenced = (await db.DeploymentServices.AsNoTracking().Where(x => x.ImagePublicationId != null)
-                .Select(x => x.ImagePublicationId!).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
-            var all = await db.ImagePublications.Include(x => x.App).ToListAsync(ct);
-            foreach (var publication in all.Where(x => x.RetiredAt == null))
-            {
-                var bound = referenced.Contains(publication.Id);
-                var expired = !bound && publication.ExpiresAt <= now;
-                if (!keep.Contains(publication.Id) && (expired || bound || publication.App.DeletionStatus is not null))
-                {
-                    db.AuditEvents.Add(new AuditEvent
-                    {
-                        Id = Guid.NewGuid().ToString("N"),
-                        OrganizationId = publication.OrganizationId,
-                        AppId = publication.AppId,
-                        Actor = "registry-maintenance",
-                        Action = "image_publication.retired",
-                        Details = publication.Id,
-                        CreatedAt = now
-                    });
-                    publication.RetiredAt = now;
-                    publication.Revision++;
-                    publication.UpdatedAt = now;
-                    if (publication.Status is ImagePublicationStatus.Pending or ImagePublicationStatus.Uploading) { publication.Status = ImagePublicationStatus.Expired; }
-                }
-            }
-            return all.Where(x => x.RetiredAt != null && x.ManifestDigest != null && !all.Any(y => y.RetiredAt == null && y.Repository == x.Repository && y.ManifestDigest == x.ManifestDigest))
-                .Select(x => new { x.Repository, Digest = x.ManifestDigest! }).Distinct().ToArray();
+            return await publications.Retention.RetireAsync(null, ct);
         }, ct);
-        // Retirement commits before physical deletion: failed cleanup cannot restore a false rollback promise.
-        foreach (var image in retired) { await registry.DeleteAsync(image.Repository, "manifests", image.Digest, ct); }
-        foreach (var garbage in await db.RegistryGarbageCandidates.ToListAsync(ct))
+        // Retirement commits before physical deletion. Hold the lock again so Finish cannot
+        // reopen writes between the last reference check and manifest deletion.
+        return await publications.LockedAsync(async () =>
         {
-            if (!await db.ImagePublications.AnyAsync(x => x.Repository == garbage.Repository && x.ManifestDigest == garbage.ManifestDigest && x.RetiredAt == null, ct))
-            { await registry.DeleteAsync(garbage.Repository, "manifests", garbage.ManifestDigest, ct); }
-            db.RegistryGarbageCandidates.Remove(garbage);
-        }
-        var oldUploads = await db.RegistryUploads.Include(x => x.Session).ThenInclude(x => x.ImagePublication)
-            .Where(x => x.Session.RevokedAt != null).ToListAsync(ct);
-        foreach (var upload in oldUploads)
-        {
-            await registry.DeleteAsync(upload.Session.ImagePublication!.Repository, "blobs/uploads", upload.Id, ct);
-            db.RegistryUploads.Remove(upload);
-        }
-        await db.SaveChangesAsync(ct);
-        return retired.Length;
+            await RequireOwnerAsync(owner, ct);
+            var live = await db.ImagePublications.AsNoTracking().Where(x => x.RetiredAt == null && x.ManifestDigest != null)
+                .Select(x => new { x.Repository, x.ManifestDigest }).Distinct().ToListAsync(ct);
+            protectedManifests.UnionWith(live.Select(x => (x.Repository, x.ManifestDigest!)));
+            var garbage = await db.RegistryGarbageCandidates.ToListAsync(ct);
+            var reclaimable = garbage.Select(x => (x.Repository, Digest: x.ManifestDigest))
+                .Where(x => !protectedManifests.Contains(x)).Distinct().ToArray();
+            foreach (var image in reclaimable)
+            { await registry.DeleteAsync(image.Repository, "manifests", image.Digest, ct); }
+            db.RegistryGarbageCandidates.RemoveRange(garbage.Where(x => !protectedManifests.Contains((x.Repository, x.ManifestDigest))));
+            var oldUploads = await db.RegistryUploads.Include(x => x.Session).ThenInclude(x => x.ImagePublication)
+                .Where(x => x.Session.RevokedAt != null).ToListAsync(ct);
+            foreach (var upload in oldUploads)
+            {
+                await registry.DeleteAsync(upload.Session.ImagePublication!.Repository, "blobs/uploads", upload.Id, ct);
+                db.RegistryUploads.Remove(upload);
+            }
+            return reclaimable.Length;
+        }, ct);
     }
 
     public Task<bool> FinishAsync(string owner, CancellationToken ct, bool collected = true) => publications.LockedAsync(async () =>
@@ -99,6 +78,7 @@ public sealed class RegistryMaintenanceService(SelfrunDbContext db, ImagePublica
     private async Task<RegistryMaintenanceState> RequireOwnerAsync(string owner, CancellationToken ct)
     {
         var state = await db.RegistryMaintenanceStates.SingleAsync(x => x.Id == "registry", ct);
+        await db.Entry(state).ReloadAsync(ct);
         if (!state.WritesBlocked || state.OwnerToken != owner) { throw new UnauthorizedAccessException("Registry maintenance ownership changed."); }
         return state;
     }

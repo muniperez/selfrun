@@ -682,6 +682,12 @@ deploys, or set `buildMode: source` under each `sourcePath` service in
 `selfrun.yml`. A default deploy fails with `local_build_unavailable` and this
 remedy before building or uploading anything; it does not silently change modes.
 
+For managed images, Selfrun keeps the current image and the three most recent
+distinct previous successfully deployed images for each service in each
+environment. Failed and canceled deployments do not use rollback slots.
+See [managed image retention](server-maintenance.md#managed-image-retention)
+for configuration and how to inspect retired images.
+
 Run deploy from the app's own repository or a directory that Git includes.
 An app under a Git-ignored parent (for example `.local/`), or an ignored
 Dockerfile, fails before upload and names the ignore rule to change. Move the
