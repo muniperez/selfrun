@@ -203,7 +203,8 @@ public sealed partial class CloudflareLoadBalancingClient(
     private async Task<IReadOnlyList<JsonElement>> EnsureReferencesOwnedAsync(Zone zone, LoadBalancingScope scope, string path,
         Resource referrerKind, bool deleting, CancellationToken ct)
     {
-        var refs = Array((await SendAsync(zone.Token, HttpMethod.Get, $"{path}/references", ct)).Result);
+        var result = (await SendAsync(zone.Token, HttpMethod.Get, $"{path}/references", ct, allowNullResult: true)).Result;
+        JsonElement[] refs = result.ValueKind == JsonValueKind.Null ? [] : Array(result);
         var owned = new List<JsonElement>();
         foreach (var reference in refs)
         {

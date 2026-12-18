@@ -98,7 +98,8 @@ public sealed partial class CloudflareLoadBalancingClient
         throw Error(LoadBalancingError.InvalidResponse, "Cloudflare inventory exceeded the bounded scan.");
     }
 
-    private async Task<Envelope> SendAsync(string token, HttpMethod method, string path, CancellationToken ct, object? payload = null)
+    private async Task<Envelope> SendAsync(string token, HttpMethod method, string path, CancellationToken ct,
+        object? payload = null, bool allowNullResult = false)
     {
         var write = method != HttpMethod.Get;
         ct.ThrowIfCancellationRequested();
@@ -133,7 +134,9 @@ public sealed partial class CloudflareLoadBalancingClient
             var root = document.RootElement;
             var result = Property(root, "result");
             var resultInfo = Property(root, "result_info");
-            if (Boolean(root, "success") != true || result.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ||
+            if (Boolean(root, "success") != true ||
+                result.ValueKind == JsonValueKind.Undefined ||
+                (result.ValueKind == JsonValueKind.Null && !allowNullResult) ||
                 !IsEmpty(Property(root, "errors")))
                 throw Error(LoadBalancingError.InvalidResponse, "Cloudflare did not confirm the load balancing request.");
             return new(result.Clone(), resultInfo.ValueKind == JsonValueKind.Undefined ? default : resultInfo.Clone());

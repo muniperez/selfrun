@@ -137,7 +137,7 @@ public sealed class CloudflareLoadBalancingClientTests : IDisposable
         await _client.DeleteBalancerAsync(Scope, Balancer, Ct);
         QueueZone(); QueueResult(_pool); QueueResult(Array.Empty<object>()); QueueResult(new { id = Pool });
         await _client.DeletePoolAsync(Scope, Pool, Ct);
-        QueueZone(); QueueResult(_monitor); QueueResult(Array.Empty<object>()); QueueResult(new { id = Monitor });
+        QueueZone(); QueueResult(_monitor); QueueResult(null); QueueResult(new { id = Monitor });
         await _client.DeleteMonitorAsync(Scope, Monitor, Ct);
         Assert.Equal(3, _handler.RecordedRequests.Count(r => r.Method == HttpMethod.Delete));
     }
