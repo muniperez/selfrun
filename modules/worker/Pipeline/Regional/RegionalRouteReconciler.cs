@@ -145,10 +145,22 @@ internal sealed class RegionalRouteReconciler(
         var maximumWait = TimeSpan.FromSeconds(Math.Clamp(
             (long)State.Monitor.IntervalSeconds * State.Monitor.ConsecutiveUp + State.Monitor.TimeoutSeconds, 30, 180));
         var started = clock.GetTimestamp();
+        var notFoundDelay = TimeSpan.FromSeconds(1);
         do
         {
             await checkFence(ct);
-            var health = await provider.GetPoolHealthAsync(Scope, poolId, ct);
+            LoadBalancingPoolHealth health;
+            try
+            {
+                health = await provider.GetPoolHealthAsync(Scope, poolId, ct);
+            }
+            catch (LoadBalancingException ex) when (ex.Error == LoadBalancingError.NotFound &&
+                clock.GetElapsedTime(started) < maximumWait)
+            {
+                await Task.Delay(notFoundDelay, clock, ct);
+                notFoundDelay = TimeSpan.FromSeconds(Math.Min(notFoundDelay.TotalSeconds * 2, 10));
+                continue;
+            }
             var endpoint = health.Endpoints.GetValueOrDefault(targetId);
             if (health.Health == LoadBalancingHealth.Healthy && endpoint == LoadBalancingHealth.Healthy)
                 return;

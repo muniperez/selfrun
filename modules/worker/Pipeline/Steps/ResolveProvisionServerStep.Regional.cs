@@ -1,7 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Selfrun.Common.Data;
@@ -10,6 +8,7 @@ using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Extensibility;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Providers.Regional;
 using Selfrun.Worker.Pipeline.Regional;
 
 namespace Selfrun.Worker.Pipeline.Steps;
@@ -256,8 +255,7 @@ public sealed partial class ResolveProvisionServerStep
     }
 
     internal static string RegionalServerName(RegionalRolloutFence fence, string targetId) =>
-        "selfrun-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"{fence.OrganizationId}/{fence.AppId}/{targetId}")))[..32];
+        RegionalServerIdentity.NameFor(fence.OrganizationId, fence.AppId, targetId);
 
     private static bool MatchesRegionalIdentity(ProviderServerInfo server, string label) =>
         server.Name == label && (server.Labels?.GetValueOrDefault("selfrun-target") == label ||

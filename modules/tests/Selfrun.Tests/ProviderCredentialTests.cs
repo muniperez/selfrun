@@ -10,6 +10,7 @@ using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.DigitalOcean;
 using Selfrun.Common.Providers.Hetzner;
+using Selfrun.Common.Providers.Regional;
 using Selfrun.Common.Providers.Vultr;
 using Selfrun.Common.Services;
 
@@ -105,6 +106,68 @@ public sealed class ProviderCredentialTests : IClassFixture<SqliteTestHarness>
         Assert.Contains("original", observedTokens);
         Assert.Contains("rotated", observedTokens);
         Assert.DoesNotContain("rotated", account.CredentialPath);
+    }
+
+    [Fact]
+    public async Task ProviderValidationRecognizesRegisteredRegionalServerIdentity()
+    {
+        await using var db = harness.CreateDbContext();
+        var org = Organization();
+        db.Organizations.Add(org);
+        await db.SaveChangesAsync();
+
+        const string appId = "app_regional-validation";
+        const string targetId = "target_regional-validation";
+        const string serverId = "123";
+        var serverName = RegionalServerIdentity.NameFor(org.Id, appId, targetId);
+        var transport = new Transport((request, _) =>
+        {
+            var matches = request.RequestUri!.Query.Contains(Uri.EscapeDataString(serverName), StringComparison.Ordinal);
+            return Json(matches ? System.Text.Json.JsonSerializer.Serialize(new
+            {
+                servers = new[] { new
+                {
+                    id = 123, name = serverName, status = "running",
+                    public_net = new { ipv4 = new { ip = "203.0.113.10" } }
+                } }
+            }) : "{\"servers\":[]}");
+        });
+        var store = new MemorySecrets();
+        var factory = Factory(db, store, transport);
+        var accounts = Accounts(db, store, factory);
+        var account = await accounts.CreateAsync(
+            new CreateProviderRequest(org.Id, "Regional", "hetzner", "regional-token"), default);
+        var app = new SelfrunApp { Id = appId, OrganizationId = org.Id, Name = "Regional", Slug = "regional" };
+        db.Apps.Add(app);
+        db.EnvironmentPlacementConfigurations.Add(new()
+        {
+            AppId = appId, OrganizationId = org.Id, Revision = 1
+        });
+        db.EnvironmentPlacements.Add(new()
+        {
+            Id = "placement_regional-validation", AppId = appId, OrganizationId = org.Id,
+            Name = "fsn1", NormalizedName = "fsn1", Position = 0, DesiredCount = 1, Active = true,
+            PlanId = "plan_regional-validation", PlanRevision = 1, ProviderAccountId = account.Id,
+            ProviderType = "hetzner", Region = "fsn1", Sku = "ccx13", Image = "ubuntu-24.04",
+            BuildPlatform = "linux/amd64"
+        });
+        db.ServerInstances.Add(new()
+        {
+            Id = targetId, AppId = appId, OrganizationId = org.Id, ProviderAccountId = account.Id,
+            Provider = "Hetzner", ProviderServerId = serverId, Region = "fsn1", Sku = "ccx13",
+            Image = "ubuntu-24.04", Status = "running", BootstrapStatus = "ready"
+        });
+        db.EnvironmentTargets.Add(new()
+        {
+            Id = targetId, AppId = appId, OrganizationId = org.Id, PlacementId = "placement_regional-validation",
+            Ordinal = 1, Desired = true, ServerInstanceId = targetId, Status = RegionalTargetStatuses.Ready,
+            Health = RegionalTargetHealth.Healthy, UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+
+        var result = await accounts.ValidateAsync(account, default);
+
+        Assert.Equal("valid", result.Status);
     }
 
     [Fact]

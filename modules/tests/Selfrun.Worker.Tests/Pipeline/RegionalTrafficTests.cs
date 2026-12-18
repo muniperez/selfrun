@@ -53,6 +53,23 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         Assert.Equal(before, cloud.Writes.Count);
     }
 
+    [Fact]
+    public async Task Newly_created_pool_retries_transient_not_found_before_publication()
+    {
+        var fence = await SeedAsync(fresh: true);
+        var cloud = new Provider { HealthNotFoundReads = 1 };
+        await using var db = fixture.CreateDbContext();
+        var traffic = Traffic(db, cloud, fresh: Staging(fence));
+        Assert.True(await traffic.EnsureReadyAsync(fence, Hosts, Ct, (_, _) => Task.CompletedTask));
+        await RegisterOriginAsync(db, fence, East);
+
+        await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
+
+        Assert.Equal(0, cloud.HealthNotFoundReads);
+        Assert.True(cloud.HealthReturnedHealthy);
+        Assert.All(cloud.Routes.Values, route => Assert.True(route.Balancer?.Spec.Enabled));
+    }
+
     [Theory]
     [InlineData("disabled")]
     [InlineData("environment")]
@@ -452,6 +469,8 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         public LoadBalancingError? Rejection { get; set; }
         public bool RejectActivation { get; set; }
         public bool LoseMonitorResponse { get; set; }
+        public int HealthNotFoundReads { get; set; }
+        public bool HealthReturnedHealthy { get; private set; }
         public string ZoneId { get; set; } = "zone";
         public LoadBalancingHealth Health { get; set; } = LoadBalancingHealth.Healthy;
         public List<string> Writes { get; } = [];
@@ -517,7 +536,13 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         }
         public async Task<LoadBalancingPoolHealth> GetPoolHealthAsync(LoadBalancingScope scope, string poolId, CancellationToken ct)
         {
+            if (HealthNotFoundReads > 0)
+            {
+                HealthNotFoundReads--;
+                throw new LoadBalancingException(LoadBalancingError.NotFound, "pool health is not yet available");
+            }
             var pool = await GetPoolAsync(scope, poolId, ct);
+            HealthReturnedHealthy = Health == LoadBalancingHealth.Healthy;
             return new(poolId, pool.Spec.Endpoints.ToDictionary(x => x.Name, x => x.Enabled ? Health : LoadBalancingHealth.Disabled), Health);
         }
         public async Task SetEndpointEnabledAsync(LoadBalancingScope scope, string poolId, string endpointName, bool enabled, CancellationToken ct)
@@ -529,6 +554,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         }
         public Task<LoadBalancingBalancer> CreateBalancerAsync(LoadBalancingScope scope, LoadBalancingBalancerSpec spec, CancellationToken ct)
         {
+            Assert.True(HealthReturnedHealthy);
             Assert.False(spec.Enabled);
             Writes.Add("stage-balancer");
             return Task.FromResult(For(scope).Balancer = new($"{scope.OwnerId}-balancer", spec));
