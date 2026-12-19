@@ -35,26 +35,16 @@ internal static class StagedRegionalRouteCleanup
             pendingPoolIsValid))
             throw Conflict();
 
-        // Missing saved resources may be the result of a partially completed cleanup. Never adopt a replacement.
+        // A successful inventory may omit resources deleted by an earlier attempt; never adopt a replacement.
         if (owned.MonitorIds.Count > 1 ||
             (owned.MonitorIds.Count != 0 && (state.MonitorId is null
                 ? !pendingMonitor
                 : owned.MonitorIds[0] != state.MonitorId)) ||
-            (pendingMonitor && owned.MonitorIds.Count != 1) ||
             (owned.BalancerId is not null && (state.BalancerId is null
                 ? !pendingBalancer
                 : owned.BalancerId != state.BalancerId)) ||
-            (pendingBalancer && owned.BalancerId is null) ||
             owned.PoolIdsByPlacement.Any(x => state.Pools.GetValueOrDefault(x.Key)?.Id != x.Value &&
-                !(pendingPool == x.Key && state.Pools.GetValueOrDefault(x.Key)?.Id is null)) ||
-            (pendingPool is not null && !owned.PoolIdsByPlacement.ContainsKey(pendingPool)))
-            throw Conflict();
-
-        if (state.PendingCreate is not null &&
-            (state.MonitorId is { } savedMonitor && !owned.MonitorIds.Contains(savedMonitor, StringComparer.Ordinal) ||
-             state.BalancerId is { } savedBalancer && owned.BalancerId != savedBalancer ||
-             state.Pools.Any(x => x.Value.Id is { } savedPool &&
-                 owned.PoolIdsByPlacement.GetValueOrDefault(x.Key) != savedPool)))
+                !(pendingPool == x.Key && state.Pools.GetValueOrDefault(x.Key)?.Id is null)))
             throw Conflict();
 
         if (owned.MonitorIds.SingleOrDefault() is { } monitor)
