@@ -29,7 +29,13 @@ rpc() {
 
 # A failed earlier run can leave the registry stopped/read-only and writes fenced.
 "${COMPOSE[@]}" up -d --no-deps --pull never registry >/dev/null
-OWNER_TOKEN="$(rpc begin | jq -r '.ownerToken')"
+BEGIN="$(rpc begin)"
+if [ "$(jq -r '.deferred' <<< "${BEGIN}")" == true ]; then
+  echo "Registry ${MODE} deferred because an image upload is active."
+  if [ "${MODE}" == gc ]; then exit 0; fi
+  exit 1
+fi
+OWNER_TOKEN="$(jq -r '.ownerToken' <<< "${BEGIN}")"
 [[ "${OWNER_TOKEN}" =~ ^[a-f0-9]{64}$ ]] || exit 1
 sleep 6
 
@@ -56,7 +62,8 @@ mapfile -t OLD_BACKUPS < <(find "${BACKUPS}" -maxdepth 1 -type f -name 'registry
 for old in "${OLD_BACKUPS[@]}"; do rm -f "${BACKUPS}/${old}"; done
 
 if [ "${MODE}" == gc ]; then
-  rpc sweep >/dev/null
+  MANIFESTS="$(rpc sweep | jq -er '.retiredImages')"
+  echo "Registry maintenance processed ${MANIFESTS} eligible manifests."
   printf '{"services":{"registry":{"environment":{"REGISTRY_STORAGE_MAINTENANCE_READONLY_ENABLED":"true"}}}}' > "${PRIVATE_DIR}/readonly.json"
   "${COMPOSE[@]}" -f "${PRIVATE_DIR}/readonly.json" up -d --no-deps --pull never --force-recreate registry >/dev/null
   CONTAINER="$("${COMPOSE[@]}" ps -q registry)"

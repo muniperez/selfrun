@@ -21,6 +21,8 @@ public static class SqliteDatabaseInitializer
         var baseSchema = await ReadSchemaAsync(reference, null, cancellationToken);
         await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(reference, null, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
+        var deploymentsBeforeImageRetention = await ReadDeploymentsBeforeImageRetentionAsync(
+            baseSchema.Single(entry => entry.Type == "table" && entry.Name == "deployments").Sql!, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
         var beforeServerIdentity = await ReadBeforeServerIdentitySchemaAsync(script, cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
@@ -99,18 +101,23 @@ public static class SqliteDatabaseInitializer
             }
             else if (!actual.SequenceEqual(expected) && !actual.SequenceEqual(baseSchema))
             {
+                bool MatchesBeforeImageRetention(IEnumerable<SchemaObject> schema) =>
+                    actual.SequenceEqual(schema.Select(entry => entry.Type == "table" && entry.Name == "deployments"
+                        ? deploymentsBeforeImageRetention : entry));
+
                 if (releasedRuntime)
                     await SqliteHistoricalUpgrade.UpgradeReleasedAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
-                else if (actual.SequenceEqual(baseSchema.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
-                    actual.SequenceEqual(beforeEnvironmentPower))
+                else if (MatchesBeforeImageRetention(baseSchema.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                    actual.SequenceEqual(baseSchema.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                    actual.SequenceEqual(beforeEnvironmentPower) || MatchesBeforeImageRetention(beforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
                          SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
-                else if (actual.SequenceEqual(beforeServerIdentity))
+                else if (actual.SequenceEqual(beforeServerIdentity) || MatchesBeforeImageRetention(beforeServerIdentity))
                 {
                     // Indexes are recreated after the rebuild together with the other upgrade paths.
                     await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
@@ -119,13 +126,17 @@ public static class SqliteDatabaseInitializer
                 }
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
                     await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, baseSchema, cancellationToken);
-                else
+                else if (MatchesBeforeImageRetention(expected))
+                    await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
+                else if (!MatchesBeforeImageRetention(baseSchema))
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
                         "immediately before environment power persistence; exact runtime schemas from coordinator bases " +
                         "85f1932, 14bee235, and f78e4bc and the tagged workspace-bearing release; and the Selfrun SQLite " +
-                        "schema based on source feb8073; and the schema immediately before legacy server adoption.");
+                        "schema based on source feb8073; and the schemas immediately before legacy server adoption and managed image retention.");
+
+                await SqliteHistoricalUpgrade.AddImageRetentionAsync(connection, transaction, reference, baseSchema, cancellationToken);
             }
 
             if (!actual.SequenceEqual(expected))
@@ -206,6 +217,17 @@ public static class SqliteDatabaseInitializer
             await ExecuteAsync(previous, null, """ALTER TABLE "apps" DROP COLUMN "deletion_next_attempt_at";""", cancellationToken);
         await DropServerIdentityColumnsAsync(previous, cancellationToken);
         return await ReadSchemaAsync(previous, null, cancellationToken);
+    }
+
+    private static async Task<SchemaObject> ReadDeploymentsBeforeImageRetentionAsync(
+        string currentDeploymentsSql, CancellationToken cancellationToken)
+    {
+        await using var previous = new SqliteConnection("Data Source=:memory:");
+        await previous.OpenAsync(cancellationToken);
+        await ExecuteAsync(previous, null, currentDeploymentsSql, cancellationToken);
+        await ExecuteAsync(previous, null, """ALTER TABLE "deployments" DROP COLUMN "last_successful_service_set_json";""", cancellationToken);
+        return (await ReadSchemaAsync(previous, null, cancellationToken))
+            .Single(entry => entry.Type == "table" && entry.Name == "deployments");
     }
 
     // The schema immediately before legacy server adoption and power-operation backoff.

@@ -360,6 +360,7 @@ internal static class SqliteHistoricalUpgrade
                 ["ssh_provider_references_json"] = "NULL",
                 ["ssh_registration_state"] = "NULL",
                 ["ssh_snapshot_taken_at"] = "NULL",
+                ["last_successful_service_set_json"] = "NULL",
                 ["number"] = """(SELECT number FROM "__sqlite_upgrade_numbers" WHERE id = deployments.id)"""
             }, [], cancellationToken);
         await RebuildAsync(connection, transaction, reference, target, "server_instances",
@@ -390,6 +391,19 @@ internal static class SqliteHistoricalUpgrade
             new Dictionary<string, string> { ["workload"] = "NULL" }, [], cancellationToken);
         foreach (var index in target.Where(x => x.Type == "index" && x.TableName == table))
             await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+    }
+
+    internal static async Task AddImageRetentionAsync(
+        SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
+        IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        const string column = "last_successful_service_set_json";
+        if ((await ColumnsAsync(connection, transaction, "deployments", cancellationToken)).Contains(column, StringComparer.Ordinal))
+            return;
+
+        await RebuildAsync(connection, transaction, reference, target, "deployments",
+            new Dictionary<string, string> { [column] = "NULL" }, [], cancellationToken);
+        await RecreateIndexesAsync(connection, transaction, target, "deployments", cancellationToken);
     }
 
     private static async Task RebuildAsync(

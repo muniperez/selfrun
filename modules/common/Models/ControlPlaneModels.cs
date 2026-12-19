@@ -291,6 +291,7 @@ public sealed class Deployment
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    public string? LastSuccessfulServiceSetJson { get; set; }
     public List<DeploymentService> Services { get; set; } = [];
     public List<DeploymentEvent> Events { get; set; } = [];
     public List<DeploymentLog> Logs { get; set; } = [];

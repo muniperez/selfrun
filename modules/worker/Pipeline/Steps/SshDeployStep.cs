@@ -718,33 +718,21 @@ public sealed partial class SshDeployStep : IPipelineStep
         Deployment deployment,
         CancellationToken cancellationToken)
     {
+        var owners = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (deployment.Services.All(x => string.IsNullOrWhiteSpace(x.ArtifactId))) { return owners; }
+
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-        var successfulUnordered = await db.Deployments
-            .AsNoTracking()
-            .Include(item => item.Services)
-            .Where(item => item.AppId == deployment.AppId && item.Status == DeploymentStatus.Succeeded)
-            .ToListAsync(cancellationToken);
-        var successful = successfulUnordered
-            .OrderBy(item => item.CreatedAt)
-            .ThenBy(item => item.Id, StringComparer.Ordinal);
-
-        var active = new Dictionary<string, (string? ArtifactId, string DeploymentId)>(StringComparer.Ordinal);
-        foreach (var prior in successful)
+        var active = (await new DeploymentServiceSetService().BuildActiveServicesAsync(db, deployment.AppId, cancellationToken))
+            .ToDictionary(service => service.Name, StringComparer.Ordinal);
+        foreach (var service in deployment.Services)
         {
-            foreach (var service in prior.Services)
-            {
-                var prefix = $"selfrun/{deployment.App.Slug}-{service.Name}:";
-                var owner = service.Image?.StartsWith(prefix, StringComparison.Ordinal) == true ? service.Image[prefix.Length..] : prior.Id;
-                active[service.Name] = (service.ArtifactId, owner);
-            }
+            if (string.IsNullOrWhiteSpace(service.ArtifactId) ||
+                !active.TryGetValue(service.Name, out var prior) || prior.ArtifactId != service.ArtifactId) { continue; }
+            var prefix = $"selfrun/{deployment.App.Slug}-{service.Name}:".ToLowerInvariant();
+            if (prior.Image?.StartsWith(prefix, StringComparison.Ordinal) == true) { owners[service.Name] = prior.Image[prefix.Length..]; }
         }
-
-        return deployment.Services
-            .Where(service => !string.IsNullOrWhiteSpace(service.ArtifactId) &&
-                active.TryGetValue(service.Name, out var prior) &&
-                string.Equals(prior.ArtifactId, service.ArtifactId, StringComparison.Ordinal))
-            .ToDictionary(service => service.Name, service => active[service.Name].DeploymentId, StringComparer.Ordinal);
+        return owners;
     }
 
     internal static string ClassifySource(string line)

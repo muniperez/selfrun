@@ -13,7 +13,7 @@ namespace Selfrun.Tests;
 
 public sealed class RegionalPlacementTests
 {
-    private const string PreviousMigration = "20261213160801_ClassifyMinicloudRuntimeServers";
+    private const string PreviousMigration = "20261216180000_ManagedImageRetention";
     private const string Zone = "example.test";
     private static readonly SetEnvironmentPlacementsRequest TwoRegions = new(0,
         [new("Europe", "eu", 1, 2), new("US", "us", 1, 2)]);

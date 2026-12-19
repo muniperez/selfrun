@@ -50,6 +50,22 @@ public sealed class DeploymentServiceSetService
             .ToArray();
     }
 
+    // Redispatch mutates a deployment in place, but the live service set must survive a failed attempt.
+    public static async Task PreserveSuccessfulServiceSetAsync(SelfrunDbContext db, Deployment deployment, string appSlug, CancellationToken ct)
+    {
+        if (deployment.Status != DeploymentStatus.Succeeded || deployment.AssetReleaseId is not null) { return; }
+        var artifactIds = deployment.Services.Where(s => s.ArtifactId != null).Select(s => s.ArtifactId!).Distinct().ToArray();
+        var shas = await db.DeploymentArtifacts.Where(x => artifactIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, x => x.Sha256, ct);
+        deployment.LastSuccessfulServiceSetJson = JsonSerializer.Serialize(new SuccessfulServiceSet(
+            deployment.CompletedAt ?? deployment.CreatedAt, deployment.Services.Select(s => ActiveRequest(s,
+                s.ArtifactId is { } id ? shas.GetValueOrDefault(id) : null, appSlug)).ToArray()), JsonOptions);
+    }
+
+    internal sealed record SuccessfulServiceSet(DateTimeOffset SucceededAt, DeploymentServiceRequest[] Services);
+
+    internal static SuccessfulServiceSet ReadSuccessfulServiceSet(string json) =>
+        JsonSerializer.Deserialize<SuccessfulServiceSet>(json, JsonOptions)!;
+
     private static async Task<Dictionary<string, DeploymentServiceRequest>> BuildActiveServicesByNameAsync(
         SelfrunDbContext db,
         string appId,
@@ -61,45 +77,82 @@ public sealed class DeploymentServiceSetService
             .SingleAsync(cancellationToken);
         var winners = await SelectWinningServices(db, appId)
             .AsNoTracking()
-            .Select(service => new { Service = service, ArtifactSha = service.Artifact!.Sha256 })
+            .Select(service => new { Service = service, ArtifactSha = service.Artifact!.Sha256,
+                service.Deployment.CreatedAt, service.Deployment.CompletedAt })
             .ToListAsync(cancellationToken);
 
         var active = new Dictionary<string, DeploymentServiceRequest>(winners.Count, StringComparer.Ordinal);
+        var ranks = new Dictionary<string, (DateTimeOffset SucceededAt, DateTimeOffset CreatedAt, string Id)>(StringComparer.Ordinal);
+        void SetWinner(DeploymentServiceRequest service, DateTimeOffset succeededAt, DateTimeOffset createdAt, string id)
+        {
+            if (ranks.TryGetValue(service.Name, out var rank) && (succeededAt < rank.SucceededAt ||
+                (succeededAt == rank.SucceededAt && (createdAt < rank.CreatedAt ||
+                    (createdAt == rank.CreatedAt && StringComparer.Ordinal.Compare(id, rank.Id) <= 0)))))
+            { return; }
+            ranks[service.Name] = (succeededAt, createdAt, id);
+            active[service.Name] = service;
+        }
+
         foreach (var winner in winners)
         {
-            var service = winner.Service;
-            var request = ToRequest(service, winner.ArtifactSha);
-            if (!string.IsNullOrWhiteSpace(service.ArtifactId) &&
-                service.Image?.StartsWith($"selfrun/{appSlug}-{service.Name}:", StringComparison.Ordinal) != true)
+            SetWinner(ActiveRequest(winner.Service, winner.ArtifactSha, appSlug), winner.CompletedAt ?? winner.CreatedAt,
+                winner.CreatedAt, winner.Service.DeploymentId);
+        }
+        var archives = await db.Deployments.AsNoTracking().Where(x => x.AppId == appId && x.LastSuccessfulServiceSetJson != null)
+            .Select(x => new { x.Id, x.CreatedAt, x.LastSuccessfulServiceSetJson }).ToListAsync(cancellationToken);
+        foreach (var archive in archives)
+        {
+            var set = ReadSuccessfulServiceSet(archive.LastSuccessfulServiceSetJson!);
+            foreach (var service in set.Services)
             {
-                request = request with { Image = $"selfrun/{appSlug}-{service.Name}:{service.DeploymentId}".ToLowerInvariant() };
+                SetWinner(service, set.SucceededAt, archive.CreatedAt, archive.Id);
             }
-            active.Add(service.Name, request);
         }
 
         return active;
     }
 
+    private static DeploymentServiceRequest ActiveRequest(DeploymentService service, string? artifactSha, string appSlug)
+    {
+        var request = ToRequest(service, artifactSha);
+        if (!string.IsNullOrWhiteSpace(service.ArtifactId) &&
+            service.Image?.StartsWith($"selfrun/{appSlug}-{service.Name}:", StringComparison.Ordinal) != true)
+        {
+            request = request with { Image = $"selfrun/{appSlug}-{service.Name}:{service.DeploymentId}".ToLowerInvariant() };
+        }
+        return request;
+    }
+
     private static IQueryable<DeploymentService> SelectWinningServices(SelfrunDbContext db, string appId)
     {
         var succeeded = nameof(DeploymentStatus.Succeeded);
-        // Rank keys only, with case-sensitive names and descending deployment ID as the tie-breaker.
+        // A successful redispatch becomes current when it completes, not when it was first created.
+        // Rank keys only, with case-sensitive names and descending deployment ID as the final tie-breaker.
         if (db.Database.IsSqlite())
         {
             // Normalize text timestamps to UTC whole seconds before sorting on their fraction.
             // Passing the fraction to datetime() can round up into the next second.
             return db.DeploymentServices.FromSqlInterpolated($"""
+                WITH releases AS (
+                    SELECT id, created_at, coalesce(completed_at, created_at) AS released_at
+                    FROM deployments
+                    WHERE app_id = {appId} AND status = {succeeded} AND asset_release_id IS NULL
+                )
                 SELECT winner.* FROM (
                     SELECT s.id, ROW_NUMBER() OVER (
                         PARTITION BY s.name COLLATE BINARY
-                        ORDER BY datetime(substr(d.created_at, 1, 19) ||
+                        ORDER BY datetime(substr(d.released_at, 1, 19) ||
+                            CASE WHEN substr(d.released_at, -6, 1) IN ('+', '-')
+                                THEN substr(d.released_at, -6) ELSE 'Z' END) DESC,
+                            CASE WHEN substr(d.released_at, 20, 1) = '.'
+                                THEN CAST('0' || substr(d.released_at, 20) AS REAL) ELSE 0 END DESC,
+                            datetime(substr(d.created_at, 1, 19) ||
                             CASE WHEN substr(d.created_at, -6, 1) IN ('+', '-')
                                 THEN substr(d.created_at, -6) ELSE 'Z' END) DESC,
                             CASE WHEN substr(d.created_at, 20, 1) = '.'
                                 THEN CAST('0' || substr(d.created_at, 20) AS REAL) ELSE 0 END DESC,
                             d.id COLLATE BINARY DESC) AS service_rank
-                    FROM deployments d JOIN deployment_services s ON s.deployment_id = d.id
-                    WHERE d.app_id = {appId} AND d.status = {succeeded} AND d.asset_release_id IS NULL
+                    FROM releases d JOIN deployment_services s ON s.deployment_id = d.id
                 ) AS ranked JOIN deployment_services winner ON winner.id = ranked.id
                 WHERE ranked.service_rank = 1
                 """);
@@ -110,7 +163,7 @@ public sealed class DeploymentServiceSetService
                 SELECT DISTINCT ON (s.name COLLATE "C") s.id
                 FROM deployments d JOIN deployment_services s ON s.deployment_id = d.id
                 WHERE d.app_id = {appId} AND d.status = {succeeded} AND d.asset_release_id IS NULL
-                ORDER BY s.name COLLATE "C", d.created_at DESC, d.id COLLATE "C" DESC
+                ORDER BY s.name COLLATE "C", coalesce(d.completed_at, d.created_at) DESC, d.created_at DESC, d.id COLLATE "C" DESC
             ) AS latest JOIN deployment_services winner ON winner.id = latest.id
             """);
     }

@@ -12,5 +12,6 @@ public sealed class RegistryOptions
     public string Issuer { get; set; } = "selfrun-registry";
     public string Audience { get; set; } = "selfrun-registry";
     public long MinFreeBytes { get; set; } = 10L * 1024 * 1024 * 1024;
+    public int PreviousImagesToKeep { get; set; } = 3;
     public Dictionary<string, string> PlannedPlatforms { get; set; } = new(StringComparer.Ordinal);
 }
