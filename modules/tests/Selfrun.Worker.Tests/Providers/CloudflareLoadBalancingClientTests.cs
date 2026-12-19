@@ -199,6 +199,33 @@ public sealed class CloudflareLoadBalancingClientTests : IDisposable
     }
 
     [Fact]
+    public async Task GetBalancer_AcceptsCloudflareDefaultNetwork()
+    {
+        await CreateMonitor();
+        await CreatePool();
+        await CreateBalancer();
+        _balancer!["networks"] = new JsonArray("cloudflare");
+
+        QueueZone();
+        QueueResult(_balancer);
+        Assert.Equal(Balancer, (await _client.GetBalancerAsync(Scope, Balancer, Ct)).Id);
+    }
+
+    [Fact]
+    public async Task GetBalancer_RejectsNetworkSpecificSteering()
+    {
+        await CreateMonitor();
+        await CreatePool();
+        await CreateBalancer();
+        _balancer!["networks"] = new JsonArray("private-network");
+
+        QueueZone();
+        QueueResult(_balancer);
+        await AssertError(LoadBalancingError.InvalidResponse,
+            () => _client.GetBalancerAsync(Scope, Balancer, Ct));
+    }
+
+    [Fact]
     public async Task TransportFailureAfterPost_IsAmbiguousAndDoesNotExposeUnderlyingException()
     {
         QueueZone(); QueueList();

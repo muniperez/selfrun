@@ -389,10 +389,15 @@ public sealed partial class CloudflareLoadBalancingClient
         var pools = Array(Property(result, "default_pools")).Select(Text).ToArray();
         var fallback = String(result, "fallback_pool");
         Require(Boolean(result, "proxied") == true && enabled is not null && String(result, "session_affinity") is "none" or null &&
-            ValidPools(pools, fallback) && new[] { "rules", "region_pools", "country_pools", "pop_pools", "networks", "pool_sets" }
+            ValidPools(pools, fallback) && IsDefaultCloudflareNetwork(Property(result, "networks")) &&
+            new[] { "rules", "region_pools", "country_pools", "pop_pools", "pool_sets" }
                 .All(x => IsEmpty(Property(result, x))));
         return new(Id(result), new(policy, pools.Select(x => x!).ToArray(), fallback!, enabled!.Value));
     }
+
+    private static bool IsDefaultCloudflareNetwork(JsonElement element) =>
+        IsEmpty(element) || (element.ValueKind == JsonValueKind.Array && element.GetArrayLength() == 1 &&
+            Equal(Text(element[0]), "cloudflare"));
 
     private static void ValidateBalancer(LoadBalancingBalancerSpec spec)
     {
