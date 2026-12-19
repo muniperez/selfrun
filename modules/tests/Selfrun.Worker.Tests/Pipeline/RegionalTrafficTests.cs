@@ -221,7 +221,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
     public async Task Two_hosts_get_independent_ordered_pools_and_stale_ownership_cannot_republish()
     {
         var fence = await SeedAsync();
-        var cloud = new Provider();
+        var cloud = new Provider { MaximumLargestDesiredPool = 1 };
         var probe = new Probe();
         await using var db = fixture.CreateDbContext();
         await Traffic(db, cloud, probe).EnsureReadyAsync(fence, Hosts, Ct);
@@ -237,6 +237,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
             Assert.Equal([cloudRoute.Pools["east"].Id, cloudRoute.Pools["west"].Id], cloudRoute.Balancer!.Spec.PoolIds);
             Assert.Equal(cloudRoute.Pools["west"].Id, cloudRoute.Balancer.Spec.FallbackPoolId);
         }
+        Assert.All(cloud.PreflightPoolSizes, size => Assert.Equal(1, size));
         Assert.Contains((Hosts[1].Hostname, Hosts[1].ReadinessPath, East.Address), probe.Calls);
         var before = cloud.Writes.Count;
         await db.Deployments.Where(x => x.Id == fence.DeploymentId).ExecuteUpdateAsync(
@@ -689,6 +690,8 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         public bool FailNextPoolDelete { get; set; }
         public bool InventoryUnavailable { get; set; }
         public bool DefaultsCheckRegionsToWnam { get; set; }
+        public int? MaximumLargestDesiredPool { get; set; }
+        public List<int> PreflightPoolSizes { get; } = [];
         public int HealthNotFoundReads { get; set; }
         public bool HealthReturnedHealthy { get; private set; }
         public string ZoneId { get; set; } = "zone";
@@ -708,6 +711,9 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         public Task PreflightAsync(LoadBalancingScope scope, LoadBalancingPreflight request, CancellationToken ct)
         {
             Assert.Empty(request.KnownDnsRecordIds!);
+            PreflightPoolSizes.Add(request.LargestDesiredPool);
+            if (MaximumLargestDesiredPool is { } maximum && request.LargestDesiredPool > maximum)
+                return Task.FromException(new LoadBalancingException(LoadBalancingError.LimitExceeded, "pool size limit"));
             return Rejection is { } error ? Task.FromException(new LoadBalancingException(error, "preflight rejected")) : Task.CompletedTask;
         }
         public Task<LoadBalancingResources> FindOwnedResourcesAsync(LoadBalancingScope scope, CancellationToken ct) =>

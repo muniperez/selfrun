@@ -180,7 +180,8 @@ internal sealed class RegionalTraffic(
         foreach (var route in routes)
         {
             route.VerifyEndpointAdmission(origin.PlacementId, origin.TargetId, address.ToString());
-            await PreWriteAsync(route, ct, addBalancers, addMonitors, addPools, addEndpoints);
+            await PreWriteAsync(route, ct, addBalancers, addMonitors, addPools, addEndpoints,
+                additionalEndpointPlacementId: origin.PlacementId);
         }
         foreach (var route in routes)
             await route.PrepareEndpointAsync(origin.PlacementId, origin.TargetId, address.ToString(), ct);
@@ -216,15 +217,21 @@ internal sealed class RegionalTraffic(
     }
 
     private async Task PreWriteAsync(RegionalRouteReconciler route, CancellationToken ct,
-        int additionalBalancers = 0, int additionalMonitors = 0, int additionalPools = 0, int additionalEndpoints = 0)
+        int additionalBalancers = 0, int additionalMonitors = 0, int additionalPools = 0, int additionalEndpoints = 0,
+        string? additionalEndpointPlacementId = null)
     {
         var config = options.Value;
         if (!domains.Value.ManageDnsRecords || !config.OriginIngressQualified || config.Approval is not { } approval ||
             config.Policy != route.State.Policy)
             throw Blocked("Regional routing approval changed after preflight.");
-        var largest = route.State.DesiredPlacements.Select(x => x.Targets)
-            .Concat(route.State.Pools.Values.Select(pool => pool.Endpoints.Count +
-                (additionalEndpoints > 0 ? 1 : 0))).DefaultIfEmpty(0).Max();
+        var desiredPlacementIds = route.State.DesiredPlacements.Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+        var largest = route.State.DesiredPlacements.Select(placement =>
+                Math.Max(placement.Targets,
+                    (route.State.Pools.GetValueOrDefault(placement.Id)?.Endpoints.Count ?? 0) +
+                    (placement.Id == additionalEndpointPlacementId && additionalEndpoints > 0 ? 1 : 0)))
+            .Concat(route.State.Pools.Where(pool => !desiredPlacementIds.Contains(pool.Key))
+                .Select(pool => pool.Value.Endpoints.Count))
+            .DefaultIfEmpty(0).Max();
         await provider.PreflightAsync(route.Scope, new(approval, route.State.Policy, route.State.Monitor,
             additionalBalancers, additionalMonitors, additionalPools, additionalEndpoints, largest,
             KnownDnsRecordIds: [], CheckRegions: route.State.CheckRegions), ct);
