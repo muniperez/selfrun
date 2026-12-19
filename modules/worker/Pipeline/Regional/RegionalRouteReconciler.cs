@@ -57,7 +57,7 @@ internal sealed class RegionalRouteReconciler(
         {
             var actual = (await provider.GetPoolAsync(Scope, pool.Id!, ct)).Spec;
             if (actual.PlacementKey != key || actual.MonitorId != State.MonitorId || !actual.Enabled ||
-                !(actual.CheckRegions ?? []).SequenceEqual(State.CheckRegions ?? []))
+                !(actual.CheckRegions ?? ["WNAM"]).SequenceEqual(State.CheckRegions ?? ["WNAM"]))
                 throw Conflict("A regional pool or disabled endpoint no longer matches saved ownership.");
             if (pool.PendingEndpoints is { } pending && Matches(actual, pending))
             {

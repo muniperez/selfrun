@@ -71,6 +71,28 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         Assert.All(cloud.Routes.Values, route => Assert.True(route.Balancer?.Spec.Enabled));
     }
 
+    [Fact]
+    public async Task Cloudflare_default_check_regions_do_not_look_like_pool_drift()
+    {
+        var fence = await SeedAsync();
+        var cloud = new Provider { DefaultsCheckRegionsToWnam = true };
+        await using var db = fixture.CreateDbContext();
+        var traffic = Traffic(db, cloud);
+        await traffic.EnsureReadyAsync(fence, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
+
+        var row = await db.RegionalHostnameRoutes.SingleAsync(
+            x => x.AppId == fence.AppId && x.Hostname == Hosts[0].Hostname, Ct);
+        var state = JsonSerializer.Deserialize<RegionalRouteState>(row.StateJson)!;
+        Assert.Null(state.CheckRegions);
+        Assert.Equal(["WNAM"], cloud.Routes[row.Hostname].Pools["east"].Spec.CheckRegions);
+        var writesBeforeReconciliation = cloud.Writes.Count;
+
+        await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
+
+        Assert.Equal(writesBeforeReconciliation, cloud.Writes.Count);
+    }
+
     [Theory]
     [InlineData("disabled")]
     [InlineData("environment")]
@@ -666,6 +688,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         public bool LoseBalancerResponse { get; set; }
         public bool FailNextPoolDelete { get; set; }
         public bool InventoryUnavailable { get; set; }
+        public bool DefaultsCheckRegionsToWnam { get; set; }
         public int HealthNotFoundReads { get; set; }
         public bool HealthReturnedHealthy { get; private set; }
         public string ZoneId { get; set; } = "zone";
@@ -718,6 +741,8 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         public Task<LoadBalancingPool> CreatePoolAsync(LoadBalancingScope scope, LoadBalancingPoolSpec spec, CancellationToken ct)
         {
             Writes.Add("pool");
+            if (DefaultsCheckRegionsToWnam && spec.CheckRegions is null)
+                spec = spec with { CheckRegions = ["WNAM"] };
             var pool = For(scope).Pools[spec.PlacementKey] = new($"{scope.OwnerId}-{spec.PlacementKey}", spec);
             if (LosePoolResponse)
             {
@@ -732,6 +757,8 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         {
             Assert.Equal(poolId, For(scope).Pools[spec.PlacementKey].Id);
             Writes.Add("update-pool");
+            if (DefaultsCheckRegionsToWnam && spec.CheckRegions is null)
+                spec = spec with { CheckRegions = ["WNAM"] };
             return Task.FromResult(For(scope).Pools[spec.PlacementKey] = new(poolId, spec));
         }
         public Task DeletePoolAsync(LoadBalancingScope scope, string poolId, CancellationToken ct)
