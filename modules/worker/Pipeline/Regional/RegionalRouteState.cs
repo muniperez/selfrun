@@ -10,16 +10,7 @@ internal sealed class RegionalRoutingOptions
     public bool OriginIngressQualified { get; set; }
     public LoadBalancingSteeringPolicy? Policy { get; set; }
     public LoadBalancingApproval? Approval { get; set; }
-    public FreshStagingLaunchOptions FreshStagingLaunch { get; set; } = new();
-}
-
-internal sealed class FreshStagingLaunchOptions
-{
-    public bool Enabled { get; set; }
-    public string? OrganizationId { get; set; }
-    public string? EnvironmentId { get; set; }
-
-    public bool Matches(RegionalRolloutFence fence) =>
-        Enabled && !string.IsNullOrWhiteSpace(OrganizationId) && !string.IsNullOrWhiteSpace(EnvironmentId) &&
-        OrganizationId == fence.OrganizationId && EnvironmentId == fence.AppId;
+    // Seconds to keep a disabled origin running after Cloudflare confirms it is disabled,
+    // so in-flight requests finish before the origin is updated or retired.
+    public int EdgeDrainSeconds { get; set; } = 30;
 }

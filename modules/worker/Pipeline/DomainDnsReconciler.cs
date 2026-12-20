@@ -23,6 +23,7 @@ public sealed class DomainDnsReconciler(
             .Where(d => d.Kind == DomainBindingService.KindSelfrunSubdomain &&
                 d.Status != DomainBindingService.StatusDisabled && d.App.DeletionStatus == null &&
                 !db.RegionalHostnameRoutes.Any(route => route.Hostname == d.Hostname) &&
+                !db.EnvironmentTargets.Any(target => target.AppId == d.AppId) &&
                 (!db.EnvironmentSleepSettings.Any(settings => settings.EnvironmentId == d.AppId) ||
                  db.EnvironmentSleepSettings.Any(settings => settings.EnvironmentId == d.AppId &&
                      settings.PowerState == EnvironmentPowerStates.Awake)) &&
@@ -61,6 +62,7 @@ public sealed class DomainDnsReconciler(
                     domain.Kind != DomainBindingService.KindSelfrunSubdomain ||
                     domain.Status == DomainBindingService.StatusDisabled ||
                     await db.RegionalHostnameRoutes.AnyAsync(route => route.Hostname == hostname, cancellationToken) ||
+                    await db.EnvironmentTargets.AnyAsync(target => target.AppId == appId, cancellationToken) ||
                     await db.Apps.AnyAsync(app => app.Id == appId && app.DeletionStatus != null, cancellationToken) ||
                     await db.EnvironmentSleepSettings.AnyAsync(settings =>
                         settings.EnvironmentId == appId && settings.PowerState != EnvironmentPowerStates.Awake,

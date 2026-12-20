@@ -168,6 +168,8 @@ public sealed class DeploymentServiceSetService
             """);
     }
 
+    public static DeploymentServiceRequest ToRequest(DeploymentService service) => ToRequest(service, null);
+
     private static DeploymentServiceRequest ToRequest(DeploymentService service, string? artifactSha) =>
         new(
             service.Name,

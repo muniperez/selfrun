@@ -59,16 +59,14 @@ public sealed partial class ProviderCatalogApiTests
     }
 
     [Fact]
-    public async Task RegionalAdmissionPersistsOneQueueEntryAndCompleteSnapshotButDoesNotRedispatch()
+    public async Task RegionalAdmissionPersistsSnapshotRedispatchesInPlaceAndAdmitsTheNextRelease()
     {
         var app = await SeedRegionalAsync();
         using var factory = RegionalAdmissionFactory();
         using var client = RegionalClient(factory.CreateClient(), _managementToken);
         var release = await SuccessAsync<DeploymentCreateResponse>(await client.PostAsJsonAsync("/api/deployments", RegionalRelease));
         Assert.Equal("queued", release.Status);
-        await ErrorAsync(await client.PostAsJsonAsync("/api/deployments", RegionalRelease), "regional_fresh_environment_required");
-        await ErrorAsync(await client.PostAsync($"/api/deployments/{release.Number}/dispatch?organizationId={OrganizationId}", null),
-            "regional_redispatch_unsupported");
+        await ErrorAsync(await client.PostAsJsonAsync("/api/deployments", RegionalRelease), "deployment_active");
 
         await using var scope = factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
@@ -100,13 +98,50 @@ public sealed partial class ProviderCatalogApiTests
         deployment.Status = DeploymentStatus.Failed;
         deployment.FailureCode = "synthetic_worker_failure";
         await db.SaveChangesAsync();
-        await ErrorAsync(await client.PostAsync($"/api/deployments/{release.Number}/dispatch?organizationId={OrganizationId}", null),
-            "regional_redispatch_unsupported");
+        var retried = await SuccessAsync<DeploymentResponse>(
+            await client.PostAsync($"/api/deployments/{release.Number}/dispatch?organizationId={OrganizationId}", null));
+        Assert.Equal(release.Id, retried.Id);
         await db.Entry(deployment).ReloadAsync();
-        Assert.Equal(DeploymentStatus.Failed, deployment.Status);
-        Assert.Equal("synthetic_worker_failure", deployment.FailureCode);
-        Assert.Equal(PinnedRegionalImage, (await db.DeploymentServices.AsNoTracking().SingleAsync()).Image);
-        Assert.Equal("stateless_http", (await db.DeploymentServices.AsNoTracking().SingleAsync()).Workload);
+        Assert.Equal(DeploymentStatus.Queued, deployment.Status);
+        Assert.Null(deployment.FailureCode);
+        Assert.Equal(1, await db.Deployments.CountAsync());
+        Assert.Equal(3, await db.DeploymentTargets.CountAsync(x => x.DeploymentId == release.Id));
+        Assert.Equal(3, await db.EnvironmentTargets.CountAsync());
+
+        // The next release reuses the environment's targets and restores a binding disabled by load-balancing removal.
+        deployment.Status = DeploymentStatus.Succeeded;
+        await db.SaveChangesAsync();
+        await db.Domains.ExecuteUpdateAsync(x => x.SetProperty(d => d.Status, DomainBindingService.StatusDisabled));
+        var nextImage = $"registry.example.test/project/web@sha256:{new string('b', 64)}";
+        var next = await SuccessAsync<DeploymentCreateResponse>(await client.PostAsJsonAsync("/api/deployments",
+            RegionalRelease with { Services = [RegionalWeb with { Image = nextImage }] }));
+        Assert.NotEqual(release.Id, next.Id);
+        Assert.Equal(3, await db.EnvironmentTargets.CountAsync());
+        Assert.Equal(
+            (await db.DeploymentTargets.Where(x => x.DeploymentId == release.Id).Select(x => x.TargetId).OrderBy(x => x).ToListAsync()),
+            await db.DeploymentTargets.Where(x => x.DeploymentId == next.Id).Select(x => x.TargetId).OrderBy(x => x).ToListAsync());
+        Assert.Equal(DomainBindingService.StatusPendingApply, (await db.Domains.AsNoTracking().SingleAsync()).Status);
+        Assert.Equal(nextImage, (await db.DeploymentServices.AsNoTracking().SingleAsync(x => x.DeploymentId == next.Id)).Image);
+        await ErrorAsync(await client.PostAsync($"/api/deployments/{release.Number}/dispatch?organizationId={OrganizationId}", null),
+            "deployment_active");
+    }
+
+    [Fact]
+    public async Task RegionalAdmissionRejectsEnvironmentsWithSingleServerReleases()
+    {
+        var app = await SeedRegionalAsync();
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.Deployments.Add(new Deployment { Id = "dep_legacy", AppId = app.Id, OrganizationId = app.OrganizationId,
+                Status = DeploymentStatus.Succeeded, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync();
+        }
+        using var factory = RegionalAdmissionFactory();
+        using var client = RegionalClient(factory.CreateClient(), _managementToken);
+        await ErrorAsync(await client.PostAsJsonAsync("/api/deployments", RegionalRelease), "regional_legacy_cutover_required");
+        await using var check = factory.Services.CreateAsyncScope();
+        Assert.Empty(await check.ServiceProvider.GetRequiredService<SelfrunDbContext>().DeploymentTargets.ToListAsync());
     }
 
     [Theory]

@@ -46,12 +46,7 @@ public sealed partial class RegionalDeploymentAdmission(
         if (request.Services.Any(x => x.Image is null || !PinnedImage().IsMatch(x.Image)))
             throw new RegionalPlacementException("regional_image_not_pinned", "Use registry image references pinned to immutable SHA-256 digests.");
 
-        if (await db.Deployments.AnyAsync(x => x.AppId == app.Id, ct) ||
-            await db.EnvironmentTargets.AnyAsync(x => x.AppId == app.Id, ct) ||
-            await db.ServerInstances.AnyAsync(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus, ct) ||
-            await db.Domains.AnyAsync(x => x.AppId == app.Id, ct))
-            throw new RegionalPlacementException("regional_fresh_environment_required",
-                "Regional admission currently requires a fresh environment without releases, targets, servers or domain bindings. Redeploy and legacy cutover are not supported.", 409);
+        await RequireReleasableAsync(app, request.Services, null, ct);
 
         var zone = await ReadManagedZoneAsync(db, domains.Value, ct);
         if (zone is null)
@@ -60,12 +55,57 @@ public sealed partial class RegionalDeploymentAdmission(
 
         var deployment = lifecycle.CreateQueued(app, request);
         await placements.MaterializeReleaseAsync(app, deployment, request.PlacementRevision.Value, request.Services, zone, ct);
-        // Fresh environments have no existing bindings to reconcile. This only persists default names; the worker owns regional traffic.
-        var bindings = await domainBindings.EnsureDefaultBindingsAsync(app.Organization, app, request.Services, ct, requireFresh: true);
+        // This only persists default names; the worker owns regional traffic.
+        var bindings = await domainBindings.EnsureDefaultBindingsAsync(app.Organization, app, request.Services, ct, reactivateDisabled: true);
         await DeploymentMutation.RecordEnvironmentActivityAsync(db, app.Id, deployment.CreatedAt, ct);
         await orchestrator.EnqueueAsync(app.Organization, app, deployment, null, request.Services, bindings, ct);
         db.Deployments.Add(deployment);
         return deployment;
+    }
+
+    // Retries an existing regional release in place. The worker resumes interrupted targets first
+    // and updates the remaining targets one at a time.
+    public async Task<IReadOnlyList<Domain>> RedispatchAsync(Deployment deployment, ActorIdentity actor, CancellationToken ct)
+    {
+        var app = deployment.App;
+        if (!options.Value.Enabled)
+            throw new RegionalPlacementException(RegionalPlacementService.DeploymentUnavailable, RegionalPlacementService.DeploymentUnavailableMessage, 409);
+        if (!await CanOperateAsync(db, authorization, actor, app.OrganizationId, ct))
+            throw new RegionalPlacementException("forbidden", "Only the installation operator can admit regional deployments.", 403);
+        var release = await db.DeploymentTargets.Where(x => x.DeploymentId == deployment.Id && x.AppId == app.Id &&
+            x.OrganizationId == app.OrganizationId).ToListAsync(ct);
+        if (release.Count == 0)
+            throw new RegionalPlacementException("regional_legacy_cutover_required",
+                "This release was not a regional release. Start a new regional deployment instead.", 409);
+        var revision = await db.EnvironmentPlacementConfigurations.Where(x => x.AppId == app.Id && x.OrganizationId == app.OrganizationId)
+            .Select(x => x.Revision).SingleOrDefaultAsync(ct);
+        var desired = await db.EnvironmentTargets.Where(x => x.AppId == app.Id && x.OrganizationId == app.OrganizationId && x.Desired)
+            .Select(x => x.Id).ToListAsync(ct);
+        if (release.Any(x => x.PlacementRevision != revision) ||
+            !desired.ToHashSet(StringComparer.Ordinal).SetEquals(release.Select(x => x.TargetId)))
+            throw new RegionalPlacementException("revision_conflict",
+                "Placements changed after this release. Start a new deployment for the current placements.", 409);
+        var services = deployment.Services.Select(DeploymentServiceSetService.ToRequest).ToArray();
+        await RequireReleasableAsync(app, services, deployment.Id, ct);
+        if (await ReadManagedZoneAsync(db, domains.Value, ct) is null)
+            throw new RegionalPlacementException("invalid_regional_placement", "Configure a validated instance-managed DNS zone before deploying regionally.");
+        return await domainBindings.EnsureDefaultBindingsAsync(app.Organization, app, services, ct, reactivateDisabled: true);
+    }
+
+    private async Task RequireReleasableAsync(SelfrunApp app, IReadOnlyList<DeploymentServiceRequest> services,
+        string? retriedDeploymentId, CancellationToken ct)
+    {
+        if (await db.Deployments.AnyAsync(x => x.AppId == app.Id && !db.DeploymentTargets.Any(t => t.DeploymentId == x.Id), ct))
+            throw new RegionalPlacementException("regional_legacy_cutover_required",
+                "This environment has single-server releases. Move it to regions by creating a new environment.", 409);
+        if (await db.Deployments.AnyAsync(x => x.AppId == app.Id && x.Id != retriedDeploymentId &&
+                x.Status != DeploymentStatus.Succeeded && x.Status != DeploymentStatus.Failed && x.Status != DeploymentStatus.Canceled, ct))
+            throw new RegionalPlacementException("deployment_active", "Wait for the active regional deployment to finish or cancel it first.", 409);
+        var publicNames = services.Where(x => x.Public).Select(x => x.Name).ToArray();
+        if (await db.Domains.AnyAsync(x => x.AppId == app.Id && x.Status != DomainBindingService.StatusDisabled &&
+                !publicNames.Contains(x.ServiceName), ct))
+            throw new RegionalPlacementException("regional_hostname_change_unsupported",
+                "This release removes a load-balanced public service. Remove load balancing before removing public services.", 409);
     }
 
     internal static async Task<bool> CanOperateAsync(SelfrunDbContext db, ControlPlaneAuthorization authorization,

@@ -13,9 +13,8 @@ public sealed record RegionalOrigin(string TargetId, string PlacementId, string 
 
 public interface IRegionalTraffic
 {
-    // Preflight makes no provider writes. Returns true only for a fenced, create-only staging launch.
-    Task<bool> EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct,
-        Func<IReadOnlyList<DeploymentTarget>, CancellationToken, Task>? checkFreshProviderTargets = null);
+    // Preflight makes no provider writes. It reserves the environment's routes for this rollout.
+    Task EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct);
 
     // Include all published origins. Unknown health is not healthy;
     // unknown membership must fail, not return an empty or partial set.
@@ -34,9 +33,8 @@ internal sealed class UnavailableRegionalTraffic : IRegionalTraffic
 {
     internal static UnavailableRegionalTraffic Instance { get; } = new();
 
-    public Task<bool> EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct,
-        Func<IReadOnlyList<DeploymentTarget>, CancellationToken, Task>? checkFreshProviderTargets = null) =>
-        Task.FromException<bool>(RegionalRolloutExecutor.Unavailable());
+    public Task EnsureReadyAsync(RegionalRolloutFence fence, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct) =>
+        Task.FromException(RegionalRolloutExecutor.Unavailable());
 
     public Task<IReadOnlyList<RegionalServingOrigin>> GetServingAsync(RegionalRolloutFence fence, CancellationToken ct) =>
         Task.FromException<IReadOnlyList<RegionalServingOrigin>>(RegionalRolloutExecutor.Unavailable());

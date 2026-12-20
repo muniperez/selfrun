@@ -210,6 +210,7 @@ builder.Services.Configure<RegionalRoutingOptions>(builder.Configuration.GetSect
 builder.Services.Configure<RegionalOriginIngressOptions>(builder.Configuration.GetSection(RegionalOriginIngressOptions.SectionName));
 builder.Services.AddScoped<IRegionalOriginIngress, RegionalOriginIngress>();
 builder.Services.AddScoped<IRegionalOriginProbe, RegionalOriginProbe>();
+builder.Services.AddScoped<IRegionalEdgeDrain, RegionalEdgeDrain>();
 builder.Services.AddScoped<IRegionalTraffic, RegionalTraffic>();
 builder.Services.AddScoped<DomainDnsReconciler>();
 builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>();

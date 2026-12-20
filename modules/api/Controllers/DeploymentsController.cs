@@ -403,7 +403,7 @@ public sealed class DeploymentsController : ControllerBase
     }
 
     [HttpPost("{deploymentNumber}/dispatch")]
-    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] ManagedDomainDnsCleanupService dnsCleanup, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, CancellationToken cancellationToken)
+    public async Task<IResult> DispatchDeployment([FromRoute] string deploymentNumber, [FromQuery] string? organizationId, [FromServices] SelfrunDbContext db, [FromServices] ControlPlaneAuthorization authorization, [FromServices] DeploymentLifecycleService deploymentLifecycle, [FromServices] DeploymentServiceSetService serviceSets, [FromServices] DomainBindingService domainBindings, [FromServices] ManagedDomainDnsCleanupService dnsCleanup, [FromServices] DeploymentOrchestrator deploymentOrchestrator, [FromServices] IConsoleUrlProvider consoleUrls, [FromServices] ImagePublicationService imagePublications, [FromServices] DeploymentPreparationService preparations, [FromServices] ProviderCatalogService catalog, [FromServices] EnvironmentSleepPolicyService sleepPolicy, [FromServices] RegionalDeploymentAdmission regionalAdmission, CancellationToken cancellationToken)
     {
         var principal = RequirePrincipal(HttpContext);
         var lookup = await DeploymentNumberResolver.ResolveAsync(HttpContext, authorization, db.Deployments
@@ -430,7 +430,7 @@ public sealed class DeploymentsController : ControllerBase
         {
             if (await RegionalPlacementService.IsConfiguredAsync(db, deployment.AppId, cancellationToken) ||
                 await db.DeploymentTargets.AnyAsync(x => x.DeploymentId == deployment.Id, cancellationToken))
-                return EndpointResults.Conflict("regional_redispatch_unsupported", "Regional deployments cannot be redispatched until same-release retry is supported by the API.");
+                return await RedispatchRegionalAsync();
             if (managed && !imagePublications.Enabled)
                 return EndpointResults.Problem(ImagePublicationErrors.Unavailable, "Managed image deployment is not available yet.", StatusCodes.Status503ServiceUnavailable);
             await imagePublications.LockAsync(cancellationToken);
@@ -474,6 +474,33 @@ public sealed class DeploymentsController : ControllerBase
                 return EndpointResults.Conflict("deployment_domain_taken", "Deployment domain is already assigned to another app or organization.");
             }
 
+            return Results.Ok(deployment.ToResponse(consoleUrls.GetConsoleBaseUrl()));
+        }
+        async Task<IResult> RedispatchRegionalAsync()
+        {
+            await DeploymentMutation.LockAsync(db, deployment.Id, cancellationToken);
+            if (deployment.OwnershipToken is not null)
+                return EndpointResults.Conflict("deployment_active", "Deployment execution has not stopped yet.");
+            if (deployment.Status is not (DeploymentStatus.Queued or DeploymentStatus.Succeeded or DeploymentStatus.Failed or DeploymentStatus.Canceled))
+                return EndpointResults.Conflict("deployment_active", "An active deployment cannot be dispatched again.");
+            IReadOnlyList<Domain> bindings;
+            try
+            {
+                bindings = await regionalAdmission.RedispatchAsync(deployment, principal.ToActorIdentity(), cancellationToken);
+            }
+            catch (RegionalPlacementException ex)
+            {
+                return EndpointResults.Problem(ex.Code, ex.Message, ex.StatusCode);
+            }
+            catch (DomainBindingConflictException ex)
+            {
+                return EndpointResults.Conflict(ex.Code, ex.Message);
+            }
+            deploymentLifecycle.ResetForManualDispatch(deployment);
+            await DeploymentMutation.RecordEnvironmentActivityAsync(db, deployment.AppId, deployment.CreatedAt, cancellationToken);
+            await deploymentOrchestrator.EnqueueAsync(deployment.App.Organization, deployment.App, deployment,
+                requestedPostgresPassword: null, deployment.Services.Select(DeploymentServiceSetService.ToRequest).ToArray(), bindings, cancellationToken);
+            await db.SaveChangesAsync(cancellationToken);
             return Results.Ok(deployment.ToResponse(consoleUrls.GetConsoleBaseUrl()));
         }
         try

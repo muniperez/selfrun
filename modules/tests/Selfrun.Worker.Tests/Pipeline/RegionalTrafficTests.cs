@@ -23,45 +23,13 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
     public Task DisposeAsync() => fixture.DisposeAsync();
 
     [Fact]
-    public async Task Scoped_fresh_launch_publishes_multiple_targets_without_permitting_withdrawal_or_resume()
-    {
-        var fence = await SeedAsync(fresh: true);
-        var cloud = new Provider();
-        var probe = new Probe();
-        await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, probe, fresh: Staging(fence));
-        Assert.True(await traffic.EnsureReadyAsync(fence, Hosts, Ct, (targets, _) =>
-        {
-            Assert.Equal([East.TargetId, West.TargetId], targets.Select(x => x.TargetId).Order());
-            Assert.Empty(cloud.Writes);
-            return Task.CompletedTask;
-        }));
-        Assert.Empty(await traffic.GetServingAsync(fence, Ct));
-        foreach (var origin in new[] { East, West })
-        {
-            await RegisterOriginAsync(db, fence, origin);
-            await traffic.VerifyAndAdmitAsync(fence, origin, Hosts, Ct);
-        }
-        Assert.Equal(4, (await traffic.GetServingAsync(fence, Ct)).Count(x => x.Healthy));
-        Assert.Equal(4, probe.Calls.Count);
-        var before = cloud.Writes.Count;
-        await Assert.ThrowsAsync<LoadBalancingException>(() => traffic.WithdrawAsync(fence, East.TargetId, Ct));
-
-        await using var restartedDb = fixture.CreateDbContext();
-        var restarted = Traffic(restartedDb, cloud, fresh: Staging(fence));
-        await Assert.ThrowsAsync<LoadBalancingException>(() => restarted.EnsureReadyAsync(fence, Hosts, Ct, UnexpectedInventory));
-        await Assert.ThrowsAsync<LoadBalancingException>(() => restarted.VerifyAndAdmitAsync(fence, East, Hosts, Ct));
-        Assert.Equal(before, cloud.Writes.Count);
-    }
-
-    [Fact]
     public async Task Newly_created_pool_retries_transient_not_found_before_publication()
     {
         var fence = await SeedAsync(fresh: true);
         var cloud = new Provider { HealthNotFoundReads = 1 };
         await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, fresh: Staging(fence));
-        Assert.True(await traffic.EnsureReadyAsync(fence, Hosts, Ct, (_, _) => Task.CompletedTask));
+        var traffic = Traffic(db, cloud);
+        await traffic.EnsureReadyAsync(fence, Hosts, Ct);
         await RegisterOriginAsync(db, fence, East);
 
         await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
@@ -94,114 +62,31 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("disabled")]
-    [InlineData("environment")]
-    [InlineData("organization")]
-    [InlineData("unscoped")]
-    [InlineData("stale-owner")]
-    [InlineData("no-inventory-check")]
-    public async Task Unqualified_launch_cannot_reserve_routes(string reason)
-    {
-        var fence = await SeedAsync(fresh: true);
-        var config = Staging(fence);
-        switch (reason)
-        {
-            case "disabled": config.Enabled = false; break;
-            case "environment": config.EnvironmentId = fence.AppId.ToUpperInvariant(); break;
-            case "organization": config.OrganizationId = "different-org"; break;
-            case "unscoped": config.EnvironmentId = ""; break;
-            case "stale-owner": fence = fence with { OwnershipToken = "different-owner" }; break;
-        }
-        var cloud = new Provider();
-        await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, fresh: config);
-        await Assert.ThrowsAsync<LoadBalancingException>(() => traffic.EnsureReadyAsync(fence, Hosts, Ct,
-            reason == "no-inventory-check" ? null : UnexpectedInventory));
-        Assert.Empty(cloud.Writes);
-        Assert.Empty(await db.RegionalHostnameRoutes.ToListAsync(Ct));
-    }
-
-    [Theory]
-    [InlineData("registered-vps")]
-    [InlineData("allocated-target")]
-    [InlineData("published-binding")]
-    [InlineData("older-failed-deployment")]
-    [InlineData("previous-reservation")]
-    public async Task Fresh_launch_rejects_incumbent_or_partial_state(string reason)
-    {
-        var fence = await SeedAsync(fresh: true);
-        var cloud = new Provider();
-        await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, fresh: Staging(fence));
-        switch (reason)
-        {
-            case "registered-vps":
-                db.ServerInstances.Add(Server(fence, East));
-                await db.SaveChangesAsync(Ct);
-                break;
-            case "allocated-target":
-                await db.EnvironmentTargets.Where(x => x.Id == East.TargetId).ExecuteUpdateAsync(
-                    s => s.SetProperty(x => x.Status, RegionalTargetStatuses.Provisioning), Ct);
-                break;
-            case "published-binding":
-                await db.Domains.Where(x => x.AppId == fence.AppId).ExecuteUpdateAsync(
-                    s => s.SetProperty(x => x.TargetIp, East.Address), Ct);
-                break;
-            case "older-failed-deployment":
-                db.Deployments.Add(new() { Id = "older-dep", AppId = fence.AppId, OrganizationId = fence.OrganizationId,
-                    Status = DeploymentStatus.Failed, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
-                await db.SaveChangesAsync(Ct);
-                break;
-            case "previous-reservation":
-                Assert.True(await traffic.EnsureReadyAsync(fence, Hosts, Ct, (_, _) => Task.CompletedTask));
-                break;
-        }
-        await using var freshDb = fixture.CreateDbContext();
-        await Assert.ThrowsAsync<LoadBalancingException>(() =>
-            Traffic(freshDb, cloud, fresh: Staging(fence)).EnsureReadyAsync(fence, Hosts, Ct, UnexpectedInventory));
-        Assert.Empty(cloud.Writes);
-        Assert.Equal(reason == "previous-reservation" ? Hosts.Length : 0, await db.RegionalHostnameRoutes.CountAsync(Ct));
-    }
-
-    [Theory]
     [InlineData(LoadBalancingError.Conflict)]
     [InlineData(LoadBalancingError.PermissionDenied)]
     [InlineData(LoadBalancingError.LimitExceeded)]
-    public async Task Fresh_launch_retains_live_cloudflare_preflight(LoadBalancingError error)
+    public async Task Launch_retains_live_cloudflare_preflight(LoadBalancingError error)
     {
         var fence = await SeedAsync(fresh: true);
         var cloud = new Provider { Rejection = error };
         await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, fresh: Staging(fence));
+        var traffic = Traffic(db, cloud);
         var failure = await Assert.ThrowsAsync<LoadBalancingException>(() =>
-            traffic.EnsureReadyAsync(fence, Hosts, Ct, (_, _) => Task.CompletedTask));
+            traffic.EnsureReadyAsync(fence, Hosts, Ct));
         Assert.Equal(error, failure.Error);
         Assert.Empty(cloud.Writes);
         Assert.Empty(await db.RegionalHostnameRoutes.ToListAsync(Ct));
     }
 
     [Fact]
-    public async Task Fresh_launch_with_unresolved_provider_inventory_does_not_reserve_routes()
-    {
-        var fence = await SeedAsync(fresh: true);
-        var cloud = new Provider();
-        await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, fresh: Staging(fence));
-        await Assert.ThrowsAsync<HttpRequestException>(() =>
-            traffic.EnsureReadyAsync(fence, Hosts, Ct, (_, _) => throw new HttpRequestException("Provider inventory unavailable.")));
-        Assert.Empty(cloud.Writes);
-        Assert.Empty(await db.RegionalHostnameRoutes.ToListAsync(Ct));
-    }
-
-    [Fact]
-    public async Task Fresh_launch_stops_on_bad_origin_TLS_and_does_not_recover_an_ambiguous_write_after_restart()
+    public async Task Bad_origin_TLS_blocks_provider_writes_and_lost_response_is_ambiguous()
     {
         var fence = await SeedAsync(fresh: true);
         var cloud = new Provider { LoseMonitorResponse = true };
         var probe = new Probe { FailHost = Hosts[1].Hostname };
         await using var db = fixture.CreateDbContext();
-        var traffic = Traffic(db, cloud, probe, fresh: Staging(fence));
-        Assert.True(await traffic.EnsureReadyAsync(fence, Hosts, Ct, (_, _) => Task.CompletedTask));
+        var traffic = Traffic(db, cloud, probe);
+        await traffic.EnsureReadyAsync(fence, Hosts, Ct);
         await RegisterOriginAsync(db, fence, East);
         await Assert.ThrowsAsync<HttpRequestException>(() => traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct));
         Assert.Empty(cloud.Writes);
@@ -209,11 +94,6 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         probe.FailHost = null;
         var failedWrite = await Assert.ThrowsAsync<LoadBalancingException>(() => traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct));
         Assert.Equal(LoadBalancingError.AmbiguousWrite, failedWrite.Error);
-        Assert.Equal(["monitor"], cloud.Writes);
-        await using var restartedDb = fixture.CreateDbContext();
-        var restarted = Traffic(restartedDb, cloud, fresh: Staging(fence));
-        await Assert.ThrowsAsync<LoadBalancingException>(() => restarted.EnsureReadyAsync(fence, Hosts, Ct, UnexpectedInventory));
-        await Assert.ThrowsAsync<LoadBalancingException>(() => restarted.GetServingAsync(fence, Ct));
         Assert.Equal(["monitor"], cloud.Writes);
     }
 
@@ -310,6 +190,62 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         drain.Unavailable = false;
         await traffic.WithdrawAsync(fence, East.TargetId, Ct);
         Assert.DoesNotContain(await traffic.GetServingAsync(fence, Ct), x => x.TargetId == East.TargetId);
+    }
+
+    [Fact]
+    public async Task Next_release_takes_over_published_routes_and_updates_one_origin_at_a_time()
+    {
+        var first = await SeedAsync();
+        var cloud = new Provider();
+        var drain = new Drain();
+        await using var db = fixture.CreateDbContext();
+        var traffic = Traffic(db, cloud, drain: drain);
+        await traffic.EnsureReadyAsync(first, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(first, East, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(first, West, Hosts, Ct);
+        var next = await AddReleaseAsync(db, first, "dep-next");
+
+        await using var nextDb = fixture.CreateDbContext();
+        var rolling = Traffic(nextDb, cloud, drain: drain);
+        await rolling.EnsureReadyAsync(next, Hosts, Ct);
+        await Assert.ThrowsAsync<LoadBalancingException>(() => traffic.GetServingAsync(first, Ct));
+        await nextDb.EnvironmentTargets.Where(x => x.Id == East.TargetId).ExecuteUpdateAsync(
+            x => x.SetProperty(t => t.Status, RegionalTargetStatuses.Draining), Ct);
+        await rolling.WithdrawAsync(next, East.TargetId, Ct);
+
+        var serving = await rolling.GetServingAsync(next, Ct);
+        Assert.DoesNotContain(serving, x => x.TargetId == East.TargetId);
+        Assert.Equal(Hosts.Length, serving.Count(x => x.TargetId == West.TargetId && x.Healthy));
+        Assert.Equal(Hosts.Length, drain.WaitCalls);
+        await rolling.VerifyAndAdmitAsync(next, East, Hosts, Ct);
+        Assert.Equal(Hosts.Length * 2, (await rolling.GetServingAsync(next, Ct)).Count(x => x.Healthy));
+    }
+
+    [Fact]
+    public async Task Edge_drain_requires_provider_confirmation_before_the_drain_window()
+    {
+        var fence = await SeedAsync();
+        var cloud = new Provider();
+        await using var db = fixture.CreateDbContext();
+        var traffic = Traffic(db, cloud);
+        await traffic.EnsureReadyAsync(fence, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
+        var row = await db.RegionalHostnameRoutes.SingleAsync(x => x.AppId == fence.AppId && x.Hostname == Hosts[0].Hostname, Ct);
+        var scope = new LoadBalancingScope(row.ZoneId, row.AccountId, row.Hostname, row.OwnerId);
+        var poolId = cloud.Routes[row.Hostname].Pools["east"].Id;
+        var clock = new SteppingClock();
+        var drain = new RegionalEdgeDrain(cloud, Options.Create(new RegionalRoutingOptions { EdgeDrainSeconds = 45 }), clock);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => drain.WaitAsync(scope, poolId, East.TargetId, Ct));
+        Assert.DoesNotContain(TimeSpan.FromSeconds(45), clock.Delays);
+
+        clock.Delays.Clear();
+        await cloud.SetEndpointEnabledAsync(scope, poolId, East.TargetId, enabled: false, Ct);
+        await drain.WaitAsync(scope, poolId, East.TargetId, Ct);
+        Assert.Equal([TimeSpan.FromSeconds(45)], clock.Delays);
+
+        var invalid = new RegionalEdgeDrain(cloud, Options.Create(new RegionalRoutingOptions { EdgeDrainSeconds = 0 }), clock);
+        await Assert.ThrowsAsync<LoadBalancingException>(() => invalid.EnsureAvailableAsync(Ct));
     }
 
     [Fact]
@@ -782,6 +718,30 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         return fence;
     }
 
+    private static async Task<RegionalRolloutFence> AddReleaseAsync(SelfrunDbContext db, RegionalRolloutFence previous, string id)
+    {
+        var now = DateTimeOffset.UtcNow;
+        await db.Deployments.Where(x => x.Id == previous.DeploymentId).ExecuteUpdateAsync(s => s
+            .SetProperty(x => x.Status, DeploymentStatus.Succeeded).SetProperty(x => x.OwnershipToken, (string?)null), Ct);
+        var fence = previous with { DeploymentId = id, OwnershipToken = "next-owner" };
+        db.Deployments.Add(new()
+        {
+            Id = id, OrganizationId = fence.OrganizationId, AppId = fence.AppId, Status = DeploymentStatus.Deploying,
+            OwnershipToken = fence.OwnershipToken, CreatedAt = now, UpdatedAt = now,
+            Services = Hosts.Select(h => new DeploymentService { Id = $"{id}-{h.ServiceName}", Name = h.ServiceName,
+                Image = "example/image:next", Public = true, Path = "/", HealthPath = h.ReadinessPath }).ToList()
+        });
+        foreach (var target in await db.DeploymentTargets.AsNoTracking().Where(x => x.DeploymentId == previous.DeploymentId).ToListAsync(Ct))
+            db.DeploymentTargets.Add(new() { DeploymentId = id, TargetId = target.TargetId, PlacementId = target.PlacementId,
+                AppId = target.AppId, OrganizationId = target.OrganizationId, PlacementRevision = target.PlacementRevision,
+                PlanRevision = target.PlanRevision, PlanId = target.PlanId, PlacementName = target.PlacementName,
+                PlacementPosition = target.PlacementPosition, TargetOrdinal = target.TargetOrdinal, DesiredCount = target.DesiredCount,
+                ProviderAccountId = target.ProviderAccountId, ProviderType = target.ProviderType, Region = target.Region,
+                Sku = target.Sku, BuildPlatform = target.BuildPlatform, Status = RegionalTargetStatuses.Verifying, UpdatedAt = now });
+        await db.SaveChangesAsync(Ct);
+        return fence;
+    }
+
     private static ServerInstance Server(RegionalRolloutFence fence, RegionalOrigin origin) => new()
     {
         Id = $"{fence.AppId}-{origin.TargetId}", AppId = fence.AppId, OrganizationId = fence.OrganizationId, Provider = "Hetzner",
@@ -798,19 +758,11 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         await db.SaveChangesAsync(Ct);
     }
 
-    private static FreshStagingLaunchOptions Staging(RegionalRolloutFence fence) =>
-        new() { Enabled = true, OrganizationId = fence.OrganizationId, EnvironmentId = fence.AppId };
-
-    private static Task UnexpectedInventory(IReadOnlyList<DeploymentTarget> targets, CancellationToken ct) =>
-        throw new InvalidOperationException("Ineligible staging release must not consult the provider.");
-
-    private static RegionalTraffic Traffic(SelfrunDbContext db, Provider provider, Probe? probe = null, Drain? drain = null,
-        FreshStagingLaunchOptions? fresh = null) =>
+    private static RegionalTraffic Traffic(SelfrunDbContext db, Provider provider, Probe? probe = null, Drain? drain = null) =>
         new(db, new(db, new(new IdGenerator(), TimeProvider.System), TimeProvider.System), provider, probe ?? new(),
             Options.Create(new RegionalRoutingOptions { Policy = LoadBalancingSteeringPolicy.OrderedFailover,
-                FreshStagingLaunch = fresh ?? new(),
                 OriginIngressQualified = true, Approval = new("zone", "account", true, true, true, true, true, 10, 10, 10, 100, 20, 60) }),
-            Options.Create(new ManagedDomainOptions { Suffix = "apps.example.test" }), new Ingress(), fresh is null ? drain ?? new() : null);
+            Options.Create(new ManagedDomainOptions { Suffix = "apps.example.test" }), new Ingress(), drain ?? new());
 
     private sealed class Ingress : IRegionalOriginIngress
     {
@@ -829,12 +781,29 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         }
     }
 
+    private sealed class SteppingClock : TimeProvider
+    {
+        private long _ticks;
+        public List<TimeSpan> Delays { get; } = [];
+        public override long GetTimestamp() => _ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (dueTime != Timeout.InfiniteTimeSpan)
+            {
+                Delays.Add(dueTime);
+                _ticks += dueTime.Ticks;
+            }
+            return System.CreateTimer(callback, state, dueTime == Timeout.InfiniteTimeSpan ? dueTime : TimeSpan.Zero, period);
+        }
+    }
+
     private sealed class Drain : IRegionalEdgeDrain
     {
         public bool Unavailable { get; set; }
         public int WaitCalls { get; private set; }
         public Task EnsureAvailableAsync(CancellationToken ct) => Task.CompletedTask;
-        public Task WaitAsync(LoadBalancingScope scope, string targetId, CancellationToken ct)
+        public Task WaitAsync(LoadBalancingScope scope, string poolId, string targetId, CancellationToken ct)
         {
             WaitCalls++;
             return Unavailable ? Task.FromException(new TimeoutException("edge convergence not confirmed")) : Task.CompletedTask;

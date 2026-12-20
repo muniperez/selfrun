@@ -84,14 +84,20 @@ qualified, an installation operator may explicitly set
 legacy workers, which do not understand regional queue entries. This setting does
 not enable provider or Cloudflare capabilities and does not bypass worker preflight.
 
-For the initial release, the operator submits `POST /api/deployments` with the
-environment's current `placementRevision` (from `GET /api/environments/{appId}/placements`).
-The environment must have no prior releases, regional targets, active servers or
-domain bindings. Every service declares `workload: "stateless_http"` and supplies an
+The operator submits `POST /api/deployments` with the environment's current
+`placementRevision` (from `GET /api/environments/{appId}/placements`). The first
+release creates the environment's targets and hostnames. Each later release
+reuses them and rolls out one VPS at a time (see [Releases, redispatch and
+rolling updates](#releases-redispatch-and-rolling-updates)). Admission rejects an
+environment that already has single-server releases
+(`regional_legacy_cutover_required`), a second release while another is still
+queued or running (`deployment_active`), and a release that drops a
+load-balanced public service (`regional_hostname_change_unsupported`). Every
+service declares `workload: "stateless_http"` and supplies an
 immutable registry image digest compatible with each selected platform. Mixed
 architectures need a compatible OCI index. The API does not inspect the registry.
-Local build preparation, managed image publication references, manual redispatch,
-and subsequent releases remain unsupported in this admission slice.
+Local build preparation and managed image publication references remain
+unsupported in this admission slice.
 
 Start with stateless HTTP services and externally reachable shared dependencies.
 Reject incompatible configurations before provisioning: local SQLite, colocated
@@ -144,18 +150,46 @@ targets keep serving; a retry resumes unfinished targets. A rollback rolls the
 prior pinned release forward through the same capacity checks, not by publishing
 an old address or using the single-host rollback path.
 
-General regional dispatch remains closed until the traffic implementation can
-preflight capability and trusted origin ingress, report per-host serving
-membership, and acknowledge direct readiness, admission, and drain. The
-regional worker resolves ingress names but does not publish legacy DNS records.
+The traffic implementation preflights capability and trusted origin ingress,
+reports per-host serving membership, and acknowledges direct readiness,
+admission and drain. The regional worker resolves ingress names but does not
+publish legacy DNS records, and the legacy DNS reconciler and runtime agent
+skip environments with regional targets.
+
+### Releases, redispatch and rolling updates
+
+A later release keeps the environment's existing targets, VPSs and Cloudflare
+resources. The worker takes over the saved routes for the new release and
+updates one target at a time:
+
+1. Pick a target whose withdrawal leaves another healthy origin serving every
+   hostname. If no target qualifies, stop with `regional_insufficient_capacity`
+   and keep all origins serving.
+2. Disable its Cloudflare endpoint. If it is the only endpoint in a published
+   pool, first republish the balancer without that pool, choosing a verified
+   healthy fallback.
+3. Drain the origin (see [Edge drain](#edge-drain)).
+4. Deploy the new release to the same VPS, verify it directly over TLS, wait
+   for Cloudflare to report it healthy, then re-enable and publish it.
+
+Placement changes add new targets before withdrawing others, and removed
+targets are drained before their VPSs are deleted.
+
+`POST /api/deployments/{number}/dispatch` retries a regional release in place.
+It is accepted when the deployment is queued, failed, canceled or succeeded,
+no other deployment of the environment is active, and placements have not
+changed since the release (`revision_conflict` otherwise). The worker resumes
+an interrupted target first, skips targets already serving the release, and
+continues with the rest. Redispatching an earlier succeeded release rolls it
+forward through the same checks, which is how a regional rollback works.
+A release after **Remove load balancing** re-enables the disabled hostnames and
+creates new Cloudflare routes for the existing VPSs.
 
 ## Routing qualification gates
 
 The worker can prepare routing only with an explicitly selected steering policy,
 operator-approved Cloudflare entitlements and quotas, and qualified origin ingress.
-A qualified edge-drain implementation is also required, except for the scoped
-staging first launch below. Configuration alone does not turn on regional
-dispatch. A healthy public response is not an origin probe: the
+A valid edge-drain window is also required. A healthy public response is not an origin probe: the
 worker connects to each registered VPS over port 443 with the service hostname
 in both HTTP and TLS, rejects redirects, and verifies the certificate chain.
 Caddy must already have a trusted certificate before admission; the legacy
@@ -185,7 +219,7 @@ probe sources can reach only the configured readiness path. Other peers receive
 the Caddy site and does not replace a firewall, origin authentication, or an
 independently qualified edge drain.
 
-### Fresh-only activation
+### First activation
 
 Initial activation requires a new managed hostname with no incumbent direct
 A, AAAA, or CNAME record, no foreign load balancer, and no unmanaged incumbent
@@ -207,71 +241,21 @@ disables the affected domain bindings after Cloudflare confirms removal.
 
 Removal waits for deployment work to finish, checks the exact saved provider
 scope and ownership, and deletes the balancer before its pools and monitor.
-It can be retried after a partial provider failure. Provider configuration
-readback is not proof of edge convergence or a connection drain. The
-last-healthy-origin rule still applies to rolling withdrawals, not to
-deliberately taking the whole regional endpoint offline.
+It can be retried after a partial provider failure. The last-healthy-origin
+rule applies to rolling withdrawals, not to deliberately taking the whole
+regional endpoint offline.
 
-#### Scoped staging first launch without an edge-drain adapter
+### Edge drain
 
-On a separately authorized disposable staging installation, operators may set
-these **worker** variables for one new application environment:
+After disabling an endpoint, the worker reads the pool back from Cloudflare
+until the endpoint shows as disabled, for up to 60 seconds. Cloudflare then
+stops sending new requests to it. The worker keeps the origin running for
+`Worker:RegionalRouting:EdgeDrainSeconds` (default 30, allowed 5–600) so
+in-flight requests can finish, and only then updates or retires it. On a
+timeout, a lost healthy replacement or a lost rollout fence, the worker stops
+without re-enabling the endpoint or touching the origin. A retry keeps the
+intentional withdrawal and repeats the confirmation and wait.
 
-```text
-Worker__RegionalRouting__FreshStagingLaunch__Enabled=true
-Worker__RegionalRouting__FreshStagingLaunch__OrganizationId=<organization-id>
-Worker__RegionalRouting__FreshStagingLaunch__EnvironmentId=<environment-app-id>
-```
-
-With the server bundle, pass these to the `worker` service in a staging Compose
-override; a value in the host's `.env` alone is not passed into the container.
-The exception defaults off and matches both IDs exactly, not names, slugs or
-patterns. Leave it off in production. Use regional-aware workers throughout
-the installation and separately approve API admission. Before staging, set up
-the exact managed Cloudflare zone and account with Strict TLS, approved
-steering, billing, permissions and quotas; qualify the origin certificates and
-source restrictions above; and select qualified VPS plans in the designated
-regions. Use a pinned stateless HTTP image and verify origin and public
-readiness independently.
-
-The fenced worker requires this to be the environment's sole deployment, with
-only new pending target snapshots and managed bindings, no saved regional
-route, no published state, and no reserved or registered VPS. Before any
-provider write it looks up every target in its scoped provider account and
-rejects incumbents or indeterminate inventory. It checks again when allocating
-and never adopts a server on this path. The normal Cloudflare and TLS checks
-still apply. The exception permits adding only the origins of this first
-release; it does not enable withdrawal, rolling updates, scale-in or rollback.
-The normal **Remove load balancing** action is separate from this exception.
-
-An uninterrupted worker attempt may admit multiple origins. A restart or
-reclaim after route reservation must stop even if the route was never
-published and the ownership token did not change. If an attempt stops, turn
-the exception off and preserve the deployment, route reservations and provider
-IDs. Reconcile the exact scoped Cloudflare resources and reserved VPS IDs or
-target labels against provider inventory before another run. Use **Remove load
-balancing** if an interrupted deployment left a regional route. Existing
-whole-environment cleanup is separate and does not reconcile multiple server
-registrations. Escalate ambiguous or conflicting ownership for operator recovery.
-Do not clear reservations to retry, adopt unknown
-resources, or delete live routes or their origins. After cleanup and inventory
-verification, use a new disposable environment and review its exact IDs before
-re-enabling. This procedure does not qualify the edge drain or replace
-independent staging validation.
-
-### Edge drain proof
-
-`IRegionalEdgeDrain` must be qualified for the exact hostname, origin and
-provider configuration before dispatch. For a withdrawal, preserve another
-healthy origin and observe that **new requests no longer reach the withdrawn
-origin** while requests through the hostname still reach healthy replacements.
-Use endpoint-attributed observations from the edge locations or traffic paths
-covered by the qualified policy, with a positive control that detects traffic
-to the target before withdrawal. A successful provider API write/read-back,
-healthy responses from a single path, or elapsed time alone is not convergence.
-Only after convergence is observed may the adapter wait the qualified bounded
-connection-drain window. Return success only after both conditions; on
-unknown coverage, timeout, or loss of healthy replacement, stop without
-updating or retiring the origin. Retries must keep the intentional withdrawal
-and repeat the proof as needed. No such adapter is registered; outside the
-scoped staging first launch, regional dispatch remains disabled.
+Set the drain window above the application's longest expected request. The
+Cloud3 validation runs a continuous public probe through each rolling update
+and records any failed request together with the origin that served it.

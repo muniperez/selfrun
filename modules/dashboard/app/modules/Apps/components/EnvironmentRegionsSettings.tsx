@@ -162,7 +162,7 @@ export function EnvironmentRegionsSettings({ environmentId, name, canEdit, catal
           {canEdit && !confirmUnpublish ? <Button size="sm" variant="outline" className="justify-self-start" disabled={saving} onClick={() => setConfirmUnpublish(true)}>Remove load balancing</Button> : null}
           {canEdit && confirmUnpublish ? (
             <>
-              <p>This takes these hostnames offline. It does not delete the environment or its servers, or switch traffic to a single server.</p>
+              <p>This takes these hostnames offline. It does not delete the environment or its servers, or switch traffic to a single server. Deploy again to restore load balancing.</p>
               <div className="flex gap-2">
                 <Button size="sm" variant="destructive" disabled={saving} onClick={() => void unpublish()}>Confirm removal</Button>
                 <Button size="sm" variant="outline" disabled={saving} onClick={() => setConfirmUnpublish(false)}>Cancel</Button>

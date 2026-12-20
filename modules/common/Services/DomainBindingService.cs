@@ -39,18 +39,25 @@ public sealed class DomainBindingService(
         SelfrunApp app,
         IReadOnlyList<DeploymentServiceRequest> services,
         CancellationToken cancellationToken,
-        bool requireFresh = false)
+        bool reactivateDisabled = false)
     {
         var publicServices = services.Where(x => x.Public).ToArray();
         var serviceNames = publicServices.Select(x => x.Name).ToHashSet(StringComparer.Ordinal);
         var requestedNames = services.Select(x => x.Name).ToArray();
         var existing = await db.Domains
-            .Where(x => x.AppId == app.Id && (requireFresh || requestedNames.Contains(x.ServiceName)))
+            .Where(x => x.AppId == app.Id && requestedNames.Contains(x.ServiceName))
             .ToListAsync(cancellationToken);
-        if (requireFresh && existing.Count > 0)
-            throw new DomainBindingConflictException("regional_fresh_environment_required", "Existing domain bindings require an explicit regional cutover.");
         var byService = existing.Select(x => x.ServiceName).ToHashSet(StringComparer.Ordinal);
         var now = timeProvider.GetUtcNow();
+        if (reactivateDisabled)
+        {
+            // Regional releases restore bindings that load-balancing removal disabled; the worker owns their routing.
+            foreach (var binding in existing.Where(x => serviceNames.Contains(x.ServiceName) && x.Status == StatusDisabled))
+            {
+                binding.Status = StatusPendingApply;
+                binding.UpdatedAt = now;
+            }
+        }
         var disabledBindings = existing.Where(x =>
             !serviceNames.Contains(x.ServiceName) || x.Status == StatusDisabled).ToArray();
         var attemptedCleanup = new List<ManagedDomainDnsBindingIdentity>();
