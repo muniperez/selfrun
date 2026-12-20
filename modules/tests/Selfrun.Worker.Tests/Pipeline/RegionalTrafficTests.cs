@@ -477,17 +477,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
     [Fact]
     public async Task Staged_cleanup_never_mutates_a_published_route()
     {
-        var fence = await SeedAsync();
-        var cloud = new Provider();
-        RegionalHostnameRoute row;
-        await using (var db = fixture.CreateDbContext())
-        {
-            var traffic = Traffic(db, cloud);
-            await traffic.EnsureReadyAsync(fence, Hosts, Ct);
-            await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
-            row = await db.RegionalHostnameRoutes.SingleAsync(x => x.AppId == fence.AppId &&
-                x.Hostname == Hosts[0].Hostname, Ct);
-        }
+        var (row, cloud) = await CreatePublishedRouteAsync();
         var before = cloud.Writes.Count;
 
         await Assert.ThrowsAsync<LoadBalancingException>(() => StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct));
@@ -497,27 +487,184 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Staged_cleanup_rejects_an_enabled_balancer_even_when_saved_route_is_unpublished()
+    public async Task Published_retirement_confirms_disabled_configuration_and_absence_before_deleting_dependencies()
     {
-        var fence = await SeedAsync();
-        var cloud = new Provider();
-        RegionalHostnameRoute row;
-        await using (var db = fixture.CreateDbContext())
+        var (row, cloud) = await CreatePublishedRouteAsync();
+        var route = cloud.Routes[row.Hostname];
+        var balancer = route.Balancer!;
+        var current = balancer.Spec with { KnownDnsRecordIds = ["known-dns"] };
+        route.Balancer = balancer with { Spec = current };
+        var expected = current with { Enabled = false };
+        var saved = row.StateJson;
+        var before = cloud.Writes.Count;
+
+        var cleanup = await StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true);
+
+        Assert.Equal(before, cloud.Writes.Count);
+        cloud.CleanupCalls.Clear();
+        await cleanup(Ct);
+
+        Assert.Equal(expected, cloud.LastDisabledSpec);
+        Assert.Equal(["disable-balancer", "get-balancer", "delete-balancer", "inventory", "get-balancer",
+            "delete-pool", "delete-pool", "delete-monitor", "inventory", "get-balancer"],
+            cloud.CleanupCalls.SkipWhile(x => x != "disable-balancer"));
+        Assert.Null(route.Balancer);
+        Assert.Empty(route.Pools);
+        Assert.Null(route.Monitor);
+        Assert.Equal(saved, row.StateJson);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Published_retirement_handles_an_interrupted_create_for_an_unpublished_pool(bool created)
+    {
+        var (row, cloud) = await CreatePublishedRouteAsync();
+        var route = cloud.Routes[row.Hostname];
+        var state = JsonSerializer.Deserialize<RegionalRouteState>(row.StateJson)!;
+        var placement = state.Pools.Keys.Last();
+        var pool = state.Pools[placement];
+        state.PublishedPools.Remove(pool.Id!);
+        state.FallbackPoolId = state.PublishedPools.Single();
+        route.Balancer = route.Balancer! with { Spec = route.Balancer!.Spec with
+            { PoolIds = state.PublishedPools, FallbackPoolId = state.FallbackPoolId } };
+        if (!created)
+            route.Pools.Remove(placement);
+        state.PendingCreate = $"pool:{placement}";
+        pool.Id = null;
+        row.StateJson = JsonSerializer.Serialize(state);
+
+        var retire = await StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true);
+        await retire(Ct);
+
+        Assert.Null(route.Balancer);
+        Assert.Empty(route.Pools);
+        Assert.Null(route.Monitor);
+    }
+
+    [Theory]
+    [InlineData("disable-balancer")]
+    [InlineData("delete-balancer")]
+    [InlineData("delete-pool")]
+    public async Task Published_retirement_retries_after_a_successful_write_with_a_lost_response(string write)
+    {
+        var (row, cloud) = await CreatePublishedRouteAsync();
+        var before = cloud.Writes.Count;
+        cloud.LoseCleanupResponse = write;
+        var first = await StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true);
+
+        var error = await Assert.ThrowsAsync<LoadBalancingException>(() => first(Ct));
+
+        Assert.Equal(LoadBalancingError.AmbiguousWrite, error.Error);
+        Assert.Equal(write, cloud.Writes.Last());
+
+        var retry = await StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true);
+        await retry(Ct);
+
+        Assert.Equal(["disable-balancer", "delete-balancer", "delete-pool", "delete-pool", "delete-monitor"],
+            cloud.Writes.Skip(before));
+    }
+
+    [Theory]
+    [InlineData("disable-balancer")]
+    [InlineData("delete-balancer")]
+    public async Task Published_retirement_stops_if_provider_read_back_does_not_confirm_a_write(string write)
+    {
+        var (row, cloud) = await CreatePublishedRouteAsync();
+        cloud.IgnoreCleanupWrite = write;
+        var before = cloud.Writes.Count;
+        var cleanup = await StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true);
+
+        var error = await Assert.ThrowsAsync<LoadBalancingException>(() => cleanup(Ct));
+
+        Assert.Equal(LoadBalancingError.Conflict, error.Error);
+        string[] expected = write == "disable-balancer" ? ["disable-balancer"] : ["disable-balancer", "delete-balancer"];
+        Assert.Equal(expected, cloud.Writes.Skip(before));
+    }
+
+    [Fact]
+    public async Task Published_retirement_checks_fresh_inventory_even_when_balancer_was_already_absent()
+    {
+        var (row, cloud) = await CreatePublishedRouteAsync();
+        var route = cloud.Routes[row.Hostname];
+        var original = route.Balancer!;
+        route.Balancer = null;
+        var before = cloud.Writes.Count;
+        var cleanup = await StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true);
+        route.Balancer = original with { Id = "replacement" };
+
+        await Assert.ThrowsAsync<LoadBalancingException>(() => cleanup(Ct));
+
+        Assert.Equal(before, cloud.Writes.Count);
+    }
+
+    [Theory]
+    [InlineData("scope")]
+    [InlineData("replacement")]
+    [InlineData("unlisted-balancer")]
+    [InlineData("pool-order")]
+    [InlineData("pool-endpoints")]
+    [InlineData("missing-referenced-pool")]
+    [InlineData("missing-referenced-monitor")]
+    [InlineData("unregistered-published-pool")]
+    [InlineData("inconsistent-fallback")]
+    [InlineData("pending-create")]
+    [InlineData("pending-publication")]
+    [InlineData("pending-endpoints")]
+    [InlineData("draining")]
+    public async Task Published_retirement_rejects_drift_or_in_flight_state_before_writes(string problem)
+    {
+        var (row, cloud) = await CreatePublishedRouteAsync();
+        var route = cloud.Routes[row.Hostname];
+        var state = JsonSerializer.Deserialize<RegionalRouteState>(row.StateJson)!;
+        var balancer = route.Balancer!;
+        var pool = route.Pools["east"];
+        switch (problem)
         {
-            var traffic = Traffic(db, cloud);
-            await traffic.EnsureReadyAsync(fence, Hosts, Ct);
-            await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
-            row = await db.RegionalHostnameRoutes.SingleAsync(x => x.AppId == fence.AppId &&
-                x.Hostname == Hosts[0].Hostname, Ct);
+            case "scope": cloud.ZoneId = "other-zone"; break;
+            case "replacement": route.Balancer = balancer with { Id = "replacement" }; break;
+            case "unlisted-balancer": cloud.OmitBalancerFromInventory = true; break;
+            case "pool-order":
+                route.Balancer = balancer with { Spec = balancer.Spec with { PoolIds = balancer.Spec.PoolIds.Reverse().ToArray() } };
+                break;
+            case "pool-endpoints":
+                route.Pools["east"] = pool with { Spec = pool.Spec with { Endpoints = [new(East.TargetId, "192.0.2.99")] } };
+                break;
+            case "missing-referenced-pool": route.Pools.Remove("east"); break;
+            case "missing-referenced-monitor":
+                route.Balancer = null;
+                route.Monitor = null;
+                break;
+            case "unregistered-published-pool": state.Pools.Remove("east"); route.Pools.Remove("east"); break;
+            case "inconsistent-fallback": state.FallbackPoolId = "unknown-pool"; break;
+            case "pending-create": state.PendingCreate = "pool:north"; break;
+            case "pending-publication": state.PendingPublication = new(state.PublishedPools, state.FallbackPoolId!); break;
+            case "pending-endpoints": state.Pools["east"].PendingEndpoints = new(state.Pools["east"].Endpoints); break;
+            case "draining": state.Pools["east"].Draining.Add(East.TargetId); break;
         }
+        row.StateJson = JsonSerializer.Serialize(state);
+        var before = cloud.Writes.Count;
+
+        var error = await Assert.ThrowsAsync<LoadBalancingException>(() =>
+            StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement: true));
+
+        Assert.Equal(LoadBalancingError.Conflict, error.Error);
+        Assert.Equal(before, cloud.Writes.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Staged_cleanup_rejects_an_enabled_balancer_even_when_saved_route_is_unpublished(bool allowPublishedRetirement)
+    {
+        var (row, cloud) = await CreatePublishedRouteAsync();
         var state = JsonSerializer.Deserialize<RegionalRouteState>(row.StateJson)!;
         state.Published = false;
         row.StateJson = JsonSerializer.Serialize(state);
-        var route = cloud.Routes[row.Hostname];
-        route.Balancer = route.Balancer! with { Spec = route.Balancer.Spec with { Enabled = true } };
         var before = cloud.Writes.Count;
 
-        await Assert.ThrowsAsync<LoadBalancingException>(() => StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct));
+        await Assert.ThrowsAsync<LoadBalancingException>(() =>
+            StagedRegionalRouteCleanup.PrepareAsync(cloud, row, Ct, allowPublishedRetirement));
 
         Assert.Equal(before, cloud.Writes.Count);
         Assert.DoesNotContain(cloud.Writes, x => x.StartsWith("delete-", StringComparison.Ordinal));
@@ -539,6 +686,20 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
             await Traffic(db, cloud).VerifyAndAdmitAsync(fence, East, Hosts, Ct);
             Assert.Equal(2, cloud.Writes.Count(x => x == "monitor"));
         }
+    }
+
+    private async Task<(RegionalHostnameRoute Row, Provider Cloud)> CreatePublishedRouteAsync()
+    {
+        var fence = await SeedAsync();
+        var cloud = new Provider();
+        await using var db = fixture.CreateDbContext();
+        var traffic = Traffic(db, cloud);
+        await traffic.EnsureReadyAsync(fence, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(fence, West, Hosts, Ct);
+        var row = await db.RegionalHostnameRoutes.SingleAsync(x => x.AppId == fence.AppId &&
+            x.Hostname == Hosts[0].Hostname, Ct);
+        return (row, cloud);
     }
 
     private async Task<(RegionalHostnameRoute Row, Provider Cloud)> CreateAmbiguousRouteAsync(string resource)
@@ -689,6 +850,11 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         public bool LoseBalancerResponse { get; set; }
         public bool FailNextPoolDelete { get; set; }
         public bool InventoryUnavailable { get; set; }
+        public bool OmitBalancerFromInventory { get; set; }
+        public string? LoseCleanupResponse { get; set; }
+        public string? IgnoreCleanupWrite { get; set; }
+        public LoadBalancingBalancerSpec? LastDisabledSpec { get; private set; }
+        public List<string> CleanupCalls { get; } = [];
         public bool DefaultsCheckRegionsToWnam { get; set; }
         public int? MaximumLargestDesiredPool { get; set; }
         public List<int> PreflightPoolSizes { get; } = [];
@@ -716,12 +882,16 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
                 return Task.FromException(new LoadBalancingException(LoadBalancingError.LimitExceeded, "pool size limit"));
             return Rejection is { } error ? Task.FromException(new LoadBalancingException(error, "preflight rejected")) : Task.CompletedTask;
         }
-        public Task<LoadBalancingResources> FindOwnedResourcesAsync(LoadBalancingScope scope, CancellationToken ct) =>
-            InventoryUnavailable
+        public Task<LoadBalancingResources> FindOwnedResourcesAsync(LoadBalancingScope scope, CancellationToken ct)
+        {
+            CleanupCalls.Add("inventory");
+            return InventoryUnavailable
                 ? Task.FromException<LoadBalancingResources>(
                     new LoadBalancingException(LoadBalancingError.Unavailable, "inventory unavailable"))
                 : Task.FromResult(new LoadBalancingResources(For(scope).Monitor is { } monitor ? [monitor.Id] : [],
-                    For(scope).Pools.ToDictionary(x => x.Key, x => x.Value.Id), For(scope).Balancer?.Id));
+                    For(scope).Pools.ToDictionary(x => x.Key, x => x.Value.Id),
+                    OmitBalancerFromInventory ? null : For(scope).Balancer?.Id));
+        }
         public Task<LoadBalancingMonitor> CreateMonitorAsync(LoadBalancingScope scope, LoadBalancingMonitorSpec spec, CancellationToken ct)
         {
             Writes.Add("monitor");
@@ -734,13 +904,14 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
             return Task.FromResult(monitor);
         }
         public Task<LoadBalancingMonitor> GetMonitorAsync(LoadBalancingScope scope, string monitorId, CancellationToken ct) =>
-            Task.FromResult(For(scope).Monitor!);
+            Task.FromResult(For(scope).Monitor is { } monitor && monitor.Id == monitorId ? monitor : throw ResourceMissing());
         public Task<LoadBalancingMonitor> UpdateMonitorAsync(LoadBalancingScope scope, string monitorId, LoadBalancingMonitorSpec spec, CancellationToken ct) =>
             throw new NotSupportedException();
         public Task DeleteMonitorAsync(LoadBalancingScope scope, string monitorId, CancellationToken ct)
         {
             Assert.Equal(monitorId, For(scope).Monitor!.Id);
             Writes.Add("delete-monitor");
+            CleanupCalls.Add("delete-monitor");
             For(scope).Monitor = null;
             return Task.CompletedTask;
         }
@@ -758,7 +929,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
             return Task.FromResult(pool);
         }
         public Task<LoadBalancingPool> GetPoolAsync(LoadBalancingScope scope, string poolId, CancellationToken ct) =>
-            Task.FromResult(For(scope).Pools.Values.Single(p => p.Id == poolId));
+            Task.FromResult(For(scope).Pools.Values.SingleOrDefault(p => p.Id == poolId) ?? throw ResourceMissing());
         public Task<LoadBalancingPool> UpdatePoolAsync(LoadBalancingScope scope, string poolId, LoadBalancingPoolSpec spec, CancellationToken ct)
         {
             Assert.Equal(poolId, For(scope).Pools[spec.PlacementKey].Id);
@@ -775,7 +946,9 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
                 throw new LoadBalancingException(LoadBalancingError.Unavailable, "pool delete failed");
             }
             Writes.Add("delete-pool");
+            CleanupCalls.Add("delete-pool");
             For(scope).Pools.Remove(For(scope).Pools.Single(x => x.Value.Id == poolId).Key);
+            ConfirmCleanupResponse("delete-pool");
             return Task.CompletedTask;
         }
         public async Task<LoadBalancingPoolHealth> GetPoolHealthAsync(LoadBalancingScope scope, string poolId, CancellationToken ct)
@@ -809,23 +982,54 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
             }
             return Task.FromResult(balancer);
         }
-        public Task<LoadBalancingBalancer> GetBalancerAsync(LoadBalancingScope scope, string balancerId, CancellationToken ct) =>
-            Task.FromResult(For(scope).Balancer!);
+        public Task<LoadBalancingBalancer> GetBalancerAsync(LoadBalancingScope scope, string balancerId, CancellationToken ct)
+        {
+            CleanupCalls.Add("get-balancer");
+            return Task.FromResult(For(scope).Balancer is { } balancer && balancer.Id == balancerId
+                ? balancer : throw ResourceMissing());
+        }
         public Task<LoadBalancingBalancer> UpdateBalancerAsync(LoadBalancingScope scope, string balancerId, LoadBalancingBalancerSpec spec, CancellationToken ct)
         {
             Assert.Equal(For(scope).Balancer!.Id, balancerId);
             if (RejectActivation)
                 throw new LoadBalancingException(LoadBalancingError.Unavailable, "could not confirm activation");
-            Writes.Add("activate");
-            return Task.FromResult(For(scope).Balancer = new(balancerId, spec));
+            var updated = new LoadBalancingBalancer(balancerId, spec);
+            if (spec.Enabled)
+            {
+                Writes.Add("activate");
+                For(scope).Balancer = updated;
+            }
+            else
+            {
+                Writes.Add("disable-balancer");
+                CleanupCalls.Add("disable-balancer");
+                LastDisabledSpec = spec;
+                if (IgnoreCleanupWrite != "disable-balancer")
+                    For(scope).Balancer = updated;
+                ConfirmCleanupResponse("disable-balancer");
+            }
+            return Task.FromResult(updated);
         }
         public Task DeleteBalancerAsync(LoadBalancingScope scope, string balancerId, CancellationToken ct)
         {
             Assert.False(For(scope).Balancer!.Spec.Enabled);
             Assert.Equal(For(scope).Balancer!.Id, balancerId);
             Writes.Add("delete-balancer");
-            For(scope).Balancer = null;
+            CleanupCalls.Add("delete-balancer");
+            if (IgnoreCleanupWrite != "delete-balancer")
+                For(scope).Balancer = null;
+            ConfirmCleanupResponse("delete-balancer");
             return Task.CompletedTask;
+        }
+
+        private static LoadBalancingException ResourceMissing() => new(LoadBalancingError.NotFound, "resource missing");
+
+        private void ConfirmCleanupResponse(string write)
+        {
+            if (LoseCleanupResponse != write)
+                return;
+            LoseCleanupResponse = null;
+            throw new LoadBalancingException(LoadBalancingError.AmbiguousWrite, "cleanup response lost");
         }
     }
 }

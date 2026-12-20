@@ -193,9 +193,24 @@ server. Read-only provider preflight precedes provisioning. The worker rejects
 conflicts again at publication and leaves the existing route untouched. A
 trusted, authorized direct Caddy readiness probe and provider-confirmed pool
 and endpoint health must pass before the worker enables a proxied route.
-Creation of a disabled balancer is not a migration strategy. Published-route
-deletion or a return to direct DNS requires a separately verified replacement;
-only confirmed-unpublished, scoped resources can be deleted without one.
+Creation of a disabled balancer is not a migration strategy. A return to
+direct DNS requires a separately verified replacement.
+
+### Remove load balancing
+
+An environment editor can choose **Remove load balancing** in **Regions and
+traffic**, or call `DELETE /api/environments/{id}/load-balancers`. This
+explicitly takes all of the environment's Selfrun-managed regional hostnames
+offline. It does not switch them to direct DNS, remove unrelated routes, or
+delete the app, its deployments, servers, or desired placements. Selfrun
+disables the affected domain bindings after Cloudflare confirms removal.
+
+Removal waits for deployment work to finish, checks the exact saved provider
+scope and ownership, and deletes the balancer before its pools and monitor.
+It can be retried after a partial provider failure. Provider configuration
+readback is not proof of edge convergence or a connection drain. The
+last-healthy-origin rule still applies to rolling withdrawals, not to
+deliberately taking the whole regional endpoint offline.
 
 #### Scoped staging first launch without an edge-drain adapter
 
@@ -226,19 +241,18 @@ provider write it looks up every target in its scoped provider account and
 rejects incumbents or indeterminate inventory. It checks again when allocating
 and never adopts a server on this path. The normal Cloudflare and TLS checks
 still apply. The exception permits adding only the origins of this first
-release; it does not enable withdrawal, rolling updates, scale-in, rollback or
-removal of published routes.
+release; it does not enable withdrawal, rolling updates, scale-in or rollback.
+The normal **Remove load balancing** action is separate from this exception.
 
 An uninterrupted worker attempt may admit multiple origins. A restart or
 reclaim after route reservation must stop even if the route was never
 published and the ownership token did not change. If an attempt stops, turn
 the exception off and preserve the deployment, route reservations and provider
 IDs. Reconcile the exact scoped Cloudflare resources and reserved VPS IDs or
-target labels against provider inventory before another run. Existing
-environment cleanup can remove only proven-owned, unpublished staged routes
-and verified owned servers; it refuses published, ambiguous or conflicting
-routing state and does not reconcile multiple server registrations. Escalate
-such cases for separately authorized operator recovery and verified safe cutover.
+target labels against provider inventory before another run. Use **Remove load
+balancing** if an interrupted deployment left a regional route. Existing
+whole-environment cleanup is separate and does not reconcile multiple server
+registrations. Escalate ambiguous or conflicting ownership for operator recovery.
 Do not clear reservations to retry, adopt unknown
 resources, or delete live routes or their origins. After cleanup and inventory
 verification, use a new disposable environment and review its exact IDs before

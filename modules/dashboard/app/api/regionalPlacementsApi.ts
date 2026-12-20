@@ -20,6 +20,18 @@ export function getPlacements(environmentId: string, signal?: AbortSignal) {
   return apiRequest<PlacementConfiguration>(placementPath(environmentId), { signal });
 }
 
+function loadBalancerPath(environmentId: string) {
+  return `/api/environments/${encodeURIComponent(environmentId)}/load-balancers`;
+}
+
+export function getLoadBalancers(environmentId: string, signal?: AbortSignal) {
+  return apiRequest<string[]>(loadBalancerPath(environmentId), { signal });
+}
+
+export function removeLoadBalancers(environmentId: string, signal?: AbortSignal) {
+  return apiRequest<void>(loadBalancerPath(environmentId), { method: "DELETE", signal });
+}
+
 export function replacePlacements(environmentId: string, body: { revision: number; placements: PlacementInput[] }, signal?: AbortSignal) {
   return apiRequest<PlacementConfiguration>(placementPath(environmentId), { method: "PUT", body, signal });
 }

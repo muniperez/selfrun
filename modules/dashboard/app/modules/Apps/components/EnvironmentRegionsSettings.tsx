@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getPlacements, replacePlacements, type PlacementConfiguration, type PlacementInput } from "@/api/regionalPlacementsApi";
+import { getLoadBalancers, getPlacements, removeLoadBalancers, replacePlacements, type PlacementConfiguration, type PlacementInput } from "@/api/regionalPlacementsApi";
 import type { ProviderPlan } from "@/api/providersApi";
 import { ApiError } from "@/models/controlPlane";
 
@@ -33,6 +33,9 @@ export function EnvironmentRegionsSettings({ environmentId, name, canEdit, catal
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const [hostnames, setHostnames] = useState<string[]>([]);
+  const [confirmUnpublish, setConfirmUnpublish] = useState(false);
+  const [trafficError, setTrafficError] = useState<string>();
   const [reload, setReload] = useState(0);
   const pending = useRef<AbortController | null>(null);
   const counter = useRef(0);
@@ -51,6 +54,40 @@ export function EnvironmentRegionsSettings({ environmentId, name, canEdit, catal
       pending.current?.abort();
     };
   }, [environmentId, reload]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setHostnames([]);
+    setConfirmUnpublish(false);
+    setTrafficError(undefined);
+    void getLoadBalancers(environmentId, controller.signal).then(result => {
+      if (!controller.signal.aborted) setHostnames(result);
+    }).catch(error => {
+      if (!controller.signal.aborted) setTrafficError(error instanceof Error ? error.message : "Unable to load regional hostnames.");
+    });
+    return () => controller.abort();
+  }, [environmentId, reload]);
+
+  async function unpublish() {
+    if (!canEdit || !confirmUnpublish || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setSaving(true);
+    setTrafficError(undefined);
+    setNotice(undefined);
+    try {
+      await removeLoadBalancers(environmentId, controller.signal);
+      if (controller.signal.aborted) return;
+      setHostnames([]);
+      setConfirmUnpublish(false);
+      setNotice("Load balancing removed. Servers and placements were not changed.");
+    } catch (error) {
+      if (!controller.signal.aborted) setTrafficError(error instanceof Error ? error.message : "Unable to remove load balancing.");
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setSaving(false);
+    }
+  }
 
   function change(next: Draft[]) {
     setDraft(next);
@@ -117,7 +154,23 @@ export function EnvironmentRegionsSettings({ environmentId, name, canEdit, catal
   return (
     <section aria-label={`Regions and traffic for ${name}`} className="grid gap-3">
       <h3 className="text-sm font-medium">Regions and traffic · {name}</h3>
-      <p className="text-sm text-muted-foreground">Placement configuration only. Regional deployment and traffic setup aren’t available yet. Leave placements empty if this environment needs to keep deploying to one server.</p>
+      <p className="text-sm text-muted-foreground">Configure placements for a regional deployment where regional traffic is enabled. Leave placements empty to deploy to one server.</p>
+      {trafficError ? <p role="alert" className="text-sm text-destructive">{trafficError}</p> : null}
+      {hostnames.length > 0 ? (
+        <div className="grid gap-2 rounded-md border p-3 text-sm">
+          <p>Regional hostnames: {hostnames.join(", ")}</p>
+          {canEdit && !confirmUnpublish ? <Button size="sm" variant="outline" className="justify-self-start" disabled={saving} onClick={() => setConfirmUnpublish(true)}>Remove load balancing</Button> : null}
+          {canEdit && confirmUnpublish ? (
+            <>
+              <p>This takes these hostnames offline. It does not delete the environment or its servers, or switch traffic to a single server.</p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="destructive" disabled={saving} onClick={() => void unpublish()}>Confirm removal</Button>
+                <Button size="sm" variant="outline" disabled={saving} onClick={() => setConfirmUnpublish(false)}>Cancel</Button>
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
       <p className="text-sm text-muted-foreground">
         VPS and Cloudflare charges are separate. Requires an already-enabled Load Balancing subscription on the instance-managed Cloudflare zone and explicit operator spending approval. Selfrun won’t enable a subscription or add surge VPSs automatically.
       </p>

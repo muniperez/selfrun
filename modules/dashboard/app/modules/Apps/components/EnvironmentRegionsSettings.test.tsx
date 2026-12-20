@@ -31,17 +31,20 @@ afterEach(() => {
 });
 
 it("keeps an untouched staging environment single-server without a write", async () => {
-  const fetch = vi.fn(async () => Response.json({ revision: 0, placements: [] }));
+  const fetch = vi.fn(async (url: string) => Response.json(url.endsWith("/load-balancers") ? [] : { revision: 0, placements: [] }));
   vi.stubGlobal("fetch", fetch);
   show("staging");
   expect(await screen.findByText("Single-server mode; no regional placements are configured.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /save desired/i })).toBeNull();
   expect(screen.queryByRole("option", { name: "Dynamic" })).toBeNull();
-  expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("/api/environments/app_staging/placements"), expect.objectContaining({ method: "GET" }));
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    expect.stringContaining("/api/environments/app_staging/placements"),
+    expect.stringContaining("/api/environments/app_staging/load-balancers"),
+  ]);
 });
 
 it("previews an ordered two-region configuration and sends only confirmed desired state", async () => {
-  const fetch = vi.fn(async (_url: string, request: RequestInit) => request.method === "GET"
+  const fetch = vi.fn(async (url: string, request: RequestInit) => url.endsWith("/load-balancers") ? Response.json([]) : request.method === "GET"
     ? Response.json({ revision: 7, placements: [placement] })
     : Response.json({ revision: 8, placements: [placement] }));
   vi.stubGlobal("fetch", fetch);
@@ -58,7 +61,7 @@ it("previews an ordered two-region configuration and sends only confirmed desire
   fireEvent.click(screen.getByRole("checkbox", { name: /acknowledge separate/i }));
   fireEvent.click(screen.getByRole("button", { name: "Save desired placements" }));
   expect(await screen.findByText("Desired placements saved. No servers or traffic were changed.")).toBeTruthy();
-  const [url, request] = fetch.mock.calls[1];
+  const [url, request] = fetch.mock.calls.find(([, request]) => request.method === "PUT")!;
   expect(url).toContain("/api/environments/app_production/placements");
   expect(request.method).toBe("PUT");
   expect(JSON.parse(String(request.body))).toEqual({ revision: 7, placements: [
@@ -68,7 +71,7 @@ it("previews an ordered two-region configuration and sends only confirmed desire
 });
 
 it("rejects invalid counts and requires separate removal confirmation before a scale-in write", async () => {
-  const fetch = vi.fn(async (_url: string, request: RequestInit) => request.method === "GET"
+  const fetch = vi.fn(async (url: string, request: RequestInit) => url.endsWith("/load-balancers") ? Response.json([]) : request.method === "GET"
     ? Response.json({ revision: 7, placements: [placement] })
     : Response.json({ error: { code: "revision_conflict", message: "Changed" } }, { status: 409 }));
   vi.stubGlobal("fetch", fetch);
@@ -77,7 +80,7 @@ it("rejects invalid counts and requires separate removal confirmation before a s
   fireEvent.change(count, { target: { value: "0" } });
   fireEvent.click(screen.getByRole("button", { name: "Review placements" }));
   expect(screen.getByRole("alert")).toHaveTextContent("count of 1–16");
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls.filter(([, request]) => request.method !== "GET")).toHaveLength(0);
   fireEvent.change(count, { target: { value: "1" } });
   fireEvent.click(screen.getByRole("button", { name: "Review placements" }));
   expect(screen.getByText(/Requested removal: eu, 1 server/)).toBeTruthy();
@@ -87,5 +90,24 @@ it("rejects invalid counts and requires separate removal confirmation before a s
   fireEvent.click(screen.getByRole("checkbox", { name: /confirm the requested removals/i }));
   fireEvent.click(save);
   expect(await screen.findByRole("alert")).toHaveTextContent("Refresh this page");
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls.filter(([, request]) => request.method === "PUT")).toHaveLength(1);
+});
+
+it("confirms taking regional hostnames offline without changing placements", async () => {
+  const fetch = vi.fn(async (url: string, request: RequestInit) => {
+    if (request.method === "DELETE") return new Response(null, { status: 204 });
+    return Response.json(url.endsWith("/load-balancers") ? ["web.example.test"] : { revision: 7, placements: [placement] });
+  });
+  vi.stubGlobal("fetch", fetch);
+  show("production");
+  fireEvent.click(await screen.findByRole("button", { name: "Remove load balancing" }));
+  expect(screen.getByText(/takes these hostnames offline/)).toBeTruthy();
+  expect(fetch.mock.calls.every(([, request]) => request.method === "GET")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
+  expect(await screen.findByText("Load balancing removed. Servers and placements were not changed.")).toBeTruthy();
+  expect(screen.queryByText(/web.example.test/)).toBeNull();
+  expect(screen.getByText("2 desired regional servers (revision 7).")).toBeTruthy();
+  expect(fetch.mock.calls.filter(([, request]) => request.method !== "GET")).toEqual([
+    [expect.stringContaining("/api/environments/app_production/load-balancers"), expect.objectContaining({ method: "DELETE" })],
+  ]);
 });

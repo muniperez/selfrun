@@ -22,6 +22,29 @@ public sealed partial class ProviderCatalogApiTests
     private static readonly CreateDeploymentRequest RegionalRelease = new("app_regional", "none", null, [RegionalWeb], PlacementRevision: 1);
 
     [Fact]
+    public async Task LoadBalancerRemovalIsEnvironmentScopedAndDoesNotInterruptAnActiveRelease()
+    {
+        var app = await SeedRegionalAsync();
+        using var factory = RegionalAdmissionFactory();
+        using var client = RegionalClient(factory.CreateClient(), _managementToken);
+        using var foreign = RegionalClient(factory.CreateClient(), await AddOrganizationAsync("org_foreign"));
+        var path = $"/api/environments/{app.Id}/load-balancers";
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await foreign.DeleteAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(path)).StatusCode);
+        Assert.Empty((await client.GetFromJsonAsync<string[]>(path))!);
+        var release = await SuccessAsync<DeploymentCreateResponse>(await client.PostAsJsonAsync("/api/deployments", RegionalRelease));
+        await ErrorAsync(await client.DeleteAsync(path), "regional_routing_busy");
+
+        await using var scope = factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.True(await db.Apps.AnyAsync(x => x.Id == app.Id));
+        Assert.Equal(DeploymentStatus.Queued, (await db.Deployments.SingleAsync(x => x.Id == release.Id)).Status);
+        Assert.Equal(2, await db.EnvironmentPlacements.CountAsync(x => x.AppId == app.Id));
+        Assert.Equal(3, await db.EnvironmentTargets.CountAsync(x => x.AppId == app.Id));
+    }
+
+    [Fact]
     public async Task RegionalAdmissionDefaultOffAndExistingOperatorPolicyStillApplies()
     {
         await SeedRegionalAsync();
