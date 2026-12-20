@@ -520,6 +520,47 @@ public sealed class RuntimeApiIntegrationTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RuntimeRoutingCannotReplaceRegionalIngressEvenWithoutAPublishedRoute()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var seed = await SeedAsync("org_runtime_regional", "app_runtime_regional", now);
+        await using (var scope = _factory!.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            db.EnvironmentPlacementConfigurations.Add(new EnvironmentPlacementConfiguration
+            {
+                AppId = seed.AppId, OrganizationId = seed.OrganizationId, Revision = 1
+            });
+            db.EnvironmentPlacements.Add(new EnvironmentPlacement
+            {
+                Id = "placement_regional", AppId = seed.AppId, OrganizationId = seed.OrganizationId,
+                Name = "Europe", NormalizedName = "EUROPE", Active = true, DesiredCount = 1,
+                PlanId = "plan_regional", PlanRevision = 1, ProviderAccountId = "account_regional",
+                ProviderType = "hetzner", Region = "fsn1", Sku = "ccx13", BuildPlatform = "linux/amd64"
+            });
+            db.EnvironmentTargets.Add(new EnvironmentTarget
+            {
+                Id = "target_regional", AppId = seed.AppId, OrganizationId = seed.OrganizationId,
+                PlacementId = "placement_regional", Ordinal = 1, Desired = true, UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var client = _factory!.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", seed.RuntimeToken);
+        var routing = await client.GetAsync("/api/runtime/routing");
+        Assert.Equal(HttpStatusCode.Conflict, routing.StatusCode);
+        Assert.Contains("regional_routing_managed", await routing.Content.ReadAsStringAsync());
+        var apply = await client.PostAsJsonAsync("/api/runtime/routing/apply-results", new
+        {
+            version = now.ToString("O"), results = Array.Empty<object>()
+        });
+        Assert.Equal(HttpStatusCode.Conflict, apply.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/api/runtime/heartbeat",
+            new { agentVersion = "0.2.0", observedAt = now })).StatusCode);
+    }
+
+    [Fact]
     public async Task RuntimeRoutingWaitsForDeploymentOwnershipToBeReleased()
     {
         var seed = await SeedAsync("org_runtime_busy", "app_runtime_busy", DateTimeOffset.UtcNow);
