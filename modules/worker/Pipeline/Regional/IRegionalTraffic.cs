@@ -1,5 +1,3 @@
-using Selfrun.Common.Models;
-
 namespace Selfrun.Worker.Pipeline.Regional;
 
 public sealed record RegionalRolloutFence(string OrganizationId, string AppId, string DeploymentId,
@@ -23,6 +21,8 @@ public interface IRegionalTraffic
     // Idempotent for retries; preserve healthy capacity and acknowledge edge withdrawal and the bounded drain.
     Task WithdrawAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct);
 
+    Task RemoveWithdrawnOriginAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct);
+
     // Probe each host directly against the origin (including TLS hostname verification),
     // then reconcile and acknowledge publication. Never use the public balancer for the probe.
     Task VerifyAndAdmitAsync(RegionalRolloutFence fence, RegionalOrigin origin, IReadOnlyList<RegionalServiceHost> hosts,
@@ -40,6 +40,9 @@ internal sealed class UnavailableRegionalTraffic : IRegionalTraffic
         Task.FromException<IReadOnlyList<RegionalServingOrigin>>(RegionalRolloutExecutor.Unavailable());
 
     public Task WithdrawAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct) =>
+        Task.FromException(RegionalRolloutExecutor.Unavailable());
+
+    public Task RemoveWithdrawnOriginAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct) =>
         Task.FromException(RegionalRolloutExecutor.Unavailable());
 
     public Task VerifyAndAdmitAsync(RegionalRolloutFence fence, RegionalOrigin origin, IReadOnlyList<RegionalServiceHost> hosts,

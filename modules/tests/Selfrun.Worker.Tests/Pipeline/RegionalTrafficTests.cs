@@ -221,6 +221,46 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         Assert.Equal(Hosts.Length * 2, (await rolling.GetServingAsync(next, Ct)).Count(x => x.Healthy));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Retirement_removes_the_disabled_origin_and_recovers_a_lost_pool_delete_response(bool sharedPool, bool loseResponse)
+    {
+        var fence = await SeedAsync(sharedPool: sharedPool);
+        var cloud = new Provider();
+        await using var db = fixture.CreateDbContext();
+        var traffic = Traffic(db, cloud);
+        var survivor = sharedPool ? West with { PlacementId = East.PlacementId } : West;
+        await traffic.EnsureReadyAsync(fence, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(fence, East, Hosts, Ct);
+        await traffic.VerifyAndAdmitAsync(fence, survivor, Hosts, Ct);
+        await db.EnvironmentTargets.Where(x => x.Id == East.TargetId).ExecuteUpdateAsync(
+            s => s.SetProperty(x => x.Status, RegionalTargetStatuses.Draining).SetProperty(x => x.Desired, false), Ct);
+        await db.DeploymentTargets.Where(x => x.TargetId == East.TargetId).ExecuteDeleteAsync(Ct);
+        await traffic.WithdrawAsync(fence, East.TargetId, Ct);
+
+        if (loseResponse)
+        {
+            cloud.LoseCleanupResponse = "delete-pool";
+            var failure = await Assert.ThrowsAsync<LoadBalancingException>(() => traffic.RemoveWithdrawnOriginAsync(fence, East.TargetId, Ct));
+            Assert.Equal(LoadBalancingError.AmbiguousWrite, failure.Error);
+        }
+
+        await using var retryDb = fixture.CreateDbContext();
+        var retry = Traffic(retryDb, cloud);
+        await retry.EnsureReadyAsync(fence, Hosts, Ct);
+        await retry.RemoveWithdrawnOriginAsync(fence, East.TargetId, Ct);
+        Assert.All(cloud.Routes.Values, route =>
+        {
+            var pool = Assert.Single(route.Pools);
+            Assert.Equal(survivor.PlacementId, pool.Key);
+            Assert.Equal(survivor.TargetId, Assert.Single(pool.Value.Spec.Endpoints).Name);
+            Assert.Equal(pool.Value.Id, route.Balancer!.Spec.FallbackPoolId);
+        });
+        Assert.Equal(sharedPool ? 0 : Hosts.Length, cloud.Writes.Count(x => x == "delete-pool"));
+    }
+
     [Fact]
     public async Task Edge_drain_requires_provider_confirmation_before_the_drain_window()
     {
@@ -672,7 +712,7 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         Assert.Equal(2, await db.Domains.CountAsync(x => x.AppId == fence.AppId, Ct));
     }
 
-    private async Task<RegionalRolloutFence> SeedAsync(bool fresh = false)
+    private async Task<RegionalRolloutFence> SeedAsync(bool fresh = false, bool sharedPool = false)
     {
         var (_, app) = await fixture.SeedOrgAndAppAsync(Guid.NewGuid().ToString("N"));
         await using var db = fixture.CreateDbContext();
@@ -697,20 +737,24 @@ public sealed class RegionalTrafficTests : IAsyncLifetime
         await db.SaveChangesAsync(Ct);
         foreach (var (origin, index) in new[] { East, West }.Select((o, index) => (o, index)))
         {
-            var placementId = origin.PlacementId;
-            db.EnvironmentPlacements.Add(new() { Id = placementId, AppId = app.Id, OrganizationId = app.OrganizationId,
-                Name = placementId, NormalizedName = placementId.ToUpperInvariant(), Position = index, DesiredCount = 1,
-                Active = true, PlanId = "plan", PlanRevision = 1, ProviderAccountId = "provider", ProviderType = "Hetzner",
-                Region = placementId, Sku = "small", BuildPlatform = "linux/amd64" });
+            var placementId = sharedPool ? East.PlacementId : origin.PlacementId;
+            var position = sharedPool ? 0 : index;
+            var ordinal = sharedPool ? index + 1 : 1;
+            var desiredCount = sharedPool ? 2 : 1;
+            if (!sharedPool || index == 0)
+                db.EnvironmentPlacements.Add(new() { Id = placementId, AppId = app.Id, OrganizationId = app.OrganizationId,
+                    Name = placementId, NormalizedName = placementId.ToUpperInvariant(), Position = position, DesiredCount = desiredCount,
+                    Active = true, PlanId = "plan", PlanRevision = 1, ProviderAccountId = "provider", ProviderType = "Hetzner",
+                    Region = placementId, Sku = "small", BuildPlatform = "linux/amd64" });
             var server = Server(fence, origin);
             if (!fresh)
                 db.ServerInstances.Add(server);
             db.EnvironmentTargets.Add(new() { Id = origin.TargetId, PlacementId = placementId, AppId = app.Id,
-                OrganizationId = app.OrganizationId, Ordinal = 1, ServerInstanceId = fresh ? null : server.Id, Desired = true, UpdatedAt = now });
+                OrganizationId = app.OrganizationId, Ordinal = ordinal, ServerInstanceId = fresh ? null : server.Id, Desired = true, UpdatedAt = now });
             db.DeploymentTargets.Add(new() { DeploymentId = id, TargetId = origin.TargetId, PlacementId = placementId,
                 AppId = app.Id, OrganizationId = app.OrganizationId, PlacementRevision = 1, PlanRevision = 1,
-                PlanId = "plan", PlacementName = placementId, PlacementPosition = index, TargetOrdinal = 1,
-                DesiredCount = 1, ProviderAccountId = "provider", ProviderType = "Hetzner", Region = placementId, Sku = "small",
+                PlanId = "plan", PlacementName = placementId, PlacementPosition = position, TargetOrdinal = ordinal,
+                DesiredCount = desiredCount, ProviderAccountId = "provider", ProviderType = "Hetzner", Region = placementId, Sku = "small",
                 BuildPlatform = "linux/amd64", Status = fresh ? RegionalTargetStatuses.Pending : RegionalTargetStatuses.Verifying,
                 UpdatedAt = now });
         }

@@ -42,7 +42,7 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
         traffic.Operations.Clear();
         traffic.FailWithdrawal = null;
         await Executor(runtime, traffic).ExecuteAsync(retry, default);
-        Assert.Equal(["withdraw:eu-a", "retire:eu-a"], traffic.Operations);
+        Assert.Equal(["withdraw:eu-a", "remove-origin:eu-a", "retire:eu-a"], traffic.Operations);
         Assert.Equal(DeploymentStatus.Succeeded, await StatusAsync(updated));
         Assert.Equal(RegionalTargetStatuses.Retired, (await ReadTargetAsync(context, "eu-a")).Status);
         Assert.Equal(updated.DeploymentId, (await ReadTargetAsync(context, "eu-b")).ServingDeploymentId);
@@ -63,7 +63,14 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
 
         Assert.Equal("regional_insufficient_capacity", error.FailureCode);
         Assert.Empty(traffic.Operations);
-        Assert.Equal("prior", (await ReadTargetAsync(context, "a")).ServingDeploymentId);
+        var incumbent = await ReadTargetAsync(context, "a");
+        Assert.Equal("prior", incumbent.ServingDeploymentId);
+        Assert.Equal(RegionalTargetStatuses.Ready, incumbent.Status);
+        Assert.Equal(RegionalTargetHealth.Healthy, incumbent.Health);
+        await using var db = harness.CreateDbContext();
+        var failed = await db.DeploymentTargets.SingleAsync(x => x.DeploymentId == context.DeploymentId && x.TargetId == incumbent.Id);
+        Assert.Equal(RegionalTargetStatuses.Failed, failed.Status);
+        Assert.Equal(error.FailureCode, failed.FailureCode);
     }
 
     [Fact]
@@ -287,6 +294,7 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
                 db.EnvironmentTargets.Add(new() { Id = targetId, AppId = context.AppId, OrganizationId = context.OrganizationId,
                     PlacementId = Placement(context, region), Desired = desired, Ordinal = i + 1,
                     Status = serving ? RegionalTargetStatuses.Ready : RegionalTargetStatuses.Pending,
+                    Health = serving ? RegionalTargetHealth.Healthy : RegionalTargetHealth.Unknown,
                     ServingDeploymentId = serving ? "prior" : null, ServerInstanceId = serving ? targetId : null, UpdatedAt = now });
             if (desired)
                 db.DeploymentTargets.Add(new() { DeploymentId = context.DeploymentId, TargetId = targetId,
@@ -357,6 +365,11 @@ public sealed class RegionalRolloutTests(WorkerSqliteTestHarness harness) : ICla
             if (slot == FailWithdrawal)
                 throw new PipelineStepException("regional_withdrawal_unconfirmed", "Synthetic withdrawal not confirmed.");
             foreach (var key in _serving.Keys.Where(x => x.Slot == slot).ToArray()) _serving.Remove(key);
+            return Task.CompletedTask;
+        }
+        public Task RemoveWithdrawnOriginAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct)
+        {
+            Operations.Add("remove-origin:" + Slot(targetId));
             return Task.CompletedTask;
         }
         public Task VerifyAndAdmitAsync(RegionalRolloutFence fence, RegionalOrigin origin, IReadOnlyList<RegionalServiceHost> hosts, CancellationToken ct)

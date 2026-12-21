@@ -12,6 +12,7 @@ namespace Selfrun.Worker.Pipeline.Regional;
 
 public sealed class RegionalRolloutExecutor
 {
+    private const string InsufficientCapacity = "regional_insufficient_capacity";
     private readonly IServiceScopeFactory _scopes;
     private readonly IRegionalTargetRuntime _runtime;
     private readonly DnsSetupStep _hostnames;
@@ -111,8 +112,9 @@ public sealed class RegionalRolloutExecutor
             }
             catch (Exception ex) when (ex is not (OperationCanceledException or RemoteQuiescenceException))
             {
-                await SetStatusAsync(fence, target.Id, RegionalTargetStatuses.Failed, ct,
-                    ex is PipelineStepException failure ? failure.FailureCode : "regional_target_failed");
+                var failureCode = ex is PipelineStepException failure ? failure.FailureCode : "regional_target_failed";
+                await SetStatusAsync(fence, target.Id, RegionalTargetStatuses.Failed, ct, failureCode,
+                    preserveEnvironmentTarget: failureCode == InsufficientCapacity);
                 throw;
             }
         }
@@ -122,6 +124,7 @@ public sealed class RegionalRolloutExecutor
             var serving = await GetServingAsync(traffic, fence, byId, hosts, ct);
             RequireAllServing(wanted, hosts, serving);
             await WithdrawAsync(traffic, fence, removed.Id, serving, hosts, desired: false, ct);
+            await traffic.RemoveWithdrawnOriginAsync(fence, removed.Id, ct);
             await _runtime.RetireAsync(fence, removed.Id, ct);
         }
 
@@ -142,7 +145,7 @@ public sealed class RegionalRolloutExecutor
         IReadOnlyList<RegionalServingOrigin> serving, IReadOnlyList<RegionalServiceHost> hosts, bool desired, CancellationToken ct)
     {
         if (!CanWithdraw(targetId, hosts, serving))
-            throw new PipelineStepException("regional_insufficient_capacity",
+            throw new PipelineStepException(InsufficientCapacity,
                 "Withdrawing this target would leave a public service without healthy capacity. Add capacity before retrying.");
         await SetStatusAsync(fence, targetId, RegionalTargetStatuses.Draining, ct);
         await traffic.WithdrawAsync(fence, targetId, ct);
@@ -244,17 +247,20 @@ public sealed class RegionalRolloutExecutor
             await RegionalRolloutState.RequireCurrentAsync(db, fence, token), ct);
 
     private Task SetStatusAsync(RegionalRolloutFence fence, string targetId, string status, CancellationToken ct,
-        string? failureCode = null, bool clearServing = false) =>
+        string? failureCode = null, bool clearServing = false, bool preserveEnvironmentTarget = false) =>
         PipelineDb.ExecuteInTransactionAsync(_scopes, async (db, token) =>
         {
             var deployment = await RegionalRolloutState.RequireCurrentAsync(db, fence, token);
             var target = await RegionalRolloutState.Targets(db, fence).SingleAsync(x => x.Id == targetId, token);
             var now = _clock.GetUtcNow();
-            target.Status = status;
-            target.UpdatedAt = now;
-            target.Health = status == RegionalTargetStatuses.Ready ? RegionalTargetHealth.Healthy : RegionalTargetHealth.Unknown;
-            if (clearServing) target.ServingDeploymentId = null;
-            if (status == RegionalTargetStatuses.Ready) target.ServingDeploymentId = fence.DeploymentId;
+            if (!preserveEnvironmentTarget)
+            {
+                target.Status = status;
+                target.UpdatedAt = now;
+                target.Health = status == RegionalTargetStatuses.Ready ? RegionalTargetHealth.Healthy : RegionalTargetHealth.Unknown;
+                if (clearServing) target.ServingDeploymentId = null;
+                if (status == RegionalTargetStatuses.Ready) target.ServingDeploymentId = fence.DeploymentId;
+            }
 
             if (target.Desired)
             {

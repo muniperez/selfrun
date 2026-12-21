@@ -27,9 +27,16 @@ internal sealed class RegionalRouteReconciler(
         foreach (var (key, id) in owned.PoolIdsByPlacement)
             if ((!State.Pools.TryGetValue(key, out var pool) || pool.Id != id) && pending != "pool:" + key)
                 throw Conflict("A regional pool is not registered to its saved placement.");
-        foreach (var (key, pool) in State.Pools)
-            if (pool.Id is not null && owned.PoolIdsByPlacement.GetValueOrDefault(key) != pool.Id)
+        foreach (var (key, pool) in State.Pools.ToArray())
+        {
+            if (pool.Id is not { } id || owned.PoolIdsByPlacement.GetValueOrDefault(key) == id)
+                continue;
+            if (!pool.PendingDelete || !State.CanDeletePool(pool) || !await PoolAbsentAsync(id, ct))
                 throw Conflict("A saved regional pool is missing or was replaced.");
+            State.Pools.Remove(key);
+            if (recover)
+                await SaveAsync(ct);
+        }
 
         if (pending is null)
             return;
@@ -100,7 +107,7 @@ internal sealed class RegionalRouteReconciler(
             throw Conflict("The endpoint moved to another placement.");
         if (State.Pools.TryGetValue(placementId, out var pool))
         {
-            if (pool.Draining.Contains(targetId))
+            if (pool.PendingDelete || pool.Draining.Contains(targetId))
                 throw Conflict("An intentional regional drain has not been acknowledged.");
             if (pool.Endpoints.TryGetValue(targetId, out var endpoint) && endpoint.Address != address)
                 throw Conflict("The address of the registered regional endpoint changed.");
@@ -249,6 +256,42 @@ internal sealed class RegionalRouteReconciler(
         }
     }
 
+    public async Task RemoveWithdrawnEndpointAsync(string targetId, CancellationToken ct)
+    {
+        var (key, pool) = State.Pools.SingleOrDefault(x => x.Value.Endpoints.ContainsKey(targetId));
+        if (pool?.Id is not { } id)
+            return;
+        if (pool.Endpoints[targetId].Enabled || pool.Draining.Contains(targetId))
+            throw Conflict("Only an acknowledged, disabled regional endpoint can be removed.");
+
+        if (pool.Endpoints.Count > 1)
+        {
+            var endpoints = new Dictionary<string, RegionalRouteEndpoint>(pool.Endpoints);
+            endpoints.Remove(targetId);
+            await UpdateEndpointsAsync(key, pool, endpoints, ct);
+            return;
+        }
+
+        if (!State.CanDeletePool(pool))
+            throw Conflict("The empty regional pool still has a routing reference or unconfirmed change.");
+        pool.PendingDelete = true;
+        await SaveAsync(ct);
+        await checkFence(ct);
+        await provider.DeletePoolAsync(Scope, id, ct);
+        if (!await PoolAbsentAsync(id, ct))
+            throw new LoadBalancingException(LoadBalancingError.AmbiguousWrite,
+                "The provider has not confirmed regional pool deletion.");
+        State.Pools.Remove(key);
+        await SaveAsync(ct);
+    }
+
+    private async Task<bool> PoolAbsentAsync(string poolId, CancellationToken ct)
+    {
+        try { await provider.GetPoolAsync(Scope, poolId, ct); }
+        catch (LoadBalancingException ex) when (ex.Error == LoadBalancingError.NotFound) { return true; }
+        return false;
+    }
+
     public async Task SaveAsync(CancellationToken ct)
     {
         row.StateJson = JsonSerializer.Serialize(State);
@@ -301,7 +344,12 @@ internal sealed class RegionalRouteReconciler(
         try
         {
             if (disableTarget is null)
-                await provider.UpdatePoolAsync(Scope, pool.Id!, PoolSpec(placementId, endpoints), ct);
+            {
+                var updated = await provider.UpdatePoolAsync(Scope, pool.Id!, PoolSpec(placementId, endpoints), ct);
+                if (!Matches(updated.Spec, endpoints))
+                    throw new LoadBalancingException(LoadBalancingError.AmbiguousWrite,
+                        "The provider did not confirm the requested regional endpoints.");
+            }
             else
                 await provider.SetEndpointEnabledAsync(Scope, pool.Id!, disableTarget, enabled: false, ct);
         }

@@ -143,8 +143,9 @@ checks the actual guest architecture before admitting its origin.
 
 A scoped server reservation is recorded before sending a create request. If the
 outcome is ambiguous, retry can recover the exact tagged server but cannot issue
-another create until the outcome is resolved. Scale-in requires confirmed
-withdrawal and drain before deletion, and confirmed provider deletion before
+another create until the outcome is resolved. Scale-in withdraws and drains the
+origin, then removes it from Cloudflare (deleting the pool if it was the last
+origin) before deleting the VPS. Confirmed provider deletion is required before
 retirement. Readiness or withdrawal failure stops the rollout. Already admitted
 targets keep serving; a retry resumes unfinished targets. A rollback rolls the
 prior pinned release forward through the same capacity checks, not by publishing
@@ -164,7 +165,7 @@ updates one target at a time:
 
 1. Pick a target whose withdrawal leaves another healthy origin serving every
    hostname. If no target qualifies, stop with `regional_insufficient_capacity`
-   and keep all origins serving.
+   and leave the serving targets and their reported health unchanged.
 2. Disable its Cloudflare endpoint. If it is the only endpoint in a published
    pool, first republish the balancer without that pool, choosing a verified
    healthy fallback.

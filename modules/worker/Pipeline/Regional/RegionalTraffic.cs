@@ -172,7 +172,8 @@ internal sealed class RegionalTraffic(
                 x.OrganizationId == fence.OrganizationId && x.Status == RegionalTargetStatuses.Draining, ct))
             throw Blocked("The target is not in the current regional drain phase.");
         var affected = routes.Where(r => r.State.Published &&
-            r.State.Pools.Values.Any(p => p.Endpoints.ContainsKey(targetId))).ToList();
+            r.State.Pools.Values.Any(p => p.Draining.Contains(targetId) ||
+                p.Endpoints.GetValueOrDefault(targetId)?.Enabled == true)).ToList();
         foreach (var route in affected)
         {
             if (!(await route.ServingAsync(ct)).Any(x => x.TargetId != targetId && x.Healthy))
@@ -186,6 +187,24 @@ internal sealed class RegionalTraffic(
             await edgeDrain.WaitAsync(route.Scope, poolId, targetId, ct);
             await CheckFenceAsync(fence, ct);
             await route.AcknowledgeDrainAsync(targetId, ct);
+        }
+    }
+
+    public async Task RemoveWithdrawnOriginAsync(RegionalRolloutFence fence, string targetId, CancellationToken ct)
+    {
+        await using var held = await LockAsync(fence, ct);
+        var routes = await ReadCurrentRoutesAsync(fence, ct);
+        if (!await db.EnvironmentTargets.AsNoTracking().AnyAsync(x => x.Id == targetId && x.AppId == fence.AppId &&
+                x.OrganizationId == fence.OrganizationId && !x.Desired && x.Status == RegionalTargetStatuses.Draining &&
+                x.ServingDeploymentId == null, ct))
+            throw Blocked("Only a withdrawn target selected for retirement can be removed.");
+
+        foreach (var route in routes.Where(r => r.State.Pools.Values.Any(p => p.Endpoints.ContainsKey(targetId))))
+        {
+            if (!(await route.ServingAsync(ct)).Any(x => x.TargetId != targetId && x.Healthy))
+                throw Blocked("Retirement requires another verified healthy origin.");
+            await PreWriteAsync(route, ct);
+            await route.RemoveWithdrawnEndpointAsync(targetId, ct);
         }
     }
 

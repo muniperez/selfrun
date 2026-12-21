@@ -17,6 +17,11 @@ internal sealed class RegionalRouteState
     public RegionalRoutePublication? PendingPublication { get; set; }
 
     public string[]? CheckRegions => Policy == LoadBalancingSteeringPolicy.Dynamic ? ["ALL_REGIONS"] : null;
+
+    public bool CanDeletePool(RegionalRoutePool pool) =>
+        pool.Id is { } id && pool.Endpoints.Count == 1 && !pool.Endpoints.Values.Single().Enabled &&
+        pool.Draining.Count == 0 && pool.PendingEndpoints is null && PendingPublication is null &&
+        FallbackPoolId != id && !PublishedPools.Contains(id, StringComparer.Ordinal);
 }
 
 internal sealed record RegionalRoutePlacement(string Id, int Targets);
@@ -28,6 +33,7 @@ internal sealed class RegionalRoutePool
     public Dictionary<string, RegionalRouteEndpoint> Endpoints { get; set; } = [];
     public Dictionary<string, RegionalRouteEndpoint>? PendingEndpoints { get; set; }
     public HashSet<string> Draining { get; set; } = [];
+    public bool PendingDelete { get; set; }
 }
 
 internal sealed record RegionalRouteEndpoint(string Address, bool Enabled);

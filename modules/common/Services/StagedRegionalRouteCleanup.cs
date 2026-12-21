@@ -14,7 +14,8 @@ public static class StagedRegionalRouteCleanup
         var retiringPublished = state.Published && allowPublishedRetirement;
         if ((state.Published && (!allowPublishedRetirement || !HasConsistentPublication(state))) ||
             state.PendingPublication is not null ||
-            state.Pools.Values.Any(p => p.PendingEndpoints is not null || p.Draining.Count != 0))
+            state.Pools.Values.Any(p => p.PendingEndpoints is not null || p.Draining.Count != 0 ||
+                (p.PendingDelete && !state.CanDeletePool(p))))
             throw Conflict(retiringPublished);
 
         var scope = new LoadBalancingScope(row.ZoneId, row.AccountId, row.Hostname, row.OwnerId);
@@ -130,12 +131,15 @@ public static class StagedRegionalRouteCleanup
                 (owned.PoolIdsByPlacement.Count != 0 && owned.MonitorIds.Count == 0) ||
                 (owned.BalancerId is { } ownedId && (requireBalancerAbsent || ownedId != state.BalancerId ||
                     owned.MonitorIds.Count != 1 || state.Pools.Any(x => x.Value.Id is not null &&
-                        !owned.PoolIdsByPlacement.ContainsKey(x.Key)))))
+                        !x.Value.PendingDelete && !owned.PoolIdsByPlacement.ContainsKey(x.Key)))))
                 throw Conflict(published: true);
 
             await VerifyDependentsAsync(provider, scope, state, owned, token);
             if (owned.BalancerId is { } id)
             {
+                foreach (var (placement, pool) in state.Pools)
+                    if (pool.PendingDelete && pool.Id is { } savedId && !owned.PoolIdsByPlacement.ContainsKey(placement))
+                        await ConfirmAbsentAsync(() => provider.GetPoolAsync(scope, savedId, token));
                 var balancer = await provider.GetBalancerAsync(scope, id, token);
                 if (!MatchesBalancer(balancer, id, state))
                     throw Conflict(published: true);
