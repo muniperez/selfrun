@@ -9,6 +9,7 @@ using Selfrun.Common.Providers.Common;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.LoadBalancing;
 using Selfrun.Common.Providers.Models;
+using Selfrun.Common.Providers.Regional;
 using Selfrun.Worker.Pipeline.Regional;
 using static Selfrun.Common.Providers.ProviderServiceCollectionExtensions;
 
@@ -232,40 +233,8 @@ public sealed class AppDeletionProcessor(
 
     public async Task DeleteInfrastructureAsync(SelfrunApp app, CancellationToken ct)
     {
+        var targets = await FindOwnedServerTargetsAsync(app, ct);
         var regionalRoutes = await db.RegionalHostnameRoutes.Where(x => x.AppId == app.Id).ToListAsync(ct);
-        if (regionalRoutes.Count > 0)
-            await DeleteStagedRoutesAsync(app, regionalRoutes, ct);
-
-        var servers = await db.ServerInstances.Where(x => x.AppId == app.Id && x.Status != ServerInstance.RetiredStatus).ToListAsync(ct);
-        var runtimes = await db.RuntimeServers.Where(x => x.AppId == app.Id).ToListAsync(ct);
-        var registrations = servers.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
-            .Concat(runtimes.Select(x => (x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))).ToList();
-        var targets = new HashSet<(string? AccountId, CloudProvider Provider, string Id)>();
-        foreach (var registration in registrations)
-        {
-            if (string.IsNullOrWhiteSpace(registration.ProviderServerId))
-            {
-                continue;
-            }
-            if (registration.OrganizationId != app.OrganizationId || string.IsNullOrWhiteSpace(registration.ProviderServerId) ||
-                !Enum.TryParse<CloudProvider>(registration.Provider, true, out var provider) || !Enum.IsDefined(provider))
-            {
-                throw new InvalidOperationException("Invalid server ownership or identity.");
-            }
-            targets.Add((registration.ProviderAccountId, provider, registration.ProviderServerId));
-        }
-        if (targets.Count > 1)
-        {
-            throw new InvalidOperationException("Conflicting server registrations require reconciliation.");
-        }
-        foreach (var target in targets)
-        {
-            if (await db.ServerInstances.AnyAsync(x => x.AppId != app.Id && x.ProviderAccountId == target.AccountId && x.Provider.ToLower() == target.Provider.ToString().ToLower() && x.ProviderServerId == target.Id, ct) ||
-                await db.RuntimeServers.AnyAsync(x => x.AppId != app.Id && x.ProviderAccountId == target.AccountId && x.Provider.ToLower() == target.Provider.ToString().ToLower() && x.ProviderServerId == target.Id, ct))
-            {
-                throw new InvalidOperationException("Server is registered to another application.");
-            }
-        }
         var domains = await db.Domains.Where(x => x.AppId == app.Id).ToListAsync(ct);
         foreach (var domain in domains)
         {
@@ -275,6 +244,22 @@ public sealed class AppDeletionProcessor(
                 throw new InvalidOperationException("Domain ownership does not match.");
             }
         }
+
+        var serverCleanup = new List<(string Id, IVpsProviderClient Client, ProviderServerStatus? Status)>();
+        foreach (var (target, regionalLabel) in targets)
+        {
+            if (app.PlanId is not null && target.AccountId is null)
+                throw new ProviderCatalogException(AppDeletionErrors.ImportRequired, AppDeletionErrors.ImportRequiredMessage(app));
+            var client = target.AccountId is null ? providers(target.Provider) :
+                await ResolveProviderClientAsync(app.OrganizationId, target.AccountId, target.Provider, ct);
+            if (client.Provider != target.Provider)
+                throw new InvalidOperationException("Registered provider type does not match its account.");
+            var status = regionalLabel is null ? null : await VerifyRegionalServerAsync(client, target.Id, regionalLabel, ct);
+            serverCleanup.Add((target.Id, client, status));
+        }
+
+        if (regionalRoutes.Count > 0)
+            await DeleteStagedRoutesAsync(app, regionalRoutes, ct);
         foreach (var domain in domains)
         {
             if (regionalRoutes.Any(route => route.Hostname == domain.Hostname))
@@ -299,16 +284,8 @@ public sealed class AppDeletionProcessor(
                     throw new OutstandingBillableResourcesException([resource]);
             }
         }
-        foreach (var target in targets)
-        {
-            if (app.PlanId is not null && target.AccountId is null)
-            { throw new ProviderCatalogException(AppDeletionErrors.ImportRequired, AppDeletionErrors.ImportRequiredMessage(app)); }
-            var client = target.AccountId is null ? providers(target.Provider) :
-                await (accountClients ?? throw new InvalidOperationException("Account client resolution is unavailable."))
-                    .CreateAsync(app.OrganizationId, target.AccountId, ct);
-            if (client.Provider != target.Provider) { throw new InvalidOperationException("Registered provider type does not match its account."); }
-            await DeleteServerAndConfirmAbsentAsync(client, target.Id, ct);
-        }
+        foreach (var (id, client, status) in serverCleanup)
+            await DeleteServerAndConfirmAbsentAsync(client, id, status, ct);
 
         var outstandingSnapshots = await DeleteOwnedSnapshotsAsync(app, ct);
         if (outstandingSnapshots.Count > 0)
@@ -317,6 +294,91 @@ public sealed class AppDeletionProcessor(
         var outstandingAddresses = await DeleteOwnedRetainedAddressesAsync(app, ct);
         if (outstandingAddresses.Count > 0)
             throw new OutstandingBillableResourcesException(outstandingAddresses);
+    }
+
+    private readonly record struct ServerIdentity(string? AccountId, CloudProvider Provider, string Id);
+
+    private async Task<Dictionary<ServerIdentity, string?>> FindOwnedServerTargetsAsync(SelfrunApp app, CancellationToken ct)
+    {
+        var servers = await db.ServerInstances.AsNoTracking().Where(x => x.AppId == app.Id).ToDictionaryAsync(x => x.Id, ct);
+        var runtimes = await db.RuntimeServers.AsNoTracking().Where(x => x.AppId == app.Id).ToListAsync(ct);
+        var regionalTargets = await db.EnvironmentTargets.AsNoTracking().Where(x => x.AppId == app.Id)
+            .OrderBy(x => x.Id).ToListAsync(ct);
+        var serverIds = servers.Keys.ToArray();
+        if (await db.EnvironmentTargets.AnyAsync(x => x.ServerInstanceId != null && serverIds.Contains(x.ServerInstanceId) &&
+            (x.AppId != app.Id || x.OrganizationId != app.OrganizationId), ct))
+            throw new InvalidOperationException("Server is assigned to another environment's target.");
+
+        var cleanup = new Dictionary<ServerIdentity, string?>();
+        var runtimeIdentities = runtimes
+            .Select(x => ReadServerIdentity(app, x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
+            .OfType<ServerIdentity>().ToHashSet();
+        if (regionalTargets.Count == 0)
+        {
+            foreach (var identity in servers.Values.Where(x => x.Status != ServerInstance.RetiredStatus)
+                .Select(x => ReadServerIdentity(app, x.OrganizationId, x.ProviderAccountId, x.Provider, x.ProviderServerId))
+                .OfType<ServerIdentity>().Concat(runtimeIdentities))
+                cleanup.TryAdd(identity, null);
+            if (cleanup.Count > 1)
+                throw new InvalidOperationException("Conflicting server registrations require reconciliation.");
+        }
+        else
+        {
+            var placements = await db.EnvironmentPlacements.AsNoTracking()
+                .Where(x => x.AppId == app.Id && x.OrganizationId == app.OrganizationId)
+                .ToDictionaryAsync(x => x.Id, ct);
+            var linkedServers = new HashSet<string>();
+            var regionalIdentities = new HashSet<ServerIdentity>();
+            foreach (var target in regionalTargets)
+            {
+                if (target.OrganizationId != app.OrganizationId || !placements.TryGetValue(target.PlacementId, out var placement))
+                    throw new InvalidOperationException("Regional target ownership does not match.");
+                if (target.ServerInstanceId is null)
+                    continue;
+                if (!servers.TryGetValue(target.ServerInstanceId, out var server) || !linkedServers.Add(server.Id) ||
+                    string.IsNullOrWhiteSpace(server.ProviderAccountId) || server.ProviderAccountId != placement.ProviderAccountId ||
+                    !string.Equals(server.Provider, placement.ProviderType, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Regional target server ownership does not match.");
+                var identity = ReadServerIdentity(app, server.OrganizationId, server.ProviderAccountId, server.Provider, server.ProviderServerId);
+                if (identity is null || !regionalIdentities.Add(identity.Value))
+                    throw new InvalidOperationException("Regional target server identity is missing or conflicting.");
+
+                var retired = target.Status == RegionalTargetStatuses.Retired;
+                if (retired != (server.Status == ServerInstance.RetiredStatus) ||
+                    (retired && (target.Desired || target.ServingDeploymentId is not null)))
+                    throw new InvalidOperationException("Regional target retirement is inconsistent.");
+                // Scale-in already confirmed absence. An exact runtime alias is safe to forget, not to delete again.
+                if (!retired)
+                    cleanup.Add(identity.Value, RegionalServerIdentity.NameFor(app.OrganizationId, app.Id, target.Id));
+            }
+            if (!runtimeIdentities.IsSubsetOf(regionalIdentities) ||
+                servers.Values.Any(x => x.Status != ServerInstance.RetiredStatus && !linkedServers.Contains(x.Id)))
+                throw new InvalidOperationException("Unmatched regional server registrations require reconciliation.");
+        }
+
+        foreach (var target in cleanup.Keys)
+        {
+            var provider = target.Provider.ToString().ToLowerInvariant();
+            if (await db.ServerInstances.AnyAsync(x => (x.AppId != app.Id || x.OrganizationId != app.OrganizationId) &&
+                    x.ProviderAccountId == target.AccountId && x.Provider.ToLower() == provider && x.ProviderServerId == target.Id, ct) ||
+                await db.RuntimeServers.AnyAsync(x => (x.AppId != app.Id || x.OrganizationId != app.OrganizationId) &&
+                    x.ProviderAccountId == target.AccountId && x.Provider.ToLower() == provider && x.ProviderServerId == target.Id, ct))
+                throw new InvalidOperationException("Server is registered to another application.");
+        }
+        return cleanup;
+    }
+
+    private static ServerIdentity? ReadServerIdentity(SelfrunApp app, string organizationId, string? accountId,
+        string providerName, string? serverId)
+    {
+        if (organizationId != app.OrganizationId)
+            throw new InvalidOperationException("Invalid server ownership.");
+        if (string.IsNullOrWhiteSpace(serverId))
+            return null;
+        if (!Enum.TryParse<CloudProvider>(providerName, true, out var provider) ||
+            !string.Equals(provider.ToString(), providerName, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Invalid server provider identity.");
+        return new(accountId, provider, serverId);
     }
 
     private async Task DeleteStagedRoutesAsync(SelfrunApp app, IReadOnlyList<RegionalHostnameRoute> rows, CancellationToken ct)
@@ -497,7 +559,33 @@ public sealed class AppDeletionProcessor(
         return client;
     }
 
-    private async Task DeleteServerAndConfirmAbsentAsync(
+    private async Task<ProviderServerStatus> VerifyRegionalServerAsync(
+        IVpsProviderClient client, string serverId, string label, CancellationToken ct)
+    {
+        var status = await ReadServerStatusForDeletionAsync(client, serverId, ct);
+        if (IsConfirmedServerAbsence(status, serverId))
+            return status;
+
+        ProviderServerInfo? found;
+        try { found = await client.FindServerAsync(label, ct); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            logger.LogWarning(error, "Regional provider identity for server {ServerId} could not be verified.", serverId);
+            throw new DeletionDeferredException(
+                $"Deletion is waiting for provider server {serverId} ownership verification; recovery resources are retained.");
+        }
+        if (found?.Id != serverId || found.Name != label ||
+            (found.Labels?.GetValueOrDefault("selfrun-target") != label && found.Tags?.Contains(label, StringComparer.Ordinal) != true))
+        {
+            status = await ReadServerStatusForDeletionAsync(client, serverId, ct);
+            if (!IsConfirmedServerAbsence(status, serverId))
+                throw new InvalidOperationException("Regional server failed provider ownership verification.");
+        }
+        return status;
+    }
+
+    private async Task<ProviderServerStatus> ReadServerStatusForDeletionAsync(
         IVpsProviderClient client, string serverId, CancellationToken ct)
     {
         ProviderServerStatus status;
@@ -513,14 +601,20 @@ public sealed class AppDeletionProcessor(
                 $"Deletion is waiting for provider server {serverId} status verification; recovery resources are retained.");
         }
 
-        if (IsConfirmedServerAbsence(status, serverId))
-            return;
         if (status.Id != serverId || string.IsNullOrWhiteSpace(status.Status))
         {
             throw new DeletionDeferredException(
                 $"Deletion is waiting for provider server {serverId} status verification; recovery resources are retained.");
         }
+        return status;
+    }
 
+    private async Task DeleteServerAndConfirmAbsentAsync(
+        IVpsProviderClient client, string serverId, ProviderServerStatus? preflightStatus, CancellationToken ct)
+    {
+        var status = preflightStatus ?? await ReadServerStatusForDeletionAsync(client, serverId, ct);
+        if (IsConfirmedServerAbsence(status, serverId))
+            return;
         try
         {
             await client.DeleteServerAsync(serverId, ct);
