@@ -246,6 +246,12 @@ It can be retried after a partial provider failure. The last-healthy-origin
 rule applies to rolling withdrawals, not to deliberately taking the whole
 regional endpoint offline.
 
+Deleting the environment is a separate operation. It verifies the saved
+regional target registrations and provider ownership before deleting the
+remaining VPSs. Already retired targets are not deleted again. If cleanup
+partially succeeds, a retry confirms which VPSs are already absent and resumes
+cleanup before removing the environment.
+
 ### Edge drain
 
 After disabling an endpoint, the worker reads the pool back from Cloudflare
