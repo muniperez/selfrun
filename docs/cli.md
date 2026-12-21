@@ -514,6 +514,7 @@ selfrun deploy --pgpassword '<strong-password>'
 | `public` | Yes | Whether the service receives public HTTP traffic. The merged active app must have at least one public service. |
 | `path` | Yes | Public route path. First-pass service subdomains require `/`. For private services, still set `/`. |
 | `healthPath` | Yes | HTTP health check path. Must start with `/`. |
+| `workload` | No | `stateless_http` declares an HTTP service with no local state or singleton jobs. Required on every service, including private HTTP services, for regional deployment when enabled. Omit it for workloads that do not meet those requirements. |
 | `env` | No | String key/value environment variables for the service. |
 
 Service names must use lowercase letters, numbers, dashes, or underscores.
@@ -902,6 +903,86 @@ has its own managed VPS plan and provider, database, secrets, services, storage,
 deployments and domains. New applications default to `production`; choose another
 name in the dashboard when creating the app, or rename it later. Existing apps
 retain their runtime and URLs as their `production` environment.
+
+### Regional placement preview
+
+Single-server hosting remains the default. For example, leave staging on its
+existing plan and review regional placements for production separately. In
+**Application settings**, open **Regions and traffic** for the environment, or
+use the CLI from the application directory:
+
+```sh
+selfrun environments regions staging
+selfrun environments regions production \
+  --placement 'europe=Hetzner Europe=2' \
+  --placement 'us-east=DigitalOcean US East=2'
+```
+
+The second command previews the complete ordered list and resolved provider
+account, region, server size, image, architecture and desired count. Up to eight
+placements can use one enabled plan each, with 1–16 servers per placement and 32
+total. Add `--apply --confirm-cost` to save the same list, and add
+`--confirm-removal` when reducing or replacing existing capacity. `--clear`
+previews removing all placements; clearing is allowed only before regional
+targets exist. If a revision conflict occurs, reload and review the plans and
+placements again. Saving requires an instance operator with provider management
+access, an eligible managed Cloudflare zone and a persistent environment without
+custom provider SSH selection.
+
+**Placement editing is not regional hosting activation.** Saving changes desired
+state only. It does not provision or remove VPSs, switch DNS, authorize charges
+or verify Cloudflare entitlements. Regional deployment is gated: do not save
+placements on an environment that must continue deploying on a single server.
+The ordinary `selfrun deploy --environment staging` flow stays unchanged for
+environments without placements. `selfrun status <deployment-number> --targets`
+and a deployment’s dashboard **Progress** view report the release targets when
+available: healthy serving count, rollout state, reported deployment IDs, and
+individual failures. These counts refer to the release snapshot, not current
+desired capacity. Unknown health is not a failed probe, and serving deployment
+IDs are reported per VPS, not per service.
+
+The planned v1 routing path requires registry-backed images for explicitly
+stateless HTTP services. Set `workload: stateless_http` on every service,
+including private HTTP services; the declaration does not enable regional
+dispatch or make source artifacts eligible. For a fresh regional environment,
+review `selfrun environments regions production` and explicitly pin the
+placement revision shown there when submitting the first release:
+
+```sh
+selfrun deploy --environment production --placement-revision 7
+```
+
+Replace `7` with the revision you reviewed. The CLI will not select or update
+it for you. The flag submits the full service set with no build, artifact
+upload, build preparation, or managed image publication. Configure
+`database: none`, omit the single-server `plan`, and give each service a
+registry image pinned by digest (`registry.example/web@sha256:…`). A target
+set with different architectures needs a compatible multi-platform image.
+The environment must have no prior releases, servers, targets, or domain
+bindings. This command is not a dry run and does not enable the server’s
+default-off admission gate. When admission is enabled, it can queue a release
+subject to worker checks; an accepted request does not mean traffic is ready.
+If the revision changed, review the placements again before choosing a new
+revision. If the submission outcome is unclear, inspect deployment history
+before doing anything else. The CLI does not automatically retry or fall back
+to single-server mode. Redeploying or redispatching an admitted regional
+release and migrating an existing single-server environment are not supported.
+
+Routing also requires a previously enabled Load Balancing subscription on
+the instance-managed Cloudflare zone, separate VPS and Cloudflare spending
+approval, and no automatic temporary VPSs for rolling updates. Steering,
+capability checks and readiness path configuration are not available in the
+placement editor. Dynamic steering uses measured latency and is not a location
+guarantee. If Dynamic is unavailable, ordered failover must be chosen
+explicitly; it is never selected silently.
+
+Use externally reachable shared dependencies and share session state and
+uploads across regions. Local SQLite, colocated databases, writable local
+volumes, singleton workers and scheduled sleep are not supported for this
+mode. Traffic failover cannot protect existing connections, recover data or
+keep a service running when every eligible pool or a shared dependency fails.
+
+### Create and manage environments
 
 ```sh
 selfrun environments list

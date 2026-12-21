@@ -24,6 +24,7 @@ import type { ApplicationEnvironment, Application, SshAccessRequest } from "../.
 import { planDescription, usePlanCatalog } from "../Providers/usePlanCatalog";
 import { EnvironmentSshAccessPanel } from "./components/EnvironmentSshAccessPanel";
 import { EnvironmentSleepSettings } from "./components/EnvironmentSleepSettings";
+import { EnvironmentRegionsSettings } from "./components/EnvironmentRegionsSettings";
 import { SshAccessFields } from "./components/SshAccessFields";
 import { buildSshAccessRequest, defaultSshAccessDraft, sshErrorMessage, sshModeLabel, sshRegistrationLabel, type SshAccessDraft } from "./sshAccess";
 import { formatAge } from "./AppsModule";
@@ -304,6 +305,7 @@ function EnvironmentRow({
   const [editingPlan, setEditingPlan] = useState(false);
   const [plan, setPlan] = useState(env.plan);
   const [sleepSettingsOpen, setSleepSettingsOpen] = useState(false);
+  const [regionsOpen, setRegionsOpen] = useState(false);
   const [sshDetailsOpen, setSshDetailsOpen] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [confirmation, setConfirmation] = useState("");
@@ -311,6 +313,7 @@ function EnvironmentRow({
   const canEdit = canManage && !mutationsBlocked && !env.deletionStatus;
   const canDelete = canManage && !mutationsBlocked && (!env.deletionStatus || env.deletionStatus === "failed");
   const sleepSettingsId = `sleep-settings-${env.id}`;
+  const regionsId = `regions-settings-${env.id}`;
   const sshDetailsId = `ssh-details-${env.id}`;
   return (
     <Fragment>
@@ -326,7 +329,7 @@ function EnvironmentRow({
           {isDefault ? <span className="block w-fit max-w-full rounded bg-muted px-1.5 py-0.5 text-xs">Dashboard default</span> : null}
           {env.deletionStatus ? <span className="ml-2"><StatusBadge status={env.deletionStatus === "failed" ? "Deletion failed" : "Deleting"} /></span> : null}
           {env.deletionError ? <p role="alert" className="text-xs text-destructive">{env.deletionError}</p> : null}
-          <div className="pt-1">
+          <div className="flex flex-wrap gap-x-3 pt-1">
             <Button
               type="button"
               variant="link"
@@ -338,6 +341,19 @@ function EnvironmentRow({
             >
               Sleep settings
             </Button>
+            {env.kind === "persistent" ? (
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="h-auto px-0 py-1"
+                aria-expanded={regionsOpen}
+                aria-controls={regionsId}
+                onClick={() => setRegionsOpen((open) => !open)}
+              >
+                Regions and traffic
+              </Button>
+            ) : null}
           </div>
           {renaming ? (
             <div className="flex max-w-64 flex-wrap items-center gap-2 pt-1">
@@ -500,6 +516,13 @@ function EnvironmentRow({
             <h3 className="text-sm font-medium">SSH access · {env.name}</h3>
             <EnvironmentSshAccessPanel env={env} plans={catalog.plans} canEdit={canEdit} onSave={onSaveSsh} onReload={onReload} />
           </section>
+        </TableCell>
+      </TableRow>
+    ) : null}
+    {regionsOpen ? (
+      <TableRow id={regionsId} className="bg-muted/20 hover:bg-muted/20">
+        <TableCell colSpan={7} className="col-span-full before:hidden">
+          <EnvironmentRegionsSettings environmentId={env.id} name={env.name} canEdit={canEdit} catalog={catalog} />
         </TableCell>
       </TableRow>
     ) : null}

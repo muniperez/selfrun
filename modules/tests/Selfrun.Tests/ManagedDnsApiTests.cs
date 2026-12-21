@@ -58,6 +58,60 @@ public sealed class ManagedDnsApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RegionalPlacementApiGuardsConfigurationAndLegacyDispatchWithoutProviderCalls()
+    {
+        const string foreignId = "org_foreign_placement";
+        string appId;
+        await using (var scope = _factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+            appId = (await RegionalPlacementTests.SeedAsync(db, OwnerOrganizationId)).Id;
+            db.Organizations.Add(new Organization { Id = foreignId, Name = "Foreign", Slug = "foreign_placement" });
+            db.ProviderAccounts.Add(new ProviderAccount { Id = "foreign_account", OrganizationId = foreignId, Name = "Foreign",
+                CredentialPath = "fixture/foreign", CredentialGeneration = "fixture" });
+            db.ProviderPlans.Add(new ProviderPlan { Id = "foreign_plan", OrganizationId = foreignId, Name = "Foreign",
+                NormalizedName = "FOREIGN", ProviderAccountId = "foreign_account", Region = "foreign", Sku = "fixture" });
+            db.ManagedDnsCredentials.Add(new ManagedDnsCredential { ZoneId = ZoneId, ZoneName = "example.test",
+                CredentialPath = "fixture/managed-dns", CredentialGeneration = "fixture", ValidationStatus = ManagedDnsValidationStatuses.Valid });
+            await db.SaveChangesAsync();
+        }
+        using var client = Client(_ownerToken);
+        using var outsider = Client(await AddKeyAsync(foreignId, ApiKeyScopes.All));
+        var path = $"/api/environments/{appId}/placements";
+        var inputs = new[] { new EnvironmentPlacementRequest("Europe", "eu", 1, 2), new("US", "us", 1, 2) };
+        var request = new SetEnvironmentPlacementsRequest(0, inputs);
+        Assert.Equal(HttpStatusCode.Forbidden, (await outsider.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await outsider.PutAsJsonAsync(path, request)).StatusCode);
+        Assert.Equal(0, (await SuccessAsync<EnvironmentPlacementsResponse>(await client.GetAsync(path))).Revision);
+        await ErrorAsync(await client.PutAsJsonAsync(path, request with { Placements = [inputs[0] with { DesiredCount = 0 }] }),
+            "invalid_regional_placement");
+        await ErrorAsync(await client.PutAsJsonAsync(path, request with { Placements = [inputs[0], inputs[1] with { Name = "europe" }] }),
+            "invalid_regional_placement");
+        await ErrorAsync(await client.PutAsJsonAsync(path, request with { Placements = [inputs[0] with { PlanId = "foreign_plan" }] }),
+            "plan_not_found");
+        var saved = await SuccessAsync<EnvironmentPlacementsResponse>(await client.PutAsJsonAsync(path, request));
+        Assert.Equal(1, saved.Revision);
+        Assert.Equal(["Europe", "US"], saved.Placements.Select(x => x.Name));
+        var read = await SuccessAsync<EnvironmentPlacementsResponse>(await client.GetAsync(path));
+        Assert.Equal(saved.Placements, read.Placements);
+        await ErrorAsync(await client.PutAsJsonAsync(path, request), "revision_conflict");
+        await ErrorAsync(await client.PostAsJsonAsync("/api/deployments",
+            new CreateDeploymentRequest(appId, "none", null, [new DeploymentServiceRequest("web", "nginx:latest", 80, true, "/", "/")])),
+            "regional_deployment_unavailable");
+        await ErrorAsync(await client.PostAsJsonAsync("/api/deployments/preparations",
+            new StartDeploymentPreparationRequest(appId, Guid.NewGuid().ToString(), ["web"])),
+            "regional_deployment_unavailable");
+        Assert.Empty((await SuccessAsync<EnvironmentPlacementsResponse>(
+            await client.PutAsJsonAsync(path, new SetEnvironmentPlacementsRequest(1, [])))).Placements);
+        await using var verify = _factory.Services.CreateAsyncScope();
+        var checkedDb = verify.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        Assert.False(await checkedDb.Deployments.AnyAsync());
+        Assert.False(await checkedDb.ServerInstances.AnyAsync());
+        Assert.False(await checkedDb.EnvironmentTargets.AnyAsync());
+        Assert.Empty(_factory.Secrets.Values);
+    }
+
+    [Fact]
     public async Task StoresTokenOnlyInSecretStoreAndRotatesWithCleanup()
     {
         using var client = Client(_ownerToken);
@@ -301,6 +355,8 @@ public sealed class ManagedDnsApiTests : IAsyncLifetime
     private static async Task ErrorAsync(HttpResponseMessage response, string code)
     {
         Assert.False(response.IsSuccessStatusCode);
+        Assert.True(response.Content.Headers.ContentType?.MediaType == "application/json",
+            $"HTTP {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
         var body = await response.Content.ReadFromJsonAsync<ErrorResponse>();
         Assert.Equal(code, body!.Error.Code);
     }
@@ -319,7 +375,8 @@ public sealed class ManagedDnsApiTests : IAsyncLifetime
                 ["Database:Provider"] = "Sqlite", ["Database:RunMigrationsOnStartup"] = "false",
                 ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
                 ["OpenBao:EnvironmentPrefix"] = "managed-dns-tests",
-                ["ManagedDomains:Suffix"] = "apps.example.test"
+                ["ManagedDomains:Suffix"] = "apps.example.test",
+                ["Secrets:EncryptionKey"] = "regional-contract-fixture-only"
             }));
             builder.ConfigureTestServices(services =>
             {

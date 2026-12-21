@@ -28,7 +28,8 @@ public sealed record SelfrunServiceConfig(
     IReadOnlyDictionary<string, Selfrun.Common.Contracts.AssetMountRequest>? AssetMounts = null,
     string BuildMode = Selfrun.Common.Contracts.ServiceBuildModes.Local,
     string? BuildPlatform = null,
-    IReadOnlyDictionary<string, Selfrun.Common.Contracts.StorageMountRequest>? Storage = null);
+    IReadOnlyDictionary<string, Selfrun.Common.Contracts.StorageMountRequest>? Storage = null,
+    string? Workload = null);
 
 public sealed record ConfigDiagnostic(string Field, string Message);
 

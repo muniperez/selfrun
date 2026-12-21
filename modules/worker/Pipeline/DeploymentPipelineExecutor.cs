@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Common.Services;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Common.Providers;
 using Selfrun.Worker.Ssh;
@@ -91,6 +92,7 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
     private readonly SshDeploymentOptions _sshOptions;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeploymentPipelineExecutor>? _logger;
+    private readonly RegionalRolloutExecutor? _regional;
     private readonly SemaphoreSlim _timingEventGate = new(1, 1);
 
     public DeploymentPipelineExecutor(
@@ -102,7 +104,8 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
         ISshDeploymentClient sshClient,
         IOptions<SshDeploymentOptions> sshOptions,
         TimeProvider timeProvider,
-        ILogger<DeploymentPipelineExecutor>? logger = null)
+        ILogger<DeploymentPipelineExecutor>? logger = null,
+        RegionalRolloutExecutor? regional = null)
     {
         ArgumentNullException.ThrowIfNull(scopeFactory);
         ArgumentNullException.ThrowIfNull(provisionStep);
@@ -122,6 +125,7 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
         _sshOptions = sshOptions.Value;
         _timeProvider = timeProvider;
         _logger = logger;
+        _regional = regional;
     }
 
     public async Task ExecuteAsync(Deployment deployment, CancellationToken cancellationToken)
@@ -134,10 +138,16 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
         }
 
         var context = await BuildContextAsync(deployment.Id, deployment.OwnershipToken, cancellationToken);
+        var regional = await UsesRegionalPipelineAsync(context, cancellationToken);
 
         var verifyingPublicHealth = false;
         try
         {
+            if (regional)
+            {
+                await (_regional ?? throw RegionalRolloutExecutor.Unavailable()).ExecuteAsync(context, cancellationToken);
+                return;
+            }
             if (deployment.AssetReleaseId is null) { await RefreshDesiredServicesAsync(context, cancellationToken); }
             await RunStepAsync(_provisionStep, context, cancellationToken);
             if (deployment.AssetReleaseId is not null)
@@ -220,7 +230,7 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
         {
             _logger?.LogError(ex, "Deployment {DeploymentId} pipeline failed at {Code}", context.DeploymentId, ex.FailureCode);
             // Local health failures are already handled under the runtime's deployment lock.
-            var needsRollback = deployment.AssetReleaseId is null && (ex.FailureCode == SshDeployStep.FailureCode ||
+            var needsRollback = !regional && deployment.AssetReleaseId is null && (ex.FailureCode == SshDeployStep.FailureCode ||
                 (verifyingPublicHealth && ex.FailureCode == HealthCheckFinalizeStep.FailureCode));
             if (needsRollback)
             {
@@ -251,6 +261,14 @@ public sealed class DeploymentPipelineExecutor : IDeploymentPipelineExecutor
             await MarkFailedAsync(context.DeploymentId, context.OwnershipToken, "internal_error", ex.Message, cancellationToken);
             throw;
         }
+    }
+
+    private async Task<bool> UsesRegionalPipelineAsync(PipelineStepContext context, CancellationToken ct)
+    {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
+        return await db.DeploymentTargets.AnyAsync(x => x.DeploymentId == context.DeploymentId, ct) ||
+            await RegionalPlacementService.IsConfiguredAsync(db, context.AppId, ct);
     }
 
     internal Task RefreshDesiredServicesAsync(PipelineStepContext context, CancellationToken ct) => Steps.PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, token) =>

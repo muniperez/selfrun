@@ -168,6 +168,8 @@ public sealed class DeploymentServiceSetService
             """);
     }
 
+    public static DeploymentServiceRequest ToRequest(DeploymentService service) => ToRequest(service, null);
+
     private static DeploymentServiceRequest ToRequest(DeploymentService service, string? artifactSha) =>
         new(
             service.Name,
@@ -181,7 +183,7 @@ public sealed class DeploymentServiceSetService
             service.ArtifactId,
             service.Sha256 ?? artifactSha,
             service.AssetMountsJson is null ? null : JsonSerializer.Deserialize<Dictionary<string, AssetMountRequest>>(service.AssetMountsJson, JsonOptions),
-            service.ImagePublicationId, StorageMounts.Read(service.StorageJson));
+            service.ImagePublicationId, StorageMounts.Read(service.StorageJson), service.Workload);
 
     private static IReadOnlyDictionary<string, string>? DeserializeEnv(string? envJson)
     {

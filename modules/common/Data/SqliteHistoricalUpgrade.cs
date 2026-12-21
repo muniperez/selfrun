@@ -383,6 +383,16 @@ internal static class SqliteHistoricalUpgrade
         }
     }
 
+    internal static async Task AddDeploymentWorkloadAsync(SqliteConnection connection, SqliteTransaction transaction,
+        SqliteConnection reference, IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)
+    {
+        const string table = "deployment_services";
+        await RebuildAsync(connection, transaction, reference, target, table,
+            new Dictionary<string, string> { ["workload"] = "NULL" }, [], cancellationToken);
+        foreach (var index in target.Where(x => x.Type == "index" && x.TableName == table))
+            await ExecuteAsync(connection, transaction, index.Sql!, cancellationToken);
+    }
+
     internal static async Task AddImageRetentionAsync(
         SqliteConnection connection, SqliteTransaction transaction, SqliteConnection reference,
         IReadOnlyList<SchemaObject> target, CancellationToken cancellationToken)

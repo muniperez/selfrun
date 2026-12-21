@@ -1298,7 +1298,8 @@ public sealed class EnvironmentWakeProcessor(
 
             var current = await ownership.FindCurrentOwnedBindingAsync(
                 candidate.Id, candidate.AppId, candidate.OrganizationId, candidate.Hostname, ct);
-            if (current is null || current.Status == DomainBindingService.StatusDisabled)
+            if (current is null || current.Status == DomainBindingService.StatusDisabled ||
+                await mutationDb.RegionalHostnameRoutes.AnyAsync(route => route.Hostname == current.Hostname, ct))
                 return false;
             await authority.EnsureCommitAuthorityAsync(mutationDb, ct);
             await mutation(mutationDb, current);

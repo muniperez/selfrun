@@ -12,6 +12,7 @@ using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Dns;
 using Selfrun.Common.Providers.Models;
 using Selfrun.Common.Providers.DigitalOcean;
+using Selfrun.Common.Providers.Regional;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Tests.Providers;
 
@@ -416,6 +417,167 @@ public sealed class AppDeletionTests
         await processor.ProcessNextAsync(default);
         Assert.Empty(provider.Deleted);
         Assert.Equal("failed", (await db.Apps.SingleAsync(x => x.Id == app.Id)).DeletionStatus);
+    }
+
+    [Fact]
+    public async Task RegionalDeletionDeletesOwnedOriginsOnceAndIgnoresRetiredRuntimeEvenIfItsIdWasReused()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (org, app) = await harness.SeedOrgAndAppAsync("regional-delete");
+        await using var db = harness.CreateDbContext();
+        var provider = new FakeProvider();
+        await SeedRegionalDeletionAsync(db, app, provider);
+        db.Apps.Add(new SelfrunApp
+        {
+            Id = "other-environment", OrganizationId = org.Id, Name = "Other environment", Slug = "other-environment"
+        });
+        db.ServerInstances.Add(new ServerInstance
+        {
+            Id = "reused", AppId = "other-environment", OrganizationId = org.Id, ProviderAccountId = "regional-account",
+            Provider = "hetzner", ProviderServerId = "retired-id", Region = "fsn1", Status = "active", BootstrapStatus = "ready"
+        });
+        await db.SaveChangesAsync();
+
+        Assert.True(await RegionalDeletionProcessor(db, provider).ProcessNextAsync(default));
+
+        Assert.False(await db.Apps.AnyAsync(x => x.Id == app.Id));
+        Assert.True(await db.ServerInstances.AnyAsync(x => x.Id == "reused"));
+        Assert.Equal(["first-id", "second-id"], provider.Deleted.Order());
+        Assert.DoesNotContain(provider.ServerStatusChecks, x => x.Id == "retired-id");
+        Assert.Equal(["first-id", "second-id"], provider.ServerStatusChecks.Where(x => x.RawStatus == "404").Select(x => x.Id).Order());
+    }
+
+    [Fact]
+    public async Task RegionalDeletionRetrySkipsAbsentOriginAndConfirmsRemainingOriginBeforeRemovingEnvironment()
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (_, app) = await harness.SeedOrgAndAppAsync();
+        await using var db = harness.CreateDbContext();
+        var provider = new FakeProvider();
+        await SeedRegionalDeletionAsync(db, app, provider);
+        provider.ServerStatusOverrides["second-id"] = new("second-id", "running", IsRunning: true, RawStatus: "running");
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var processor = RegionalDeletionProcessor(db, provider, clock);
+
+        Assert.True(await processor.ProcessNextAsync(default));
+        var queued = await db.Apps.SingleAsync();
+        Assert.Equal("queued", queued.DeletionStatus);
+        Assert.NotNull(queued.DeletionNextAttemptAt);
+        Assert.Contains("second-id", queued.DeletionError);
+        Assert.Equal(["first-id", "second-id"], provider.Deleted.Order());
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        provider.ServerStatusOverrides.Remove("second-id");
+        // The second DELETE was accepted but did not remove the server.
+        provider.Deleted.Remove("second-id");
+        Assert.True(await processor.ProcessNextAsync(default));
+        Assert.Empty(await db.Apps.ToListAsync());
+        Assert.Equal(["first-id", "second-id"], provider.Deleted.Order());
+        Assert.Contains(provider.ServerStatusChecks, x => x.Id == "second-id" && x.RawStatus == "404");
+    }
+
+    [Theory]
+    [InlineData("unmatched-runtime")]
+    [InlineData("wrong-runtime-account")]
+    [InlineData("foreign-target-server")]
+    [InlineData("foreign-runtime")]
+    [InlineData("reused-active-id")]
+    [InlineData("legacy")]
+    public async Task ConflictingRegistrationsFailClosedBeforeDeletingRegionalOrigins(string conflict)
+    {
+        await using var harness = new WorkerSqliteTestHarness();
+        await harness.InitializeAsync();
+        var (_, app) = await harness.SeedOrgAndAppAsync("regional-delete");
+        await using var db = harness.CreateDbContext();
+        var provider = new FakeProvider();
+        await SeedRegionalDeletionAsync(db, app, provider);
+        const string otherEnvironmentId = "other-environment";
+        db.Apps.Add(new SelfrunApp
+        {
+            Id = otherEnvironmentId, OrganizationId = app.OrganizationId, Name = "Other environment", Slug = otherEnvironmentId
+        });
+        switch (conflict)
+        {
+            case "unmatched-runtime":
+                (await db.RuntimeServers.SingleAsync(x => x.Id == "retired-runtime")).ProviderServerId = "unknown";
+                break;
+            case "wrong-runtime-account":
+                (await db.RuntimeServers.SingleAsync(x => x.Id == "retired-runtime")).ProviderAccountId = null;
+                break;
+            case "foreign-target-server":
+                (await db.ServerInstances.SingleAsync(x => x.Id == "second-target")).AppId = otherEnvironmentId;
+                break;
+            case "foreign-runtime":
+                (await db.RuntimeServers.SingleAsync(x => x.Id == "first-runtime")).AppId = otherEnvironmentId;
+                break;
+            case "reused-active-id":
+                var label = RegionalServerIdentity.NameFor(app.OrganizationId, app.Id, "second-target");
+                provider.FoundServers[label] = provider.FoundServers[label] with { Labels = null };
+                break;
+            case "legacy":
+                db.EnvironmentTargets.RemoveRange(db.EnvironmentTargets);
+                break;
+        }
+        await db.SaveChangesAsync();
+
+        Assert.True(await RegionalDeletionProcessor(db, provider).ProcessNextAsync(default));
+
+        Assert.Empty(provider.Deleted);
+        Assert.Equal("failed", (await db.Apps.SingleAsync(x => x.Id == app.Id)).DeletionStatus);
+        if (conflict != "reused-active-id")
+            Assert.Empty(provider.ServerStatusChecks);
+    }
+
+    private static AppDeletionProcessor RegionalDeletionProcessor(SelfrunDbContext db, FakeProvider provider,
+        TimeProvider? clock = null) =>
+        new(db, _ => throw new InvalidOperationException("Regional deletion must use the registered provider account."),
+            new Dns(), NullLogger<AppDeletionProcessor>.Instance, accountClients: new AccountFactory(provider), timeProvider: clock);
+
+    private static async Task SeedRegionalDeletionAsync(SelfrunDbContext db, SelfrunApp app, FakeProvider provider)
+    {
+        (await db.Apps.SingleAsync(x => x.Id == app.Id)).DeletionStatus = "queued";
+        var account = new ProviderAccount { Id = "regional-account", OrganizationId = app.OrganizationId,
+            Name = "Hetzner", ProviderType = CloudProvider.Hetzner, CredentialPath = "synthetic/path", CredentialGeneration = "test" };
+        db.ProviderAccounts.Add(account);
+        db.EnvironmentPlacementConfigurations.Add(new() { AppId = app.Id, OrganizationId = app.OrganizationId, Revision = 3 });
+        foreach (var (key, region, ordinal, retired) in new[]
+        {
+            ("first", "fsn1", 1, false), ("second", "ash", 1, false), ("retired", "fsn1", 2, true)
+        })
+        {
+            if (ordinal == 1)
+                db.EnvironmentPlacements.Add(new()
+                {
+                    Id = region, AppId = app.Id, OrganizationId = app.OrganizationId, Name = region, NormalizedName = region,
+                    DesiredCount = 1, Active = true, PlanId = $"{region}-plan", PlanRevision = 1,
+                    ProviderAccountId = account.Id, ProviderType = "Hetzner", Region = region, Sku = "cx23", BuildPlatform = "linux/amd64"
+                });
+            var targetId = $"{key}-target";
+            var providerId = $"{key}-id";
+            db.EnvironmentTargets.Add(new()
+            {
+                Id = targetId, AppId = app.Id, OrganizationId = app.OrganizationId, PlacementId = region,
+                Ordinal = ordinal, ServerInstanceId = targetId, Desired = !retired,
+                Status = retired ? RegionalTargetStatuses.Retired : RegionalTargetStatuses.Ready
+            });
+            db.ServerInstances.Add(new()
+            {
+                Id = targetId, AppId = app.Id, OrganizationId = app.OrganizationId, ProviderAccountId = account.Id,
+                Provider = "hetzner", ProviderServerId = providerId, Region = region,
+                Status = retired ? ServerInstance.RetiredStatus : "active", BootstrapStatus = "ready"
+            });
+            db.RuntimeServers.Add(new()
+            {
+                Id = $"{key}-runtime", AppId = app.Id, OrganizationId = app.OrganizationId, ProviderAccountId = account.Id,
+                Provider = "Hetzner", ProviderServerId = providerId
+            });
+            var label = RegionalServerIdentity.NameFor(app.OrganizationId, app.Id, targetId);
+            provider.FoundServers.Add(label, new(providerId, label, "192.0.2.1", "active",
+                Labels: new Dictionary<string, string> { ["selfrun-target"] = label }));
+        }
+        await db.SaveChangesAsync();
     }
 
     [Fact]
@@ -1679,6 +1841,7 @@ public sealed class AppDeletionTests
         public ProviderServerStatus? ServerStatusOverride { get; set; }
         public List<ProviderServerStatus> ServerStatusChecks { get; } = [];
         public ProviderServerInfo? FoundServer { get; set; }
+        public Dictionary<string, ProviderServerInfo> FoundServers { get; } = new(StringComparer.Ordinal);
         public bool FailLookup { get; set; }
         public CloudProvider Provider => CloudProvider.Hetzner;
         public Task DeleteServerAsync(string id, CancellationToken cancellationToken = default)
@@ -1697,7 +1860,7 @@ public sealed class AppDeletionTests
         {
             Lookups.Add(name);
             if (FailLookup) { throw new HttpRequestException("Provider unavailable"); }
-            return Task.FromResult(FoundServer);
+            return Task.FromResult(FoundServers.GetValueOrDefault(name) ?? FoundServer);
         }
         public Task<ProviderServerInfo> CreateServerAsync(CreateServerRequest request, CancellationToken cancellationToken = default) => throw new NotImplementedException();
         public Task<ProviderServerStatus> GetServerStatusAsync(string id, CancellationToken cancellationToken = default)
