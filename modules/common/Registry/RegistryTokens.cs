@@ -14,6 +14,16 @@ public sealed class RegistryTokens(IOptions<RegistryOptions> options, TimeProvid
     private static string Encode(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     private static byte[] Decode(string text) => Convert.FromBase64String(text.Replace('-', '+').Replace('_', '/').PadRight((text.Length + 3) / 4 * 4, '='));
 
+    public static bool CanSign(RegistryOptions options)
+    {
+        try
+        {
+            using var cert = X509Certificate2.CreateFromPemFile(options.CertificatePath, options.KeyPath);
+            return cert.HasPrivateKey;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or ArgumentException) { return false; }
+    }
+
     public string Issue(string session, string repository, bool push, DateTimeOffset expires, bool includeAccess = true, bool delete = false, bool pull = true)
     {
         using var cert = X509Certificate2.CreateFromPemFile(_options.CertificatePath, _options.KeyPath);

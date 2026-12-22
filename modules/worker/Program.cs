@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -9,6 +10,7 @@ using Selfrun.Common.Extensions;
 using Selfrun.Common.Services;
 using Selfrun.Worker;
 using Selfrun.Worker.Pipeline;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Pipeline.Steps;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.DigitalOcean;
@@ -161,7 +163,15 @@ builder.Services.AddSelfrunDbContext(new SelfrunDatabaseOptions
     PasswordFile = builder.Configuration["Database:PasswordFile"]
 });
 builder.Services.AddSelfrunCommon();
-builder.Services.AddSelfrunRegistry(x => builder.Configuration.GetSection("Registry").Bind(x), x => builder.Configuration.GetSection("Worker:Pipeline").Bind(x));
+builder.Services.AddSelfrunRegistry(
+    x => builder.Configuration.GetSection("Registry").Bind(x.UseArtifactRoot(builder.Configuration["DeploymentArtifacts:RootPath"])),
+    x => builder.Configuration.GetSection("Worker:Pipeline").Bind(x));
+// Relay imports sign registry tokens in the worker. Missing signing material would otherwise
+// only surface as imports that never finish.
+builder.Services.AddOptions<RegistryOptions>()
+    .Validate(x => !x.Enabled || RegistryTokens.CanSign(x),
+        "Registry signing certificate and key are unreadable. Set Registry:CertificatePath and Registry:KeyPath, or DeploymentArtifacts:RootPath when they live under <root>/registry-auth.")
+    .ValidateOnStart();
 builder.Services.AddScoped<AuditEventService>();
 builder.Services.AddScoped<Selfrun.Worker.Registry.ImageRelayImportProcessor>();
 builder.Services.AddScoped<ControlPlaneAuthorization>();
@@ -205,6 +215,12 @@ builder.Services.AddScoped<ResolveProvisionServerStep>();
 builder.Services.Configure<ManagedDomainOptions>(builder.Configuration.GetSection(ManagedDomainOptions.SectionName));
 builder.Services.AddScoped<ManagedDomainDnsOwnershipService>();
 builder.Services.AddScoped<DnsSetupStep>();
+builder.Services.Configure<RegionalRoutingOptions>(builder.Configuration.GetSection(RegionalRoutingOptions.SectionName));
+builder.Services.Configure<RegionalOriginIngressOptions>(builder.Configuration.GetSection(RegionalOriginIngressOptions.SectionName));
+builder.Services.AddScoped<IRegionalOriginIngress, RegionalOriginIngress>();
+builder.Services.AddScoped<IRegionalOriginProbe, RegionalOriginProbe>();
+builder.Services.AddScoped<IRegionalEdgeDrain, RegionalEdgeDrain>();
+builder.Services.AddScoped<IRegionalTraffic, RegionalTraffic>();
 builder.Services.AddScoped<DomainDnsReconciler>();
 builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
@@ -243,6 +259,8 @@ builder.Services.AddScoped<HealthCheckFinalizeStep>(sp =>
 builder.Services.AddSingleton<ISshHostKeyPinSource, ServerHostKeyPinSource>();
 builder.Services.AddScoped<ISshDeploymentClient, SshDeploymentClient>();
 builder.Services.AddScoped<IDeploymentPipelineExecutor, DeploymentPipelineExecutor>();
+builder.Services.TryAddScoped<IRegionalTraffic>(_ => UnavailableRegionalTraffic.Instance);
+builder.Services.AddScoped<RegionalRolloutExecutor>();
 
 builder.Services.AddScoped<Selfrun.Worker.Deletion.AppDeletionProcessor>();
 builder.Services.AddHostedService<Selfrun.Worker.Deletion.AppDeletionWorker>();

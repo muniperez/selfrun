@@ -110,7 +110,7 @@ public static class SelfrunApiServiceCollectionExtensions
         });
 
         services.AddSingleton(TimeProvider.System);
-        services.AddSelfrunRegistry(x => configuration.GetSection("Registry").Bind(x), x => configuration.GetSection("Worker:Pipeline").Bind(x));
+        services.AddSelfrunRegistry(x => configuration.GetSection("Registry").Bind(x.UseArtifactRoot(configuration["DeploymentArtifacts:RootPath"])), x => configuration.GetSection("Worker:Pipeline").Bind(x));
         services.AddHttpClient("registry-gateway", x => x.Timeout = TimeSpan.FromMinutes(30))
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddSingleton<IIdGenerator, IdGenerator>();
@@ -162,6 +162,9 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddScoped<DeploymentLifecycleService>();
         services.AddScoped<DeploymentCancellationService>();
         services.AddScoped<DeploymentPreparationService>();
+        services.AddScoped<RegionalPlacementService>();
+        services.AddScoped<RegionalDeploymentAdmission>();
+        services.Configure<RegionalDeploymentAdmissionOptions>(configuration.GetSection(RegionalDeploymentAdmissionOptions.SectionName));
         services.AddScoped<AssetReleaseService>();
         services.AddScoped<DeploymentServiceSetService>();
         services.AddScoped<DeploymentArtifactStorageService>();

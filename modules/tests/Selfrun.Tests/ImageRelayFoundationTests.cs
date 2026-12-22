@@ -16,6 +16,60 @@ namespace Selfrun.Tests;
 public sealed class ImageRelayFoundationTests
 {
     [Fact]
+    public void Registry_signing_paths_follow_the_artifact_root_unless_configured()
+    {
+        RegistryOptions Bind(Dictionary<string, string?> values)
+        {
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+            var options = new RegistryOptions();
+            configuration.GetSection("Registry").Bind(options.UseArtifactRoot(configuration["DeploymentArtifacts:RootPath"]));
+            return options;
+        }
+
+        var derived = Bind(new() { ["DeploymentArtifacts:RootPath"] = "/var/lib/minicloud/artifacts/" });
+        Assert.Equal("/var/lib/minicloud/artifacts/registry-auth/cert.pem", derived.CertificatePath);
+        Assert.Equal("/var/lib/minicloud/artifacts/registry-auth/key.pem", derived.KeyPath);
+        Assert.Equal("/var/lib/minicloud/artifacts/registry", derived.StoragePath);
+
+        var explicitPaths = Bind(new()
+        {
+            ["DeploymentArtifacts:RootPath"] = "/var/lib/minicloud/artifacts",
+            ["Registry:CertificatePath"] = "/run/secrets/registry-signing.crt",
+            ["Registry:KeyPath"] = "/run/secrets/registry-signing.key"
+        });
+        Assert.Equal("/run/secrets/registry-signing.crt", explicitPaths.CertificatePath);
+        Assert.Equal("/run/secrets/registry-signing.key", explicitPaths.KeyPath);
+        Assert.Equal("/var/lib/selfrun/artifacts/registry-auth/key.pem", Bind([]).KeyPath);
+    }
+
+    [Fact]
+    public void Registry_signing_check_requires_a_readable_certificate_and_key()
+    {
+        var directory = Directory.CreateTempSubdirectory("selfrun-registry-auth-");
+        try
+        {
+            var options = new RegistryOptions().UseArtifactRoot(directory.FullName);
+            Assert.False(RegistryTokens.CanSign(options));
+
+            using var key = System.Security.Cryptography.RSA.Create(2048);
+            var request = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                "CN=selfrun-registry", key, System.Security.Cryptography.HashAlgorithmName.SHA256,
+                System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
+            Directory.CreateDirectory(Path.GetDirectoryName(options.CertificatePath)!);
+            File.WriteAllText(options.CertificatePath, cert.ExportCertificatePem());
+            Assert.False(RegistryTokens.CanSign(options));
+
+            File.WriteAllText(options.KeyPath, key.ExportPkcs8PrivateKeyPem());
+            Assert.True(RegistryTokens.CanSign(options));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void Publication_transport_defaults_to_direct_and_rejects_unknown_values()
     {
         var target = new ImageBuildTarget(new string('a', 64), "linux/amd64");

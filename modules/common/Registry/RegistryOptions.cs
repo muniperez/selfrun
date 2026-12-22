@@ -12,8 +12,21 @@ public sealed class RegistryOptions
     public string Issuer { get; set; } = "selfrun-registry";
     public string Audience { get; set; } = "selfrun-registry";
     public long MinFreeBytes { get; set; } = 10L * 1024 * 1024 * 1024;
+    public int PreviousImagesToKeep { get; set; } = 3;
     public Dictionary<string, string> PlannedPlatforms { get; set; } = new(StringComparer.Ordinal);
     public RegistryRelayOptions Relay { get; set; } = new();
+
+    // Call before binding the Registry section: explicit settings still win, while services that
+    // share an artifact root resolve the same signing material and storage without extra settings.
+    public RegistryOptions UseArtifactRoot(string? root)
+    {
+        if (string.IsNullOrWhiteSpace(root)) { return this; }
+        var trimmed = root.TrimEnd('/');
+        CertificatePath = trimmed + "/registry-auth/cert.pem";
+        KeyPath = trimmed + "/registry-auth/key.pem";
+        StoragePath = trimmed + "/registry";
+        return this;
+    }
 }
 
 public sealed class RegistryRelayOptions
