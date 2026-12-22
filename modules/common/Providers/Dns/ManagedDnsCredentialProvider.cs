@@ -47,6 +47,9 @@ public sealed class ManagedDnsCredentialProvider(
         var stored = await ReadStoredAsync(scope.ServiceProvider, ct);
         if (stored is null)
             return LegacyConfiguration(options.Value);
+        // A Cloudflare credential stored only for the image relay has no zone and leaves managed DNS off.
+        if (stored.ZoneId.Length == 0)
+            return null;
 
         var now = _clock.GetUtcNow();
         var cached = Volatile.Read(ref _cached);
@@ -64,8 +67,8 @@ public sealed class ManagedDnsCredentialProvider(
     public async Task<string> GetSourceAsync(CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
-        if (await ReadStoredAsync(scope.ServiceProvider, ct) is not null)
-            return ManagedDnsSources.Stored;
+        if (await ReadStoredAsync(scope.ServiceProvider, ct) is { } stored)
+            return stored.ZoneId.Length == 0 ? ManagedDnsSources.None : ManagedDnsSources.Stored;
         return LegacyConfiguration(options.Value) is null ? ManagedDnsSources.None : ManagedDnsSources.LegacyConfiguration;
     }
 
@@ -97,17 +100,7 @@ public sealed class ManagedDnsLegacyConfigurationWarning(
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        bool legacy;
-        try
-        {
-            legacy = ManagedDnsCredentialProvider.LegacyConfiguration(options.Value) is not null;
-        }
-        catch (InvalidOperationException)
-        {
-            logger.LogWarning("Deprecated Cloudflare token configuration is invalid. Store the managed DNS credential with `{ImportCommand}` and remove the Cloudflare token configuration.", ImportCommand);
-            return;
-        }
-        if (!legacy)
+        if (ManagedDnsCredentialProvider.LegacyConfiguration(options.Value) is null)
             return;
 
         var stored = false;
@@ -123,9 +116,9 @@ public sealed class ManagedDnsLegacyConfigurationWarning(
         }
 
         if (stored)
-            logger.LogWarning("Deprecated Cloudflare token configuration is ignored because a managed DNS credential is stored in the secret store. Remove Cloudflare:ApiToken, Cloudflare:ApiTokenFile and CLOUDFLARE_API_TOKEN.");
+            logger.LogWarning("Deprecated Cloudflare token configuration is ignored because a managed DNS credential is stored in the secret store. Remove Cloudflare:ApiToken and CLOUDFLARE_API_TOKEN.");
         else
-            logger.LogWarning("Managed DNS uses deprecated Cloudflare token configuration (Cloudflare:ApiToken, Cloudflare:ApiTokenFile or CLOUDFLARE_API_TOKEN). Store it in the secret store with `{ImportCommand}`, then remove the configuration.", ImportCommand);
+            logger.LogWarning("Managed DNS uses deprecated Cloudflare token configuration (Cloudflare:ApiToken or CLOUDFLARE_API_TOKEN). Store it in the secret store with `{ImportCommand}`, then remove the configuration.", ImportCommand);
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

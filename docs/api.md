@@ -87,6 +87,88 @@ those external protocols and remain unchanged. They are not parallel Selfrun
 product APIs. Stored migration metadata preserves existing resources without
 publishing identity-resolution aliases.
 
+## Cloudflare connection
+
+The dashboard manages one Cloudflare API token for the image relay and
+[managed DNS](#managed-dns-credential) at `/api/instance/cloudflare`. The same
+owner organization, permission and scope rules apply. Reads need
+`ReadProviders`; changes need `ManageProviders`. Every endpoint returns the
+full status:
+
+```json
+{
+  "ownerOrganizationId": "org_…",
+  "token": { "stored": true, "source": "stored", "status": "connected", "checkedAt": "…", "revision": 3 },
+  "accounts": [{ "id": "…", "name": "…", "r2Available": true, "r2Reason": "available", "r2ErrorCode": null, "r2ErrorMessage": null }],
+  "zones": [{ "id": "…", "name": "example.com", "coversManagedDomain": true, "dnsAvailable": true }],
+  "managedDomainSuffix": "apps.example.com",
+  "dns": { "enabled": true, "source": "stored", "zoneId": "…", "zoneName": "example.com", "validationStatus": "valid", "lastValidatedAt": "…" },
+  "relay": { "source": "cloudflare", "enabled": true, "effective": true, "registryEnabled": true, "accountId": "…", "bucket": "selfrun-relay-…", "validationStatus": "valid", "validationError": null, "lastValidatedAt": "…", "revision": 2, "endpoint": "https://….r2.cloudflarestorage.com" }
+}
+```
+
+`token.status` is `connected`, `invalid`, `account_required` or `unreachable`.
+Accounts and zones come from Cloudflare discovery, cached for ten minutes per
+token generation. `r2Reason` is `available`, `r2_not_enabled` (Cloudflare code
+10042: the account has no R2 subscription), `permission_missing`,
+`account_not_found`, `unavailable` (Cloudflare failed or was unreachable) or
+`refused`; `r2ErrorCode` and `r2ErrorMessage` are Cloudflare's, when it sent
+them. `relay.source` is `installer`, `cloudflare` or `none`; an
+installer relay is read-only. `relay.validationError` is the error code of the
+last failed validation.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /api/instance/cloudflare` | Returns the status. |
+| `PUT /api/instance/cloudflare/token` | Body `{ apiToken, accountId?, revision? }`. `revision` is `token.revision` once a token is stored. Verifies and discovers the token, then stores it in OpenBao. `accountId` is needed only when Cloudflare lists no account for an account API token (`400 cloudflare_account_required`). A new token revalidates the relay and managed DNS in effect. |
+| `DELETE /api/instance/cloudflare/token?revision=` | Switches the relay off and deletes the token. Refused with `409 managed_dns_in_use` like the managed DNS DELETE. |
+| `PUT /api/instance/cloudflare/dns` | Body `{ enabled, zoneId?, revision }` with `token.revision`. On: validates the zone with the stored token (`400 managed_dns_invalid`). Off: clears the zone and keeps the token. |
+| `PUT /api/instance/cloudflare/relay` | Body `{ enabled, accountId?, revision? }` with `relay.revision`. On: selects the account with R2 access (`accountId` chooses one when several have access), creates or adopts the bucket, applies the lifecycle rule and probes S3 with the derived keys before saving. Off: stops relay plans and discovery immediately; allowed while the installer relay is configured or the registry is disabled. |
+| `POST /api/instance/cloudflare/check` | Repeats discovery and revalidates managed DNS and the relay in effect. |
+
+`/api/instance/managed-dns` stays available for the installer and CLI import
+path. While the relay is in effect, its DELETE clears the zone but keeps the
+token, and returns `409 cloudflare_token_in_use` for a token without a zone.
+
+Error codes:
+
+- `400`:
+  - `cloudflare_token_invalid`
+  - `cloudflare_token_inactive`
+  - `cloudflare_token_required`
+  - `cloudflare_account_required`
+  - `cloudflare_account_invalid`
+  - `cloudflare_zone_required`
+  - `cloudflare_r2_permission_missing`
+  - `cloudflare_r2_not_enabled`
+  - `cloudflare_r2_bucket_invalid`
+  - `cloudflare_r2_bucket_unavailable`
+  - `cloudflare_r2_lifecycle_failed`
+  - `cloudflare_r2_storage_probe_failed`
+  - `managed_dns_invalid`
+- `409`:
+  - `revision_conflict`
+  - `image_relay_externally_managed` (`Registry:Relay:Enabled` is set)
+  - `image_relay_registry_disabled`
+  - `managed_dns_in_use`
+  - `managed_dns_legacy_configuration` (managed DNS uses a token from server
+    configuration; store the managed DNS credential through the API first)
+- `503`:
+  - `managed_dns_validation_unavailable` (Cloudflare is unreachable)
+  - `cloudflare_credentials_unavailable` (OpenBao is unavailable)
+
+Audit events:
+
+- `cloudflare.token_stored`, `cloudflare.token_rotated`
+- `image_relay.account_selected`
+- `image_relay.enabled`
+- `image_relay.enabled_bucket_created`
+- `image_relay.validated`
+- `image_relay.disabled`
+
+Responses, logs and audit details never include the token or the derived S3
+keys.
+
 ## Regional placement
 
 `GET /api/environments/{environmentId}/placements` (`apps:read`) returns

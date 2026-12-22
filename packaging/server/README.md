@@ -49,9 +49,8 @@ until all of these are present in the selected source revision:
   `maintenance.sh`, `release-notes.md` and `upgrade-prerequisites.md`, plus any
   supporting scripts/configuration. Only regular files/directories are allowed.
   Keep operator secrets and generated execution output out of these assets.
-  The bundle no longer ships a Cloudflare token overlay: the installer imports
-  an opted-in managed DNS token into OpenBao over stdin and migrates mounted
-  legacy tokens on upgrade (see the
+  The bundle never mounts a Cloudflare token: the installer imports an
+  opted-in managed DNS token into OpenBao over stdin (see the
   [server installer](../../docs/server-installer.md#optional-managed-application-dns)).
 - `packaging/server/release.json` supplies the server version, schema versions,
   dependency digests and CLI source policy. The prepared release permits the
@@ -59,12 +58,12 @@ until all of these are present in the selected source revision:
   [public candidate handoff](../../docs/public-candidate-handoff.md) for the
   remaining live qualification steps.
 
-Compose must reference exactly the three product images and the four dependency
+Compose must reference exactly the three product images and the five dependency
 images. Each image may be a literal manifest-pinned digest or the corresponding
 `${SELFRUN_API_IMAGE:?required}`, `${SELFRUN_DASHBOARD_IMAGE:?required}`,
 `${SELFRUN_WORKER_IMAGE:?required}`, `${SELFRUN_POSTGRES_IMAGE:?required}`,
-`${SELFRUN_OPENBAO_IMAGE:?required}`, `${SELFRUN_KRATOS_IMAGE:?required}` or
-`${SELFRUN_CADDY_IMAGE:?required}` placeholder (plain `${NAME}` also works).
+`${SELFRUN_OPENBAO_IMAGE:?required}`, `${SELFRUN_KRATOS_IMAGE:?required}`,
+`${SELFRUN_CADDY_IMAGE:?required}` or `${SELFRUN_REGISTRY_IMAGE:?required}` placeholder (plain `${NAME}` also works).
 Packaging substitutes only these image values and rejects source builds,
 floating/unlisted images or missing manifest images. Other installation inputs
 remain uninterpolated; packaging never needs operator credentials.
@@ -80,7 +79,7 @@ noncanonical product repositories and unsupported architectures are rejected.
 | `schemaVersion` | Integer `1` |
 | `serverVersion` | Exact semantic version without the `server-v` prefix |
 | `architectures` | `["linux/amd64", "linux/arm64"]`, in that order |
-| `dependencies` | Object with exactly `postgres`, `openbao`, `kratos`, `caddy`; each value is an OCI reference ending in `@sha256:<64 lowercase hex>` |
+| `dependencies` | Object with exactly `postgres`, `openbao`, `kratos`, `caddy`, `registry`; each value is an OCI reference ending in `@sha256:<64 lowercase hex>` |
 | `applicationMigration` | Exact latest EF migration ID present in this source revision |
 | `identitySchemaVersion`, `configurationSchemaVersion` | Positive integers from the owning task |
 | `cliCompatibility` | Exactly `protocolVersion: 1`, `minimumVersion`, `maximumExclusiveVersion`, `sourceRevisions` |

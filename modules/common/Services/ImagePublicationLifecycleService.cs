@@ -13,6 +13,10 @@ public sealed class ImagePublicationLifecycleService(IIdGenerator ids, TimeProvi
         {
             throw new ArgumentException("Image publication request is invalid.");
         }
+        if (!ImagePublicationTransports.IsSupported(request.Transport))
+        {
+            throw new ArgumentException("Image publication transport is invalid.");
+        }
         if (request.Target != currentTarget)
         {
             throw new RegistryImageValidationException(ImagePublicationErrors.PlatformChanged, "Build target changed; resolve it again before building.");
@@ -35,6 +39,7 @@ public sealed class ImagePublicationLifecycleService(IIdGenerator ids, TimeProvi
             TargetVersion = currentTarget.Version,
             Platform = currentTarget.Platform,
             InputSha256 = request.InputSha256,
+            Transport = request.Transport,
             Status = ImagePublicationStatus.Pending,
             CreatedAt = now,
             UpdatedAt = now,
@@ -60,7 +65,7 @@ public sealed class ImagePublicationLifecycleService(IIdGenerator ids, TimeProvi
             }
             return RegistryImageValidator.Verify(manifest, config, expectedDigest, publication.Platform);
         }
-        RequireWritable(publication);
+        RequireWritable(publication, allowRelayImport: true);
         var image = RegistryImageValidator.Verify(manifest, config, expectedDigest, publication.Platform);
         publication.ManifestDigest = image.ManifestDigest;
         publication.ManifestJson = Encoding.UTF8.GetString(manifest.Span);
@@ -91,13 +96,17 @@ public sealed class ImagePublicationLifecycleService(IIdGenerator ids, TimeProvi
         return result;
     }
 
-    private void RequireWritable(ImagePublication publication)
+    private void RequireWritable(ImagePublication publication, bool allowRelayImport = false)
     {
         if (publication.ExpiresAt <= timeProvider.GetUtcNow())
         {
             throw new RegistryImageValidationException(ImagePublicationErrors.Expired, "Image publication has expired.");
         }
-        if (publication.Status is not (ImagePublicationStatus.Pending or ImagePublicationStatus.Uploading) || publication.RetiredAt is not null)
+        var relayImport = allowRelayImport &&
+            publication.Status == ImagePublicationStatus.Importing &&
+            publication.Transport == ImagePublicationTransports.Relay;
+        if ((!relayImport && publication.Status is not (ImagePublicationStatus.Pending or ImagePublicationStatus.Uploading)) ||
+            publication.RetiredAt is not null)
         {
             throw new InvalidOperationException("Image publication is no longer writable.");
         }

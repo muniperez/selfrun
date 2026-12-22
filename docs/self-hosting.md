@@ -141,7 +141,8 @@ references (`SELFRUN_*_IMAGE`) come from the generated, digest-pinned
 | `API_HOSTNAME`, `CONSOLE_HOSTNAME` | The Caddy site hostnames for the API and dashboard. These are also reserved from app routing. |
 | `APP_DOMAIN` | The managed application domain suffix. |
 | `MANAGE_DNS_RECORDS` | Optional. Defaults to `false`. Explicit installer opt-in requires the [protected Cloudflare configuration](server-installer.md#optional-managed-application-dns). |
-| `SELFRUN_CLOUDFLARE_ZONE_ID` | Deprecated fallback used only by legacy installations that still mount a token file; see [managed DNS credential](#managed-dns-credential). The installer now imports the token into OpenBao instead. Never put a token in the environment. |
+| `Registry__*` | Set by the bundle for the [private image registry](#private-image-registry); not operator inputs. `Registry__PublicUrl` is `API_URL`. |
+| `Registry__Relay__*` | Set only when `registryRelay.enabled` is explicitly selected. Relay settings are shared by API and worker; access-key and secret-key values are mounted from protected files. |
 | `SELFRUN_SOURCE_URL` | Optional. The public source link shown in the dashboard. |
 | `SELFRUN_GOOGLE_OIDC_ENABLED` | Defaults to `false`; the installer derives it only from explicit `googleOidc.enabled`. Shared API/Kratos switch, not a qualification assertion. |
 | `SELFRUN_EMAIL_RECOVERY_ENABLED` | Unset by default; set to `true` only when the verified installer selects `compose.email-recovery.yml` for an explicit first-install `emailRecovery.enabled` opt-in. Basic password installs need no SMTP configuration. |
@@ -172,9 +173,17 @@ independent random values:
 
 - `postgres-admin-password`, `app-db-password`, `kratos-db-password`
 - `secret-encryption-key`
-- `cloudflare-api-token`: not needed. Earlier installers mounted this file into
-  API and worker for managed DNS. Import it into the
-  [stored managed DNS credential](#managed-dns-credential) instead.
+- `registry-signing.key`, `registry-signing.crt` and `registry-http-secret`:
+  the [private image registry](#private-image-registry) token-signing key pair
+  and backend HTTP secret. The installer creates them once, or the first
+  upgrade to a release that bundles the registry does, and never regenerates
+  them. Only the API and worker receive the private key; the registry receives
+  the certificate and HTTP secret.
+- `registry-relay-access-key-id` and `registry-relay-secret-access-key`: only
+  for an explicitly enabled image-upload relay. Imported from the protected
+  `registryRelay.accessKeyIdFile` and `registryRelay.secretAccessKeyFile`
+  inputs, then mounted read-only into API and worker. Never place either value
+  in `images.env`, configuration, command arguments or logs.
 - `kratos.env`: credentials only. See `secrets.env.example`. The `DSN`
   password must match `kratos-db-password`, URL-encoded. Explicit Google opt-in
   also imports the single fixed Google provider JSON here, and explicit
@@ -189,6 +198,174 @@ independent random values:
   `openbao-configure`.
 - `deploy-ssh-public-key`, plus `ssh/deploy-key` and an optional
   `ssh/host-pins` override file. See [SSH host-key trust](#ssh-host-key-trust).
+
+### Private image registry
+
+Every bundle installation runs a private OCI registry (`registry` service,
+pinned as the `registry` dependency in `server-release.json`). It is what
+`selfrun deploy --build-mode local` pushes to, and deployed applications pull
+their images from it by digest.
+
+- The registry has no published port. It listens on `registry:5000` on the
+  private Compose network, and only the API gateway reaches it.
+- Clients use the API hostname: the API serves `/v2/` and
+  `/api/registry/token`, and Caddy's existing API site already proxies every
+  path to the API. `Registry__PublicUrl` is `API_URL`, so image references look
+  like `api.cloud.example.com/<repository>@sha256:...`.
+- The registry accepts only tokens signed by the API with
+  `registry-signing.key` and verifies them with `registry-signing.crt`.
+- Data is stored under `registry/` in the existing `artifacts` volume
+  (`Registry__StoragePath=/var/lib/selfrun/artifacts/registry`). Coordinated
+  backups already capture that volume and pause the registry while copying
+  it, so restores bring back the images that deployments reference.
+
+**Disk impact.** The registry image itself is small (under 100 MB). Stored images use the
+`artifacts` volume on the Docker data disk. The API refuses image uploads
+when free space on that disk would fall below the larger of
+`Registry__MinFreeBytes` (default 10 GiB) or 15% of the disk. On a 75 GB disk
+that floor is about 11.3 GB, so a small VPS still installs (the installer
+needs 10 GiB free) and uploads stop before the disk fills. Registry data also
+adds to every coordinated backup's size. The backup destination must hold the
+encrypted copy, but backup only checks for 2 GiB free before it starts. The installer does not schedule registry garbage
+collection; plan disk for retained image versions.
+
+### Optional image-upload relay
+
+The relay is off by default. When it is on, the CLI uploads local image blobs
+to S3-compatible object storage. The control plane downloads and verifies them
+before importing them into its private registry. Deployments continue to pull
+from that private registry. Image contents therefore pass through the
+object-storage provider. Relay objects are not encrypted client-side, so the
+provider can process and store the image data. Do not use the relay for images
+whose contents must be hidden from that provider. It imports into the bundled
+[private image registry](#private-image-registry).
+
+There are two ways to turn it on:
+
+- **Dashboard (Cloudflare R2, recommended):** an owner or admin of the
+  installation owner organization saves a Cloudflare API token in
+  **Settings** → **Cloudflare** and switches on **Upload images through
+  Cloudflare R2**. The optional **Connect Cloudflare** step after setup shows
+  the same form. No restart is needed. See
+  [Cloudflare connection](#cloudflare-connection).
+- **Installer (any S3-compatible store):** the advanced `registryRelay`
+  installer settings below. When `registryRelay.enabled` is set, it takes
+  precedence and the dashboard shows the relay as **Configured by the server
+  installer**, read-only.
+
+#### Cloudflare connection
+
+One stored Cloudflare API token serves the image upload relay and
+[managed DNS](#managed-dns-credential). Create a Cloudflare API token with:
+
+- **Account → Workers R2 Storage → Edit** — for the image upload relay
+- **Zone → Zone → Read** and **Zone → DNS → Edit** (for your app domain's
+  zone) — for managed DNS
+
+Account API tokens (`cfat_…`) and user API tokens (`cfut_…`) both work.
+Include only the permissions for the features you want. The settings page links
+to Cloudflare's
+[token templates](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/)
+with these permissions pre-selected.
+
+Saving the token checks it with Cloudflare and discovers what it can use:
+
+- Accounts from `GET /accounts`, plus the accounts of readable zones. A token
+  that has R2 access in an account makes the relay available. If Cloudflare
+  lists no account for an account API token, the page asks for its account ID.
+  When Cloudflare refuses R2, the page shows its reason. R2 must be enabled on
+  the account (**R2 Object Storage** in the Cloudflare dashboard); otherwise
+  Cloudflare returns code 10042 even when the token has the permission.
+- Zones from `GET /zones`. A zone that is the app domain or one of its parents,
+  with readable DNS records, makes managed DNS available. An empty or refused
+  zone list is not an error; managed DNS then shows which permission to add.
+- The token ID, from `/user/tokens/verify` for user tokens or
+  `/accounts/{account_id}/tokens/verify` for account tokens.
+
+Managed DNS is a switch with a zone selection from the discovered zones. The
+image relay is a switch; Selfrun chooses the bucket and lifecycle.
+
+#### Dashboard-managed Cloudflare R2 relay
+
+Switching the relay on:
+
+1. Selects the account with R2 access (or the one chosen in the page when
+   several have access) and verifies the token in that account.
+2. Uses the bucket if it exists, or creates it. The name is
+   `selfrun-relay-<16 hex characters>`, derived from the installation ID.
+3. Sets the bucket's object lifecycle with the Cloudflare REST API
+   (`PUT /accounts/{account_id}/r2/buckets/{bucket}/lifecycle`). This adds or
+   replaces the rule `selfrun-image-relay-expiry` for the relay prefix
+   (`selfrun-relay/`). The rule deletes objects and aborts multipart uploads
+   after `Registry:Relay:ObjectMaxAge`, rounded up to whole days (at least one
+   day). Other rules on the bucket are kept. The sweeper still removes objects
+   at the exact configured age.
+4. Probes the bucket with S3 credentials derived from the token, following
+   [Cloudflare's R2 token guidance](https://developers.cloudflare.com/r2/api/tokens/#get-s3-api-credentials-from-an-api-token).
+   The access key ID is the token ID. The secret access key is the lowercase
+   hexadecimal SHA-256 of the token. The endpoint is
+   `https://<account-id>.r2.cloudflarestorage.com` and the region is `auto`.
+
+The token stays in OpenBao. The database stores only non-secret settings:
+enabled state, account ID, bucket, prefix, token ID, validation status, error
+code and time, and revision. The derived keys are computed in memory by API and
+worker when they are used. They are never stored, logged or returned. Replacing
+the token revalidates the relay; a token that would break an enabled relay is
+rejected. Switching the relay off stops relay plans and discovery immediately.
+In-flight imports and the sweeper keep using the last settings while the token
+is still stored. Removing the token switches both features off. Neither action
+deletes the bucket. See the [Cloudflare connection API](api.md#cloudflare-connection).
+
+#### Installer-configured relay
+
+For Cloudflare R2:
+
+1. Create a private bucket dedicated to Selfrun relay objects.
+2. Create an R2 API token restricted to that bucket with object read and write
+   permissions. Do not grant account-wide access or use an account API token.
+3. On the host, create a root-owned `0700` directory outside the installation,
+   recovery and release-asset directories. Write the access key ID and secret
+   access key to separate root-owned `0600` files there, one printable
+   single-line value per file. Keep their contents out of shell arguments and
+   logs.
+4. Add a bucket lifecycle rule matching the configured prefix (default
+   `selfrun-relay/`) to delete objects after **one day**. Also configure
+   incomplete multipart uploads to be aborted after one day when the provider
+   offers that lifecycle action. The relay normally removes data after import,
+   failure, cancellation or expiry; the lifecycle rule is the backstop.
+5. Add the optional settings below to the protected installer configuration.
+   The endpoint, bucket, region and prefix are non-secret. The two file paths
+   refer to the protected inputs; credential values are never accepted inline.
+
+```json
+"registryRelay": {
+  "enabled": true,
+  "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+  "region": "auto",
+  "bucket": "private-image-relay",
+  "prefix": "selfrun-relay/",
+  "accessKeyIdFile": "/etc/selfrun-operator/r2-access-key-id",
+  "secretAccessKeyFile": "/etc/selfrun-operator/r2-secret-access-key",
+  "partSizeBytes": 33554432,
+  "urlLifetime": "00:30:00",
+  "objectMaxAge": "1.00:00:00"
+}
+```
+
+`partSizeBytes` defaults to 32 MiB (minimum 5 MiB), `urlLifetime` defaults to
+30 minutes (maximum two hours), and `objectMaxAge` defaults to one day. The
+dashboard-managed relay uses the same defaults. The
+installer imports the two credential files into the root-protected secrets
+directory and configures API and worker to read them as files. Do not copy
+credential values into installer arguments, `images.env`, environment values,
+or logs. Omit the whole object to keep the existing direct upload behavior.
+
+For a health check, `GET /health` confirms that the API is ready, but does not
+by itself test R2. Check the authenticated
+`GET /api/environments/{appId}/image-build-target` response: the relay is
+available only when its `transports` list includes `relay`. The control plane
+probes the bucket when it resolves the relay for discovery and planning, and
+does not advertise an unavailable relay.
 
 ### SSH host-key trust
 
@@ -536,26 +713,32 @@ in the [maintenance guide](server-maintenance.md) rather than directly.
 ### Managed DNS credential
 
 Managed application DNS uses one Cloudflare zone ID and API token. Store them
-with the [managed DNS API](api.md#managed-dns-credential) or with the host
-import command below. The token is kept in OpenBao and the database records
+in the dashboard under **Settings** → **Cloudflare** (save the token, then
+switch on managed DNS and select the zone; see
+[Cloudflare connection](#cloudflare-connection)), with the
+[managed DNS API](api.md#managed-dns-credential) or with the host import command
+below. The token is kept in OpenBao and the database records
 only its reference, the zone and validation status. API and worker read it
 when they change DNS, so a rotation needs no restart.
 
-`Cloudflare:ApiToken`, `Cloudflare:ApiTokenFile`, `CLOUDFLARE_API_TOKEN` and
-`CLOUDFLARE_ZONE_ID` (including the mounted `cloudflare-api-token` file and
-`SELFRUN_CLOUDFLARE_ZONE_ID`) are deprecated. They are used only while no
-credential is stored. In that case status reports `legacy_configuration` and
-API and worker each log one startup warning. A stored credential always wins.
+The same stored token can also serve the
+[Cloudflare image relay](#dashboard-managed-cloudflare-r2-relay). Switching
+managed DNS off clears the zone and keeps the token for the relay. Rotating the
+token also revalidates the relay.
 
-Import a legacy or new token inside the API container with its normal
-configuration. The token file must be a regular owner-only file; `--stdin`
-reads one line. The command validates with Cloudflare exactly like
+`Cloudflare:ApiToken`, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID` are
+deprecated. They are used only while no credential is stored. In that case
+status reports `legacy_configuration` and API and worker each log one startup
+warning. A stored credential always wins.
+
+Import a token inside the API container with its normal configuration. The
+token file must be a regular owner-only file; `--stdin` reads one line. The command validates with Cloudflare exactly like
 `PUT /api/instance/managed-dns`, prints only `{outcome,status}` and is
 idempotent: an identical zone and token report `unchanged`.
 
 ```sh
-dotnet Selfrun.Api.dll managed-dns import --zone-id <zone-id> --token-file /run/secrets/cloudflare-api-token
-dotnet Selfrun.Api.dll managed-dns import --zone-id <zone-id> --stdin < "$SELFRUN_SECRETS_DIR/cloudflare-api-token"
+dotnet Selfrun.Api.dll managed-dns import --zone-id <zone-id> --token-file <path>
+dotnet Selfrun.Api.dll managed-dns import --zone-id <zone-id> --stdin
 ```
 
 From the host, feed the token on stdin so it never appears in arguments,
@@ -563,18 +746,18 @@ environment values or logs:
 
 ```sh
 docker compose exec -T api dotnet Selfrun.Api.dll managed-dns import \
-  --zone-id <zone-id> --stdin < /path/to/protected/cloudflare-api-token
+  --zone-id <zone-id> --stdin < /path/to/protected/token-file
 ```
 
 `managed-dns status` prints only `{status}` and changes nothing; use it to
 check whether a credential is already stored before importing, because an
 import replaces a credential rotated through the API.
 
-After a successful import, remove the legacy token file, its mount and
-configuration. Errors are printed to stderr as `{code,message}` without the
-token; the command exits `1` on any failure. The
+After a successful import, remove any deprecated token configuration. Errors
+are printed to stderr as `{code,message}` without the token; the command exits
+`1` on any failure. The
 [server installer](server-installer.md#optional-managed-application-dns) runs
-this import itself on install and migrates mounted legacy tokens on upgrade.
+this import itself on install.
 [Instance upgrades](instance-upgrades.md#legacy-managed-dns-configuration) of
 pre-installer Compose stacks do the same.
 

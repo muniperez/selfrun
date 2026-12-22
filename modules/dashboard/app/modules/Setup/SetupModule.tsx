@@ -72,9 +72,9 @@ export function SetupModule() {
     }
   }
 
-  async function signIn() {
+  async function signIn(connectCloudflare = false) {
     await refreshSession();
-    navigate("/sign-in", { state: { from: "/getting-started" } });
+    navigate("/sign-in", { state: { from: connectCloudflare ? "/getting-started?connect=cloudflare" : "/getting-started" } });
   }
 
   return (
@@ -93,6 +93,11 @@ export function SetupModule() {
       {phase === "loaded" && status?.state === "ready" ? <>
         <p role="status">Setup is complete. Sign in using the ordinary operator login. No browser session was created by setup.</p>
         <Button onClick={() => void signIn()}>Continue to sign in</Button>
+        <div className="space-y-2 rounded-md border p-4">
+          <p className="font-medium">Optional: connect Cloudflare</p>
+          <p className="text-sm">After you sign in, you can connect one Cloudflare API token for managed DNS and the image upload relay. Skip it to leave both off; you can connect later on the Provider accounts page.</p>
+          <Button variant="outline" onClick={() => void signIn(true)}>Sign in and connect Cloudflare</Button>
+        </div>
         <Link className="underline" to="/getting-started">Provider and plan guide (sign in required)</Link>
         <Link className="underline" to="/apps">Open apps</Link>
       </> : null}

@@ -605,9 +605,18 @@ class Maintenance:
                     staging / "volume-openbao.tar.age", recipient, self.volume_capture("openbao"))
             finally:
                 self.i.compose("unpause", "openbao")
-            for name in VOLUMES[1:]:
-                components[f"volume-{name}.tar"] = self.encrypt_stream(
-                    staging / f"volume-{name}.tar.age", recipient, self.volume_capture(name))
+            # Registry data lives in the artifacts volume. Pause the backend so an image push that the
+            # fence still admits as continuation work cannot change it mid-copy.
+            registry = "registry" in self.i.installed["dependencies"]
+            if registry:
+                self.i.compose("pause", "registry")
+            try:
+                for name in VOLUMES[1:]:
+                    components[f"volume-{name}.tar"] = self.encrypt_stream(
+                        staging / f"volume-{name}.tar.age", recipient, self.volume_capture(name))
+            finally:
+                if registry:
+                    self.i.compose("unpause", "registry")
             components["installation.tar"] = self.encrypt_stream(
                 staging / "installation.tar.age", recipient, self.installation_bytes())
             components["recovery.tar"] = self.encrypt_stream(
@@ -895,6 +904,9 @@ class Maintenance:
                 self.switch_bundle(operation_id, target)
                 advance("switched")
             if not reached("dependencies"):
+                # A release that adds the bundled registry creates its credentials once, here; the
+                # registry itself starts with the API. Existing registry data is never touched.
+                self.i.registry_credentials()
                 self.i.compose("up", "-d", "--wait", "--wait-timeout", "180", "postgres")
                 self.i.compose("up", "-d", "--no-deps", "openbao")
                 self.i.unseal()
@@ -914,8 +926,6 @@ class Maintenance:
                 advance("started_services")
             if not reached("verified"):
                 self.i.service_readiness()
-                # Move a mounted legacy token into OpenBao once; the new bundle no longer mounts it.
-                self.i.import_managed_dns()
                 readiness = self.i.readiness()
                 self.need(readiness["state"] in ("ready", "awaiting_operator"),
                           f"Upgraded release is not ready ({readiness['state']}).")
@@ -993,7 +1003,9 @@ class Maintenance:
             labels = container["Config"].get("Labels")
             self.need(isinstance(labels, dict) and labels.get("com.docker.compose.project") == "selfrun",
                       "Cannot establish restore container ownership; nothing was stopped.")
-            if labels.get("com.docker.compose.service") in ("postgres", "openbao", "openbao-agent", "caddy"):
+            # The registry is a passive store reachable only with API-issued tokens.
+            if labels.get("com.docker.compose.service") in ("postgres", "openbao", "openbao-agent", "caddy",
+                                                            "registry"):
                 continue
             state = container.get("State")
             self.need(isinstance(state, dict) and state.get("Status") in ("created", "exited")

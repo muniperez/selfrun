@@ -67,6 +67,16 @@ describe("first operator screen", () => {
     expect(auth.refreshSession).toHaveBeenCalledOnce();
   });
 
+  it("offers an optional Cloudflare connection only after sign in", async () => {
+    vi.mocked(getSetupStatus).mockResolvedValue({ state: "ready" });
+    const auth = mount();
+    expect(await screen.findByText("Optional: connect Cloudflare")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Cloudflare API token/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in and connect Cloudflare" }));
+    expect(await screen.findByText("Ordinary sign in, next: /getting-started?connect=cloudflare")).toBeInTheDocument();
+    expect(auth.refreshSession).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["setup_token_expired", 410, /token expired/],
     ["setup_token_invalid", 401, /token is invalid/],

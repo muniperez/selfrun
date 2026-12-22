@@ -25,6 +25,7 @@ const routes = [
   ["/settings/team", "Team"],
   ["/settings/github", "GitHub", "/settings/account"],
   ["/settings/api-keys", "API Keys", "/settings/account"],
+  ["/settings/cloudflare", "Cloudflare", "/settings/account"],
   ["/getting-started", "Provider and plan guide", "/apps"],
 ];
 const results = [];

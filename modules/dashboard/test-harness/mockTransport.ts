@@ -93,10 +93,15 @@ import { appsFixtureApplications } from "../app/api/applicationsFixtures";
 
 export function installMockTransport() {
   const realFetch = window.fetch.bind(window);
-  let managedDns = {
-    ownerOrganizationId: "org_fixture_01", configured: true, provider: "cloudflare",
-    zoneId: "0123456789abcdef0123456789abcdef", zoneName: "example.com",
-    source: "stored", validationStatus: "valid", lastValidatedAt: NOW, revision: 1,
+  let cloudflare = {
+    ownerOrganizationId: "org_fixture_01",
+    token: { stored: true, source: "stored", status: "connected", checkedAt: NOW, revision: 1 },
+    accounts: [{ id: "fedcba9876543210fedcba9876543210", name: "Example account", r2Available: true, r2Reason: "available", r2ErrorCode: null, r2ErrorMessage: null }],
+    zones: [{ id: "0123456789abcdef0123456789abcdef", name: "example.com", coversManagedDomain: true, dnsAvailable: true }],
+    managedDomainSuffix: "apps.example.com",
+    dns: { enabled: true, source: "stored", zoneId: "0123456789abcdef0123456789abcdef", zoneName: "example.com", validationStatus: "valid", lastValidatedAt: NOW },
+    relay: { source: "none", enabled: false, effective: false, registryEnabled: true, accountId: null as string | null, bucket: null as string | null,
+      validationStatus: null as string | null, validationError: null, lastValidatedAt: null as string | null, revision: null as number | null, endpoint: null },
   };
   const sleepStates = new Map<string, ReturnType<typeof sleepState>>();
   function sleepState(environment: { id: string; name: string }) {
@@ -128,22 +133,21 @@ export function installMockTransport() {
     const path = url.pathname;
     const method = (input instanceof Request ? input.method : init?.method) ?? "GET";
     if (!path.startsWith("/api/") && path !== "/me") return realFetch(input as never, init);
-    if (path === "/api/instance/managed-dns") {
-      if (method === "PUT") {
-        const body = JSON.parse(String(init?.body)) as { zoneId: string; revision: number | null };
-        managedDns = { ...managedDns, configured: true, source: "stored", zoneId: body.zoneId,
-          validationStatus: "valid", lastValidatedAt: new Date().toISOString(), revision: (managedDns.revision ?? 0) + 1 };
-      }
-      if (method === "DELETE") {
-        managedDns = { ...managedDns, configured: false, source: "none", zoneId: "", zoneName: "",
-          validationStatus: "", lastValidatedAt: "", revision: 0 };
-        return new Response(null, { status: 204 });
-      }
-      return json(managedDns);
-    }
-    if (path === "/api/instance/managed-dns/validate" && method === "POST") {
-      managedDns = { ...managedDns, validationStatus: "valid", lastValidatedAt: new Date().toISOString(), revision: managedDns.revision + 1 };
-      return json(managedDns);
+    if (path.startsWith("/api/instance/cloudflare")) {
+      const body = init?.body ? JSON.parse(String(init.body)) as { enabled?: boolean; zoneId?: string | null } : {};
+      const now = new Date().toISOString();
+      if (path === "/api/instance/cloudflare/token" && method === "PUT")
+        cloudflare = { ...cloudflare, token: { ...cloudflare.token, stored: true, source: "stored", status: "connected", checkedAt: now, revision: (cloudflare.token.revision ?? 0) + 1 } };
+      if (path === "/api/instance/cloudflare/token" && method === "DELETE")
+        cloudflare = { ...cloudflare, token: { stored: false, source: "none", status: null as never, checkedAt: null as never, revision: null as never },
+          dns: { ...cloudflare.dns, enabled: false, source: "none" }, relay: { ...cloudflare.relay, enabled: false, effective: false } };
+      if (path === "/api/instance/cloudflare/dns" && method === "PUT")
+        cloudflare = { ...cloudflare, dns: { ...cloudflare.dns, enabled: !!body.enabled, zoneId: body.enabled ? body.zoneId ?? null as never : null as never } };
+      if (path === "/api/instance/cloudflare/relay" && method === "PUT")
+        cloudflare = { ...cloudflare, relay: { ...cloudflare.relay, source: "cloudflare", enabled: !!body.enabled, effective: !!body.enabled,
+          accountId: cloudflare.accounts[0].id, bucket: "selfrun-relay-0123456789abcdef", validationStatus: "valid", lastValidatedAt: now,
+          revision: (cloudflare.relay.revision ?? 0) + 1 } };
+      return json(cloudflare);
     }
     if (path === "/api/apps") return json(appsFixtureApplications());
     const application = appsFixtureApplications().find(app => path === `/api/apps/${app.id}`);

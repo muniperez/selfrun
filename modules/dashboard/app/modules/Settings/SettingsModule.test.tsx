@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useRoutes } from "react-router-dom";
 import { AuthContext } from "@/core/auth/AuthProvider";
 import { routes } from "../../routes";
 import { accountProfile, authFixture, browserFlow, jsonResponse } from "../../test/accountFixtures";
+import { cloudflareStatus } from "../../test/cloudflareFixtures";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -11,8 +12,10 @@ function Dashboard() {
   return useRoutes(routes);
 }
 
-function mount(path = "/settings/account", role = "owner") {
+
+function mount(path = "/settings/account", role = "owner", instanceOwner = "org-1") {
   const fetcher = vi.fn(async (url: string, _request?: RequestInit) => {
+    if (url.endsWith("/api/instance/cloudflare")) return jsonResponse(cloudflareStatus(instanceOwner));
     if (url.includes("/api/github-apps?")) return jsonResponse({ organizationId: "org-1", status: "not_configured" });
     if (url.includes("/api/api-keys?")) return jsonResponse([]);
     if (url.includes("/api/account/flows/settings/browser?")) return jsonResponse({ flow: browserFlow("settings"), session: null });
@@ -62,5 +65,40 @@ describe("Settings navigation", () => {
   ])("keeps the existing %s deep link", async (path, title) => {
     mount(path);
     expect(await screen.findByRole("heading", { name: title })).toBeInTheDocument();
+  });
+
+  it.each(["owner", "viewer"])("shows Cloudflare settings to the instance owner workspace with %s permissions", async role => {
+    const fetcher = mount("/settings/account", role);
+    const settings = within(screen.getByRole("navigation", { name: "Workspace settings" }));
+    fireEvent.click(await settings.findByRole("link", { name: "Cloudflare" }));
+    expect(await screen.findByRole("heading", { name: "Cloudflare", level: 1 })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Cloudflare API token" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Image upload relay" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Managed DNS" })).toBeInTheDocument();
+    expect(screen.getByText("Create a Cloudflare API token with:")).toBeInTheDocument();
+    const breadcrumb = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
+    expect(breadcrumb.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/settings/account");
+    expect(within(screen.getByRole("navigation", { name: "Settings" })).getByRole("link", { name: "Settings" }))
+      .toHaveAttribute("aria-current", "page");
+    if (role === "owner") {
+      expect(screen.getByRole("button", { name: "Save token" })).toBeEnabled();
+    } else {
+      expect(screen.queryByRole("button", { name: "Save token" })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Cloudflare API token")).not.toBeInTheDocument();
+    }
+    expect(fetcher.mock.calls.every(([, request]) => !request || request.method === "GET")).toBe(true);
+  });
+
+  it("hides Cloudflare settings from workspaces that do not own the instance", async () => {
+    const fetcher = mount("/settings/account", "owner", "org-other");
+    await screen.findByText("Sign-in session");
+    await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url.endsWith("/api/instance/cloudflare"))).toBe(true));
+    expect(within(screen.getByRole("navigation", { name: "Workspace settings" })).queryByRole("link", { name: "Cloudflare" }))
+      .not.toBeInTheDocument();
+    cleanup();
+    mount("/settings/cloudflare", "owner", "org-other");
+    expect(await screen.findByText(/available to the workspace that owns this Selfrun instance/)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Managed DNS" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save token" })).not.toBeInTheDocument();
   });
 });

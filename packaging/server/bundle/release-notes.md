@@ -33,6 +33,16 @@ announce signed artifacts.
   provider/server-architecture lifecycles and live maintenance qualification
   require their own authorized evidence. Local tests do not complete them.
 
+## Private image registry
+
+Every installation now runs a private OCI registry (`registry` dependency,
+pinned by digest) so `selfrun deploy --build-mode local` and the optional
+image-upload relay work without extra configuration. It has no published port;
+clients reach it through the API hostname. Registry data lives in the existing
+`artifacts` volume and is included in coordinated backups. Upgrading an earlier
+installation adds the service and creates its credentials automatically.
+`compose.registry-relay.yml` now sets only the relay settings.
+
 ## Maintenance source implementation
 
 The installer dispatches signed, inventory-checked maintenance code under its

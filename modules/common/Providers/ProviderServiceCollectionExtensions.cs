@@ -35,7 +35,6 @@ public static class ProviderServiceCollectionExtensions
         services.Configure<LinodeOptions>(configuration.GetSection(LinodeOptions.SectionName));
         services.Configure<ScalewayOptions>(configuration.GetSection(ScalewayOptions.SectionName));
         services.Configure<CloudflareOptions>(configuration.GetSection(CloudflareOptions.SectionName));
-        services.PostConfigure<CloudflareOptions>(CloudflareTokenFile.Configure);
 
         services.TryAddTransient<ResilientHttpRetryHandler>();
         services.TryAddSingleton<IDnsResolver, AuthoritativeDnsResolver>();
@@ -112,6 +111,9 @@ public static class ProviderServiceCollectionExtensions
         services.AddHttpClient<ICloudflareDnsClient, CloudflareDnsClient>()
             .AddHttpMessageHandler<ResilientHttpRetryHandler>();
         services.AddHttpClient<CloudflareManagedDnsValidator>(client => client.Timeout = TimeSpan.FromSeconds(15));
+        services.AddHttpClient<Cloudflare.CloudflareR2RelayClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
+        services.TryAddScoped<Cloudflare.CloudflareRelayProvisioner>();
+        services.TryAddScoped<Cloudflare.CloudflareTokenDiscovery>();
         services.AddHttpClient<ILoadBalancingProvider, CloudflareLoadBalancingClient>(client =>
             {
                 client.Timeout = TimeSpan.FromSeconds(15);

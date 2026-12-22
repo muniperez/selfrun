@@ -120,12 +120,20 @@ public sealed class SelfrunApiClient
     public Task<EnvironmentDetailResponse> GetEnvironmentAsync(string environmentId, CancellationToken cancellationToken) =>
         SendAsync<EnvironmentDetailResponse>(HttpMethod.Get, $"/api/environments/{Uri.EscapeDataString(environmentId)}", null, cancellationToken);
 
-    public Task<ImageBuildTarget> GetImageBuildTargetAsync(string appId, CancellationToken ct) =>
-        SendAsync<ImageBuildTarget>(HttpMethod.Get, $"/api/environments/{Uri.EscapeDataString(appId)}/image-build-target", null, ct);
+    public Task<ImageBuildTargetResponse> GetImageBuildTargetAsync(string appId, CancellationToken ct) =>
+        SendAsync<ImageBuildTargetResponse>(HttpMethod.Get, $"/api/environments/{Uri.EscapeDataString(appId)}/image-build-target", null, ct);
     public Task<ImagePublicationResponse> CreateImagePublicationAsync(string appId, CreateImagePublicationRequest request, CancellationToken ct) =>
         SendAsync<ImagePublicationResponse>(HttpMethod.Post, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications", request, ct);
+    public Task<ImagePublicationResponse> GetImagePublicationAsync(string appId, string id, CancellationToken ct) =>
+        SendAsync<ImagePublicationResponse>(HttpMethod.Get, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications/{Uri.EscapeDataString(id)}", null, ct);
     public Task<ImagePublicationCredentialsResponse> GetImagePublicationCredentialsAsync(string appId, string id, CancellationToken ct) =>
         SendAsync<ImagePublicationCredentialsResponse>(HttpMethod.Post, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications/{Uri.EscapeDataString(id)}/credentials", null, ct);
+    public Task<ImageRelayPlanResponse> PlanImageRelayAsync(string appId, string id, PlanImageRelayRequest request, CancellationToken ct) =>
+        SendAsync<ImageRelayPlanResponse>(HttpMethod.Post, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications/{Uri.EscapeDataString(id)}/relay", request, ct);
+    public Task<RefreshImageRelayUrlsResponse> RefreshImageRelayUrlsAsync(string appId, string id, RefreshImageRelayUrlsRequest request, CancellationToken ct) =>
+        SendAsync<RefreshImageRelayUrlsResponse>(HttpMethod.Post, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications/{Uri.EscapeDataString(id)}/relay/urls", request, ct);
+    public Task<CompleteImageRelayResponse> CompleteImageRelayAsync(string appId, string id, CompleteImageRelayRequest request, CancellationToken ct) =>
+        SendAsync<CompleteImageRelayResponse>(HttpMethod.Post, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications/{Uri.EscapeDataString(id)}/relay/complete", request, ct);
     public Task<ImagePublicationResponse> CompleteImagePublicationAsync(string appId, string id, string digest, CancellationToken ct) =>
         SendAsync<ImagePublicationResponse>(HttpMethod.Post, $"/api/environments/{Uri.EscapeDataString(appId)}/image-publications/{Uri.EscapeDataString(id)}/complete", new CompleteImagePublicationRequest(digest), ct);
     public Task CancelImagePublicationAsync(string appId, string id, CancellationToken ct) =>

@@ -194,7 +194,8 @@ def configuration(path):
     value = read_json(path)
     required = {"apiUrl", "consoleUrl", "apiHostname", "consoleHostname", "appDomain"}
     require(isinstance(value, dict) and required <= value.keys()
-            and value.keys() <= required | {"manageDnsRecords", "cloudflare", "sourceUrl", "recovery", "googleOidc", "portalSessions", "passkeys", "emailRecovery"},
+            and value.keys() <= required | {"manageDnsRecords", "cloudflare", "sourceUrl", "recovery", "googleOidc",
+                                            "portalSessions", "passkeys", "emailRecovery", "registryRelay"},
             "Unknown/missing configuration fields.")
     for key in ("apiHostname", "consoleHostname", "appDomain"):
         hostname(value[key])
@@ -242,6 +243,8 @@ def configuration(path):
                  and type(email.get("allowInsecureSmtp", False)) is bool)
                 or (not email["enabled"] and email.keys() == {"enabled"}),
                 "Email recovery requires smtpFile only when explicitly enabled; insecure SMTP is opt-in.")
+    if "registryRelay" in value:
+        registry_relay_settings(value)
     if "recovery" in value:
         recovery = value["recovery"]
         require(isinstance(recovery, dict)
@@ -305,16 +308,121 @@ def passkeys(config):
     return {"enabled": policy["enabled"], "rpDisplayName": display_name, "rpId": rp_id}
 
 
-# Releases before the stored managed DNS credential mounted the token through this overlay.
-# Only an installed legacy bundle that still ships it, with its installer-owned copy, selects it.
-CLOUDFLARE_FILE = "compose.cloudflare.yml"
-LEGACY_CLOUDFLARE_SECRET = "cloudflare-api-token"
 MANAGED_DNS_IMPORT_ERRORS = {
     "managed_dns_invalid": "Cloudflare rejected the token or zone, or the zone does not cover appDomain",
     "managed_dns_validation_unavailable": "Cloudflare validation was unavailable; retry",
     "managed_dns_credentials_unavailable": "OpenBao credential storage was unavailable; retry",
     "revision_conflict": "the stored credential changed concurrently; retry",
 }
+
+
+REGISTRY_RELAY_FILE = "compose.registry-relay.yml"
+# Installer-owned private registry credentials: token-signing key/certificate and backend HTTP secret.
+REGISTRY_CREDENTIALS = ("registry-signing.key", "registry-signing.crt", "registry-http-secret")
+
+
+def duration_seconds(value, label):
+    require(isinstance(value, str)
+            and (match := re.fullmatch(r"(?:(\d{1,8})\.)?([01]\d|2[0-3]):([0-5]\d):([0-5]\d)", value)),
+            f"registryRelay.{label} must use a .NET duration such as 00:30:00.")
+    days, hours, minutes, seconds = match.groups()
+    total = int(days or 0) * 86400 + int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+    require(total <= 922337203685, f"registryRelay.{label} exceeds the .NET duration range.")
+    return total
+
+
+def registry_relay_settings(config):
+    if "registryRelay" not in config:
+        return None
+    relay = config["registryRelay"]
+    fields = {"enabled", "endpoint", "region", "bucket", "prefix", "accessKeyIdFile",
+              "secretAccessKeyFile", "partSizeBytes", "urlLifetime", "objectMaxAge",
+              "allowInsecureLoopback"}
+    require(isinstance(relay, dict) and relay.keys() <= fields and type(relay.get("enabled")) is bool,
+            "Invalid registryRelay configuration.")
+    if not relay["enabled"]:
+        require(relay.keys() == {"enabled"}, "Disabled registryRelay cannot include settings.")
+        return None
+
+    required = {"enabled", "endpoint", "bucket", "accessKeyIdFile", "secretAccessKeyFile"}
+    require(required <= relay.keys(), "Enabled registryRelay requires endpoint, bucket and protected credential file paths.")
+    endpoint = relay["endpoint"]
+    allow_loopback = relay.get("allowInsecureLoopback", False)
+    require(type(allow_loopback) is bool, "registryRelay.allowInsecureLoopback must be boolean.")
+    require(isinstance(endpoint, str) and endpoint == endpoint.strip()
+            and not any(ord(char) < 33 or ord(char) == 127 for char in endpoint),
+            "Invalid registryRelay endpoint.")
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        hostname_value = parsed.hostname
+        parsed.port
+    except ValueError:
+        hostname_value = None
+    loopback = False
+    if hostname_value:
+        try:
+            loopback = ipaddress.ip_address(hostname_value).is_loopback
+        except ValueError:
+            loopback = hostname_value.lower() == "localhost"
+    require(hostname_value is not None and parsed.username is None and parsed.password is None
+            and parsed.path in ("", "/") and not parsed.query and not parsed.fragment
+            and (parsed.scheme == "https" or (parsed.scheme == "http" and allow_loopback and loopback)),
+            "registryRelay endpoint must be HTTPS; HTTP is limited to an explicit loopback test override.")
+    require(allow_loopback == (parsed.scheme == "http"),
+            "registryRelay.allowInsecureLoopback is only valid for an HTTP loopback endpoint.")
+
+    bucket = relay["bucket"]
+    require(isinstance(bucket, str) and re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])?", bucket)
+            and ".." not in bucket and not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", bucket),
+            "registryRelay.bucket must be a valid lowercase S3 bucket name.")
+    region = relay.get("region", "auto")
+    require(isinstance(region, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", region),
+            "Invalid registryRelay.region.")
+    prefix = relay.get("prefix", "selfrun-relay/")
+    require(isinstance(prefix, str) and len(prefix) <= 1024
+            and re.fullmatch(r"[A-Za-z0-9._/-]*", prefix)
+            and not prefix.startswith("/") and not any(part == ".." for part in prefix.split("/")),
+            "Invalid registryRelay.prefix.")
+    part_size = relay.get("partSizeBytes", 32 * 1024 * 1024)
+    require(type(part_size) is int and 5 * 1024 * 1024 <= part_size <= 5 * 1024**3,
+            "registryRelay.partSizeBytes must be an integer from 5 MiB to 5 GiB.")
+    url_lifetime = relay.get("urlLifetime", "00:30:00")
+    require(1 <= duration_seconds(url_lifetime, "urlLifetime") <= 2 * 60 * 60,
+            "registryRelay.urlLifetime must be greater than zero and at most two hours.")
+    object_max_age = relay.get("objectMaxAge", "1.00:00:00")
+    require(duration_seconds(object_max_age, "objectMaxAge") > 0,
+            "registryRelay.objectMaxAge must be greater than zero.")
+    paths = (relay["accessKeyIdFile"], relay["secretAccessKeyFile"])
+    require(all(isinstance(path, str) and path and Path(path).is_absolute() for path in paths),
+            "registryRelay credential file paths must be absolute protected paths.")
+    return {
+        "endpoint": endpoint, "region": region, "bucket": bucket, "prefix": prefix,
+        "partSizeBytes": part_size, "urlLifetime": url_lifetime, "objectMaxAge": object_max_age,
+        "allowInsecureLoopback": allow_loopback,
+    }
+
+
+def registry_relay_credentials(config, root, recovery_dir, assets_dir):
+    if registry_relay_settings(config) is None:
+        return None
+    credentials = {}
+    for setting, filename in (("accessKeyIdFile", "registry-relay-access-key-id"),
+                               ("secretAccessKeyFile", "registry-relay-secret-access-key")):
+        path = Path(config["registryRelay"][setting])
+        require(path == path.resolve() and not any(path.is_relative_to(directory)
+                for directory in (root, recovery_dir, assets_dir)),
+                "Keep registryRelay credential inputs at canonical protected paths outside installation, recovery and release assets.")
+        try:
+            protected(path.parent, True)
+            protected(path)
+            raw = path.read_bytes()
+            value = raw[:-2] if raw.endswith(b"\r\n") else raw[:-1] if raw.endswith(b"\n") else raw
+            require(len(value) <= 1024 and re.fullmatch(rb"[\x21-\x7e]{1,1024}", value),
+                    "Invalid registryRelay credential input; expected one printable ASCII line.")
+        except (OSError, InstallError):
+            raise InstallError("Invalid protected registryRelay credential input; check file, permissions and single-line value. Values are not logged.") from None
+        credentials[filename] = value
+    return credentials
 
 
 def cloudflare_token(config, root, recovery_dir, assets_dir):
@@ -453,7 +561,7 @@ class Host:
     def resources(self, root, docker_root, manifest, *, reserved_memory_bytes=0):
         # Encoded operational floors, NOT a measured supported hardware claim.
         memory = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
-        require(memory + reserved_memory_bytes >= 2 * 1024**3, "Guard: at least 2 GiB physical RAM before starting seven images.")
+        require(memory + reserved_memory_bytes >= 2 * 1024**3, "Guard: at least 2 GiB physical RAM before starting eight images.")
         require((os.cpu_count() or 0) >= 2, "Guard: at least two logical CPUs before parallel dependency startup.")
         ancestor = root
         while not ancestor.exists():
@@ -565,9 +673,12 @@ class Installer:
         self.google_provider = google_provider(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.smtp_courier = smtp_courier(self.config, self.root, args.recovery_dir, args.assets_dir)
         self.managed_dns = self.config.get("manageDnsRecords", False)
-        # Maintenance reads the operator input only if it still has to import it.
+        # Only install and resume import the operator token; maintenance never reads it.
         self.cloudflare_token = (None if args.command == "maintenance"
                                  else cloudflare_token(self.config, self.root, args.recovery_dir, args.assets_dir))
+        self.registry_relay = registry_relay_settings(self.config)
+        self.registry_relay_credentials = registry_relay_credentials(
+            self.config, self.root, args.recovery_dir, args.assets_dir)
         self.manifest = read_json(args.assets_dir / "server-manifest.json")
         require(self.manifest["releaseTag"] == args.tag, "Selected release differs from manifest.")
         require("testAcme" not in self.manifest
@@ -578,6 +689,8 @@ class Installer:
                 "Test-only Hetzner emulator routing is limited to operator-pinned local-source bundles.")
         require(not self.smtp_courier or set(EMAIL_RECOVERY_FILES) <= self.manifest["files"].keys(),
                 "Selected signed release does not support packaged email recovery.")
+        require(self.registry_relay is None or REGISTRY_RELAY_FILE in self.manifest["files"],
+                "Selected signed release does not support the packaged image upload relay.")
         self.manifest["bundleBytes"] = (args.assets_dir / self.manifest["bundle"]["name"]).stat().st_size
         # The release whose bundle is installed; differs from the selected release only during upgrade.
         self.installed = self.manifest
@@ -627,11 +740,15 @@ class Installer:
                     "kratos.env", "deploy-ssh-public-key", "ssh/deploy-key", "ssh/host-pins",
                     "openbao-ca.crt", "openbao-server.crt", "openbao-server.key", "bootstrap/input/request.json",
                 )
+                if self.registry_relay is not None:
+                    required += ("registry-relay-access-key-id", "registry-relay-secret-access-key")
+                if state.get("registryCredentialsComplete") is True:
+                    required += REGISTRY_CREDENTIALS
                 require(all((self.root / "secrets" / name).is_file() for name in required)
                         and (recovery / "openbao-ca.key").is_file(),
                         "Established credential missing; restore it, never regenerate.")
                 self.validate_kratos_credentials()
-                self.validate_cloudflare_credentials()
+                self.validate_registry_relay_credentials()
                 request = read_json(self.root / "secrets/bootstrap/input/request.json")
                 require(request == {key: state[key] for key in ("installationId", "operationId")},
                         "Protected bootstrap input differs from the original operation.")
@@ -781,7 +898,10 @@ class Installer:
                if self.google_provider is not None else "")
             + "".join(key + "=" + value + "\n" for key, value in self.smtp_courier.items())).encode())
         self.validate_kratos_credentials()
-        self.validate_cloudflare_credentials()
+        if self.registry_relay_credentials is not None:
+            for name, value in self.registry_relay_credentials.items():
+                self.ensure_secret(directory / name, lambda value=value: value)
+            self.validate_registry_relay_credentials()
         key = directory / "ssh/deploy-key"
         if not key.exists():
             require(not self.state["credentialsComplete"], "Established SSH key missing; restore it.")
@@ -798,6 +918,7 @@ class Installer:
             exclusive(pins, b"")
         protected(pins)
         self.certificates(directory)
+        self.registry_credentials()
         request = directory / "bootstrap/input/request.json"
         data = (json.dumps({key: self.state[key] for key in ("installationId", "operationId")}) + "\n").encode()
         if request.exists():
@@ -832,6 +953,40 @@ class Installer:
                     == run(["openssl", "x509", "-in", str(certificate), "-pubkey", "-noout"]),
                     "Existing OpenBao certificate/private key mismatch; preserve and reconcile.")
 
+    def registry_credentials(self):
+        """Create the registry credentials once; an established installation or upgrade never replaces them.
+
+        Installations from releases without a bundled registry gain them during upgrade, so this
+        is tracked separately from credentialsComplete.
+        """
+        directory = self.root / "secrets"
+        key, certificate, http_secret = (directory / name for name in REGISTRY_CREDENTIALS)
+        established = self.state.get("registryCredentialsComplete") is True
+        require(established or key.exists() or not certificate.exists(),
+                "Registry signing certificate exists without its private key; refusing replacement.")
+
+        def ensure(path, producer):
+            if path.exists():
+                protected(path)
+                require(path.stat().st_size > 0, "Incomplete registry credential file; preserve and reconcile it.")
+            else:
+                require(not established, "Established registry credential missing; restore it, never regenerate.")
+                exclusive(path, producer())
+
+        ensure(key, lambda: run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072"]))
+        ensure(certificate, lambda: run([
+            "openssl", "req", "-new", "-x509", "-key", str(key), "-days", "3650", "-subj", "/CN=selfrun-registry",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,digitalSignature"]))
+        ensure(http_secret, lambda: secrets.token_urlsafe(48).encode())
+        require(re.fullmatch(r"[A-Za-z0-9_-]{64}", http_secret.read_text()),
+                "Incomplete/unrecognized registry HTTP secret; restore its original value.")
+        require(run(["openssl", "pkey", "-in", str(key), "-pubout"])
+                == run(["openssl", "x509", "-in", str(certificate), "-pubkey", "-noout"]),
+                "Existing registry signing certificate/private key mismatch; preserve and reconcile.")
+        if not established:
+            self.save(registryCredentialsComplete=True)
+
     def docker_environment(self):
         # Do not inherit Docker contexts, Compose overrides, registry credentials or secret env.
         env = {key: value for key, value in os.environ.items() if key in ("PATH", "HOME", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR")}
@@ -861,8 +1016,18 @@ class Installer:
             "SELFRUN_HOST_ID": self.host_id(),
             "SELFRUN_GOOGLE_OIDC_ENABLED": str(self.google_provider is not None).lower(),
         })
-        if self.legacy_cloudflare_overlay():
-            env["SELFRUN_CLOUDFLARE_ZONE_ID"] = self.config["cloudflare"]["zoneId"]
+        if self.registry_relay is not None:
+            relay = self.registry_relay
+            env.update({
+                "SELFRUN_REGISTRY_RELAY_ENDPOINT": relay["endpoint"],
+                "SELFRUN_REGISTRY_RELAY_REGION": relay["region"],
+                "SELFRUN_REGISTRY_RELAY_BUCKET": relay["bucket"],
+                "SELFRUN_REGISTRY_RELAY_PREFIX": relay["prefix"],
+                "SELFRUN_REGISTRY_RELAY_PART_SIZE_BYTES": str(relay["partSizeBytes"]),
+                "SELFRUN_REGISTRY_RELAY_URL_LIFETIME": relay["urlLifetime"],
+                "SELFRUN_REGISTRY_RELAY_OBJECT_MAX_AGE": relay["objectMaxAge"],
+                "SELFRUN_REGISTRY_RELAY_ALLOW_INSECURE_LOOPBACK": str(relay["allowInsecureLoopback"]).lower(),
+            })
         if self.smtp_courier:
             env["SELFRUN_EMAIL_RECOVERY_ENABLED"] = "true"
         sessions = portal_sessions(self.config)
@@ -910,40 +1075,16 @@ class Installer:
                 and all(kratos[key] == value for key, value in self.smtp_courier.items()),
                 "Incomplete/inconsistent Kratos credentials; preserve and reconcile.")
 
-    def legacy_cloudflare_secret(self):
-        """Installer-owned token copy of a pre-secret-store installation, or None."""
-        path = self.root / "secrets" / LEGACY_CLOUDFLARE_SECRET
-        if not path.exists() and not path.is_symlink():
-            return None
-        require(self.managed_dns, "Legacy Cloudflare credential exists without managed DNS; preserve and reconcile.")
-        protected(path)
-        require(path.stat().st_size <= 256 and re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", path.read_bytes()),
-                "Legacy Cloudflare credential is incomplete or unrecognized; preserve and reconcile. Values are not logged.")
-        return path
-
-    def legacy_cloudflare_overlay(self):
-        return self.legacy_cloudflare_secret() is not None and CLOUDFLARE_FILE in self.installed["files"]
-
-    def validate_cloudflare_credentials(self):
-        self.legacy_cloudflare_secret()
-
     def import_managed_dns(self):
         """Store the managed DNS token in OpenBao once, through the API container's host import command.
 
         The token is sent only on stdin: never in arguments, environment, Compose files or metadata. A
-        completed import is recorded so later upgrades never overwrite a credential rotated through the API.
+        completed import is recorded so a resume never overwrites a credential rotated through the API.
         """
         if not self.managed_dns:
             return None
-        legacy = self.legacy_cloudflare_secret()
         if self.state.get("managedDnsCredential") != "stored":
-            if legacy is not None:
-                token = legacy.read_bytes()
-            else:
-                if self.cloudflare_token is None:
-                    self.cloudflare_token = cloudflare_token(self.config, self.root, self.args.recovery_dir,
-                                                             self.args.assets_dir)
-                token = self.cloudflare_token
+            token = self.cloudflare_token
             zone = self.config["cloudflare"]["zoneId"].lower()
             command, env = self.compose_invocation("exec", "-T", "api", "dotnet", "Selfrun.Api.dll", "managed-dns",
                                                    "import", "--zone-id", zone, "--stdin")
@@ -960,10 +1101,6 @@ class Installer:
             require(valid, "Managed DNS import did not report a stored credential for the configured zone; "
                            "the token was not mounted. Inspect the API service and resume.")
             self.save(managedDnsCredential="stored")
-        if legacy is not None and CLOUDFLARE_FILE not in self.installed["files"]:
-            # Encrypted pre-migration backups keep their copy; OpenBao now holds the credential.
-            legacy.unlink()
-            sync_directory(legacy.parent)
         return "stored"
 
     @staticmethod
@@ -982,11 +1119,21 @@ class Installer:
         return (f"Managed DNS import failed ({code}): {reason}. {detail} Fix cloudflare.zoneId or the protected "
                 "token input and resume; values are not logged.").replace("  ", " ")
 
+    def validate_registry_relay_credentials(self):
+        if self.registry_relay_credentials is None:
+            return
+        for name, value in self.registry_relay_credentials.items():
+            path = self.root / "secrets" / name
+            require(path.is_file(), "Established registry relay credential missing; restore it, never regenerate.")
+            protected(path)
+            require(path.read_bytes() == value,
+                    "Registry relay credential differs from original input; preserve and reconcile.")
+
     def compose_invocation(self, *arguments, root_token=None):
         self.verify_installed_bundle()
         if self.state["credentialsComplete"]:
             self.validate_kratos_credentials()
-            self.validate_cloudflare_credentials()
+            self.validate_registry_relay_credentials()
         bundle = self.root / "bundle"
         env = self.environment()
         if root_token:
@@ -1000,8 +1147,10 @@ class Installer:
             require(set(EMAIL_RECOVERY_FILES) <= self.installed["files"].keys(),
                     "Installed signed release does not support packaged email recovery.")
             command += ["-f", str(bundle / "compose.email-recovery.yml")]
-        if self.legacy_cloudflare_overlay():
-            command += ["-f", str(bundle / CLOUDFLARE_FILE)]
+        if self.registry_relay is not None:
+            require(REGISTRY_RELAY_FILE in self.installed["files"],
+                    "Installed signed release does not support the packaged image upload relay.")
+            command += ["-f", str(bundle / REGISTRY_RELAY_FILE)]
         return [*command, "--profile", "maintenance", *arguments], env
 
     def compose(self, *arguments, input=None, allowed=(0,), root_token=None):
@@ -1113,7 +1262,11 @@ class Installer:
         values = json.loads(output) if output.startswith("[") else [json.loads(line) for line in output.splitlines()]
         require(isinstance(values, list), "Unexpected Compose readiness response.")
         services = {value["Service"]: value for value in values}
-        for name in ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy"):
+        required = ("postgres", "openbao", "openbao-agent", "kratos", "api", "dashboard", "worker", "caddy")
+        # Releases before the bundled registry (for example an upgrade rollback target) have no registry service.
+        if "registry" in self.installed["dependencies"]:
+            required += ("registry",)
+        for name in required:
             service = services.get(name)
             if name == "dashboard":
                 completed = (service and service.get("State") == "exited"

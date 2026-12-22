@@ -110,7 +110,7 @@ public static class SelfrunApiServiceCollectionExtensions
         });
 
         services.AddSingleton(TimeProvider.System);
-        services.AddSelfrunRegistry(x => configuration.GetSection("Registry").Bind(x), x => configuration.GetSection("Worker:Pipeline").Bind(x));
+        services.AddSelfrunRegistry(x => configuration.GetSection("Registry").Bind(x.UseArtifactRoot(configuration["DeploymentArtifacts:RootPath"])), x => configuration.GetSection("Worker:Pipeline").Bind(x));
         services.AddHttpClient("registry-gateway", x => x.Timeout = TimeSpan.FromMinutes(30))
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         services.AddSingleton<IIdGenerator, IdGenerator>();
@@ -194,6 +194,9 @@ public static class SelfrunApiServiceCollectionExtensions
         services.AddHostedService<OpenBaoTokenRenewalService>();
         services.AddHostedService<ProviderCredentialCleanupWorker>();
         services.AddScoped<ManagedDnsCredentialService>();
+        services.AddScoped<ImageRelaySettingsService>();
+        services.AddScoped<CloudflareConnectionService>();
+        services.AddMemoryCache();
         services.AddHostedService<Selfrun.Common.Providers.Dns.ManagedDnsLegacyConfigurationWarning>();
         services.AddSelfrunMaintenanceParticipant(configuration, "api");
         services.AddHostedService<MaintenanceParticipantRegistrationService>();

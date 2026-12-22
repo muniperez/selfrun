@@ -10,13 +10,27 @@ public static class ServiceBuildModes
     public static bool IsSupported(string? value) => value is Source or Local;
 }
 
+public static class ImagePublicationTransports
+{
+    public const string Direct = "direct";
+    public const string Relay = "relay";
+
+    public static bool IsSupported(string? value) => value is Direct or Relay;
+}
+
 public sealed record ImageBuildTarget(string Version, string Platform);
+
+public sealed record ImageBuildTargetResponse(
+    string Version,
+    string Platform,
+    IReadOnlyList<string> Transports);
 
 public sealed record CreateImagePublicationRequest(
     string ServiceName,
     string InputSha256,
     ImageBuildTarget Target,
-    string IdempotencyKey);
+    string IdempotencyKey,
+    string Transport = ImagePublicationTransports.Direct);
 
 public sealed record CompleteImagePublicationRequest(string ManifestDigest);
 
@@ -34,7 +48,65 @@ public sealed record ImagePublicationResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset ExpiresAt,
     string? FailureCode,
+    string Transport = ImagePublicationTransports.Direct,
     DateTimeOffset? RetiredAt = null);
+
+public sealed record ImageRelayBlobDescriptor(string Digest, long SizeBytes, string MediaType);
+
+public sealed record PlanImageRelayRequest(
+    byte[] Manifest,
+    byte[] Config,
+    IReadOnlyList<ImageRelayBlobDescriptor> Layers);
+
+public sealed record ImageRelayPartUrl(int PartNumber, long SizeBytes, string Url)
+{
+    public override string ToString() => $"ImageRelayPartUrl {{ PartNumber = {PartNumber}, SizeBytes = {SizeBytes}, Url = [redacted] }}";
+}
+
+public sealed record ImageRelayBlobPlan(
+    string Digest,
+    long SizeBytes,
+    bool AlreadyPresent,
+    string? PutUrl,
+    string? UploadId,
+    IReadOnlyList<ImageRelayPartUrl> Parts)
+{
+    public override string ToString() => $"ImageRelayBlobPlan {{ Digest = {Digest}, SizeBytes = {SizeBytes}, AlreadyPresent = {AlreadyPresent}, URLs redacted }}";
+}
+
+public sealed record ImageRelayPlanResponse(
+    string ManifestDigest,
+    long TotalSizeBytes,
+    long PartSizeBytes,
+    DateTimeOffset UrlsExpireAt,
+    IReadOnlyList<ImageRelayBlobPlan> Blobs);
+
+public sealed record RefreshImageRelayBlobUrlsRequest(string Digest, IReadOnlyList<int> PartNumbers);
+
+public sealed record RefreshImageRelayUrlsRequest(IReadOnlyList<RefreshImageRelayBlobUrlsRequest> Blobs);
+
+public sealed record ImageRelayBlobUrlsResponse(
+    string Digest,
+    string? PutUrl,
+    IReadOnlyList<ImageRelayPartUrl> Parts)
+{
+    public override string ToString() => $"ImageRelayBlobUrlsResponse {{ Digest = {Digest}, URLs redacted }}";
+}
+
+public sealed record RefreshImageRelayUrlsResponse(
+    DateTimeOffset UrlsExpireAt,
+    IReadOnlyList<ImageRelayBlobUrlsResponse> Blobs);
+
+public sealed record ImageRelayCompletedPart(int PartNumber, string ETag);
+
+public sealed record CompleteImageRelayUploadRequest(
+    string Digest,
+    string UploadId,
+    IReadOnlyList<ImageRelayCompletedPart> Parts);
+
+public sealed record CompleteImageRelayRequest(IReadOnlyList<CompleteImageRelayUploadRequest> Uploads);
+
+public sealed record CompleteImageRelayResponse(string ManifestDigest, string Status);
 
 public sealed record ImagePublicationCredentialsResponse(
     string Registry,

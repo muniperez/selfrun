@@ -274,8 +274,8 @@ public sealed partial class CliApplication
             && UpgradeCode.IsMatch(value.GetString() ?? "") ? value.GetString() : null;
         return (result.GetString(), Text("legacyWiring")) switch
         {
-            ("imported", "removed") => "Managed DNS: imported the legacy Cloudflare token into the secret store and removed its container wiring. The host token file can be removed after you verify DNS.",
-            ("already_stored", "removed") => "Managed DNS: a stored credential already existed and was kept; removed legacy Cloudflare token wiring. The host token file can be removed after you verify DNS.",
+            ("imported", "removed") => "Managed DNS: imported the legacy Cloudflare token into the secret store and removed its container wiring.",
+            ("already_stored", "removed") => "Managed DNS: a stored credential already existed and was kept; removed legacy Cloudflare token wiring.",
             ("import_failed", _) => $"Managed DNS: legacy Cloudflare token import failed ({Text("code") ?? "managed_dns_import_failed"}); legacy wiring was kept. Import it with `selfrun instance dns set`; the next upgrade removes the wiring.",
             _ => null
         };

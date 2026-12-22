@@ -16,6 +16,8 @@ internal sealed class LocalImageBuildRenderer : IDisposable
         public Queue<string> Recent { get; } = new();
         public int Warnings { get; set; }
         public string? LastWarning { get; set; }
+        public long? LastUploadProgress { get; set; }
+        public long? UploadStarted { get; set; }
     }
 
     private static readonly string[] Spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -66,7 +68,7 @@ internal sealed class LocalImageBuildRenderer : IDisposable
 
     private bool Interactive => _interactive;
 
-    public void Start(string name, string platform)
+    public void Start(string name, string platform, string transport = "direct")
     {
         lock (_lock)
         {
@@ -75,8 +77,9 @@ internal sealed class LocalImageBuildRenderer : IDisposable
             service.Activity = "Preparing image";
             service.Started = _time.GetTimestamp();
             if (_focused?.Status is not ("active" or "failed")) { _focused = service; }
+            Record(service, $"Selected {transport} image transport");
             Record(service, $"Building for {platform}");
-            if (!Interactive) { _console.WriteLine($"Images: {_services.Count(x => x.Status == "ready")}/{_services.Length} ready; building {name} for {platform}"); }
+            if (!Interactive) { _console.WriteLine($"Images: {_services.Count(x => x.Status == "ready")}/{_services.Length} ready; building {name} for {platform} using {transport} transport"); }
             Render();
         }
     }
@@ -152,7 +155,29 @@ internal sealed class LocalImageBuildRenderer : IDisposable
             var service = _services.Single(x => x.Name == name);
             if (_focused?.Status is not ("active" or "failed")) { _focused = service; }
             service.Status = "active";
+            service.UploadStarted = _time.GetTimestamp();
             Activity(name, "Uploading image");
+            Render();
+        }
+    }
+
+    public void UploadProgress(string name, long uploadedBytes, long totalBytes)
+    {
+        lock (_lock)
+        {
+            var service = _services.Single(x => x.Name == name);
+            var elapsed = _time.GetElapsedTime(service.UploadStarted ?? service.Started ?? _started);
+            var rate = elapsed.TotalSeconds > 0 ? uploadedBytes / elapsed.TotalSeconds : 0;
+            var remaining = rate > 0 ? TimeSpan.FromSeconds(Math.Max(0, totalBytes - uploadedBytes) / rate) : TimeSpan.Zero;
+            var eta = rate > 0 ? $" · ETA {Elapsed(remaining)}" : "";
+            service.Activity = $"Uploading {FormatBytes(uploadedBytes)} / {FormatBytes(totalBytes)} · {FormatBytes((long)rate)}/s{eta}";
+            var timestamp = _time.GetTimestamp();
+            if (service.LastUploadProgress is null || _time.GetElapsedTime(service.LastUploadProgress.Value, timestamp) >= TimeSpan.FromSeconds(2))
+            {
+                Record(service, service.Activity);
+                service.LastUploadProgress = timestamp;
+                if (!Interactive) { _console.WriteLine($"[{service.Name}] {service.Activity}"); }
+            }
             Render();
         }
     }
@@ -254,6 +279,15 @@ internal sealed class LocalImageBuildRenderer : IDisposable
     {
         var seconds = Math.Max(0, (int)elapsed.TotalSeconds);
         return seconds < 60 ? $"{seconds}s" : $"{seconds / 60}m {seconds % 60}s";
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        string[] units = ["B", "KiB", "MiB", "GiB", "TiB"];
+        var value = (double)Math.Max(0, bytes);
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+        return $"{value:0.#} {units[unit]}";
     }
 
     private static string Clean(string text) => new(TerminalTextHelper.StripAnsi(text).Replace("\t", "    ").Where(c => !char.IsControl(c)).ToArray());

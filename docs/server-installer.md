@@ -161,8 +161,9 @@ failure stops the installation with the backend error code (for example
 `managed_dns_invalid` when Cloudflare rejects the zone or token, or
 `managed_dns_validation_unavailable` when Cloudflare cannot be reached); fix the
 input and resume. After a successful import, `installation.json` records only
-`"managedDnsCredential": "stored"`. Later resumes and upgrades do not import
-again, so a token rotated through the API or dashboard is never overwritten.
+`"managedDnsCredential": "stored"`. Later resumes do not import again, and
+upgrades never read the token input, so a token rotated through the API or
+dashboard is never overwritten.
 
 Keep the original configuration and token file **path and contents** unchanged
 for staged commands and resume until the import succeeds. The installer never
@@ -172,23 +173,36 @@ credential. This is not an in-place enable/disable workflow or live DNS
 qualification; rotate the stored credential through the
 [managed DNS API](api.md#managed-dns-credential).
 
-Installations from earlier bundles copied the token to
-`$root/secrets/cloudflare-api-token` and mounted it into API and worker with a
-`compose.cloudflare.yml` overlay. The first [upgrade](server-maintenance.md#upgrade)
-to a bundle without that overlay imports this installer-owned copy once over
-stdin after the upgraded services are ready, requires status `source: stored`,
-then deletes the copy and stops mounting it. Encrypted pre-upgrade backups keep
-the copy for rollback. If no copy exists, maintenance reads the configured
-operator file instead; that file is never deleted.
+## Optional image-upload relay
+
+The installer does not configure a Cloudflare relay. After installation, an
+operator can enable the
+[Cloudflare image relay](self-hosting.md#dashboard-managed-cloudflare-r2-relay)
+in the dashboard under **Settings** → **Cloudflare**. It uses the stored
+Cloudflare token, which also needs **Account → Workers R2 Storage → Edit**. The advanced `registryRelay` installer
+settings configure any S3-compatible store with protected key files; see
+[installer-configured relay](self-hosting.md#installer-configured-relay). When
+they are set, they take precedence, and the dashboard shows the relay as
+installer-managed and read-only.
 
 ## Automatic sequence
 
 Repeat the template with `install` in place of `preflight`. Under the persistent
 installation-wide lock, it verifies/pulls, durably records original
 `installationId`/`operationId` and exact release metadata, extracts only verified
-files, generates independent protected credentials and deployment SSH keys,
-then calls the existing Compose database initializer and API/Kratos migrations.
+files, generates independent protected credentials, deployment SSH keys and
+the private image registry's token-signing key pair and HTTP secret, then calls the existing Compose database initializer and API/Kratos migrations.
 It starts Kratos before shared bootstrap operations.
+
+Every installation includes the private image registry used by
+`selfrun deploy --build-mode local` and the optional image-upload relay. It is
+a standard `registry` service with no published port, reached only by the API
+on the private network; clients push through the API hostname (`/v2/`). Its
+data lives in the existing `artifacts` volume and is included in coordinated
+backups. Readiness requires it to be running and healthy. See
+[private image registry](self-hosting.md#private-image-registry) for routing
+and disk impact. A resumed install creates any missing registry credential
+until they are first complete, then refuses to regenerate a missing one.
 
 OpenBao is initialized only once. Its original recovery response (three
 unseal shares, threshold two, and root token), separate root-token file and

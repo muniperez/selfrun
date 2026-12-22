@@ -26,6 +26,7 @@
       "identitySchemaVersions": [1],
       "engine": "compose-snapshot-v1",
       "dependencyChanges": false,
+      "dependencyAdditions": "running-compose-image-v1",
       "externalInputOwnership": "root-operator-group-or-root-private-v1",
       "runtimeDataOwnership": "opaque-leaf-pinned-v1",
       "recoveryDiscovery": "verified-config-and-dependency-bind-parents-v1",

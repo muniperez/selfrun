@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -23,6 +24,24 @@ public sealed class MigrationConsistencyTests
             .FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
         Assert.Null(db.Model.FindEntityType(typeof(ApiKey))!
             .FindProperty(nameof(EnvironmentRetainedAddress.AllocationIntentId)));
+    }
+
+    [Fact]
+    public void ServerReleaseDescriptorTracksTheLatestApplicationMigration()
+    {
+        using var db = CreateContext();
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "Selfrun.slnx")))
+        {
+            root = root.Parent;
+        }
+        Assert.NotNull(root);
+
+        using var release = JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(root!.FullName, "packaging/server/release.json")));
+        Assert.Equal(
+            db.Database.GetMigrations().Last(),
+            release.RootElement.GetProperty("applicationMigration").GetString());
     }
 
     [Fact]

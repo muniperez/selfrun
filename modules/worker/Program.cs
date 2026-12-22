@@ -163,8 +163,17 @@ builder.Services.AddSelfrunDbContext(new SelfrunDatabaseOptions
     PasswordFile = builder.Configuration["Database:PasswordFile"]
 });
 builder.Services.AddSelfrunCommon();
-builder.Services.AddSelfrunRegistry(x => builder.Configuration.GetSection("Registry").Bind(x), x => builder.Configuration.GetSection("Worker:Pipeline").Bind(x));
+builder.Services.AddSelfrunRegistry(
+    x => builder.Configuration.GetSection("Registry").Bind(x.UseArtifactRoot(builder.Configuration["DeploymentArtifacts:RootPath"])),
+    x => builder.Configuration.GetSection("Worker:Pipeline").Bind(x));
+// Relay imports sign registry tokens in the worker. Missing signing material would otherwise
+// only surface as imports that never finish.
+builder.Services.AddOptions<RegistryOptions>()
+    .Validate(x => !x.Enabled || RegistryTokens.CanSign(x),
+        "Registry signing certificate and key are unreadable. Set Registry:CertificatePath and Registry:KeyPath, or DeploymentArtifacts:RootPath when they live under <root>/registry-auth.")
+    .ValidateOnStart();
 builder.Services.AddScoped<AuditEventService>();
+builder.Services.AddScoped<Selfrun.Worker.Registry.ImageRelayImportProcessor>();
 builder.Services.AddScoped<ControlPlaneAuthorization>();
 builder.Services.AddSelfrunSecrets(
     configureEncryption: options => builder.Configuration.GetSection(SecretEncryptionOptions.SectionName).Bind(options),
@@ -217,6 +226,8 @@ builder.Services.AddScoped<Selfrun.Worker.Power.EnvironmentIdleSweepProcessor>()
 builder.Services.AddHostedService<Selfrun.Worker.Power.EnvironmentIdleSweepWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeLogRetentionWorker>();
 builder.Services.AddHostedService<Selfrun.Worker.Maintenance.RuntimeSnapshotRetentionWorker>();
+builder.Services.AddHostedService<Selfrun.Worker.Registry.ImageRelayImportWorker>();
+builder.Services.AddHostedService<Selfrun.Worker.Registry.ImageRelayObjectSweepWorker>();
 builder.Services.AddHostedService<DomainDnsWorker>();
 builder.Services.AddHostedService<ManagedDnsLegacyConfigurationWarning>();
 builder.Services.AddHostedService<CustomDomainDnsWorker>();

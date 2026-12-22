@@ -178,11 +178,13 @@ public sealed class DatabaseMigrationCommandTests
         Assert.DoesNotContain("deletion_next_attempt_at", await files.AppColumnsAsync());
     }
 
-    [Fact]
-    public async Task Sqlite_api_migrate_upgrades_the_schema_before_legacy_server_adoption()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Sqlite_api_migrate_upgrades_the_schema_before_legacy_server_adoption(bool beforeImageRelay)
     {
         using var files = new SqliteFiles();
-        await files.CreatePreServerIdentitySchemaAsync();
+        await files.CreatePreServerIdentitySchemaAsync(beforeImageRelay);
 
         await files.RunApiMigrateCommandAsync();
         await files.RunApiMigrateCommandAsync();
@@ -208,6 +210,54 @@ public sealed class DatabaseMigrationCommandTests
             .Select(x => x.DeletionNextAttemptAt).SingleAsync());
         Assert.Equal(1, await db.EnvironmentSleepSettings.CountAsync());
         Assert.Contains("deletion_next_attempt_at", await files.AppColumnsAsync());
+    }
+
+    [Fact]
+    public async Task Sqlite_api_migrate_adds_image_relay_to_the_schema_before_it()
+    {
+        using var files = new SqliteFiles();
+        await files.CreateBeforeImageRelaySchemaAsync();
+
+        await files.RunApiMigrateCommandAsync();
+        await files.RunApiMigrateCommandAsync();
+
+        await using var db = files.Context();
+        var publication = await db.ImagePublications.SingleAsync(x => x.Id == "legacy-image");
+        Assert.Equal("direct", publication.Transport);
+        Assert.Equal(0, await db.ImagePublicationRelayPlans.CountAsync());
+    }
+
+    [Fact]
+    public async Task Sqlite_api_migrate_adds_image_relay_settings_to_the_previous_schema()
+    {
+        using var files = new SqliteFiles();
+        await files.CreateBeforeImageRelaySettingsSchemaAsync();
+
+        await files.RunApiMigrateCommandAsync();
+        await files.RunApiMigrateCommandAsync();
+
+        await using var db = files.Context();
+        Assert.Equal("legacy-image", (await db.ImagePublications.SingleAsync()).Id);
+        Assert.Equal(0, await db.ImageRelaySettings.CountAsync());
+        db.ImageRelaySettings.Add(new ImageRelaySetting
+        {
+            AccountId = new string('a', 32), Bucket = "selfrun-relay-test", Prefix = "selfrun-relay/",
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task Sqlite_historical_upgrade_adds_direct_transport_to_existing_publications()
+    {
+        using var files = new SqliteFiles();
+        await files.CreatePreEnvironmentPowerSchemaAsync(seedPublication: true);
+
+        await files.InitializeAsync(startup: false);
+
+        await using var db = files.Context();
+        var publication = await db.ImagePublications.SingleAsync(x => x.Id == "legacy-image");
+        Assert.Equal("direct", publication.Transport);
     }
 
     [Theory]
@@ -631,10 +681,12 @@ public sealed class DatabaseMigrationCommandTests
             }
         }
 
-        public async Task CreatePreEnvironmentPowerSchemaAsync()
+        public async Task CreatePreEnvironmentPowerSchemaAsync(bool seedPublication = false)
         {
             await CreatePreRetrySchemaAsync(history: false);
             await using var db = Context();
+            if (seedPublication)
+                await SeedPublicationAsync(db);
             await db.Database.ExecuteSqlRawAsync("""
                 DROP TABLE environment_power_operations;
                 DROP TABLE environment_retained_addresses;
@@ -642,10 +694,34 @@ public sealed class DatabaseMigrationCommandTests
                 DROP TABLE environment_snapshots;
                 ALTER TABLE server_instances DROP COLUMN provider_identity_status;
                 ALTER TABLE server_instances DROP COLUMN provider_identity_checked_at;
+                ALTER TABLE image_publications DROP COLUMN transport;
                 """);
         }
 
-        public async Task CreatePreServerIdentitySchemaAsync()
+        private static async Task SeedPublicationAsync(SelfrunDbContext db)
+        {
+            var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+            db.ImagePublications.Add(new ImagePublication
+            {
+                Id = "legacy-image",
+                OrganizationId = "existing-organization",
+                AppId = "existing-app",
+                ServiceName = "api",
+                IdempotencyKey = "legacy-idempotency-key",
+                Repository = "org/existing/app/api",
+                CandidateTag = "legacy-image",
+                TargetVersion = new string('a', 64),
+                Platform = "linux/amd64",
+                InputSha256 = new string('b', 64),
+                Status = ImagePublicationStatus.Pending,
+                CreatedAt = now,
+                UpdatedAt = now,
+                ExpiresAt = now.AddHours(1)
+            });
+            await db.SaveChangesAsync();
+        }
+
+        public async Task CreatePreServerIdentitySchemaAsync(bool beforeImageRelay = false)
         {
             await InitializeAsync(startup: false);
             await using var db = Context();
@@ -664,7 +740,53 @@ public sealed class DatabaseMigrationCommandTests
                 ALTER TABLE server_instances DROP COLUMN provider_identity_checked_at;
                 ALTER TABLE environment_power_operations DROP COLUMN next_attempt_at;
                 """);
+            if (beforeImageRelay)
+                await DropImageRelayAsync(db);
         }
+
+        public async Task CreateBeforeImageRelaySchemaAsync(bool dropRelay = true)
+        {
+            await InitializeAsync(startup: false);
+            await using var db = Context();
+            var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+            db.Organizations.Add(new Organization
+            {
+                Id = "existing-organization",
+                Name = "Preserved organization",
+                Slug = "existing",
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            db.Apps.Add(new SelfrunApp
+            {
+                Id = "existing-app",
+                OrganizationId = "existing-organization",
+                Name = "Preserved app",
+                Slug = "existing",
+                Plan = AppPlan.P0V0,
+                Database = DatabaseMode.None,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            await db.SaveChangesAsync();
+            await SeedPublicationAsync(db);
+            if (dropRelay)
+                await DropImageRelayAsync(db);
+        }
+
+        public async Task CreateBeforeImageRelaySettingsSchemaAsync()
+        {
+            await CreateBeforeImageRelaySchemaAsync(dropRelay: false);
+            await using var db = Context();
+            await db.Database.ExecuteSqlRawAsync("DROP TABLE image_relay_settings;");
+        }
+
+        private static Task DropImageRelayAsync(SelfrunDbContext db) =>
+            db.Database.ExecuteSqlRawAsync("""
+                DROP TABLE image_publication_relay_blobs;
+                DROP TABLE image_publication_relay_plans;
+                ALTER TABLE image_publications DROP COLUMN transport;
+                """);
 
         public async Task<string> RunApiMigrateCommandAsync(bool expectSuccess = true)
         {

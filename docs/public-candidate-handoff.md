@@ -49,12 +49,18 @@ The release input pins index digests, not these mutable discovery tags.
 | `docker.io/openbao/openbao:2.2.1` | `sha256:62f582f85e405ef00d48f678c19863d096a2bc0c05e0e5a9bbccd676a1c7316c` | `linux/amd64`, `linux/arm64` |
 | `docker.io/oryd/kratos:v1.3.1` | `sha256:fe2428f103a6240c064b6ea77d3088610865c55fcebccb30355857eccdc25b4b` | `linux/amd64`, `linux/arm64` |
 | `docker.io/caddy:2.6.2-alpine` | `sha256:25a0097607868fb05a89a5ab9fea2f2ea4cecdc89d887d7dcee8c778a21b9e1f` | `linux/amd64`, `linux/arm64` |
+| `docker.io/library/registry:3.1.2` | `sha256:01cd312e67026f06f5d89c3e133a4a9adc7cb9eeb9b1194e0b2954dfd770efd2` | `linux/amd64`, `linux/arm64` |
 
 Version provenance: PostgreSQL follows `compose.dev.yml` and the database
 initializer contract; OpenBao follows `bundle/openbao-handoff.md` and its
 focused contract; Kratos follows `bundle/kratos.yml`; Caddy preserves the
 existing `scripts/github-actions/selfrun-deploy/test-caddy-permissions.py`
 baseline. This is not a dependency-upgrade or vulnerability qualification.
+
+The registry row was added later (#641). It reuses the index digest already
+pinned by `modules/tests/Selfrun.Tests/DeploymentIntegration/registry_smoke.py`;
+`docker buildx imagetools inspect` listed `linux/amd64` and `linux/arm64/v8`
+manifests in that index.
 
 Raw index responses, response headers and timestamped resolution summaries
 remain only in git-ignored `.local/artifacts/t80-registry/` in the implementation

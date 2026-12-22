@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+using System.Diagnostics;
 using Selfrun.Cli;
 using Selfrun.Cli.Api;
 using Selfrun.Cli.Auth;
@@ -73,6 +74,54 @@ public sealed class LocalBuildConfigTests
     }
 
     [Theory]
+    [InlineData(null, "auto")]
+    [InlineData("direct", "direct")]
+    [InlineData("relay", "relay")]
+    public void Image_transport_round_trips_with_auto_default(string? value, string expected)
+    {
+        var lines = new List<string>
+        {
+            "app: demo", "appId: app_demo", "services:", "  api:",
+            "    sourcePath: .", "    port: 8080", "    public: true", "    path: /", "    healthPath: /health"
+        };
+        if (value is not null) { lines.Add($"    imageTransport: {value}"); }
+        var parsed = SelfrunConfigLoader.Parse(lines);
+        Assert.True(parsed.IsValid, string.Join(';', parsed.Diagnostics));
+        Assert.Equal(expected, parsed.Config!.Services["api"].ImageTransport);
+        var yaml = SelfrunConfigWriter.Write(parsed.Config);
+        Assert.Equal(expected, SelfrunConfigLoader.Parse(yaml.Split('\n')).Config!.Services["api"].ImageTransport);
+        if (expected == "auto") { Assert.DoesNotContain("imageTransport:", yaml); }
+        else { Assert.Contains($"imageTransport: {expected}", yaml); }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("AUTO")]
+    [InlineData("remote")]
+    [InlineData("[]")]
+    public void Invalid_image_transport_is_rejected(string value)
+    {
+        var lines = new List<string>
+        {
+            "app: demo", "appId: app_demo", "services:", "  api:",
+            "    image: example:1", "    port: 8080", "    public: true", "    path: /", "    healthPath: /health",
+            $"    imageTransport: {value}"
+        };
+        var parsed = SelfrunConfigLoader.Parse(lines);
+        Assert.False(parsed.IsValid);
+        Assert.Contains(parsed.Diagnostics, item => item.Field == "services.api.imageTransport");
+    }
+
+    [Fact]
+    public void Auto_transport_uses_advertisement_and_defaults_to_direct_for_legacy_servers()
+    {
+        Assert.Equal(ImageTransportModes.Direct, ImageTransportModes.Resolve(ImageTransportModes.Auto, null));
+        Assert.Equal(ImageTransportModes.Direct, ImageTransportModes.Resolve(ImageTransportModes.Auto, ["direct"]));
+        Assert.Equal(ImageTransportModes.Relay, ImageTransportModes.Resolve(ImageTransportModes.Auto, ["direct", "relay"]));
+        Assert.Equal(ImageTransportModes.Direct, ImageTransportModes.Resolve(ImageTransportModes.Direct, ["direct", "relay"]));
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("0")]
     [InlineData("11")]
@@ -92,6 +141,8 @@ public sealed class LocalBuildConfigTests
         Assert.Equal(["api"], CliApplication.DeployServiceNamesFromArgs(["--build-mode=local", "api"]));
         Assert.Equal(["api"], CliApplication.DeployServiceNamesFromArgs(["api", "--build-jobs", "5"]));
         Assert.Equal(["api"], CliApplication.DeployServiceNamesFromArgs(["--build-jobs=5", "api"]));
+        Assert.Equal(["api"], CliApplication.DeployServiceNamesFromArgs(["api", "--image-transport", "relay"]));
+        Assert.Equal(["api"], CliApplication.DeployServiceNamesFromArgs(["--upload-concurrency=8", "api"]));
     }
 
     [Theory]
@@ -103,6 +154,10 @@ public sealed class LocalBuildConfigTests
     [InlineData(null, "--build-jobs 11")]
     [InlineData(null, "--no-publish --build-jobs 2")]
     [InlineData(null, "--build-mode source --build-jobs 2")]
+    [InlineData(null, "--image-transport remote")]
+    [InlineData(null, "--image-transport")]
+    [InlineData(null, "--upload-concurrency 0")]
+    [InlineData(null, "--upload-concurrency 33")]
     public async Task Invalid_override_never_contacts_api(string? configuredMode, string options)
     {
         var directory = Directory.CreateTempSubdirectory("selfrun-local-build-");
@@ -159,6 +214,54 @@ public sealed class LocalBuildConfigTests
             Assert.Contains("Nothing has been uploaded", console.Output);
             Assert.Equal(["GET /api/me", "GET /api/apps/app_demo", "GET /api/environments/app_demo", "GET /api/environments/app_demo/image-build-target"], handler.Requests);
             Assert.False(File.Exists(Path.Combine(directory.FullName, "Dockerfile")));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("config")]
+    [InlineData("flag")]
+    public async Task Explicit_relay_without_advertisement_fails_before_preflight_or_admission(string selection)
+    {
+        var directory = Directory.CreateTempSubdirectory("selfrun-relay-preflight-");
+        try
+        {
+            RunGit(directory.FullName, "init", "--quiet");
+            await File.WriteAllTextAsync(Path.Combine(directory.FullName, "Dockerfile"), "FROM scratch");
+            var yaml = $$"""
+                app: demo
+                appId: app_demo
+                services:
+                  api:
+                    sourcePath: {{directory.FullName}}
+                    port: 8080
+                    public: true
+                    path: /
+                    healthPath: /health
+                """;
+            if (selection == "config") { yaml = yaml.Replace($"sourcePath: {directory.FullName}", $"sourcePath: {directory.FullName}\n    imageTransport: relay", StringComparison.Ordinal); }
+            var path = Path.Combine(directory.FullName, "selfrun.yml");
+            await File.WriteAllTextAsync(path, yaml);
+            var environment = CliEnvironment.ForTests("https://example.invalid", directory.FullName);
+            var tokens = new TokenStore(environment);
+            tokens.SaveToken("test");
+            var handler = new LegacyImageTargetApi();
+            using var http = new HttpClient(handler);
+            var console = new TestConsole();
+            var application = new CliApplication(console, environment, tokens, new SelfrunApiClient(environment, tokens, http));
+            var args = new List<string> { "deploy", "--config", path };
+            if (selection == "flag") { args.AddRange(["--image-transport", "relay"]); }
+
+            Assert.Equal(CliExitCodes.ValidationError, await application.RunAsync(args.ToArray(), default));
+            Assert.Contains("--image-transport direct", console.Output);
+            Assert.Equal([
+                "GET /api/me",
+                "GET /api/apps/app_demo",
+                "GET /api/environments/app_demo",
+                "GET /api/environments/app_demo/image-build-target",
+                "GET /api/domains/services"
+            ], handler.Requests);
+            Assert.Equal("FROM scratch", await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Dockerfile")));
         }
         finally { directory.Delete(true); }
     }
@@ -228,6 +331,27 @@ public sealed class LocalBuildConfigTests
         }
     }
 
+    private sealed class LegacyImageTargetApi : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            Requests.Add($"{request.Method} {path}");
+            var json = path switch
+            {
+                "/api/me" => """{"id":"user","organizations":[{"id":"org","name":"Org","slug":"org","role":"owner"}]}""",
+                "/api/apps/app_demo" => System.Text.Json.JsonSerializer.Serialize(CliApiFixtures.Application("app_demo", "org", "app_demo")),
+                "/api/environments/app_demo" => """{"id":"app_demo","applicationId":"app_demo","organizationId":"org","name":"Demo","slug":"demo","plan":"p0","branches":[]}""",
+                "/api/environments/app_demo/image-build-target" => """{"version":"target-v1","platform":"linux/amd64"}""",
+                "/api/domains/services" => "[]",
+                _ => throw new InvalidOperationException($"Unexpected request: {request.Method} {path}")
+            };
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") });
+        }
+    }
+
     private static ConfigLoadResult Parse(string? value)
     {
         var lines = new List<string>
@@ -237,6 +361,16 @@ public sealed class LocalBuildConfigTests
         };
         if (value is not null) { lines.Add($"    buildMode: {value}"); }
         return SelfrunConfigLoader.Parse(lines);
+    }
+
+    private static void RunGit(string directory, params string[] arguments)
+    {
+        var start = new ProcessStartInfo("git") { WorkingDirectory = directory, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
     }
 
     private sealed class NoNetwork : HttpMessageHandler

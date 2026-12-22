@@ -115,7 +115,10 @@ A backup runs in this order:
    - Read-only `tar` of the `openbao`, `artifacts` (including registry data),
      `caddy-data` and `caddy-config` volumes, using `--network none` helper
      containers. OpenBao is paused (not stopped, so it stays unsealed) while
-     its file storage is copied.
+     its file storage is copied. On releases that bundle the private image
+     registry, the registry is paused while the volumes are copied, because the
+     fence still admits in-progress image pushes. Deployed applications pull
+     their images from it, so it is backed up rather than treated as a cache.
    - `installation.json` and `secrets/`.
      The stock empty `secrets/ssh/host-pins` file is preserved byte-for-byte
      until an operator pins a manually added host; worker-provisioned servers
@@ -197,9 +200,12 @@ persisted phases:
 2. Take a **pre-upgrade backup**.
 3. Stop worker, API, dashboard and Kratos.
 4. Move the old bundle to `bundle-previous-<operation>` and extract the new one.
-5. Start PostgreSQL and OpenBao, then unseal OpenBao.
+5. Create the private image registry credentials if this is the first
+   release that bundles the registry (an established set is never replaced),
+   then start PostgreSQL and OpenBao and unseal OpenBao.
 6. Run the `api-migrate` and `kratos-migrate` migrations.
-7. Start services.
+7. Start services. The API starts the bundled `registry` service first; it
+   adds no volume and reuses `registry/` in the existing `artifacts` volume.
 8. Verify container health and HTTPS readiness.
 9. Release the fence.
 
@@ -222,6 +228,11 @@ On failure, recovery depends on how far the upgrade got:
 
 Re-author scheduled units after an upgrade, because they pin the old release's
 assets.
+
+Restoring a release that predates the bundled registry leaves a stopped
+`registry` container from the newer release. It is harmless; remove it with
+`docker rm` if you like. Its data stays in the `artifacts` volume.
+`selfrun instance upgrade` removes it automatically after its restore.
 
 ### Restore
 

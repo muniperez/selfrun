@@ -21,6 +21,7 @@ function defineRoute(route: DashboardRouteDefinition) {
 
 export const dashboardRoutes = {
   github: defineRoute({ key: "github", name: "GitHub", path: "/settings/github", layout: "main" }),
+  cloudflareSettings: defineRoute({ key: "cloudflareSettings", name: "Cloudflare", path: "/settings/cloudflare", layout: "main" }),
   setup: defineRoute({ key: "setup", name: "First operator setup", path: "/setup", layout: "standalone" }),
   gettingStarted: defineRoute({ key: "gettingStarted", name: "Provider and plan guide", path: "/getting-started", layout: "main" }),
   signIn: defineRoute({ key: "signIn", name: "Sign in", path: "/sign-in", layout: "guest" }),
@@ -67,7 +68,7 @@ export const dashboardRoutes = {
 export const navigationRoutes = Object.values(dashboardRoutes).filter((route) => route.nav?.group === "main");
 export const settingsRoutes = Object.values(dashboardRoutes).filter((route) => route.nav?.group === "settings");
 /** Pages shown as tabs of the sidebar's Settings entry. */
-export const settingsSectionRoutes: readonly DashboardRouteDefinition[] = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys];
+export const settingsSectionRoutes: readonly DashboardRouteDefinition[] = [dashboardRoutes.settings, dashboardRoutes.github, dashboardRoutes.apiKeys, dashboardRoutes.cloudflareSettings];
 
 /**
  * Top-level pages are reached directly from main navigation: sidebar entries,

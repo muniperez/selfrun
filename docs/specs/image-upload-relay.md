@@ -1,6 +1,6 @@
 # Image upload relay through object storage
 
-Status: specification only; not implemented or qualified by this document.
+Status: implementation in progress; staging qualification is pending.
 Date: 2026-12-12 UTC.
 
 ## Outcome
@@ -81,14 +81,23 @@ before the operator switched to source builds.
 
 ## Configuration
 
-Instance operators configure the relay in the release environment. Store secrets
+Operators can enable a Cloudflare R2 relay in the dashboard. It uses the
+stored Cloudflare API token: the access key ID is the token ID, and the secret
+is the SHA-256 of the token. Selfrun creates or adopts the bucket and applies a
+lifecycle rule. API and worker resolve the settings each time they use the
+relay, so no restart is needed. See
+[self-hosting](../self-hosting.md#dashboard-managed-cloudflare-r2-relay).
+Installer settings, described below, take precedence when
+`Registry__Relay__Enabled` is set.
+
+Instance operators can also configure the relay in the release environment. Store secrets
 as root-protected files under `SELFRUN_SECRETS_DIR`, following existing
 self-hosting conventions. Never put them in `images.env`, command-line arguments
 or dashboard configuration.
 
 | Setting | Meaning |
 | --- | --- |
-| `Registry__Relay__Enabled` | Enables the relay. Requires `Registry__Enabled`. |
+| `Registry__Relay__Enabled` | Enables the relay. Requires `Registry__Enabled`, which the installer bundle always sets because it ships the private registry. |
 | `Registry__Relay__Endpoint` | S3 endpoint, for example `https://<account-id>.r2.cloudflarestorage.com`. HTTPS only, except an explicit loopback test override. |
 | `Registry__Relay__Region` | Signing region. R2 uses `auto`. |
 | `Registry__Relay__Bucket` | Private bucket used only for the relay. |
@@ -98,10 +107,14 @@ or dashboard configuration.
 | `Registry__Relay__UrlLifetime` | Presigned URL lifetime. Default: 30 minutes. Maximum: 2 hours. |
 | `Registry__Relay__ObjectMaxAge` | Age after which the sweeper deletes objects. Default: 24 hours. |
 
-At startup, and in instance health, the control plane probes the relay by
-writing, reading and deleting a canary object under the prefix. If the probe
-fails, the relay is reported unavailable and the API does not advertise it.
-Startup continues.
+When it resolves the relay for discovery and planning, the control plane probes
+it by writing, reading and deleting a canary object under the prefix. If the probe
+fails, the API does not advertise the relay.
+
+Every installer bundle ships the private registry (`registry` service on the
+private network, data in the `artifacts` volume) and enables it on API and
+worker, so `compose.registry-relay.yml` adds only the `Registry__Relay__*`
+settings and their two secret files.
 
 Operator documentation must cover the following:
 
@@ -148,6 +161,8 @@ Operator documentation must cover the following:
    The object key is
    `{prefix}{organizationId}/{appId}/{publicationId}/sha256/{hex}`. The
    publication moves to `uploading`.
+   Transport advertisement is advisory: each plan request probes the relay
+   again before it creates presigned URLs.
 4. **Upload.** The CLI uploads parts concurrently. Concurrency defaults to 8 and
    is set with `--upload-concurrency 1-32`. Each part is retried with backoff,
    and expiring URLs are refreshed through
@@ -177,7 +192,9 @@ Operator documentation must cover the following:
    aborts its incomplete multipart uploads after import, failure, cancellation
    (`DELETE image-publications/{id}`) or expiry. `RegistryMaintenanceService`
    sweeps objects and multipart uploads under the prefix that are older than
-   `ObjectMaxAge` or have no active publication.
+   `ObjectMaxAge` or have no active publication. Cancellation is recorded as
+   `CancelRequested`; the leased worker owns object and multipart cleanup and
+   marks the publication canceled only after cleanup.
 
 ### Limits and isolation
 

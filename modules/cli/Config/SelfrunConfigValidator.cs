@@ -58,6 +58,10 @@ public static class SelfrunConfigValidator
             {
                 diagnostics.Add(new ConfigDiagnostic($"services.{name}.buildMode", "Build mode must be source or local."));
             }
+            if (!ImageTransportModes.IsSupported(service.ImageTransport))
+            {
+                diagnostics.Add(new ConfigDiagnostic($"services.{name}.imageTransport", "Image transport must be auto, direct, or relay."));
+            }
             if (service.Workload is not (null or "stateless_http"))
             {
                 diagnostics.Add(new ConfigDiagnostic($"services.{name}.workload", "Workload must be stateless_http when specified."));

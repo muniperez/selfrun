@@ -55,6 +55,13 @@ discovers and records the existing stack rather than creating a second one.
 Service names, data bindings and external routing are not inferred from a
 particular hosted instance name.
 
+Upgrading a seeded installation to a release that bundles the private image
+registry adds it automatically: maintenance creates the registry credentials
+once and starts the `registry` service with its data in the existing
+`artifacts` volume. No manual step or new volume is needed. A recognized
+pre-installer Compose installation cannot take that dependency change; its
+upgrade refuses before build or downtime until a transition is qualified.
+
 Preparation happens before live services are stopped. Activation refuses to
 migrate until its pre-upgrade backup has completed. After activation, the CLI
 checks the public API's exact source revision. Backups and previous artifacts
@@ -67,13 +74,12 @@ manually start previous images against a migrated database.
 
 ## Legacy managed DNS configuration
 
-Older Compose stacks may give the API and worker the Cloudflare token
-through `Cloudflare__ApiTokenFile` with a bound token file or Compose secret,
-or inline as `Cloudflare__ApiToken` or `CLOUDFLARE_API_TOKEN`, with
-`Cloudflare__ZoneId` or `CLOUDFLARE_ZONE_ID`. These settings are
+Older Compose stacks may give the API and worker the Cloudflare token inline
+as `Cloudflare__ApiToken` or `CLOUDFLARE_API_TOKEN`, with `Cloudflare__ZoneId`
+or `CLOUDFLARE_ZONE_ID`. These settings are
 [deprecated](self-hosting.md#managed-dns-credential). Preparation refuses
-before downtime if they are inconsistent between API and worker, lack a valid
-zone ID, or point to a token file it cannot map to one protected host file.
+before downtime if they are inconsistent between API and worker or lack a
+valid zone ID.
 
 Preparation keeps that wiring in the candidate and also pins a second model
 without it. After migration and the candidate's public checks pass, while
@@ -82,17 +88,16 @@ writes are still fenced, activation runs the API host command
 
 - If a credential is already stored, it is kept, including one rotated
   through the API, and the token is not imported again.
-- Otherwise the runner reads the token from the host file or the discovered
-  environment value. It passes the token only on standard input to
+- Otherwise the runner reads the token from the discovered environment value.
+  It passes the token only on standard input to
   `managed-dns import --zone-id <zone> --stdin` in the candidate API.
   Activation continues only if the import reports a stored credential for
   that zone.
 
 Once stored, the API and worker are recreated from the model without token
-environment, bindings or secrets, and checked again. The operation record and
-output report only `imported` or `already_stored` and that the wiring was
-removed. The runner adds the token to no arguments, environment, records or
-logs. An inline value was already part of the discovered Compose model, which
+environment and checked again. The operation record and output report only
+`imported` or `already_stored` and that the wiring was removed. The runner
+adds the token to no arguments, environment, records or logs. An inline value was already part of the discovered Compose model, which
 the operation keeps root-only, as before. Later upgrades discover the stack
 from the model without the wiring.
 
@@ -102,10 +107,8 @@ legacy wiring. Its result reports `import_failed` with a code such as
 and store the token with `selfrun instance dns set`. The next upgrade
 then finds the stored credential and removes the wiring.
 
-The runner never deletes the host token file. After you verify managed DNS,
-remove it yourself. The previous model and pre-upgrade backup keep the
-original wiring, so a restore to the previous release still works while
-that file exists.
+The previous model and pre-upgrade backup keep the original wiring, so a
+restore to the previous release still works.
 
 ## Recovery
 

@@ -675,7 +675,7 @@ def recovery_inventory(selected, api, cwd, config_paths, policy, *, referenced_r
     return inventory
 
 
-def compatible(contract, layout, installed, target):
+def compatible(contract, layout, installed, target, running_images=frozenset()):
     transition = contract.get("transitions", {}).get(layout)
     engines = {"seeded-v1": "local-source-maintenance-v1", "compose-v1": "compose-snapshot-v1"}
     need(isinstance(transition, dict) and transition.get("engine") == engines.get(layout),
@@ -685,9 +685,18 @@ def compatible(contract, layout, installed, target):
         need(installed.get(key) in transition.get(name + "SchemaVersions", [])
              and target.get(key) == installed.get(key), "Unsupported configuration or identity schema transition.")
     if layout == "compose-v1":
-        need(transition.get("dependencyChanges") is False
-             and installed.get("dependencies") == target.get("dependencies"),
+        before, after = installed.get("dependencies"), target.get("dependencies")
+        need(transition.get("dependencyChanges") is False and isinstance(before, dict) and isinstance(after, dict),
              "Dependency changes require a qualified transition before build or downtime.")
+        if before != after:
+            # A release may newly declare a dependency the installation already runs (for example the
+            # registry a hosted Compose stack provided before the bundle shipped one). Nothing changes
+            # at runtime, so accept it only for the exact image already running; any other change refuses.
+            added = {name: reference for name, reference in after.items() if name not in before}
+            need(transition.get("dependencyAdditions") == "running-compose-image-v1"
+                 and all(after.get(name) == reference for name, reference in before.items())
+                 and added and all(inspect_image(reference) in running_images for reference in added.values()),
+                 "Dependency changes require a qualified transition before build or downtime.")
         need(transition.get("externalInputOwnership") == "root-operator-group-or-root-private-v1",
              "Target release has not qualified external Compose input ownership.")
         need(transition.get("runtimeDataOwnership") == "opaque-leaf-pinned-v1"
@@ -916,7 +925,7 @@ def compose_discover(request):
 
 
 # Deprecated Cloudflare token wiring, keyed like .NET configuration (case-insensitive, "__" == ":").
-LEGACY_DNS_KEYS = {"cloudflare:apitoken": "token", "cloudflare:apitokenfile": "file", "cloudflare:zoneid": "zone",
+LEGACY_DNS_KEYS = {"cloudflare:apitoken": "token", "cloudflare:zoneid": "zone",
                    "cloudflare_api_token": "fallbackToken", "cloudflare_zone_id": "fallbackZone"}
 CLOUDFLARE_TOKEN = re.compile(rb"[A-Za-z0-9_-]{1,256}")
 CLOUDFLARE_ZONE = re.compile(r"[0-9a-fA-F]{32}")
@@ -943,51 +952,13 @@ def legacy_dns_key(key):
     return LEGACY_DNS_KEYS.get(str(key).replace("__", ":").lower())
 
 
-def secret_target(entry):
-    target = entry.get("target") or entry.get("source")
-    return target if str(target).startswith("/") else "/run/secrets/" + str(target)
-
-
-def legacy_token_file(service, model, target):
-    """Host source of the container token file: an exact bind or Compose file secret, else a parent bind."""
-    exact = [mount["source"] for mount in service.get("volumes", [])
-             if mount.get("type") == "bind" and mount.get("target") == target]
-    for entry in service.get("secrets", []) or []:
-        if isinstance(entry, dict) and secret_target(entry) == target:
-            definition = (model.get("secrets") or {}).get(entry.get("source")) or {}
-            need(isinstance(definition.get("file"), str),
-                 "Legacy Cloudflare token secret is not a host file; reconcile before upgrading.")
-            exact.append(definition["file"])
-    if exact:
-        need(len(set(exact)) == 1, "Legacy Cloudflare token file has conflicting host sources; reconcile before upgrading.")
-        return exact[0], True
-    parents = [(mount["source"], PurePosixPath(target).relative_to(mount["target"]))
-               for mount in service.get("volumes", [])
-               if mount.get("type") == "bind" and isinstance(mount.get("target"), str)
-               and PurePosixPath(target).is_relative_to(mount["target"])]
-    need(len(parents) == 1, "Cannot map the legacy Cloudflare token file to a host source; reconcile before upgrading.")
-    return str(Path(parents[0][0]) / parents[0][1]), False
-
-
-def read_legacy_token(path, policy):
-    try:
-        path = compose_input(Path(path), policy, False, pin=False)
-        need(path.stat().st_size <= 258, "oversized")
-        token = path.read_bytes().rstrip(b"\r\n")
-        need(CLOUDFLARE_TOKEN.fullmatch(token), "invalid")
-        return token
-    except (OSError, Refused):
-        raise Refused("Legacy Cloudflare token file is unreadable or invalid; expected one protected token line. "
-                      "Values are not logged.") from None
-
-
 def legacy_managed_dns(discovery):
     """Return non-secret facts about legacy API/worker Cloudflare token wiring, and the token itself.
 
-    Mirrors the product's precedence: ApiTokenFile, then ApiToken, then CLOUDFLARE_API_TOKEN; ZoneId, then
-    CLOUDFLARE_ZONE_ID. Every configured service must resolve to the same zone and token.
+    Mirrors the product's precedence: ApiToken, then CLOUDFLARE_API_TOKEN; ZoneId, then CLOUDFLARE_ZONE_ID.
+    Every configured service must resolve to the same zone and token.
     """
-    model, policy = discovery["model"], discovery["externalOwnership"]
+    model = discovery["model"]
     services, sources, zones, tokens = [], [], set(), set()
     for name, component in sorted(discovery["roles"].items()):
         if component not in ("api", "worker"):
@@ -1005,21 +976,13 @@ def legacy_managed_dns(discovery):
             continue
         services.append(name)
         token = None
-        if found.get("file", (None, ""))[1]:
-            target = found["file"][1]
-            need(target.startswith("/"), "Legacy Cloudflare token file must be an absolute container path.")
-            host, exact = legacy_token_file(service, model, target)
-            token = read_legacy_token(host, policy)
-            sources.append({"service": name, "kind": "file", "target": target, "hostPath": host,
-                            "mountRemoved": exact})
-        else:
-            for kind in ("token", "fallbackToken"):
-                if found.get(kind, (None, ""))[1]:
-                    token = found[kind][1].encode()
-                    need(CLOUDFLARE_TOKEN.fullmatch(token),
-                         "Legacy Cloudflare token configuration is invalid; reconcile before upgrading.")
-                    sources.append({"service": name, "kind": "environment", "key": found[kind][0]})
-                    break
+        for kind in ("token", "fallbackToken"):
+            if found.get(kind, (None, ""))[1]:
+                token = found[kind][1].encode()
+                need(CLOUDFLARE_TOKEN.fullmatch(token),
+                     "Legacy Cloudflare token configuration is invalid; reconcile before upgrading.")
+                sources.append({"service": name, "kind": "environment", "key": found[kind][0]})
+                break
         zone = found.get("zone", (None, ""))[1] or found.get("fallbackZone", (None, ""))[1]
         if token is not None:
             tokens.add(token)
@@ -1035,27 +998,12 @@ def legacy_managed_dns(discovery):
 
 
 def without_legacy_managed_dns(model, legacy):
-    """Copy of a Compose model without the legacy Cloudflare token environment, file bindings and secrets."""
+    """Copy of a Compose model without the legacy Cloudflare token environment."""
     model = json.loads(json.dumps(model))
-    targets = {source["target"] for source in legacy["sources"] if source["kind"] == "file"}
     for name in legacy["services"]:
         service = model["services"][name]
         service["environment"] = {key: value for key, value in (service.get("environment") or {}).items()
                                   if not legacy_dns_key(key)}
-        if "volumes" in service:
-            service["volumes"] = [mount for mount in service["volumes"]
-                                  if not (mount.get("type") == "bind" and mount.get("target") in targets)]
-        if "secrets" in service:
-            service["secrets"] = [entry for entry in service["secrets"]
-                                  if not (isinstance(entry, dict) and secret_target(entry) in targets)]
-            if not service["secrets"]:
-                del service["secrets"]
-    if model.get("secrets"):
-        referenced = {entry.get("source") for service in model["services"].values()
-                      for entry in service.get("secrets", []) or [] if isinstance(entry, dict)}
-        model["secrets"] = {name: value for name, value in model["secrets"].items() if name in referenced}
-        if not model["secrets"]:
-            del model["secrets"]
     return model
 
 
@@ -1216,7 +1164,9 @@ class Engine:
             return self.response("checked", layout=self.record["discovery"]["layout"])
         discovery = seed_discover(self.request) if INSTALLATION.exists() else compose_discover(self.request)
         target = read(self.source / "packaging/server/release.json")
-        compatible(self.contract, discovery["layout"], discovery["installed"], target)
+        running = {service["image"] for service in discovery["model"]["services"].values()} \
+            if discovery["layout"] == "compose-v1" else set()
+        compatible(self.contract, discovery["layout"], discovery["installed"], target, running)
         if discovery["layout"] == "compose-v1":
             public_revision(discovery["apiUrl"], self.request["expectedRevision"])
         self.record = {"schemaVersion": 1, "phaseVersion": 1, "request": self.request,
@@ -1802,13 +1752,12 @@ class Engine:
 
         Fails closed: unless the stored credential is verified, the candidate keeps its legacy wiring and the
         operation records a non-secret error code. A credential already stored (possibly rotated) is never
-        overwritten. The operator's host token file is left in place.
+        overwritten.
         """
         legacy = self.record.get("managedDnsLegacy")
         if not legacy:
             return "candidate.json"
         d = self.record["discovery"]
-        files = sorted({source["hostPath"] for source in legacy["sources"] if source["kind"] == "file"})
         try:
             status = self.managed_dns("status")["status"]
             if status.get("source") == "stored":
@@ -1829,16 +1778,14 @@ class Engine:
                 result = "imported"
         except ManagedDnsFailure as error:
             self.save(self.record["phase"], managedDns={
-                "result": "import_failed", "code": error.code, "legacyWiring": "retained", "hostTokenFiles": files})
+                "result": "import_failed", "code": error.code, "legacyWiring": "retained"})
             return "candidate.json"
         services = [name for name in legacy["services"] if name in writers]
-        self.save(self.record["phase"], managedDns={"result": result, "legacyWiring": "removing",
-                                                     "hostTokenFiles": files})
+        self.save(self.record["phase"], managedDns={"result": result, "legacyWiring": "removing"})
         if services:
             self.compose(MANAGED_DNS_MODEL, "up", "-d", "--no-deps", *services)
             self.verify_live(self.metadata["sourceRevision"], MANAGED_DNS_MODEL)
-        self.save(self.record["phase"], managedDns={"result": result, "legacyWiring": "removed",
-                                                     "hostTokenFiles": files})
+        self.save(self.record["phase"], managedDns={"result": result, "legacyWiring": "removed"})
         return MANAGED_DNS_MODEL
 
     def verify_live(self, revision, model):
@@ -1915,6 +1862,15 @@ class Engine:
         need(current.get("sourceRevision") == previous["sourceRevision"]
              and current.get("sourceArchiveSha256") == self.record["discovery"]["previousSourceSha256"],
              "Restored installation source identity differs.")
+        if "registry" not in previous.get("dependencies", {}):
+            # The restored release predates the bundled registry. Remove its stopped container (not
+            # its data, which stays in the artifacts volume) so a later upgrade sees no foreign participant.
+            orphans = [item["Id"] for item in containers()
+                       if (item["Config"].get("Labels") or {}).get("com.docker.compose.project") == "selfrun"
+                       and item["Config"]["Labels"].get("com.docker.compose.service") == "registry"
+                       and not item["State"].get("Running")]
+            if orphans:
+                run(["docker", "rm", *orphans])
         self.save("restored_fenced", restoredRevision=previous["sourceRevision"], restoreResult=result)
         return self.response()
 

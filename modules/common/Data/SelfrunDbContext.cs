@@ -20,6 +20,8 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     public DbSet<CliLoginSession> CliLoginSessions => Set<CliLoginSession>();
     public DbSet<AssetRelease> AssetReleases => Set<AssetRelease>();
     public DbSet<ImagePublication> ImagePublications => Set<ImagePublication>();
+    public DbSet<ImagePublicationRelayPlan> ImagePublicationRelayPlans => Set<ImagePublicationRelayPlan>();
+    public DbSet<ImagePublicationRelayBlob> ImagePublicationRelayBlobs => Set<ImagePublicationRelayBlob>();
     public DbSet<RegistrySession> RegistrySessions => Set<RegistrySession>();
     public DbSet<RegistryUpload> RegistryUploads => Set<RegistryUpload>();
     public DbSet<RegistryGarbageCandidate> RegistryGarbageCandidates => Set<RegistryGarbageCandidate>();
@@ -56,6 +58,7 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
     public DbSet<ProviderPlanName> ProviderPlanNames => Set<ProviderPlanName>();
     public DbSet<ProviderCredentialCleanup> ProviderCredentialCleanups => Set<ProviderCredentialCleanup>();
     public DbSet<ManagedDnsCredential> ManagedDnsCredentials => Set<ManagedDnsCredential>();
+    public DbSet<ImageRelaySetting> ImageRelaySettings => Set<ImageRelaySetting>();
 
     public DbSet<ManagedDatabaseServer> ManagedDatabaseServers => Set<ManagedDatabaseServer>();
     public DbSet<ManagedDatabase> ManagedDatabases => Set<ManagedDatabase>();
@@ -226,6 +229,22 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             // One live credential per installation and provider.
             entity.HasIndex(x => x.Provider).IsUnique();
         });
+        modelBuilder.Entity<ImageRelaySetting>(entity =>
+        {
+            entity.ToTable("image_relay_settings");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Id).HasMaxLength(64);
+            entity.Property(x => x.Provider).HasMaxLength(32);
+            entity.Property(x => x.AccountId).HasMaxLength(32);
+            entity.Property(x => x.Bucket).HasMaxLength(63);
+            entity.Property(x => x.Prefix).HasMaxLength(256);
+            entity.Property(x => x.CredentialGeneration).HasMaxLength(64);
+            entity.Property(x => x.TokenId).HasMaxLength(64);
+            entity.Property(x => x.ValidationStatus).HasMaxLength(32);
+            entity.Property(x => x.ValidationError).HasMaxLength(64);
+            entity.Property(x => x.Revision).IsConcurrencyToken();
+            entity.HasIndex(x => x.Provider).IsUnique();
+        });
         modelBuilder.Entity<ProviderSshKey>(entity =>
         {
             entity.ToTable("provider_ssh_keys");
@@ -270,8 +289,31 @@ public sealed partial class SelfrunDbContext(DbContextOptions<SelfrunDbContext> 
             entity.HasIndex(x => new { x.OrganizationId, x.AppId, x.ServiceName });
             entity.HasIndex(x => new { x.Status, x.ExpiresAt });
             entity.Property(x => x.Status).HasConversion<string>();
+            entity.Property(x => x.Transport).HasDefaultValue("direct");
             entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasOne(x => x.App).WithMany().HasForeignKey(x => x.AppId).OnDelete(DeleteBehavior.Restrict);
+        });
+        modelBuilder.Entity<ImagePublicationRelayPlan>(entity =>
+        {
+            entity.ToTable("image_publication_relay_plans");
+            entity.HasKey(x => x.PublicationId);
+            entity.Property(x => x.ManifestImportState).HasConversion<string>();
+            entity.Property(x => x.ConfigImportState).HasConversion<string>();
+            entity.Property(x => x.State).HasConversion<string>();
+            entity.Property(x => x.Revision).IsConcurrencyToken();
+            entity.HasIndex(x => new { x.State, x.LeaseExpiresAt, x.CreatedAt });
+            entity.HasOne(x => x.Publication).WithOne()
+                .HasForeignKey<ImagePublicationRelayPlan>(x => x.PublicationId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+        modelBuilder.Entity<ImagePublicationRelayBlob>(entity =>
+        {
+            entity.ToTable("image_publication_relay_blobs");
+            entity.HasKey(x => new { x.PublicationId, x.Digest });
+            entity.Property(x => x.ImportState).HasConversion<string>();
+            entity.HasOne(x => x.Plan).WithMany(x => x.Blobs)
+                .HasForeignKey(x => x.PublicationId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
         modelBuilder.Entity<RegistrySession>(entity =>
         {

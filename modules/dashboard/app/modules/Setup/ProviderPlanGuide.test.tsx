@@ -4,12 +4,13 @@ import { MemoryRouter } from "react-router-dom";
 import { ProviderPlanGuide } from "./ProviderPlanGuide";
 import { AuthContext } from "../../core/auth/AuthProvider";
 import { authFixture } from "../../test/accountFixtures";
+import { cloudflareStatus } from "../../test/cloudflareFixtures";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function mount(hasOrganization = true) {
+function mount(hasOrganization = true, entry = "/getting-started") {
   render(<AuthContext.Provider value={authFixture(hasOrganization ? {} : { selectedOrganization: null })}>
-    <MemoryRouter><ProviderPlanGuide /></MemoryRouter>
+    <MemoryRouter initialEntries={[entry]}><ProviderPlanGuide /></MemoryRouter>
   </AuthContext.Provider>);
 }
 
@@ -50,5 +51,18 @@ describe("provider and plan guidance", () => {
     expect(screen.getByRole("link", { name: "create your workspace" })).toHaveAttribute("href", "/onboarding");
     expect(screen.queryByRole("link", { name: /setup/ })).not.toBeInTheDocument();
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("shows the optional Cloudflare step only when requested after setup", async () => {
+    const fetcher = vi.fn().mockImplementation((url: string) => {
+      const path = new URL(url).pathname;
+      const body = path === "/api/instance/cloudflare" ? cloudflareStatus() : [];
+      return Promise.resolve(new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } }));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    mount(true, "/getting-started?connect=cloudflare");
+    expect(await screen.findByText("Connect Cloudflare (optional)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Skip" }));
+    expect(screen.queryByText("Connect Cloudflare (optional)")).not.toBeInTheDocument();
   });
 });

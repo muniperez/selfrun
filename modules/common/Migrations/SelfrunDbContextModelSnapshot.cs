@@ -2823,6 +2823,13 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("target_version");
 
+                    b.Property<string>("Transport")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("direct")
+                        .HasColumnName("transport");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("updated_at");
@@ -2840,6 +2847,243 @@ namespace Selfrun.Common.Migrations
                     b.HasIndex("OrganizationId", "AppId", "ServiceName");
 
                     b.ToTable("image_publications", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.ImagePublicationRelayBlob", b =>
+                {
+                    b.Property<string>("PublicationId")
+                        .HasColumnType("text")
+                        .HasColumnName("publication_id");
+
+                    b.Property<string>("Digest")
+                        .HasColumnType("text")
+                        .HasColumnName("digest");
+
+                    b.Property<string>("ImportState")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("import_state");
+
+                    b.Property<string>("MediaType")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("media_type");
+
+                    b.Property<bool>("MultipartCompleted")
+                        .HasColumnType("boolean")
+                        .HasColumnName("multipart_completed");
+
+                    b.Property<string>("ObjectKey")
+                        .HasColumnType("text")
+                        .HasColumnName("object_key");
+
+                    b.Property<long>("SizeBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("size_bytes");
+
+                    b.Property<string>("UploadId")
+                        .HasColumnType("text")
+                        .HasColumnName("upload_id");
+
+                    b.HasKey("PublicationId", "Digest");
+
+                    b.ToTable("image_publication_relay_blobs", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.ImagePublicationRelayPlan", b =>
+                {
+                    b.Property<string>("PublicationId")
+                        .HasColumnType("text")
+                        .HasColumnName("publication_id");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempt_count");
+
+                    b.Property<long>("ChargedBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("charged_bytes");
+
+                    b.Property<byte[]>("ConfigBytes")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("config_bytes");
+
+                    b.Property<string>("ConfigDigest")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("config_digest");
+
+                    b.Property<string>("ConfigImportState")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("config_import_state");
+
+                    b.Property<string>("ConfigMediaType")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("config_media_type");
+
+                    b.Property<long>("ConfigSizeBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("config_size_bytes");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("ExpectedManifestDigest")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("expected_manifest_digest");
+
+                    b.Property<DateTimeOffset?>("LeaseExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("lease_expires_at");
+
+                    b.Property<string>("LeaseOwner")
+                        .HasColumnType("text")
+                        .HasColumnName("lease_owner");
+
+                    b.Property<string>("LeaseToken")
+                        .HasColumnType("text")
+                        .HasColumnName("lease_token");
+
+                    b.Property<byte[]>("ManifestBytes")
+                        .IsRequired()
+                        .HasColumnType("bytea")
+                        .HasColumnName("manifest_bytes");
+
+                    b.Property<string>("ManifestImportState")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("manifest_import_state");
+
+                    b.Property<long>("ManifestSizeBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("manifest_size_bytes");
+
+                    b.Property<string>("ObjectPrefix")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("object_prefix");
+
+                    b.Property<long>("ReservedBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("reserved_bytes");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.Property<DateTimeOffset?>("SealedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("sealed_at");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("state");
+
+                    b.Property<long>("TotalSizeBytes")
+                        .HasColumnType("bigint")
+                        .HasColumnName("total_size_bytes");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("PublicationId");
+
+                    b.HasIndex("State", "LeaseExpiresAt", "CreatedAt");
+
+                    b.ToTable("image_publication_relay_plans", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.ImageRelaySetting", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AccountId")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("account_id");
+
+                    b.Property<string>("Bucket")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("bucket");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CredentialGeneration")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("credential_generation");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean")
+                        .HasColumnName("enabled");
+
+                    b.Property<DateTimeOffset?>("LastValidatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_validated_at");
+
+                    b.Property<string>("Prefix")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)")
+                        .HasColumnName("prefix");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.Property<string>("TokenId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("token_id");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<string>("UpdatedBy")
+                        .HasColumnType("text")
+                        .HasColumnName("updated_by");
+
+                    b.Property<string>("ValidationError")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("validation_error");
+
+                    b.Property<string>("ValidationStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("validation_status");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider")
+                        .IsUnique();
+
+                    b.ToTable("image_relay_settings", (string)null);
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.MaintenanceActivity", b =>
@@ -5256,6 +5500,28 @@ namespace Selfrun.Common.Migrations
                     b.Navigation("App");
                 });
 
+            modelBuilder.Entity("Selfrun.Common.Models.ImagePublicationRelayBlob", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.ImagePublicationRelayPlan", "Plan")
+                        .WithMany("Blobs")
+                        .HasForeignKey("PublicationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Plan");
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.ImagePublicationRelayPlan", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.ImagePublication", "Publication")
+                        .WithOne()
+                        .HasForeignKey("Selfrun.Common.Models.ImagePublicationRelayPlan", "PublicationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Publication");
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.ManagedDatabase", b =>
                 {
                     b.HasOne("Selfrun.Common.Models.Organization", null)
@@ -5558,6 +5824,11 @@ namespace Selfrun.Common.Migrations
                     b.Navigation("Logs");
 
                     b.Navigation("Services");
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.ImagePublicationRelayPlan", b =>
+                {
+                    b.Navigation("Blobs");
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.Organization", b =>
