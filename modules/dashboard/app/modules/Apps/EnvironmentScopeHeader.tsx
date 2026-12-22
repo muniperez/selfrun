@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Link } from "react-router-dom";
+import { RefreshButton } from "@/core/components/RefreshButton";
 import type { ApplicationEnvironment, Application } from "@/models/application";
 import { appSettingsPath } from "./AppsModule";
 import { formatAge } from "./AppsModule";
@@ -129,14 +129,11 @@ function ScopedHeader({
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={loading || refreshing}
-            onClick={onRefresh}
-          >
-            {refreshing ? "Refreshing…" : `Refresh ${application.name}`}
-          </Button>
+          <RefreshButton
+            label={`Refresh ${application.name}`}
+            onRefresh={onRefresh}
+            loading={loading || refreshing}
+          />
           {moreActions}
         </div>
       </div>

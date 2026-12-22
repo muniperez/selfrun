@@ -9,7 +9,9 @@ public static class RegistryServiceCollectionExtensions
     public static IServiceCollection AddSelfrunRegistry(this IServiceCollection services, Action<RegistryOptions> configure, Action<ProviderPlanOptions> configurePlans)
     {
         services.AddSingleton<IValidateOptions<RegistryOptions>, RegistryOptionsValidator>();
-        services.AddOptions<RegistryOptions>().Configure(configure).ValidateOnStart();
+        services.AddOptions<RegistryOptions>().Configure(configure)
+            .Validate(x => x.PreviousImagesToKeep >= 0, "Registry:PreviousImagesToKeep must be nonnegative.")
+            .ValidateOnStart();
         services.Configure(configurePlans);
         services.AddSingleton<RegistryTokens>();
         services.AddSingleton<IImageRelayStorageFactory, S3ImageRelayStorageFactory>();

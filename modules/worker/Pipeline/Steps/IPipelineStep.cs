@@ -1,5 +1,6 @@
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
+using Selfrun.Worker.Pipeline.Regional;
 
 namespace Selfrun.Worker.Pipeline.Steps;
 
@@ -47,6 +48,9 @@ public sealed class PipelineStepContext
     public bool RequireRolloutGate { get; set; }
 
     public bool DnsHostnamesResolved { get; set; }
+
+    internal string? ExpectedBuildPlatform { get; init; }
+    internal RegionalRolloutFence? RegionalFence { get; init; }
 
     public string PrimaryHostname => Hostnames.Count > 0 ? Hostnames[0] : string.Empty;
 }

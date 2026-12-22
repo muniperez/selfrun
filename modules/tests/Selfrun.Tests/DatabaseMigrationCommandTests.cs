@@ -58,6 +58,41 @@ public sealed class DatabaseMigrationCommandTests
     }
 
     [Fact]
+    public async Task Sqlite_migrate_adds_rollout_history_without_losing_existing_deployments()
+    {
+        using var files = new SqliteFiles();
+        await files.InitializeAsync(startup: false);
+        await using (var db = files.Context())
+        {
+            await SeedAsync(db);
+            var now = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+            var app = new SelfrunApp
+            {
+                Id = "existing-app", OrganizationId = "existing-organization", Name = "Existing", Slug = "existing",
+                CreatedAt = now, UpdatedAt = now
+            };
+            db.Deployments.Add(new Deployment
+            {
+                Id = "existing-deployment", OrganizationId = app.OrganizationId, App = app, Status = DeploymentStatus.Succeeded,
+                CreatedAt = now, UpdatedAt = now, CompletedAt = now,
+                Services = [new DeploymentService { Id = "existing-service", Name = "api", Image = "example.invalid/api:1", Path = "/", HealthPath = "/" }]
+            });
+            await db.SaveChangesAsync();
+            await db.Database.ExecuteSqlRawAsync("ALTER TABLE deployments DROP COLUMN last_successful_service_set_json;");
+        }
+
+        await files.InitializeAsync(startup: false);
+        var upgradedVersion = await files.SchemaVersionAsync();
+        await files.InitializeAsync(startup: false);
+        Assert.Equal(upgradedVersion, await files.SchemaVersionAsync());
+        await using var verify = files.Context();
+        var deployment = await verify.Deployments.Include(x => x.Services).SingleAsync();
+        Assert.Equal(DeploymentStatus.Succeeded, deployment.Status);
+        Assert.Null(deployment.LastSuccessfulServiceSetJson);
+        Assert.Equal("example.invalid/api:1", Assert.Single(deployment.Services).Image);
+    }
+
+    [Fact]
     public async Task Sqlite_production_migrate_rejects_a_mixed_version_schema_without_changing_data()
     {
         using var files = new SqliteFiles();

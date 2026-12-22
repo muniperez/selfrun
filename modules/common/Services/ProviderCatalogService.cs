@@ -197,6 +197,8 @@ public sealed class ProviderCatalogService(SelfrunDbContext db, IIdGenerator ids
     {
         if (await db.Apps.AnyAsync(x => x.PlanId == plan.Id, ct)
             || await db.Deployments.AnyAsync(x => x.PlanId == plan.Id, ct)
+            || await db.EnvironmentPlacements.AnyAsync(x => x.PlanId == plan.Id && x.Active, ct)
+            || await db.DeploymentTargets.AnyAsync(x => x.PlanId == plan.Id, ct)
             || await db.ServerInstances.AnyAsync(x => x.PlanId == plan.Id, ct))
             throw new ProviderCatalogException("plan_in_use", "This plan is referenced by an environment or resource. Disable it instead.");
         foreach (var claim in await db.ProviderPlanNames.Where(x => x.OrganizationId == plan.OrganizationId && x.PlanId == plan.Id).ToListAsync(ct)) claim.Retired = true;
@@ -207,7 +209,8 @@ public sealed class ProviderCatalogService(SelfrunDbContext db, IIdGenerator ids
     {
         IQueryable<ProviderPlan> query = db.ProviderPlans;
         if (db.Database.IsNpgsql()) query = db.ProviderPlans.FromSqlInterpolated($"SELECT * FROM provider_plans WHERE organization_id = {organizationId} AND id = {id} FOR UPDATE");
-        var plan = await query.Include(x => x.ProviderAccount).SingleAsync(x => x.OrganizationId == organizationId && x.Id == id, ct);
+        var plan = await query.Include(x => x.ProviderAccount).SingleOrDefaultAsync(x => x.OrganizationId == organizationId && x.Id == id, ct)
+            ?? throw new ProviderCatalogException("plan_not_found", "Plan was not found in this organization.");
         // A selection lookup may already be tracking this row before waiting on its
         // lock. Refresh after acquisition so reservation cannot snapshot stale fields.
         if (db.Database.IsNpgsql()) await db.Entry(plan).ReloadAsync(ct);

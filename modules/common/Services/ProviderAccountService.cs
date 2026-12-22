@@ -5,6 +5,7 @@ using Selfrun.Common.Data;
 using Selfrun.Common.Models;
 using Selfrun.Common.Providers;
 using Selfrun.Common.Providers.Extensibility;
+using Selfrun.Common.Providers.Regional;
 
 namespace Selfrun.Common.Services;
 
@@ -228,11 +229,23 @@ public sealed class ProviderAccountService(SelfrunDbContext db, ISecretStore sec
     {
         var servers = await db.ServerInstances.Include(x => x.App).ThenInclude(x => x.Organization)
             .Where(x => x.ProviderAccountId == account.Id).ToListAsync(ct);
+        var serverIds = servers.Select(x => x.Id).ToArray();
+        var regionalTargets = serverIds.Length == 0
+            ? new Dictionary<string, EnvironmentTarget>()
+            : await db.EnvironmentTargets.AsNoTracking()
+                .Where(x => x.ServerInstanceId != null && serverIds.Contains(x.ServerInstanceId))
+                .ToDictionaryAsync(x => x.ServerInstanceId!, ct);
         var runtimes = await db.RuntimeServers.Where(x => x.ProviderAccountId == account.Id).ToListAsync(ct);
         if (runtimes.Any(r => !servers.Any(s => s.ProviderServerId == r.ProviderServerId))) throw ScopeUnverified();
         foreach (var server in servers)
         {
-            var name = ServerName(server.App.Organization.Slug, server.App.Slug);
+            var regionalTarget = regionalTargets.GetValueOrDefault(server.Id);
+            if (regionalTarget is not null &&
+                (regionalTarget.AppId != server.AppId || regionalTarget.OrganizationId != server.OrganizationId))
+                throw ScopeUnverified();
+            var name = regionalTarget is null
+                ? ServerName(server.App.Organization.Slug, server.App.Slug)
+                : RegionalServerIdentity.NameFor(regionalTarget.OrganizationId, regionalTarget.AppId, regionalTarget.Id);
             var observed = await candidate.FindServerAsync(name, ct);
             if (observed is null || observed.Id != server.ProviderServerId || observed.Name != name) throw ScopeUnverified();
         }

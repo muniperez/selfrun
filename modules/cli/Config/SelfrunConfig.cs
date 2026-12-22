@@ -45,7 +45,8 @@ public sealed record SelfrunServiceConfig(
     string BuildMode = Selfrun.Common.Contracts.ServiceBuildModes.Local,
     string? BuildPlatform = null,
     IReadOnlyDictionary<string, Selfrun.Common.Contracts.StorageMountRequest>? Storage = null,
-    string ImageTransport = ImageTransportModes.Auto);
+    string ImageTransport = ImageTransportModes.Auto,
+    string? Workload = null);
 
 public sealed record ConfigDiagnostic(string Field, string Message);
 

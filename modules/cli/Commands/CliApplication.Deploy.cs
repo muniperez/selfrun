@@ -16,8 +16,11 @@ public sealed partial class CliApplication
 
     private async Task<int> RunDeployAsync(string[] args, CancellationToken cancellationToken)
     {
+        var placementRevision = ParsePlacementRevision(args);
         if (args.FirstOrDefault() == "cancel")
         {
+            if (placementRevision is not null)
+                throw InvalidRegionalDeploy("--placement-revision does not apply to deployment cancellation.");
             var cancelPositionals = new List<string>();
             for (var i = 1; i < args.Length; i++)
             {
@@ -49,7 +52,7 @@ public sealed partial class CliApplication
         if (args.Any(x => x == "--plan" || x.StartsWith("--plan=", StringComparison.Ordinal)) && string.IsNullOrWhiteSpace(planOverride))
             throw new CliCommandException(CliExitCodes.ValidationError, "--plan requires a plan name.");
         var postgresPassword = GetOption(args, "--pgpassword");
-        var noPublish = args.Contains("--no-publish", StringComparer.Ordinal);
+        var noPublish = placementRevision is not null || args.Contains("--no-publish", StringComparer.Ordinal);
         var buildMode = GetOption(args, "--build-mode");
         var hasBuildMode = args.Any(x => x == "--build-mode" || x.StartsWith("--build-mode=", StringComparison.Ordinal));
         if (hasBuildMode && (!ServiceBuildModes.IsSupported(buildMode) || noPublish))
@@ -83,10 +86,16 @@ public sealed partial class CliApplication
             _console.WriteError($"Usage error: --build-jobs requires an integer from 1 to {SelfrunConfigValidator.MaxDeploymentServices} and applies only to local builds.");
             return CliExitCodes.ValidationError;
         }
-        var deployAll = branchDeploy ||
+        var deployAll = branchDeploy || placementRevision is not null ||
             args.Contains("--all", StringComparer.Ordinal) ||
             args.Any(arg => string.Equals(arg, "all", StringComparison.OrdinalIgnoreCase));
         var requestedServiceNames = DeployServiceNamesFromArgs(args);
+        if (placementRevision is not null && (branchDeploy || requestedServiceNames.Count > 0 ||
+            HasEnvironmentOption(args, "--dry-run") || HasEnvironmentOption(args, "--plan") ||
+            HasEnvironmentOption(args, "--pgpassword")))
+        {
+            throw InvalidRegionalDeploy("--placement-revision submits the full service set for a fresh environment. Do not combine it with branch, service names, --dry-run, --plan, or --pgpassword.");
+        }
         if (args.Contains("--publish-only", StringComparer.Ordinal))
         {
             _console.WriteError("Usage error: --publish-only has been removed.");
@@ -107,6 +116,8 @@ public sealed partial class CliApplication
         }
 
         var config = configResult.Config;
+        if (placementRevision is not null)
+            ValidateRegionalDeployConfig(config, databaseOverride);
         if (!hasBuildJobs)
         {
             buildJobs = config.BuildJobs ?? DefaultBuildJobs;
@@ -154,7 +165,10 @@ public sealed partial class CliApplication
         var app = await ResolveEnvironmentAsync(application, environmentName, cancellationToken);
         config = config with { AppId = app.Id };
         WriteEnvironmentTarget(app);
-        await WriteDeployWakeMessageAsync(application.Id, app.Id, cancellationToken);
+        if (placementRevision is { } revision)
+            await VerifyRegionalPlacementRevisionAsync(app.Id, revision, cancellationToken);
+        else
+            await WriteDeployWakeMessageAsync(application.Id, app.Id, cancellationToken);
 
         if (branchDeploy)
         {
@@ -166,7 +180,7 @@ public sealed partial class CliApplication
         }
 
         var selectedPlan = planOverride ?? config.Plan;
-        if (selectedPlan is not null || app.PlanId is not null)
+        if (placementRevision is null && (selectedPlan is not null || app.PlanId is not null))
         {
             app = await _apiClient.SelectPlanAsync(app.Id, selectedPlan ?? app.Plan, cancellationToken);
             _console.WriteLine($"Plan: {app.Plan}");
@@ -448,8 +462,10 @@ public sealed partial class CliApplication
                     x.Value.Env,
                     x.Value.SecretEnv,
                     serviceArtifactIds.TryGetValue(x.Key, out var artifactId) ? artifactId : null,
-                    serviceHashes.GetValueOrDefault(x.Key), x.Value.AssetMounts, imagePublications.GetValueOrDefault(x.Key)?.Id, x.Value.Storage)).ToArray(),
-                postgresPassword, preparation?.Id, selectedPlan, app.ApplicationId, app.Id);
+                    serviceHashes.GetValueOrDefault(x.Key), x.Value.AssetMounts, imagePublications.GetValueOrDefault(x.Key)?.Id, x.Value.Storage,
+                    Workload: x.Value.Workload)).ToArray(),
+                postgresPassword, preparation?.Id, selectedPlan, app.ApplicationId, app.Id,
+                PlacementRevision: placementRevision);
 
             if (preparation is not null)
             {
@@ -572,7 +588,8 @@ public sealed partial class CliApplication
             "--image-transport",
             "--upload-concurrency",
             "--environment",
-            "--plan"
+            "--plan",
+            PlacementRevisionOption
         };
 
         for (var i = 0; i < args.Count; i++)

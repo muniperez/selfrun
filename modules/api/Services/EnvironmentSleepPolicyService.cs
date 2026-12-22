@@ -725,7 +725,8 @@ public sealed class EnvironmentSleepPolicyService(
                                 domain.Id, env.Id, env.OrganizationId, domain.Hostname, ct);
                             if (currentBinding is null ||
                                 currentBinding.Status == DomainBindingService.StatusDisabled ||
-                                !_managedDomains.Contains(currentBinding.Hostname))
+                                !_managedDomains.Contains(currentBinding.Hostname) ||
+                                await db.RegionalHostnameRoutes.AnyAsync(route => route.Hostname == currentBinding.Hostname, ct))
                                 throw ReservationFailed("Managed DNS ownership changed before the retained address could be published.");
                             await dns.UpsertDnsRecordAsync(currentBinding.Hostname, current.Ipv4, ct);
                             await dns.WaitForPropagationAsync(currentBinding.Hostname, current.Ipv4, TimeSpan.FromMinutes(2), ct);
@@ -823,6 +824,9 @@ public sealed class EnvironmentSleepPolicyService(
         ProviderPlan? proposedPlan = null,
         bool checkServerIdentity = true)
     {
+        if (await RegionalPlacementService.IsConfiguredAsync(db, env.Id, ct))
+            return Eligibility.No("regional_sleep_unsupported");
+
         if (checkSleepReadiness)
         {
             var powerState = await db.EnvironmentSleepSettings.AsNoTracking()
@@ -1041,6 +1045,7 @@ public sealed class EnvironmentSleepPolicyService(
 
     private static string EligibilityMessage(string reason) => reason switch
     {
+        "regional_sleep_unsupported" => "Regional environments do not support sleep.",
         "provider_plan_missing" => "Select a supported provider plan before enabling environment sleep.",
         "provider_disabled" => "Enable the environment's provider account before using environment sleep.",
         "provider_snapshots_unsupported" => "The selected provider does not support snapshots.",

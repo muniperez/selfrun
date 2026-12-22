@@ -22,6 +22,71 @@ namespace Selfrun.Common.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("Selfrun.Common.Data.RegionalHostnameRoute", b =>
+                {
+                    b.Property<string>("Hostname")
+                        .HasColumnType("text")
+                        .HasColumnName("hostname");
+
+                    b.Property<string>("AccountId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("account_id");
+
+                    b.Property<string>("AppId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("app_id");
+
+                    b.Property<string>("BindingId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("binding_id");
+
+                    b.Property<string>("DeploymentId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("deployment_id");
+
+                    b.Property<long>("Generation")
+                        .HasColumnType("bigint")
+                        .HasColumnName("generation");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("OwnershipToken")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("ownership_token");
+
+                    b.Property<long>("PlacementRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("placement_revision");
+
+                    b.Property<string>("StateJson")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("state_json");
+
+                    b.Property<string>("ZoneId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("zone_id");
+
+                    b.HasKey("Hostname");
+
+                    b.HasIndex("AppId");
+
+                    b.ToTable("regional_hostname_routes", (string)null);
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.ApiKey", b =>
                 {
                     b.Property<string>("Id")
@@ -1045,6 +1110,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("github_run_url");
 
+                    b.Property<string>("LastSuccessfulServiceSetJson")
+                        .HasColumnType("text")
+                        .HasColumnName("last_successful_service_set_json");
+
                     b.Property<string>("Number")
                         .IsRequired()
                         .HasMaxLength(28)
@@ -1468,6 +1537,10 @@ namespace Selfrun.Common.Migrations
                         .HasColumnType("text")
                         .HasColumnName("storage_json");
 
+                    b.Property<string>("Workload")
+                        .HasColumnType("text")
+                        .HasColumnName("workload");
+
                     b.HasKey("Id");
 
                     b.HasIndex("ArtifactId");
@@ -1478,6 +1551,113 @@ namespace Selfrun.Common.Migrations
                         .IsUnique();
 
                     b.ToTable("deployment_services", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.DeploymentTarget", b =>
+                {
+                    b.Property<string>("DeploymentId")
+                        .HasColumnType("text")
+                        .HasColumnName("deployment_id");
+
+                    b.Property<string>("TargetId")
+                        .HasColumnType("text")
+                        .HasColumnName("target_id");
+
+                    b.Property<string>("AppId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("app_id");
+
+                    b.Property<string>("BuildPlatform")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("build_platform");
+
+                    b.Property<int>("DesiredCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("desired_count");
+
+                    b.Property<string>("FailureCode")
+                        .HasColumnType("text")
+                        .HasColumnName("failure_code");
+
+                    b.Property<string>("Image")
+                        .HasColumnType("text")
+                        .HasColumnName("image");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<string>("PlacementId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("placement_id");
+
+                    b.Property<string>("PlacementName")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("placement_name");
+
+                    b.Property<int>("PlacementPosition")
+                        .HasColumnType("integer")
+                        .HasColumnName("placement_position");
+
+                    b.Property<long>("PlacementRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("placement_revision");
+
+                    b.Property<string>("PlanId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("plan_id");
+
+                    b.Property<long>("PlanRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("plan_revision");
+
+                    b.Property<string>("ProviderAccountId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("provider_account_id");
+
+                    b.Property<string>("ProviderType")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("provider_type");
+
+                    b.Property<string>("Region")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("region");
+
+                    b.Property<string>("Sku")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("sku");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("status");
+
+                    b.Property<int>("TargetOrdinal")
+                        .HasColumnType("integer")
+                        .HasColumnName("target_ordinal");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("DeploymentId", "TargetId");
+
+                    b.HasIndex("TargetId", "PlacementId", "AppId", "OrganizationId");
+
+                    b.ToTable("deployment_targets", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_deployment_target_snapshot", "placement_revision > 0 AND plan_revision > 0 AND desired_count > 0 AND target_ordinal > 0");
+                        });
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.Domain", b =>
@@ -1588,6 +1768,122 @@ namespace Selfrun.Common.Migrations
                     b.HasIndex("AppId", "ServiceName");
 
                     b.ToTable("domains", (string)null);
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.EnvironmentPlacement", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("text")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("Active")
+                        .HasColumnType("boolean")
+                        .HasColumnName("active");
+
+                    b.Property<string>("AppId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("app_id");
+
+                    b.Property<string>("BuildPlatform")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("build_platform");
+
+                    b.Property<int>("DesiredCount")
+                        .HasColumnType("integer")
+                        .HasColumnName("desired_count");
+
+                    b.Property<string>("Image")
+                        .HasColumnType("text")
+                        .HasColumnName("image");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("name");
+
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("normalized_name");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<string>("PlanId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("plan_id");
+
+                    b.Property<long>("PlanRevision")
+                        .HasColumnType("bigint")
+                        .HasColumnName("plan_revision");
+
+                    b.Property<int>("Position")
+                        .HasColumnType("integer")
+                        .HasColumnName("position");
+
+                    b.Property<string>("ProviderAccountId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("provider_account_id");
+
+                    b.Property<string>("ProviderType")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("provider_type");
+
+                    b.Property<string>("Region")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("region");
+
+                    b.Property<string>("Sku")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("sku");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AppId", "NormalizedName")
+                        .IsUnique();
+
+                    b.HasIndex("AppId", "OrganizationId");
+
+                    b.ToTable("environment_placements", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_environment_placement_count", "desired_count > 0");
+                        });
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.EnvironmentPlacementConfiguration", b =>
+                {
+                    b.Property<string>("AppId")
+                        .HasColumnType("text")
+                        .HasColumnName("app_id");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint")
+                        .HasColumnName("revision");
+
+                    b.HasKey("AppId");
+
+                    b.HasIndex("OrganizationId", "AppId")
+                        .IsUnique();
+
+                    b.ToTable("environment_placement_configurations", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_environment_placement_revision", "revision > 0");
+                        });
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.EnvironmentPowerOperation", b =>
@@ -1980,6 +2276,75 @@ namespace Selfrun.Common.Migrations
                             t.HasCheckConstraint("ck_environment_snapshot_current_image", "status <> 'current' OR provider_image_id IS NOT NULL");
 
                             t.HasCheckConstraint("ck_environment_snapshot_status", "status IN ('creating', 'pending', 'current', 'superseded', 'deleting', 'deleted', 'failed')");
+                        });
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.EnvironmentTarget", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasColumnType("text")
+                        .HasColumnName("id");
+
+                    b.Property<string>("AppId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("app_id");
+
+                    b.Property<bool>("Desired")
+                        .HasColumnType("boolean")
+                        .HasColumnName("desired");
+
+                    b.Property<string>("Health")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("health");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("integer")
+                        .HasColumnName("ordinal");
+
+                    b.Property<string>("OrganizationId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("organization_id");
+
+                    b.Property<string>("PlacementId")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("placement_id");
+
+                    b.Property<string>("ServerInstanceId")
+                        .HasColumnType("text")
+                        .HasColumnName("server_instance_id");
+
+                    b.Property<string>("ServingDeploymentId")
+                        .HasColumnType("text")
+                        .HasColumnName("serving_deployment_id");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("status");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ServerInstanceId")
+                        .IsUnique();
+
+                    b.HasIndex("AppId", "Desired");
+
+                    b.HasIndex("PlacementId", "Ordinal")
+                        .IsUnique();
+
+                    b.HasIndex("PlacementId", "AppId", "OrganizationId");
+
+                    b.ToTable("environment_targets", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_environment_target_ordinal", "ordinal > 0");
                         });
                 });
 
@@ -4956,6 +5321,22 @@ namespace Selfrun.Common.Migrations
                     b.Navigation("ImagePublication");
                 });
 
+            modelBuilder.Entity("Selfrun.Common.Models.DeploymentTarget", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.Deployment", null)
+                        .WithMany()
+                        .HasForeignKey("DeploymentId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Selfrun.Common.Models.EnvironmentTarget", null)
+                        .WithMany()
+                        .HasForeignKey("TargetId", "PlacementId", "AppId", "OrganizationId")
+                        .HasPrincipalKey("Id", "PlacementId", "AppId", "OrganizationId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Selfrun.Common.Models.Domain", b =>
                 {
                     b.HasOne("Selfrun.Common.Models.SelfrunApp", "App")
@@ -4978,6 +5359,26 @@ namespace Selfrun.Common.Migrations
                     b.Navigation("App");
 
                     b.Navigation("Organization");
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.EnvironmentPlacement", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.EnvironmentPlacementConfiguration", null)
+                        .WithMany()
+                        .HasForeignKey("AppId", "OrganizationId")
+                        .HasPrincipalKey("AppId", "OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.EnvironmentPlacementConfiguration", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.SelfrunApp", null)
+                        .WithOne()
+                        .HasForeignKey("Selfrun.Common.Models.EnvironmentPlacementConfiguration", "OrganizationId", "AppId")
+                        .HasPrincipalKey("Selfrun.Common.Models.SelfrunApp", "OrganizationId", "Id")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Selfrun.Common.Models.EnvironmentPowerOperation", b =>
@@ -5016,6 +5417,16 @@ namespace Selfrun.Common.Migrations
                         .HasForeignKey("OrganizationId", "ProviderAccountId")
                         .HasPrincipalKey("OrganizationId", "Id")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Selfrun.Common.Models.EnvironmentTarget", b =>
+                {
+                    b.HasOne("Selfrun.Common.Models.EnvironmentPlacement", null)
+                        .WithMany()
+                        .HasForeignKey("PlacementId", "AppId", "OrganizationId")
+                        .HasPrincipalKey("Id", "AppId", "OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

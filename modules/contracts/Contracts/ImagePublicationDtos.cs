@@ -48,7 +48,8 @@ public sealed record ImagePublicationResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset ExpiresAt,
     string? FailureCode,
-    string Transport = ImagePublicationTransports.Direct);
+    string Transport = ImagePublicationTransports.Direct,
+    DateTimeOffset? RetiredAt = null);
 
 public sealed record ImageRelayBlobDescriptor(string Digest, long SizeBytes, string MediaType);
 

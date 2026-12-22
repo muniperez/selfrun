@@ -1,11 +1,12 @@
-import { useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { type ReactNode } from "react";
+import { ArrowLeft } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import {
   CollectionActions,
   type CollectionAction,
 } from "./CollectionToolbar";
+import { RefreshButton } from "./RefreshButton";
 
 export function RecordToolbar({
   title,
@@ -30,22 +31,6 @@ export function RecordToolbar({
   secondary?: CollectionAction;
   more?: CollectionAction[][];
 }) {
-  const refreshingRef = useRef(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const busy = loading || refreshing;
-
-  async function refresh() {
-    if (busy || refreshingRef.current) return;
-    refreshingRef.current = true;
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      refreshingRef.current = false;
-      setRefreshing(false);
-    }
-  }
-
   return (
     <div className="flex flex-wrap items-start justify-between gap-3" aria-label={`${title} record controls`}>
       <div className="flex min-w-0 items-start gap-2">
@@ -65,15 +50,7 @@ export function RecordToolbar({
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Button
-          variant="outline"
-          size="icon"
-          aria-label={refreshLabel}
-          disabled={busy}
-          onClick={() => void refresh()}
-        >
-          <RefreshCw className={busy ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
-        </Button>
+        <RefreshButton label={refreshLabel} onRefresh={onRefresh} loading={loading} />
         <CollectionActions primary={primary} secondary={secondary} more={more} />
       </div>
     </div>

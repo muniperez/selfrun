@@ -291,6 +291,7 @@ public sealed class Deployment
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    public string? LastSuccessfulServiceSetJson { get; set; }
     public List<DeploymentService> Services { get; set; } = [];
     public List<DeploymentEvent> Events { get; set; } = [];
     public List<DeploymentLog> Logs { get; set; } = [];
@@ -306,6 +307,7 @@ public sealed class DeploymentNumberCounter
 
 public sealed class DeploymentService
 {
+    public string? Workload { get; set; }
     public string? ImagePublicationId { get; set; }
     public ImagePublication? ImagePublication { get; set; }
     public string? ImageDigest { get; set; }

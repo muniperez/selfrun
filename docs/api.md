@@ -169,6 +169,36 @@ Audit events:
 Responses, logs and audit details never include the token or the derived S3
 keys.
 
+## Regional placement
+
+`GET /api/environments/{environmentId}/placements` (`apps:read`) returns
+`{ revision, placements }` in failover order. An untouched environment returns
+revision `0` and an empty list. Each placement includes its ID, name, desired
+count, plan ID/revision, provider account/type, region, SKU, image and build
+platform. `PUT` replaces the list with
+`{ revision, placements: [{ name, planId, planRevision, desiredCount }] }`.
+It requires both `apps:write` and provider management in the installation owner
+organization. Use the returned revision and current plan revisions; stale writes
+return `409 revision_conflict`. Names are unique ignoring case, each plan can
+occur once, and capacity is limited to eight placements, 1–16 servers per
+placement and 32 total. An empty list clears placements only before targets exist.
+
+Saving placement changes only database configuration. It does not provision
+servers, validate a load-balancing subscription or alter traffic. Until onward
+worker and traffic integration, the deployment, build preparation, redispatch
+and asset publish endpoints return `409 regional_deployment_unavailable` for
+configured environments. Environments with no configured placements retain
+single-host behavior. Regional release admission requires registry-backed
+services explicitly declaring `workload: "stateless_http"` (including private
+HTTP services); source artifacts, local databases, writable volumes, sleep and
+hostnames outside the validated managed zone are unsupported.
+
+`GET /api/deployments/{deploymentNumber}/targets?organizationId={id}` requires
+`deployments:read` and returns per-target release status with the immutable
+placement/provider mapping and current serving deployment and health (`unknown`,
+`healthy` or `unhealthy`). Single-host deployments return an empty list; their
+original IDs and numbers are unchanged.
+
 ## Resource search
 
 Authenticated `GET /api/search?organizationId={id}&q={name}&limit=20` searches

@@ -102,6 +102,21 @@ public sealed class CliApplicationApiClientTests
         Assert.Equal("\"etag\"", etag.GetString());
     }
 
+    [Fact]
+    public async Task Deployment_sends_declared_workload_alongside_managed_publication()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Client.CreateDeploymentAsync(new CreateDeploymentRequest("app", "none", null,
+        [
+            new("web", null, 3000, true, "/", "/ready", ImagePublicationId: "img_test", Workload: "stateless_http")
+        ]), default);
+
+        using var json = JsonDocument.Parse(Assert.Single(fixture.Handler.Bodies));
+        var service = Assert.Single(json.RootElement.GetProperty("services").EnumerateArray());
+        Assert.Equal("img_test", service.GetProperty("imagePublicationId").GetString());
+        Assert.Equal("stateless_http", service.GetProperty("workload").GetString());
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("canonical-api-");

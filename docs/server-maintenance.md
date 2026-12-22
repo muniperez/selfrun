@@ -138,6 +138,49 @@ If any step fails after the fence is taken, the tooling deletes the partial
 directory and releases the fence. Kratos sessions and logins are not
 management writes, so they can continue during the short capture window.
 
+### Managed image retention
+
+On instances with managed image publication enabled, set
+`Registry__PreviousImagesToKeep` to the same nonnegative integer on the API and
+worker (`Registry:PreviousImagesToKeep` in .NET configuration). The default is
+`3`: for each service in each environment, Selfrun keeps the current managed
+image and three distinct previously successful images. Use `0` to keep no
+previous images for rollback. Repeated deployments of the same manifest digest
+do not use extra rollback slots. After a successful redispatch, the
+redispatched image becomes current. Failed or canceled attempts do not replace
+successful images in the rollback history.
+
+Images in use by running services, in-progress deployments, or active uploads
+are protected independently of the count. Recent completed uploads that have
+not yet been deployed remain available until their publication expires.
+Successful deployments and scheduled registry maintenance apply the policy to
+existing records. If an environment reaches the 128-publication limit, Selfrun
+retries retention before rejecting a new publication. A limit entirely filled
+with protected or retained publications cannot be recovered by cleanup.
+
+Retirement frees a publication slot immediately; it does not free disk space
+until fenced registry maintenance removes unreferenced manifests and runs
+garbage collection. A manifest is kept while another live publication needs
+it. The scheduled job defers physical cleanup while uploads are active.
+Increasing retention does not restore already retired images. To deploy an
+image whose last usable publication was retired, publish it again.
+
+Inspect `retiredAt` on `GET /api/environments/{environmentId}/image-publications/{publicationId}`.
+The control-plane database records one `image_publication.retired` audit event
+per retirement, with the publication ID in `details`. For example, in `psql`,
+set `environment_id` to the environment you want to inspect and run:
+
+```sql
+SELECT created_at, details AS publication_id
+FROM audit_events
+WHERE app_id = :'environment_id' AND action = 'image_publication.retired'
+ORDER BY created_at DESC;
+```
+
+For registry installations using the systemd scheduler, see
+`journalctl -u selfrun-registry-maintenance.service` for cleanup and deferral
+results.
+
 ### Upgrade
 
 Keep the **previous** release's verified assets directory. Pass it as

@@ -21,6 +21,7 @@ public sealed class ImagePublicationService(
     private readonly IImageRelayResolver? _relayResolver =
         relayResolver ?? (relayStorage is null ? null : new FixedImageRelayResolver(options.Value, relayStorage));
     private readonly IImagePublicationRelayRepository? _relayRepository = relayRepository;
+    internal ImageRetentionPolicy Retention { get; } = new(db, options.Value, clock);
     public bool Enabled => _options.Enabled;
     public string RepositoryScope(string organizationId, string appId) => new Uri(_options.PublicUrl).Authority + "/" + ImagePublicationValidation.Repository(organizationId, appId, "scope")[..^5];
     public const long LockKey = 714615415;
@@ -475,7 +476,9 @@ public sealed class ImagePublicationService(
         return RequireRelayRepository().RequestCancelAsync(publication.Id, ct);
     }
 
-    public async Task LockAsync(CancellationToken ct)
+    public Task LockAsync(CancellationToken ct) => LockAsync(db, ct);
+
+    public static async Task LockAsync(SelfrunDbContext db, CancellationToken ct)
     {
         if (db.Database.IsNpgsql()) { await db.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_xact_lock({LockKey})", ct); }
     }
@@ -518,8 +521,13 @@ public sealed class ImagePublicationService(
                 { throw Error(ImagePublicationErrors.Unsupported, "Idempotency key was already used for different image inputs."); }
                 return existing;
             }
-            if (await db.ImagePublications.CountAsync(x => x.AppId == app.Id && x.RetiredAt == null, ct) >= 128)
-            { throw Error(ImagePublicationErrors.QuotaExceeded, "App image publication limit reached."); }
+            var count = await db.ImagePublications.CountAsync(x => x.AppId == app.Id && x.RetiredAt == null, ct);
+            if (count >= 128)
+            {
+                var (retired, _) = await Retention.RetireAsync(app.Id, ct);
+                if (count - retired >= 128)
+                { throw Error(ImagePublicationErrors.QuotaExceeded, "App image publication limit reached."); }
+            }
             var currentApp = await db.Apps.AsNoTracking().SingleAsync(x => x.Id == app.Id && x.OrganizationId == app.OrganizationId, ct);
             var target = await targets.ResolveAsync(currentApp, ct);
             var publication = lifecycle.Create(currentApp, request, target);
@@ -528,6 +536,12 @@ public sealed class ImagePublicationService(
             return publication;
         }, ct);
     }
+
+    public Task RetireAfterSuccessAsync(string appId, CancellationToken ct) => LockedAsync(async () =>
+    {
+        await Retention.RetireAsync(appId, ct);
+        return true;
+    }, ct);
 
     public async Task<ImagePublicationCredentialsResponse> CredentialsAsync(ImagePublication publication, ActorIdentity actor, CancellationToken ct)
     {
@@ -595,6 +609,8 @@ public sealed class ImagePublicationService(
             await db.Entry(publication).ReloadAsync(ct);
             RequireDirectTransport(publication);
             await RequireActiveAppAsync(publication.AppId, ct);
+            if (publication.RetiredAt is not null)
+            { throw Error(ImagePublicationErrors.Expired, "Image publication has been retired."); }
             var verified = await registry.VerifyAsync(publication.Repository, digest, publication.Platform, ct);
             if (publication.Status != ImagePublicationStatus.Ready)
             {
@@ -1050,9 +1066,21 @@ public sealed class ImagePublicationService(
         {
             var publication = await store.ImagePublications.SingleOrDefaultAsync(x => x.Id == service.ImagePublicationId, ct);
             var previouslyBound = await store.DeploymentServices.AnyAsync(x => x.ImagePublicationId == service.ImagePublicationId, ct);
+            if (previouslyBound && publication is { RetiredAt: not null, ManifestDigest: not null })
+            {
+                var original = publication;
+                var equivalents = await store.ImagePublications.Where(x => x.AppId == app.Id &&
+                    x.OrganizationId == app.OrganizationId && x.ServiceName == service.Name &&
+                    x.Repository == original.Repository && x.ManifestDigest == original.ManifestDigest &&
+                    x.Platform == original.Platform && x.TargetVersion == original.TargetVersion &&
+                    x.Status == ImagePublicationStatus.Ready && x.RetiredAt == null &&
+                    store.DeploymentServices.Any(s => s.ImagePublicationId == x.Id)).ToListAsync(ct);
+                publication = equivalents.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id, StringComparer.Ordinal).FirstOrDefault();
+            }
             var bindingTarget = publication is not null && requested is not null && !requested.Contains(service.Name) ? target with { Version = publication.TargetVersion } : target;
             if (publication is null || !lifecycle.ValidateBinding(publication, app, service.Name, bindingTarget, previouslyBound).IsValid)
             { throw Error(ImagePublicationErrors.Incomplete, "Image publication is unavailable or does not match the app/service/target."); }
+            service.ImagePublicationId = publication.Id;
             service.ImagePublication = publication;
             service.ImageDigest = publication.ManifestDigest;
             service.ImagePlatform = publication.Platform;
@@ -1061,7 +1089,7 @@ public sealed class ImagePublicationService(
     }
 
     public static ImagePublicationResponse Response(ImagePublication x) => new(x.Id, x.AppId, x.ServiceName, x.Status.ToString().ToLowerInvariant(), x.Repository, x.CandidateTag,
-        new ImageBuildTarget(x.TargetVersion, x.Platform), x.InputSha256, x.ManifestDigest, x.SizeBytes, x.CreatedAt, x.ExpiresAt, x.FailureCode, x.Transport);
+        new ImageBuildTarget(x.TargetVersion, x.Platform), x.InputSha256, x.ManifestDigest, x.SizeBytes, x.CreatedAt, x.ExpiresAt, x.FailureCode, x.Transport, x.RetiredAt);
 
     private static RegistryImageValidationException Error(string code, string message) => new(code, message);
 }

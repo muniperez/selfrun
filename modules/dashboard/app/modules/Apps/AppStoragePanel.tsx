@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { listAppStorage } from "@/api/environmentsApi";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { CopyButton } from "@/core/components/CopyButton";
+import { RefreshButton } from "@/core/components/RefreshButton";
 import type { AppServiceInventoryResponse, AppStorageVolume } from "@/models/controlPlane";
 
 const example = `    storage:
@@ -16,19 +16,23 @@ export function AppStoragePanel({ appId, services }: { appId: string; services: 
   const [volumes, setVolumes] = useState<AppStorageVolume[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const [loading, setLoading] = useState(true);
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
+    setLoading(true);
     void listAppStorage(appId, controller.signal).then((items) => {
       if (!controller.signal.aborted) setVolumes(items);
     }).catch((failure) => {
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Unable to load storage.");
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
   }, [appId, revision]);
   return <div className="space-y-4">
     <Card>
-      <CardHeader className="flex-row items-center justify-between"><CardTitle>Durable storage</CardTitle><Button variant="outline" onClick={() => setRevision((value) => value + 1)}>Refresh storage</Button></CardHeader>
+      <CardHeader className="flex-row items-center justify-between"><CardTitle>Durable storage</CardTitle><RefreshButton label="Refresh storage" loading={loading} onRefresh={() => setRevision((value) => value + 1)} /></CardHeader>
       <CardContent className="space-y-3">
         <p className="text-sm text-muted-foreground">Hetzner volumes keep app files across redeploys. Removing a mount or deleting an app retains its volumes and their provider charges.</p>
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}

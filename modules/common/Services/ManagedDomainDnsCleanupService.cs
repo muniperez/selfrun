@@ -29,6 +29,8 @@ public sealed class ManagedDomainDnsCleanupService(
             .SingleOrDefaultAsync(cancellationToken);
         if (currentBinding is null)
             return false;
+        if (await db.RegionalHostnameRoutes.AnyAsync(x => x.Hostname == currentBinding.Hostname, cancellationToken))
+            return false;
 
         if (currentBinding.Kind != DomainBindingService.KindSelfrunSubdomain ||
             !_options.Contains(currentBinding.Hostname))

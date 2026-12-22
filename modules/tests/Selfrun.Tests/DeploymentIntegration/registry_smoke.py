@@ -50,11 +50,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="selfrun-registry-smoke-", dir=component.ARTIFACTS) as temp:
         directory = Path(temp)
         (directory / "auth").mkdir()
-        (directory / "data").mkdir()
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=selfrun-registry-test", "-days", "2",
                         "-keyout", str(directory / "auth/key.pem"), "-out", str(directory / "auth/cert.pem")], check=True, capture_output=True)
         with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
+            sock.bind(("127.0.0.1", int(os.environ.get("SELFRUN_REGISTRY_SMOKE_PORT", "0"))))
             port = sock.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
         compose_file = directory / "compose.registry.yml"
@@ -78,7 +77,7 @@ def main():
       REGISTRY_AUTH_TOKEN_ROOTCERTBUNDLE: /auth/cert.pem
       OTEL_TRACES_EXPORTER: none
     volumes:
-      - {temp}/data:/var/lib/registry
+      - registry-data:/var/lib/registry
       - {temp}/auth/cert.pem:/auth/cert.pem:ro
   api:
     ports: ['127.0.0.1:{port}:8080']
@@ -93,7 +92,9 @@ def main():
       Registry__PlannedPlatforms__Hetzner_cx23: {platform}
     volumes:
       - {temp}/auth:/auth:ro
-      - {temp}/data:/registry-data:ro
+      - registry-data:/registry-data:ro
+volumes:
+  registry-data:
 networks:
   default:
     internal: false
@@ -137,6 +138,7 @@ networks:
 
         try:
             compose("build", "api", timeout=1200)
+            compose("run", "--rm", "--no-deps", "--user", "0:0", "--entrypoint", "/bin/chown", "registry", fixture_user, "/var/lib/registry")
             compose("up", "-d", "registry", "api", timeout=180)
             component.until(lambda: subprocess.run(["curl", "--silent", "--fail", base + "/health"], capture_output=True).returncode == 0, 120, "API startup")
             print("Registry fixture storage (production reserve enforced):\n" +
@@ -147,6 +149,10 @@ networks:
             assert status == 200, (status, target)
             assert target["platform"] == platform, (target, platform)
             assert request(f"/api/environments/{app}/image-build-target", token=foreign_token)[0] == 403
+            sql(f"INSERT INTO server_instances(id,organization_id,app_id,provider,provider_server_id,region,status,bootstrap_status,build_platform,build_platform_observed_at,created_at,updated_at) "
+                f"VALUES('srv_{component.RUN_ID}','org_{component.RUN_ID}','{app}','Hetzner','fixture','nbg1','running','ready','{platform}',now(),now(),now());")
+            status, target = request(f"/api/environments/{app}/image-build-target", token=token)
+            assert status == 200 and target["platform"] == platform
             # Real PostgreSQL app-row locking serializes competing CLI reservations.
             preparation_app, preparation_token = seed("p" + component.RUN_ID)
             starts = [{"appId": preparation_app, "idempotencyKey": str(__import__("uuid").uuid4()), "serviceNames": ["api"]} for _ in range(2)]
@@ -171,7 +177,7 @@ networks:
             if (original_config / "contexts").exists():
                 shutil.copytree(original_config / "contexts", docker_config / "contexts")
             config = json.loads((original_config / "config.json").read_text()) if (original_config / "config.json").exists() else {}
-            config.pop("credsStore", None)
+            config = {key: config[key] for key in ("currentContext", "cliPluginsExtraDirs") if key in config}
             config.setdefault("cliPluginsExtraDirs", []).append(str(original_config / "cli-plugins"))
             build_env = component.ENV.copy()
             build_env["DOCKER_CONFIG"] = str(docker_config)
@@ -181,9 +187,11 @@ networks:
             (source / "Dockerfile").write_text('FROM busybox:1.37\nWORKDIR /www\nCOPY index.html .\nEXPOSE 8080\nCMD ["httpd","-f","-p","8080"]\n')
             (source / "index.html").write_text("registry smoke\n")
             evidence = []
-            for number in range(3):
+            for number in range(4):
                 if number == 2:
                     (source / "index.html").write_text("expired orphan smoke\n")
+                elif number == 3:
+                    (source / "index.html").write_text("retained rollback smoke\n")
                 status, publication = request(f"/api/environments/{app}/image-publications", "POST", {
                     "serviceName": "api", "inputSha256": hashlib.sha256(b"registry-smoke").hexdigest(), "target": target, "idempotencyKey": __import__("uuid").uuid4().__str__()}, token)
                 assert status == 201, (status, publication)
@@ -217,16 +225,37 @@ networks:
                     retained_publication, retained_identity = publication, identity
                 if number == 2:
                     sql(f"UPDATE image_publications SET expires_at=now()-interval '1 hour' WHERE id='{identity}'")
+                if number == 3:
+                    rollback_identity = identity
             publication, identity = retained_publication, retained_identity
             (source / "index.html").write_text("registry smoke\n")
             assert evidence[1]["uploadedBytes"] < evidence[0]["uploadedBytes"], evidence
+            assert evidence[1]["digest"] != evidence[3]["digest"]
             assert sql("SELECT count(*) FROM deployment_artifacts") == "0"
-            status, queued = request("/api/deployments", "POST", {"appId": app, "database": "none", "services": [{"name": "api", "imagePublicationId": identity, "port": 8080, "public": True, "path": "/", "healthPath": "/"}]}, token)
-            assert status == 201, (status, queued)
+
+            def submit(image_id):
+                status, deployment = request("/api/deployments", "POST", {"appId": app, "database": "none",
+                    "services": [{"name": "api", "imagePublicationId": image_id, "port": 8080, "public": True, "path": "/", "healthPath": "/"}]}, token)
+                assert status == 201, (status, deployment)
+                return deployment
+
+            rollback = submit(rollback_identity)
+            current = submit(identity)
+            sql(f"UPDATE deployments SET status='Succeeded', completed_at=now()-interval '1 minute' WHERE id='{rollback['id']}'; "
+                f"UPDATE deployments SET status='Succeeded', completed_at=now() WHERE id='{current['id']}';")
+            queued = submit(identity)
             assert queued["statusUrl"] == f"/api/deployments/{queued['number']}?organizationId=org_{component.RUN_ID}", queued
             assert sql(f"SELECT image FROM deployment_services WHERE deployment_id='{queued['id']}'").endswith("@" + evidence[1]["digest"])
             assert request(queued["statusUrl"].replace("?", "/dispatch?", 1), "POST", token=token)[0] == 200
             sql(f"UPDATE deployments SET status='Canceled',completed_at=now() WHERE id='{queued['id']}'")
+            # Fill the existing app's quota with abandoned records, without generating 124 test images.
+            sql(f"INSERT INTO image_publications(id, organization_id, app_id, service_name, idempotency_key, repository, candidate_tag, "
+                f"target_version, platform, input_sha256, status, revision, created_at, updated_at, expires_at) "
+                f"SELECT p.id || '_fixture_' || n, p.organization_id, p.app_id, p.service_name, md5(p.id || n)::uuid::text, "
+                f"p.repository, p.candidate_tag || '_fixture_' || n, p.target_version, p.platform, p.input_sha256, "
+                f"'Pending', 0, now()-interval '2 days', now(), now()-interval '1 day' "
+                f"FROM image_publications p CROSS JOIN generate_series(1,124) n WHERE p.id='{identity}';")
+            assert sql(f"SELECT count(*) FROM image_publications WHERE app_id='{app}' AND retired_at IS NULL") == "128"
             # Keep the real build visible long enough to observe waiting before queue admission.
             with (source / "Dockerfile").open("a") as build_file:
                 build_file.write("RUN sleep 3\n")
@@ -248,7 +277,7 @@ services:
     path: /
     healthPath: /
 """ for name in ("api", "worker", "admin")))
-            cli_env = component.ENV.copy()
+            cli_env = build_env.copy()
             cli_env["SELFRUN_API_URL"] = base
             cli_env["SELFRUN_TOKEN"] = token
             cli = subprocess.Popen(["dotnet", str(cli_artifacts / "bin/Selfrun.Cli/debug/selfrun.dll"), "deploy", "all", "--config", str(customer_config)],
@@ -267,7 +296,8 @@ services:
                     raise AssertionError("CLI did not publish and enqueue its managed image: " + (cli.communicate(timeout=5)[0] if cli.poll() is not None else "timeout"))
                 assert waiting_id, "Local CLI build never exposed waiting_for_build"
                 assert sql(f"SELECT status FROM deployments WHERE id='{waiting_id}'") == "Queued"
-                assert sql(f"SELECT count(*) FROM deployments WHERE app_id='{app}'") == "2"
+                assert sql(f"SELECT count(*) FROM deployments WHERE app_id='{app}'") == "4"
+                assert sql(f"SELECT count(*) FROM image_publications WHERE app_id='{app}' AND retired_at IS NOT NULL") == "125"
                 assert sql(f"SELECT count(*) FROM image_publications p JOIN deployment_services s ON s.image_publication_id=p.id JOIN deployments d ON d.id=s.deployment_id WHERE d.id='{waiting_id}' AND p.created_at >= d.created_at") == "3"
                 cli.send_signal(signal.SIGINT)
                 output = cli.communicate(timeout=20)[0]
@@ -278,7 +308,7 @@ services:
                 upload_starts = [output.index(f"[{name}] Uploading image") for name in ("api", "worker", "admin")]
                 assert max(build_starts) < min(build_ends) and max(build_ends) < min(upload_starts), output
                 assert sql("SELECT count(*) FROM deployment_artifacts") == "0"
-                assert sql(f"SELECT count(*) FROM deployment_services WHERE deployment_id IN (SELECT id FROM deployments WHERE app_id='{app}') AND image_publication_id IS NOT NULL") == "4"
+                assert sql(f"SELECT count(*) FROM deployment_services WHERE deployment_id IN (SELECT id FROM deployments WHERE app_id='{app}') AND image_publication_id IS NOT NULL") == "6"
             finally:
                 if cli.poll() is None:
                     cli.kill()
@@ -287,8 +317,7 @@ services:
             # Simulate only the worker's durable credential issuance; exercise real Docker pull/run.
             pull_password = secrets.token_hex(32)
             pull_session = "rs_" + component.RUN_ID
-            sql(f"INSERT INTO server_instances(id,organization_id,app_id,provider,provider_server_id,region,status,bootstrap_status,created_at,updated_at) VALUES('srv_{component.RUN_ID}','org_{component.RUN_ID}','{app}','Hetzner','fixture','nbg1','running','ready',now(),now()); "
-                f"UPDATE deployments SET status='Deploying', worker_id='registry-smoke', ownership_token='registry-smoke-owner', started_at=now() WHERE id='{queued['id']}'; "
+            sql(f"UPDATE deployments SET status='Deploying', worker_id='registry-smoke', ownership_token='registry-smoke-owner', started_at=now() WHERE id='{queued['id']}'; "
                 f"INSERT INTO registry_sessions(id,organization_id,app_id,image_publication_id,deployment_id,subject_id,subject_kind,kind,credential_hash,reserved_bytes,charged_bytes,revision,created_at,expires_at,ownership_token,server_id) "
                 f"VALUES('{pull_session}','org_{component.RUN_ID}','{app}','{identity}','{queued['id']}','registry-smoke','worker','Pull','{hashlib.sha256(pull_password.encode()).hexdigest()}',0,0,0,now(),now()+interval '30 minutes','registry-smoke-owner','srv_{component.RUN_ID}');")
             config["auths"][f"127.0.0.1:{port}"] = {"auth": base64.b64encode((pull_session + ":" + pull_password).encode()).decode()}
@@ -333,7 +362,8 @@ services:
             assert request(f"/api/environments/{app}/image-publications", "POST", {"serviceName": "api", "inputSha256": "b"*64, "target": target, "idempotencyKey": str(__import__("uuid").uuid4())}, token)[0] == 503
             # Snapshot immutable registry bytes and a transactionally consistent control-plane dump.
             snapshot = directory / "restore-data"
-            shutil.copytree(directory / "data", snapshot)
+            registry_container = compose("ps", "-q", "registry").stdout.strip()
+            component.run("docker", "cp", registry_container + ":/var/lib/registry", str(snapshot))
             dump = compose("exec", "-T", "postgres", "pg_dump", "--no-owner", "--no-acl", "-U", "selfrun", "-d", "selfrun_test").stdout
             compose("exec", "-T", "postgres", "createdb", "-U", "selfrun", "registry_restore")
             restored = subprocess.run(["docker", "compose", "-p", component.PROJECT, "-f", str(component.COMPOSE), "-f", str(compose_file),
@@ -381,13 +411,12 @@ services:
                         digest.update(chunk)
                 assert "sha256:" + digest.hexdigest() == blob["digest"]
             assert request("/internal/registry/maintenance", "POST", {"action": "sweep", "ownerToken": state["ownerToken"]}, headers={"X-Selfrun-Registry-Operator": operator})[0] == 200
-            registry_container = compose("ps", "-q", "registry").stdout.strip()
             compose("stop", "registry")
             gc = component.run("docker", "run", "--rm", "--network", "none", "--user", fixture_user, "--volumes-from", registry_container, "--entrypoint", "/bin/registry", REGISTRY_IMAGE,
                                "garbage-collect", "/etc/distribution/config.yml", timeout=120)
             compose("start", "registry")
             component.until(lambda: request("/internal/registry/maintenance", "POST", {"action": "finish", "ownerToken": state["ownerToken"]}, headers={"X-Selfrun-Registry-Operator": operator})[0] == 200, 30, "registry GC recovery")
-            assert sql("SELECT count(*) FROM image_publications WHERE retired_at IS NOT NULL") == "1"
+            assert sql("SELECT count(*) FROM image_publications WHERE retired_at IS NOT NULL") == "125"
             # An authorized push session can check repository blobs after GC; the retired graph cannot.
             sql(f"UPDATE server_instances SET build_platform='{platform}', build_platform_observed_at=now() WHERE id='srv_{component.RUN_ID}'")
             status, target = request(f"/api/environments/{app}/image-build-target", token=token)
@@ -400,11 +429,15 @@ services:
             assert status == 200
             assert request("/v2/" + publication["repository"] + "/blobs/" + orphan_layer, "HEAD", token=probe_token["token"])[0] == 404
             assert request("/v2/" + publication["repository"] + "/manifests/" + evidence[1]["digest"], token=probe_token["token"], headers={"Accept": "application/vnd.oci.image.manifest.v1+json"})[0] == 200
+            assert request("/v2/" + publication["repository"] + "/manifests/" + evidence[3]["digest"], token=probe_token["token"], headers={"Accept": "application/vnd.oci.image.manifest.v1+json"})[0] == 200
+            assert request(rollback["statusUrl"].replace("?", "/dispatch?", 1), "POST", token=token)[0] == 200
+            status, unfenced = request("/internal/registry/maintenance", "POST", {"action": "begin"}, headers={"X-Selfrun-Registry-Operator": operator})
+            assert status == 200 and unfenced["deferred"] and unfenced["ownerToken"] is None
             assert request(f"/api/environments/{app}/image-publications/{candidate['id']}/credentials", "POST", token=token)[0] == 200
             assert request(f"/api/environments/{app}/image-publications/{candidate['id']}/credentials", "POST", token=token)[0] == 429
             stats = component.run("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", registry_container).stdout.strip()
             print(json.dumps({"registryImage": REGISTRY_IMAGE, "status": "passed", "platform": platform, "dockerServerArchitecture": server_architecture,
-                              "platformOverride": bool(os.environ.get(PLATFORM_OVERRIDE_ENV)), "pushes": evidence, "sourceZipCount": 0, "deploymentAdmission": "digest-pinned", "cliLocalPublication": "passed; monitoring canceled after queue admission", "localBuildPreparation": "visible_before_build_same_record_admission_and_concurrent_exclusion", "dockerPullAndHttp": "passed", "runtimeImagePreparation": "passed; fixture lease and host architecture", "tenantIsolation": "passed", "isolatedMetadataAndBlobRestore": "passed", "fencedGc": "passed", "expiredOrphanCollected": "passed", "workerAndServerScope": "passed", "uploadSessionQuota": "passed", "managedRedispatch": "passed", "registryMemory": stats}))
+                              "platformOverride": bool(os.environ.get(PLATFORM_OVERRIDE_ENV)), "pushes": evidence, "sourceZipCount": 0, "deploymentAdmission": "digest-pinned", "cliLocalPublication": "passed; monitoring canceled after queue admission", "localBuildPreparation": "visible_before_build_same_record_admission_and_concurrent_exclusion", "dockerPullAndHttp": "passed", "runtimeImagePreparation": "passed; fixture lease and host architecture", "tenantIsolation": "passed", "isolatedMetadataAndBlobRestore": "passed", "fencedGc": "passed", "expiredOrphanCollected": "passed", "workerAndServerScope": "passed", "uploadSessionQuota": "passed", "managedRedispatch": "passed", "retentionAtPublicationCap": "new deployment admitted; current and rollback manifests available after GC", "registryMemory": stats}))
         except Exception:
             for name in extras:
                 logs = component.run("docker", "logs", "--tail", "25", name, check=False)

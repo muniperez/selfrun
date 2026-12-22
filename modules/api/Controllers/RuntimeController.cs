@@ -218,6 +218,9 @@ public sealed class RuntimeController : ControllerBase
             return Results.Unauthorized();
         }
 
+        if (await HasRegionalTargetsAsync(db, auth.Server, cancellationToken))
+            return RegionalRoutingManaged();
+
         if (await db.Deployments.AnyAsync(d => d.AppId == auth.Server.AppId && d.OwnershipToken != null, cancellationToken))
         {
             return EndpointResults.Conflict("deployment_in_progress", "Routing reconciliation waits for the active deployment to finish.");
@@ -239,6 +242,12 @@ public sealed class RuntimeController : ControllerBase
 
         return Results.Ok(new RuntimeDesiredRoutingResponse(version, auth.Server.AppId, $"selfrun-{auth.Server.App.Slug}", routes));
     }
+
+    private static Task<bool> HasRegionalTargetsAsync(SelfrunDbContext db, RuntimeServer server, CancellationToken ct) =>
+        db.EnvironmentTargets.AnyAsync(x => x.AppId == server.AppId && x.OrganizationId == server.OrganizationId, ct);
+
+    private static IResult RegionalRoutingManaged() => EndpointResults.Conflict("regional_routing_managed",
+        "Regional routing is managed by the deployment worker, not by runtime routing reconciliation.");
 
     private static async Task<RuntimeConfiguredRoutes> LoadConfiguredRoutesAsync(
         SelfrunDbContext db, RuntimeServer server, DeploymentServiceSetService serviceSets, CancellationToken cancellationToken)
@@ -278,6 +287,9 @@ public sealed class RuntimeController : ControllerBase
             {
                 return Results.Unauthorized();
             }
+
+            if (await HasRegionalTargetsAsync(db, auth.Server, cancellationToken))
+                return RegionalRoutingManaged();
 
             var ids = request.Results.Select(x => x.BindingId).ToHashSet(StringComparer.Ordinal);
             var bindings = await db.Domains

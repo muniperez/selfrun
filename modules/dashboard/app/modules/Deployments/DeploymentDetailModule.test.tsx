@@ -15,6 +15,7 @@ import {
   dispatchDeployment,
   cancelDeployment,
   getDeployment,
+  getReleaseTargets,
   listDeploymentEvents,
   listDeploymentLogs,
   refreshDeployment,
@@ -27,6 +28,7 @@ vi.mock("../../api/deploymentsApi", () => ({
   dispatchDeployment: vi.fn(),
   cancelDeployment: vi.fn(),
   getDeployment: vi.fn(),
+  getReleaseTargets: vi.fn(),
   listDeploymentEvents: vi.fn(),
   listDeploymentLogs: vi.fn(),
   refreshDeployment: vi.fn(),
@@ -100,6 +102,7 @@ describe("DeploymentDetailModule", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getReleaseTargets).mockResolvedValue([]);
     vi.mocked(getEnvironmentDetail).mockResolvedValue({
       id: "app_123",
       name: "Demo",
@@ -123,6 +126,28 @@ describe("DeploymentDetailModule", () => {
     vi.mocked(listDeploymentLogs).mockResolvedValue([]);
     vi.mocked(refreshDeployment).mockResolvedValue(deployment);
     vi.mocked(dispatchDeployment).mockResolvedValue(deployment);
+  });
+
+  it("shows mixed releases, target failures, and unknown vs unhealthy probes", async () => {
+    const target = {
+      targetId: "target_1", placementId: "p_eu", placementName: "europe", ordinal: 1, region: "fsn1",
+      providerType: "hetzner", status: "ready", health: "healthy", failureCode: null,
+      serverInstanceId: "server_1", servingDeploymentId: deployment.id,
+    };
+    vi.mocked(getDeployment).mockResolvedValue({ ...deployment, status: "failed" });
+    vi.mocked(getReleaseTargets).mockResolvedValue([
+      target,
+      { ...target, targetId: "target_2", ordinal: 2, health: "unknown", status: "pending", servingDeploymentId: null },
+      { ...target, targetId: "target_3", ordinal: 3, health: "unhealthy", status: "failed", servingDeploymentId: "dep_older", failureCode: "readiness_failed" },
+    ]);
+    renderDetail();
+    expect(await screen.findByText("Partial rollout: targets are serving different deployments.")).toBeTruthy();
+    expect(screen.getByText("1/3 healthy serving (release targets)")).toBeTruthy();
+    expect(screen.getByText("Unknown")).toBeTruthy();
+    expect(screen.getByText("Unhealthy")).toBeTruthy();
+    expect(screen.getByText("dep_older")).toBeTruthy();
+    expect(screen.getByText("readiness_failed")).toBeTruthy();
+    expect(getReleaseTargets).toHaveBeenCalledWith(org123, expect.any(AbortSignal));
   });
 
   it("cancels the deployment and disables repeated requests while stopping", async () => {

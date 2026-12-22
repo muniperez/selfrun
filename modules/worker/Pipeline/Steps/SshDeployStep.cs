@@ -11,6 +11,7 @@ using Selfrun.Common.Contracts;
 using Selfrun.Common.Models;
 using Selfrun.Common.Services;
 using Selfrun.Worker.Pipeline;
+using Selfrun.Worker.Pipeline.Regional;
 using Selfrun.Worker.Ssh;
 using Selfrun.Worker.Storage;
 
@@ -117,10 +118,14 @@ public sealed partial class SshDeployStep : IPipelineStep
         if (agent is not null)
         {
             await RecordEventAsync(context.DeploymentId, EventLevel.Info,
-                $"Runtime agent: action={agent.Action} reason={agent.Reason} uploads={agent.Uploads.Count} credentials={(agent.CreatesCredential ? 1 : 0)} preparation_ms={agentTimer.ElapsedMilliseconds}.", cancellationToken);
+                $"Runtime agent: action={agent.Action} reason={agent.Reason} uploads={agent.Uploads.Count} credentials={(agent.CreatesCredential ? 1 : 0)} preparation_ms={agentTimer.ElapsedMilliseconds}.",
+                cancellationToken, context.RegionalFence);
         }
-        var payloadJson = await BuildPayloadJsonAsync(context, deployment, retainedImageOwners, cancellationToken, agent);
+        var originIngress = await PrepareRegionalOriginAsync(context, deployment, cancellationToken);
+        var payloadJson = await BuildPayloadJsonAsync(context, deployment, retainedImageOwners, cancellationToken, agent, originIngress);
         var uploads = BuildArtifactUploads(deployment, retainedImageOwners);
+        if (originIngress is not null)
+            uploads.AddRange(originIngress.Uploads);
         uploads.Add(RuntimeHelperUpload("runtime-maintenance.py"));
         if (deployment.Services.Any(s => s.StorageJson is not null)) { uploads.Add(RuntimeHelperUpload("storage-volume.py")); }
         if (deployment.Services.Any(s => s.AssetMountsJson is not null)) { uploads.Add(AssetHelperUpload()); }
@@ -133,12 +138,14 @@ public sealed partial class SshDeployStep : IPipelineStep
             _scopeFactory, _timeProvider, context.DeploymentId, _options.LogBatchSize);
 
         await RecordEventAsync(context.DeploymentId, EventLevel.Info,
-            $"Transferring deployment payload to {context.ServerIp} ({uploads.Count} artifact(s)).",
-            cancellationToken);
+            $"Transferring deployment payload to {context.ServerIp} ({uploads.Count} artifact(s)).", cancellationToken, context.RegionalFence);
 
         SshDeploymentResult result;
         try
         {
+            if (context.RegionalFence is { } fence)
+                await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, token) =>
+                    await RegionalRolloutState.RequireCurrentAsync(db, fence, token), cancellationToken);
             result = await _sshClient.ExecuteDeploymentAsync(
                 new SshDeploymentRequest(
                     new SshTarget(context.ServerInstanceId ?? string.Empty, context.ServerIp),
@@ -189,7 +196,20 @@ public sealed partial class SshDeployStep : IPipelineStep
         }
 
         var observed = result.OutputLines.LastOrDefault(x => x.StartsWith("__SELFRUN_BUILD_PLATFORM__=", StringComparison.Ordinal))?.Split('=', 2).Last();
-        if (ImagePublicationValidation.IsPlatform(observed))
+        if (context.ExpectedBuildPlatform is not null && observed != context.ExpectedBuildPlatform)
+            throw new PipelineStepException("regional_image_platform", "The observed server platform does not match its regional target snapshot.");
+        if (context.RegionalFence is { } regional)
+        {
+            await PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, token) =>
+            {
+                await RegionalRolloutState.RequireCurrentAsync(db, regional, token);
+                var server = await db.ServerInstances.SingleAsync(x => x.Id == context.ServerInstanceId &&
+                    x.AppId == context.AppId && x.OrganizationId == context.OrganizationId, token);
+                server.BuildPlatform = observed;
+                server.BuildPlatformObservedAt = _timeProvider.GetUtcNow();
+            }, cancellationToken);
+        }
+        else if (ImagePublicationValidation.IsPlatform(observed))
         {
             await using var observationScope = _scopeFactory.CreateAsyncScope();
             var observationDb = observationScope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
@@ -492,12 +512,25 @@ public sealed partial class SshDeployStep : IPipelineStep
             "remote-deploy.sh not found. Set Worker:Pipeline:RemoteDeployScriptPath.");
     }
 
+    private async Task<RegionalOriginPackage?> PrepareRegionalOriginAsync(PipelineStepContext context,
+        Deployment deployment, CancellationToken cancellationToken)
+    {
+        if (context.RegionalFence is null)
+            return null;
+        var hosts = deployment.Services.Where(s => s.Public).SelectMany(service =>
+            ResolveServiceHosts(context, service).Select(host => new RegionalServiceHost(service.Name, host,
+                string.IsNullOrWhiteSpace(service.HealthPath) ? "/health" : service.HealthPath))).ToArray();
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<IRegionalOriginIngress>().PrepareAsync(hosts, cancellationToken);
+    }
+
     private async Task<string> BuildPayloadJsonAsync(
         PipelineStepContext context,
         Deployment deployment,
         IReadOnlyDictionary<string, string> retainedImageOwners,
         CancellationToken cancellationToken,
-        RuntimeAgentPackage? agent = null)
+        RuntimeAgentPackage? agent = null,
+        RegionalOriginPackage? originIngress = null)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         string? postgresPassword = null;
@@ -607,6 +640,7 @@ public sealed partial class SshDeployStep : IPipelineStep
             managed_database_server = managedDatabaseServer,
             postgres_password = postgresPassword,
             postgres_password_update = postgresPassword is not null,
+            regional_origins = originIngress?.Sites,
             runtime_agent = agent is null ? null : new { config = agent.Configuration, token = agent.Token, action = agent.Action, reason = agent.Reason, verification = agent.Verification, final_verification = agent.FinalVerification },
             services,
             build_artifacts = buildArtifacts,
@@ -684,33 +718,21 @@ public sealed partial class SshDeployStep : IPipelineStep
         Deployment deployment,
         CancellationToken cancellationToken)
     {
+        var owners = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (deployment.Services.All(x => string.IsNullOrWhiteSpace(x.ArtifactId))) { return owners; }
+
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<SelfrunDbContext>();
-        var successfulUnordered = await db.Deployments
-            .AsNoTracking()
-            .Include(item => item.Services)
-            .Where(item => item.AppId == deployment.AppId && item.Status == DeploymentStatus.Succeeded)
-            .ToListAsync(cancellationToken);
-        var successful = successfulUnordered
-            .OrderBy(item => item.CreatedAt)
-            .ThenBy(item => item.Id, StringComparer.Ordinal);
-
-        var active = new Dictionary<string, (string? ArtifactId, string DeploymentId)>(StringComparer.Ordinal);
-        foreach (var prior in successful)
+        var active = (await new DeploymentServiceSetService().BuildActiveServicesAsync(db, deployment.AppId, cancellationToken))
+            .ToDictionary(service => service.Name, StringComparer.Ordinal);
+        foreach (var service in deployment.Services)
         {
-            foreach (var service in prior.Services)
-            {
-                var prefix = $"selfrun/{deployment.App.Slug}-{service.Name}:";
-                var owner = service.Image?.StartsWith(prefix, StringComparison.Ordinal) == true ? service.Image[prefix.Length..] : prior.Id;
-                active[service.Name] = (service.ArtifactId, owner);
-            }
+            if (string.IsNullOrWhiteSpace(service.ArtifactId) ||
+                !active.TryGetValue(service.Name, out var prior) || prior.ArtifactId != service.ArtifactId) { continue; }
+            var prefix = $"selfrun/{deployment.App.Slug}-{service.Name}:".ToLowerInvariant();
+            if (prior.Image?.StartsWith(prefix, StringComparison.Ordinal) == true) { owners[service.Name] = prior.Image[prefix.Length..]; }
         }
-
-        return deployment.Services
-            .Where(service => !string.IsNullOrWhiteSpace(service.ArtifactId) &&
-                active.TryGetValue(service.Name, out var prior) &&
-                string.Equals(prior.ArtifactId, service.ArtifactId, StringComparison.Ordinal))
-            .ToDictionary(service => service.Name, service => active[service.Name].DeploymentId, StringComparer.Ordinal);
+        return owners;
     }
 
     internal static string ClassifySource(string line)
@@ -759,14 +781,15 @@ public sealed partial class SshDeployStep : IPipelineStep
     }
 
     private Task RecordEventAsync(
-        string deploymentId, EventLevel level, string message, CancellationToken cancellationToken)
+        string deploymentId, EventLevel level, string message, CancellationToken cancellationToken, RegionalRolloutFence? fence = null)
     {
         var now = _timeProvider.GetUtcNow();
         return PipelineDb.ExecuteInTransactionAsync(_scopeFactory, async (db, ct) =>
         {
+            var deployment = fence is null
+                ? await db.Deployments.FirstOrDefaultAsync(d => d.Id == deploymentId, ct)
+                : await RegionalRolloutState.RequireCurrentAsync(db, fence, ct);
             PipelineDb.AddEvent(db, deploymentId, level, message, now);
-            var deployment = await db.Deployments
-                .FirstOrDefaultAsync(d => d.Id == deploymentId, ct);
             if (deployment is not null)
             {
                 PipelineDb.Touch(deployment, now);

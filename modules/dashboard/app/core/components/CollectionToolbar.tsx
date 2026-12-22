@@ -1,10 +1,9 @@
-import { useRef, useState, type ReactNode, type Ref } from "react";
+import { type ReactNode, type Ref } from "react";
 import {
   ArrowDown,
   ArrowUp,
   LayoutGrid,
   List,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   MoreHorizontal,
@@ -21,6 +20,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { RefreshButton } from "./RefreshButton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   DropdownMenu,
@@ -183,20 +183,6 @@ export function CollectionToolbar({
   secondary,
   more = [],
 }: Props) {
-  const refreshingRef = useRef(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const busy = loading || refreshing;
-  async function refresh() {
-    if (busy || refreshingRef.current) return;
-    refreshingRef.current = true;
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      refreshingRef.current = false;
-      setRefreshing(false);
-    }
-  }
   const active = Object.values(query.filters).filter(Boolean).length;
   return (
     <div
@@ -204,16 +190,12 @@ export function CollectionToolbar({
       aria-label={`${label} controls`}
     >
       <div className="flex w-full min-w-0 items-center gap-2 lg:w-auto lg:flex-1">
-        <Button
-          variant="outline"
-          size="icon"
+        <RefreshButton
+          label={`Refresh ${label}`}
+          onRefresh={onRefresh}
+          loading={loading}
           className={compact ? "shrink-0 max-lg:size-11" : undefined}
-          aria-label={`Refresh ${label}`}
-          disabled={busy}
-          onClick={() => void refresh()}
-        >
-          <RefreshCw className={busy ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
-        </Button>
+        />
         {searchSupported ? (
           <div className="relative min-w-0 flex-1 sm:max-w-72">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />

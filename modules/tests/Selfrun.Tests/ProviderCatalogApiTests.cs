@@ -20,7 +20,7 @@ using Selfrun.Common.Services;
 
 namespace Selfrun.Tests;
 
-public sealed class ProviderCatalogApiTests : IAsyncLifetime
+public sealed partial class ProviderCatalogApiTests : IAsyncLifetime
 {
     private static CreateApplicationRequest ApplicationRequest(string organizationId, string name, string slug, string plan, string database) =>
         new(organizationId, name, slug, new CreateInitialEnvironmentRequest("production", plan, database));
@@ -510,6 +510,7 @@ public sealed class ProviderCatalogApiTests : IAsyncLifetime
                 ["Database:Provider"] = "Sqlite", ["Database:RunMigrationsOnStartup"] = "false",
                 ["ConnectionStrings:Selfrun"] = "Data Source=:memory:",
                 ["Cors:AllowedOrigins:0"] = "https://dashboard.example.test",
+                ["Secrets:EncryptionKey"] = "synthetic-provider-catalog-encryption-key",
                 ["OpenBao:EnvironmentPrefix"] = "provider-catalog-tests"
             }));
             builder.ConfigureTestServices(services =>

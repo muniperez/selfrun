@@ -21,6 +21,8 @@ public static class SqliteDatabaseInitializer
         var baseSchema = await ReadSchemaAsync(reference, null, cancellationToken);
         await SqliteHistoricalUpgrade.AddPerformanceIndexesAsync(reference, null, cancellationToken);
         var expected = await ReadSchemaAsync(reference, null, cancellationToken);
+        var deploymentsBeforeImageRetention = await ReadDeploymentsBeforeImageRetentionAsync(
+            baseSchema.Single(entry => entry.Type == "table" && entry.Name == "deployments").Sql!, cancellationToken);
         var beforeEnvironmentPower = await ReadBeforeEnvironmentPowerSchemaAsync(script, cancellationToken);
         var beforeServerIdentity = await ReadBeforeServerIdentitySchemaAsync(script, cancellationToken);
         await ExecuteAsync(reference, null, db.GetService<IHistoryRepository>().GetCreateScript(), cancellationToken);
@@ -60,21 +62,38 @@ public static class SqliteDatabaseInitializer
                 actual.RemoveAll(SqliteHistoricalUpgrade.IsReleasedWorkspaceObject);
             }
             var fullExpected = expected;
+            var addWorkload = actual.Any(IsDeploymentServiceTable) &&
+                !await HasColumnAsync(connection, "deployment_services", "workload", cancellationToken, transaction);
+            if (addWorkload)
+            {
+                await using var previous = new SqliteConnection("Data Source=:memory:");
+                await previous.OpenAsync(cancellationToken);
+                await ExecuteAsync(previous, null, fullExpected.Single(IsDeploymentServiceTable).Sql!, cancellationToken);
+                await ExecuteAsync(previous, null, """ALTER TABLE "deployment_services" DROP COLUMN "workload";""", cancellationToken);
+                var previousServiceTable = (await ReadSchemaAsync(previous, null, cancellationToken)).Single(IsDeploymentServiceTable);
+                List<SchemaObject> BeforeWorkload(List<SchemaObject> schema) =>
+                    schema.Select(entry => IsDeploymentServiceTable(entry) ? previousServiceTable : entry).ToList();
+                expected = BeforeWorkload(expected);
+                baseSchema = BeforeWorkload(baseSchema);
+                beforeEnvironmentPower = BeforeWorkload(beforeEnvironmentPower);
+                beforeServerIdentity = BeforeWorkload(beforeServerIdentity);
+            }
             // Additive tables are created after recognizing the schema they were added to.
             var addManagedDns = actual.Count > 0 && !actual.Any(IsManagedDnsObject);
-            if (addManagedDns)
-            {
-                expected = expected.Where(entry => !IsManagedDnsObject(entry)).ToList();
-                baseSchema = baseSchema.Where(entry => !IsManagedDnsObject(entry)).ToList();
-                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsManagedDnsObject(entry)).ToList();
-            }
+            var addRegionalPlacement = actual.Count > 0 && !actual.Any(IsRegionalPlacementObject);
+            var addRegionalRouting = actual.Count > 0 && !actual.Any(IsRegionalRoutingObject);
             var addImageRelaySettings = actual.Count > 0 && !actual.Any(IsImageRelaySettingsObject);
-            if (addImageRelaySettings)
+            bool IsMissingAdditiveObject(SchemaObject entry) =>
+                (addManagedDns && IsManagedDnsObject(entry)) ||
+                (addRegionalPlacement && IsRegionalPlacementObject(entry)) ||
+                (addRegionalRouting && IsRegionalRoutingObject(entry)) ||
+                (addImageRelaySettings && IsImageRelaySettingsObject(entry));
+            if (addManagedDns || addRegionalPlacement || addRegionalRouting || addImageRelaySettings)
             {
-                expected = expected.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
-                baseSchema = baseSchema.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
-                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
-                beforeServerIdentity = beforeServerIdentity.Where(entry => !IsImageRelaySettingsObject(entry)).ToList();
+                expected = expected.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
+                baseSchema = baseSchema.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
+                beforeEnvironmentPower = beforeEnvironmentPower.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
+                beforeServerIdentity = beforeServerIdentity.Where(entry => !IsMissingAdditiveObject(entry)).ToList();
             }
             // Schemas predating the image upload relay lack its tables and the publication transport column.
             // They are recognized without them; the shared finalization below adds both.
@@ -102,18 +121,23 @@ public static class SqliteDatabaseInitializer
             }
             else if (!actual.SequenceEqual(recognizedExpected) && !actual.SequenceEqual(recognizedBase))
             {
+                bool MatchesBeforeImageRetention(IEnumerable<SchemaObject> schema) =>
+                    actual.SequenceEqual(schema.Select(entry => entry.Type == "table" && entry.Name == "deployments"
+                        ? deploymentsBeforeImageRetention : entry));
+
                 if (releasedRuntime)
                     await SqliteHistoricalUpgrade.UpgradeReleasedAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
-                else if (actual.SequenceEqual(recognizedBase.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
-                    actual.SequenceEqual(recognizedBeforeEnvironmentPower))
+                else if (MatchesBeforeImageRetention(recognizedBase.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                    actual.SequenceEqual(recognizedBase.Where(entry => !SqliteHistoricalUpgrade.IsEnvironmentPowerTable(entry.TableName))) ||
+                    actual.SequenceEqual(recognizedBeforeEnvironmentPower) || MatchesBeforeImageRetention(recognizedBeforeEnvironmentPower))
                     await SqliteHistoricalUpgrade.AddEnvironmentPowerAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
                 else if (SqliteHistoricalUpgrade.IsCoordinatorBaseRuntimeSchema(actual) ||
                          SqliteHistoricalUpgrade.IsPreRestoreRuntimeSchema(actual))
                     await SqliteHistoricalUpgrade.AddRetryAndRetainedAddressRecoveryAsync(
                         connection, transaction, reference, baseSchema, cancellationToken);
-                else if (actual.SequenceEqual(recognizedBeforeServerIdentity))
+                else if (actual.SequenceEqual(recognizedBeforeServerIdentity) || MatchesBeforeImageRetention(recognizedBeforeServerIdentity))
                 {
                     // Indexes are recreated after the rebuild together with the other upgrade paths.
                     await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
@@ -122,13 +146,17 @@ public static class SqliteDatabaseInitializer
                 }
                 else if (SqliteHistoricalUpgrade.IsSupported(actual))
                     await SqliteHistoricalUpgrade.UpgradeAsync(connection, transaction, reference, actual, baseSchema, cancellationToken);
-                else
+                else if (MatchesBeforeImageRetention(recognizedExpected))
+                    await SqliteHistoricalUpgrade.DropPerformanceIndexesAsync(connection, transaction, cancellationToken);
+                else if (!MatchesBeforeImageRetention(recognizedBase))
                     throw new InvalidOperationException(
                         "SQLite schema is not a recognized upgrade prerequisite or the current EF-created schema; " +
                         "refusing to upgrade or rebuild existing data. Supported prerequisites: the SQLite schema " +
                         "immediately before environment power persistence; exact runtime schemas from coordinator bases " +
                         "85f1932, 14bee235, and f78e4bc and the tagged workspace-bearing release; and the Selfrun SQLite " +
-                        "schema based on source feb8073; and the schema immediately before legacy server adoption.");
+                        "schema based on source feb8073; and the schemas immediately before legacy server adoption and managed image retention.");
+
+                await SqliteHistoricalUpgrade.AddImageRetentionAsync(connection, transaction, reference, baseSchema, cancellationToken);
             }
 
             if (!actual.SequenceEqual(expected))
@@ -148,11 +176,12 @@ public static class SqliteDatabaseInitializer
                     throw new InvalidOperationException("SQLite upgrade did not produce the current schema; changes rolled back.");
             }
 
-            if (addManagedDns || addImageRelaySettings)
+            if (addWorkload)
+                await SqliteHistoricalUpgrade.AddDeploymentWorkloadAsync(connection, transaction, reference, fullExpected, cancellationToken);
+
+            if (addManagedDns || addRegionalPlacement || addRegionalRouting || addImageRelaySettings || addWorkload)
             {
-                var additions = fullExpected.Where(entry =>
-                    addManagedDns && IsManagedDnsObject(entry) || addImageRelaySettings && IsImageRelaySettingsObject(entry));
-                foreach (var entry in additions.OrderBy(entry => entry.Type != "table"))
+                foreach (var entry in fullExpected.Where(IsMissingAdditiveObject).OrderBy(entry => entry.Type != "table"))
                     await ExecuteAsync(connection, transaction, entry.Sql!, cancellationToken);
                 var upgraded = await ReadSchemaAsync(connection, transaction, cancellationToken);
                 upgraded.RemoveAll(entry => entry.Name == "__EFMigrationsHistory");
@@ -219,6 +248,17 @@ public static class SqliteDatabaseInitializer
         return await ReadSchemaAsync(previous, null, cancellationToken);
     }
 
+    private static async Task<SchemaObject> ReadDeploymentsBeforeImageRetentionAsync(
+        string currentDeploymentsSql, CancellationToken cancellationToken)
+    {
+        await using var previous = new SqliteConnection("Data Source=:memory:");
+        await previous.OpenAsync(cancellationToken);
+        await ExecuteAsync(previous, null, currentDeploymentsSql, cancellationToken);
+        await ExecuteAsync(previous, null, """ALTER TABLE "deployments" DROP COLUMN "last_successful_service_set_json";""", cancellationToken);
+        return (await ReadSchemaAsync(previous, null, cancellationToken))
+            .Single(entry => entry.Type == "table" && entry.Name == "deployments");
+    }
+
     // The schema immediately before legacy server adoption and power-operation backoff.
     private static async Task<List<SchemaObject>> ReadBeforeServerIdentitySchemaAsync(
         string currentSchemaScript, CancellationToken cancellationToken)
@@ -243,9 +283,10 @@ public static class SqliteDatabaseInitializer
     }
 
     private static async Task<bool> HasColumnAsync(
-        SqliteConnection connection, string table, string column, CancellationToken cancellationToken)
+        SqliteConnection connection, string table, string column, CancellationToken cancellationToken, SqliteTransaction? transaction = null)
     {
         await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = $"PRAGMA table_info({QuoteIdentifier(table)})";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -287,6 +328,13 @@ public static class SqliteDatabaseInitializer
         !schema.Any(IsImageRelayObject) &&
         schema.SingleOrDefault(entry => entry.Type == "table" && entry.Name == ImagePublicationsTable) is { Sql: { } sql } &&
         !sql.Contains("\"transport\"", StringComparison.Ordinal);
+    private static bool IsDeploymentServiceTable(SchemaObject entry) =>
+        entry.Type == "table" && entry.Name == "deployment_services";
+
+    private static bool IsRegionalPlacementObject(SchemaObject entry) => entry.TableName is
+        "environment_placement_configurations" or "environment_placements" or "environment_targets" or "deployment_targets";
+
+    private static bool IsRegionalRoutingObject(SchemaObject entry) => entry.TableName == "regional_hostname_routes";
 
     internal sealed record SchemaObject(string Type, string Name, string? Sql, string TableName);
 }

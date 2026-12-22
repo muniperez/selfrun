@@ -76,6 +76,7 @@ SELFRUN_OPENBAO_UNSEAL_KEY="$(payload_string '.selfrun_openbao_unseal_key')"
 SELFRUN_OPENBAO_ROOT_TOKEN="$(payload_string '.selfrun_openbao_root_token')"
 SELFRUN_OPENBAO_API_TOKEN="$(payload_string '.selfrun_openbao_api_token')"
 SERVICES_JSON="$(jq -c '.services // empty' "${PAYLOAD_FILE}")"
+REGIONAL_ORIGINS_JSON="$(jq -c '.regional_origins // null' "${PAYLOAD_FILE}")"
 BUILD_ARTIFACTS_JSON="$(jq -c '.build_artifacts // empty' "${PAYLOAD_FILE}")"
 MAX_PARALLEL_BUILDS="$(jq -r '.max_parallel_builds // 1' "${PAYLOAD_FILE}")"
 MAX_PARALLEL_NETWORK_OPERATIONS="$(jq -r '.max_parallel_network_operations // 1' "${PAYLOAD_FILE}")"
@@ -256,6 +257,66 @@ reload_caddy() {
   # Validate disk access as the service user before a privileged reload hides it.
   sudo -u caddy caddy validate --config /etc/caddy/Caddyfile || return 1
   sudo caddy reload --config /etc/caddy/Caddyfile || sudo systemctl restart caddy
+}
+
+prepare_regional_origin() {
+  [ "${REGIONAL_ORIGINS_JSON:-null}" != null ] || return 0
+  [[ "${APP_NAME}" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  worker_lease_valid || return 1
+  local ids id extension source destination bundle root="/opt/selfrun/caddy/certs"
+  ids="$(jq -er 'if type == "object" and length > 0 then [.[].bundleId] | unique[] else error("regional origin configuration is empty") end' \
+    <<< "${REGIONAL_ORIGINS_JSON}")" || return 1
+  sudo install -d -m 0750 -o root -g caddy "${root}" "${root}/${APP_NAME}" || return 1
+  while IFS= read -r id; do
+    [[ "${id}" =~ ^[a-f0-9]{64}$ ]] || return 1
+    bundle="${root}/${APP_NAME}/${id}"
+    sudo install -d -m 0750 -o root -g caddy "${bundle}" || return 1
+    for extension in crt key; do
+      source="$(dirname "${PAYLOAD_FILE}")/origin-${id}.${extension}"
+      destination="${bundle}/tls.${extension}"
+      [ -f "${source}" ] && [ ! -L "${source}" ] || return 1
+      if sudo test -e "${destination}"; then
+        # A published Caddy site may still use this bundle. Never modify it.
+        sudo cmp -s -- "${source}" "${destination}" || return 1
+      else
+        sudo install -m 0640 -o root -g caddy "${source}" "${destination}" || return 1
+      fi
+      rm -f -- "${source}"
+    done
+  done <<< "${ids}"
+}
+
+render_regional_origin() {
+  local hostname="$1" port="$2" site id path edge probe bundle
+  [[ "${hostname}" =~ ^[a-z0-9.-]+$ && "${port}" =~ ^[0-9]+$ ]] || return 1
+  site="$(jq -ce --arg host "${hostname}" '.[$host] | select(type == "object")' <<< "${REGIONAL_ORIGINS_JSON}")" || return 1
+  id="$(jq -er '.bundleId' <<< "${site}")" || return 1
+  path="$(jq -er '.readinessPath' <<< "${site}")" || return 1
+  edge="$(jq -er '.edgeCidrs | select(length > 0) | join(" ")' <<< "${site}")" || return 1
+  probe="$(jq -er '.probeCidrs | select(length > 0) | join(" ")' <<< "${site}")" || return 1
+  [[ "${id}" =~ ^[a-f0-9]{64}$ && "${path}" =~ ^/[a-zA-Z0-9._~/-]*$ &&
+     "${edge}" =~ ^[0-9a-fA-F:./\ ]+$ && "${probe}" =~ ^[0-9a-fA-F:./\ ]+$ ]] || return 1
+  bundle="/opt/selfrun/caddy/certs/${APP_NAME}/${id}"
+  cat <<CADDY
+${hostname} {
+  # selfrun-regional-origin
+  tls ${bundle}/tls.crt ${bundle}/tls.key
+  @selfrun_edge remote_ip ${edge}
+  @selfrun_probe {
+    remote_ip ${probe}
+    path ${path}
+  }
+  handle @selfrun_edge {
+    reverse_proxy 127.0.0.1:${port}
+  }
+  handle @selfrun_probe {
+    reverse_proxy 127.0.0.1:${port}
+  }
+  handle {
+    respond 403
+  }
+}
+CADDY
 }
 
 has_external_ghcr_images() {
@@ -968,6 +1029,10 @@ render_next_configs() {
     ' | while read -r service; do
       HOSTNAME="$(printf '%s' "${service}" | jq -r '.resolved_host')"
       SERVICE_HOST_PORT="$(printf '%s' "${service}" | jq -r '.host_port')"
+      if [ "${REGIONAL_ORIGINS_JSON:-null}" != null ]; then
+        render_regional_origin "${HOSTNAME}" "${SERVICE_HOST_PORT}" || return 1
+        continue
+      fi
       echo "${HOSTNAME} {"
       echo "  reverse_proxy 127.0.0.1:${SERVICE_HOST_PORT}"
       echo "}"
@@ -2187,6 +2252,15 @@ verify_local_health() {
 enter_maintenance_route() {
   phase "maintenance_route"
   [ -f "${CADDY_APP}" ] || return 0
+  if [ "${REGIONAL_ORIGINS_JSON:-null}" != null ]; then
+    # Retain the incumbent certificate and peer restrictions during local replacement.
+    grep -q '^  # selfrun-regional-origin$' "${CADDY_APP}" || return 1
+    sed -E 's|^    reverse_proxy 127\.0\.0\.1:[0-9]+$|    respond 503|' "${CADDY_APP}" > "${CADDY_MAINTENANCE}"
+    worker_lease_valid || return 1
+    sudo install -m 0644 "${CADDY_MAINTENANCE}" "${CADDY_APP}"
+    reload_caddy
+    return
+  fi
   local addresses
   addresses="$(sed -nE 's/^([^[:space:]#{}].*[^[:space:]]) \{$/\1/p' "${CADDY_APP}")"
   [ -n "${addresses}" ] || return 0
@@ -2530,6 +2604,7 @@ main() {
   fi
   trap 'exit 143' TERM INT
   begin_app_rollout
+  prepare_regional_origin
   render_next_configs
   validate_next_configs
   migrate_postgres_if_needed

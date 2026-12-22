@@ -15,6 +15,9 @@ public sealed partial class CliApplication
     private async Task<int> RunEnvironmentsAsync(string[] args, CancellationToken ct)
     {
         var action = args.FirstOrDefault();
+        if (action == "regions")
+            return await RunEnvironmentRegionsAsync(args.Skip(1).ToArray(), ct);
+
         var name = args.ElementAtOrDefault(1);
         var usage = $"Usage: selfrun environments list | create <name> --plan <plan> {SshOptionsUsage} | update <name> [--sleep-after on|off|<duration>] [--traffic-activity on|off] {SshOptionsUsage} | sleep|wake <name> [--no-wait]";
         if (action is not ("list" or "create" or "update" or "rename" or "sleep" or "wake") ||
