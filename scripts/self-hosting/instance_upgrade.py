@@ -675,7 +675,7 @@ def recovery_inventory(selected, api, cwd, config_paths, policy, *, referenced_r
     return inventory
 
 
-def compatible(contract, layout, installed, target):
+def compatible(contract, layout, installed, target, running_images=frozenset()):
     transition = contract.get("transitions", {}).get(layout)
     engines = {"seeded-v1": "local-source-maintenance-v1", "compose-v1": "compose-snapshot-v1"}
     need(isinstance(transition, dict) and transition.get("engine") == engines.get(layout),
@@ -685,9 +685,18 @@ def compatible(contract, layout, installed, target):
         need(installed.get(key) in transition.get(name + "SchemaVersions", [])
              and target.get(key) == installed.get(key), "Unsupported configuration or identity schema transition.")
     if layout == "compose-v1":
-        need(transition.get("dependencyChanges") is False
-             and installed.get("dependencies") == target.get("dependencies"),
+        before, after = installed.get("dependencies"), target.get("dependencies")
+        need(transition.get("dependencyChanges") is False and isinstance(before, dict) and isinstance(after, dict),
              "Dependency changes require a qualified transition before build or downtime.")
+        if before != after:
+            # A release may newly declare a dependency the installation already runs (for example the
+            # registry a hosted Compose stack provided before the bundle shipped one). Nothing changes
+            # at runtime, so accept it only for the exact image already running; any other change refuses.
+            added = {name: reference for name, reference in after.items() if name not in before}
+            need(transition.get("dependencyAdditions") == "running-compose-image-v1"
+                 and all(after.get(name) == reference for name, reference in before.items())
+                 and added and all(inspect_image(reference) in running_images for reference in added.values()),
+                 "Dependency changes require a qualified transition before build or downtime.")
         need(transition.get("externalInputOwnership") == "root-operator-group-or-root-private-v1",
              "Target release has not qualified external Compose input ownership.")
         need(transition.get("runtimeDataOwnership") == "opaque-leaf-pinned-v1"
@@ -1155,7 +1164,9 @@ class Engine:
             return self.response("checked", layout=self.record["discovery"]["layout"])
         discovery = seed_discover(self.request) if INSTALLATION.exists() else compose_discover(self.request)
         target = read(self.source / "packaging/server/release.json")
-        compatible(self.contract, discovery["layout"], discovery["installed"], target)
+        running = {service["image"] for service in discovery["model"]["services"].values()} \
+            if discovery["layout"] == "compose-v1" else set()
+        compatible(self.contract, discovery["layout"], discovery["installed"], target, running)
         if discovery["layout"] == "compose-v1":
             public_revision(discovery["apiUrl"], self.request["expectedRevision"])
         self.record = {"schemaVersion": 1, "phaseVersion": 1, "request": self.request,

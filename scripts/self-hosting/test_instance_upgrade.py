@@ -194,6 +194,28 @@ class UpgradeTests(unittest.TestCase):
                 upgrade.compatible(self.contract, "compose-v1", self.installed,
                                    {**self.target, key: 999 if key != "dependencies" else {"new": "image"}})
 
+    def test_compose_dependency_addition_requires_the_exact_running_image(self):
+        running_id = "sha256:" + "d" * 64
+        before = {name: reference for name, reference in self.installed["dependencies"].items() if name != "registry"}
+        installed = {**self.installed, "dependencies": before}
+        added = {**before, "registry": "docker.io/library/registry@sha256:" + "d" * 64}
+        with mock.patch.object(upgrade, "inspect_image", return_value=running_id) as inspect:
+            upgrade.compatible(self.contract, "compose-v1", installed, {**self.target, "dependencies": added},
+                               {running_id})
+            inspect.assert_called_once_with(added["registry"])
+            with self.assertRaisesRegex(upgrade.Refused, "qualified transition"):
+                upgrade.compatible(self.contract, "compose-v1", installed,
+                                   {**self.target, "dependencies": added}, {"sha256:" + "e" * 64})
+            changed = {**added, next(iter(before)): "docker.io/changed@sha256:" + "f" * 64}
+            with self.assertRaisesRegex(upgrade.Refused, "qualified transition"):
+                upgrade.compatible(self.contract, "compose-v1", installed,
+                                   {**self.target, "dependencies": changed}, {running_id})
+            unqualified = copy.deepcopy(self.contract)
+            del unqualified["transitions"]["compose-v1"]["dependencyAdditions"]
+            with self.assertRaisesRegex(upgrade.Refused, "qualified transition"):
+                upgrade.compatible(unqualified, "compose-v1", installed,
+                                   {**self.target, "dependencies": added}, {running_id})
+
     def test_prepare_provisions_only_missing_declared_backup_package(self):
         manifest = copy.deepcopy(self.contract)
         manifest["hostPrerequisites"]["ubuntu"]["packages"]["already-present"] = ["existing-helper"]
